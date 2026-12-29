@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readLiveRevision } from '../../resources/pr-workflows/pr-revision.mjs'
-import { verifySeatOutcomeFromSnapshot } from './pr-forge-evidence.js'
+import { hasReviewExplanation, verifySeatOutcomeFromSnapshot, type ForgeEvidenceItem } from './pr-forge-evidence.js'
 import type { GitRunner } from './git-runner.js'
 import { confirmReviewRevision, originReviewTips, ReviewMoved, reviewRefs, type ReviewEvidence } from './pr-review-revision.js'
 
@@ -44,6 +44,36 @@ test('permanently lagging PR metadata permits the live base but never substitute
   assert.equal(attempts, 2)
   assert.equal(request.base, old)
   await assert.rejects(confirmReviewRevision(target, { head: old, base }, read, remote), ReviewMoved)
+})
+
+test('the diagnostic base comes from the same PR response as mergeability', async () => {
+  const current = { ...pr, base: { ...pr.base, sha: base }, mergeable: false }
+  const { snapshot } = await read(current)
+  assert.equal(snapshot.reportedBase, base)
+  assert.equal(snapshot.mergeable, false)
+})
+
+test('an attributable explanation about the assigned pair supplies neither findings nor approval', async () => {
+  const { snapshot } = await read()
+  const seat = { tag: '[Claude Code]', roundStartedAt: 20_000 }
+  const round = { head, base: old, marker: '🤖 ' }
+  const body = `Review stopped. This is not a verdict.\n\n${seat.tag}\n\nThe assigned base was ${old}. The PR head is still ${head}.`
+  const comment: ForgeEvidenceItem = { kind: 'issue', id: 9, userId: 8, user: 'owner', createdAtMs: 21_000, body, commitId: null }
+  snapshot.items = [comment]
+  assert.ok(hasReviewExplanation(snapshot, round, seat))
+  const keys = new Set<string>()
+  assert.equal(verifySeatOutcomeFromSnapshot({ snapshot, tag: seat.tag, roundStartedAtMs: seat.roundStartedAt, ...round, requireExactReviewerTags: true,
+    baseMovedInGroup: false, claimedEvidenceKeys: keys }), null)
+  assert.equal(keys.size, 0)
+  for (const invalid of [
+    { userId: 2 }, { createdAtMs: 10_000 }, { createdAtMs: null }, { commitId: base },
+    { body: '🤖 ' + body }, { body: body.replace(seat.tag, '> ' + seat.tag) }, { body: body.replace(old, base) },
+    { body: body.replace(head, head.slice(0, 8)) }, { body: body + '\nBlocking: broken' },
+    { body: 'Approved at ' + head + '\n' + body }, { kind: 'review', state: 'CHANGES_REQUESTED' },
+  ] satisfies Partial<ForgeEvidenceItem>[]) {
+    snapshot.items = [{ ...comment, ...invalid }]
+    assert.equal(hasReviewExplanation(snapshot, round, seat), false, JSON.stringify(invalid))
+  }
 })
 
 test('a lagging PR base cannot admit an unbound approval on the first round', async () => {

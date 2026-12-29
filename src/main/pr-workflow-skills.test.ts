@@ -353,6 +353,9 @@ test('review-and-fix-pr follows the re-review setting when only the base moved',
   assert.match(guide, /only the base moved, try `pr_reviewers_finish\(outcome: "approved"\)` first when `rereviewOnTargetAdvance` is `false`/)
   assert.match(guide, /Base moved, head unchanged, every seat approved.*every approval is still live.*were not independently reviewed/)
   assert.match(guide, /Base moved, new round needed.*`true` or absent.*earlier approvals stop counting/)
+  assert.match(guide, /Do not ask for .*Retry.*Dismiss.*obsolete revision/)
+  assert.match(guide, /Wait for all seats to settle.*fetch both branches.*handoff before changing code/)
+  assert.match(guide, /one fresh whole-group round.*Replaying.*starts no new round.*different summary/)
   assert.match(guide, /never turns a stopped or round-limit run into an approval/)
 })
 

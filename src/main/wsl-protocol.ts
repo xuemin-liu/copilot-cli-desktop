@@ -273,7 +273,7 @@ export type WslRequest =
   | { op: 'reviewer-open'; pin: LinuxReviewPin; local: LocalReview; reviewer: ReviewerEntry }
   | { op: 'reviewer-open'; code: CodePin | null; reviewer: ReviewerEntry; hostHead?: string }
   | { op: 'code-pin'; target?: DeliveryTarget; beforePush?: CodePin }
-  | { op: 'pull-check'; pull: LinuxPull; inspect?: boolean; metadata?: boolean; handoff?: boolean; advancedFrom?: string }
+  | { op: 'pull-check'; pull: LinuxPull; inspect?: boolean; metadata?: boolean; handoff?: boolean; advancedFrom?: string; checkMerge?: boolean }
   | { op: 'workflow-pull-check'; pull: LinuxPull }
   | { op: 'pull-publish'; pull: LinuxPull; actor: string; body: string }
   | { op: 'reviewer-turn'; turn: LinuxReviewTurn }

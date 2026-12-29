@@ -8,12 +8,39 @@ import { forgeMergeable } from '../../resources/pr-workflows/pr-revision.mjs'
 import { GitRunner, resolveGitExecutable, type GitRunOptions } from './git-runner.js'
 import { confirmLivePair, inspectTargetAdvance, requireCleanAdvance, retentionAdvice, RetentionRefused, type TargetAdvance } from './pr-review-retention.js'
 import { ReviewMoved, type ReviewEvidence } from './pr-review-revision.js'
+import { canReviewUpdate, checkedPause, pauseAdvice, pauseNextStep } from './pr-review-pause.js'
 
 const head = 'a'.repeat(40)
 const base = 'b'.repeat(40)
 const other = 'c'.repeat(40)
 const refused = (needs: string, message = /./) => (error: unknown) =>
   error instanceof RetentionRefused && error.needs === needs && message.test(error.message)
+
+test('interrupted review requires an exact resolution, with a fresh-review fallback on older Git', () => {
+  const pair = { head, base }
+  const merge = (merge: TargetAdvance['merge']) => ({ ancestry: 'ancestor' as const, merge })
+  const conflict = checkedPause(pair, merge('conflict'))
+  assert.equal(canReviewUpdate(conflict), false)
+  assert.match(pauseAdvice(conflict), /Waiting for the author to push a resolution/)
+  assert.match(pauseNextStep({ ...conflict, atLimit: true, waitingForSeats: false }), /handoff/)
+  assert.match(pauseNextStep({ ...conflict, atLimit: false, waitingForSeats: true }), /all reviewers/)
+  const missing = checkedPause(pair, { ancestry: 'missing', merge: 'unknown' })
+  assert.equal(canReviewUpdate(missing), false)
+  assert.match(pauseAdvice(missing), /fetch both PR branches/)
+  for (const advance of [undefined, merge('unknown')]) {
+    const unverified = checkedPause(pair, advance)
+    assert.equal(canReviewUpdate(unverified), false)
+    assert.doesNotMatch(pauseAdvice(unverified), /conflict/)
+  }
+  const oldGit = checkedPause(pair, merge('old-git'))
+  assert.ok(canReviewUpdate(oldGit))
+  assert.match(pauseAdvice(oldGit), /could not check/)
+  assert.ok(!canReviewUpdate(checkedPause(pair, merge('old-git'), conflict)))
+  const rewritten = checkedPause(pair, { ancestry: 'rewritten', merge: 'unknown' })
+  assert.ok(!canReviewUpdate(rewritten))
+  assert.match(pauseAdvice(rewritten), /Stop this run.*ask the person.*new review/)
+  assert.ok(canReviewUpdate(checkedPause({ head, base: other }, merge('clean'), conflict)))
+})
 
 test('each forge answer is only trusted for what it says', () => {
   const cases: [string, Record<string, unknown>, boolean | null][] = [

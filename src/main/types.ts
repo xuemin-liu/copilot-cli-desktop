@@ -285,6 +285,8 @@ export type TempReviewerSeatVerdict =
   | 'stopped'
 
 export interface TempReviewerSeatView {
+  /** An attributed comment on the interrupted revision, separate from a verdict. */
+  explained?: true
   verification?: {
     startedAt: number
     endedAt?: number
@@ -304,6 +306,7 @@ export interface TempReviewerSeatView {
 }
 
 export interface TempReviewerGroupView {
+  pause?: import('./pr-review-pause.js').ReviewPauseView
   verificationMode?: import('./pr-verification.js').PrVerificationMode
   hasTestEvidenceSource?: boolean
   id: string

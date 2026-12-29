@@ -71,6 +71,13 @@
 .reviewer-seat-name { font-weight: 600; }
 .reviewer-seat-verdict { opacity: .88; }
 .reviewer-bar-notice { flex-basis: 100%; }
+.reviewer-pause { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 10px; border-left: 3px solid #e0b46a; background: #201d19; }
+.reviewer-pause > div { flex: 1 1 260px; }
+.reviewer-pause strong { color: #ffdca8; }
+.reviewer-pause p, .reviewer-pause-details p { margin: 4px 0 0; }
+.reviewer-pause-details { color: #a9b2c0; overflow-wrap: anywhere; }
+.reviewer-pause-details summary { cursor: pointer; color: #b7c6d8; }
+.reviewer-seat-previous { flex-wrap: wrap; color: #b7c6d8; }
 .sidebar-temp-reviewers { margin: 2px 0 4px 18px; font-size: 11.5px; color: #9ca4b3; }
 .sidebar-temp-reviewers > summary { cursor: pointer; padding: 2px 4px; user-select: none; }
 .sidebar-temp-reviewers-list { display: flex; flex-direction: column; gap: 2px; margin-top: 2px; }

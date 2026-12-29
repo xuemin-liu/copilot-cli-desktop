@@ -286,7 +286,7 @@ export interface Harness {
   waitForReviewerTimeout(groupId: string, exited: boolean): Promise<string>
   startLinuxPrForTest(profileId: string, mode: 'never-sent' | 'turn-failed' | 'active', onClose: () => Promise<'cleanup-error' | void>): Promise<string>
   holdLinuxPrHandover(groupId: string): { locked: Promise<void>; unlock(): void; advance(): Promise<MeetingResponse> }
-  setupTempReviewerForTest(options: { profileId: string; projectPath: string; commit: string; base?: string; cli?: 'claude' | 'codex' | 'copilot' }): Promise<{
+  setupTempReviewerForTest(options: { profileId: string; projectPath: string; commit: string; base?: string; cli?: 'claude' | 'codex' | 'copilot'; secondApproved?: boolean }): Promise<{
     groupId: string
     seatId: string
     tabId: string
@@ -365,6 +365,7 @@ export interface Harness {
     fillHiddenSlots(profileId: string, projectPath: string, count: number): string[]
     releaseHiddenSlots(groups: string[]): void
     settleTempRound(groupId: string): Promise<void>
+    reconcileIdleSeat(groupId: string, seatId: string): Promise<MeetingResponse>
     finishTempGroup(groupId: string, outcome?: 'approved' | 'stopped'): Promise<MeetingResponse>
     advanceTempRound(groupId: string, head: string, base?: string): Promise<{ ok: boolean; message: string }>
     writeCopilotBrief(groupId: string, nextRound: boolean): Promise<number>
@@ -2111,7 +2112,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             return { locked: locked.promise, unlock: gate.resolve, advance: () => advanceGroupTempReviewers(
               group, group.projectPath, group.head, group.base, 'Superseding round', { force: true, wsl: testLinuxPulls.get(group) }) };
           },
-          setupTempReviewerForTest: async ({ profileId, projectPath, commit, base = commit, cli = 'claude' }) => {
+          setupTempReviewerForTest: async ({ profileId, projectPath, commit, base = commit, cli = 'claude', secondApproved = false }) => {
             app.isReady = () => true;
             const created = tempReviewers.createGroup({
               hostTabId: null,
@@ -2125,7 +2126,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               marker: DEFAULT_PR_MARKER,
               head: commit,
               base,
-              reviewers: [{ id: cli, name: cli, label: 'Claude Code', tag: '[Claude Code]', cli, config: {} }],
+              reviewers: [{ id: cli, name: cli, label: 'Claude Code', tag: '[Claude Code]', cli, config: {} },
+                ...(secondApproved ? [{ id: 'other', name: 'Codex CLI', label: 'Codex CLI', cli: 'codex', config: {} }] : [])],
               ...(base !== commit && { refs: { headRef: 'feature', baseRef: 'main' } }),
               allowAll: false,
               origin: 'https://github.com/owner/repo.git',
@@ -2134,6 +2136,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             group.consentGranted = true;
             group.stage = 'active';
             const seat = group.requiredSeats.get(cli);
+            if (secondApproved) {
+              const other = group.requiredSeats.get('other');
+              other.checkedOut = commit;
+              other.checkedOutBase = base;
+              tempReviewers.recordSeatOutcome(other, 'approved');
+            }
             const store = reviewReservations();
             const runner = await meetingGitRunner();
             const area = planReviewerArea(reviewerAreaBase());
@@ -2488,6 +2496,10 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             releaseHiddenSlots(groups) {
               for (const id of groups) meetingReviewers.end(id, 'closed');
               broadcastState();
+            },
+            reconcileIdleSeat(groupId, seatId) {
+              const group = tempReviewers.group(groupId);
+              return reconcileTempReviewerSeatEvidence(group, group.requiredSeats.get(seatId), 'idle');
             },
             async settleTempRound(groupId) {
               const group = tempReviewers.group(groupId);

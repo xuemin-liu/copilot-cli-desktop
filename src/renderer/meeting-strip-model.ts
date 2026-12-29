@@ -174,6 +174,11 @@ function runAttention(group: TempReviewerGroupView): string | null {
   if (group.stage === 'ended') return null
   if (group.awaitingConsent) return 'needs approval'
   if (group.seats.some((seat) => seat.needsAttention && seat.verdict === 'reviewing')) return 'needs approval'
+  if (group.pause) {
+    if (group.pause.atLimit) return 'round limit reached'
+    if (group.pause.state === 'rewritten' || group.pause.state === 'retargeted') return 'check branches'
+    return null
+  }
   const failed = group.seats.filter((seat) => seat.verdict === 'failed' || seat.verdict === 'timed-out' || seat.verdict === 'incomplete').length
   return failed ? `${failed} failed` : null
 }
@@ -226,6 +231,11 @@ function runShortStage(group: TempReviewerGroupView): string {
   if (group.meetingId !== undefined) {
     const joined = group.seats.filter((seat) => seat.verdict === 'reviewing').length
     return `${joined}/${group.seats.length} in`
+  }
+  if (group.pause) {
+    const label = group.pause.state === 'conflict' ? 'paused · merge conflict'
+      : group.pause.state === 'checking' ? 'checking updated target' : 'review paused'
+    return `R${group.round} · ${label}`
   }
   const approved = group.seats.filter((seat) => seat.verdict === 'approved').length
   return `R${group.round} · ${approved}/${group.seats.length} approved`
