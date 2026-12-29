@@ -112,7 +112,7 @@ export function registerGitNoteIpc(): void {
     projectTools().refreshConnections()
     const ownerId = projectTools().gitNotesOwner(tabId, asked.profileId)
     if (!ownerId || !projectTools().hasGitNotesBridge(tabId)) {
-      return refused('This session does not have an active Git notes bridge. Use a running local or WSL Copilot session.')
+      return refused('This session does not have an active Git notes bridge. Use a running session that can edit files, or restart this one.')
     }
     const detached = toolWindows.forSender(event.sender)?.kind === 'git'
     if (detached && tab.wslDistro) return refused('Return this Git tab to the panel to send to a WSL session.')
@@ -131,7 +131,7 @@ export function registerGitNoteIpc(): void {
       if (refreshed && (managedTabs.get(tabId)?.session !== session || !projectTools().hasGitNotesBridge(tabId) ||
         projectTools().gitNotesOwner(tabId, asked.profileId) !== ownerId)) return refused('The session changed. Check it and refresh again.')
       const prompt = composeAddDiffNotesPrompt({ repoName: repo.name, folder: repo.folder, path: asked.path,
-        staged: asked.staged, wsl: Boolean(tab.wslDistro), contextId: prepared.contextId, refresh: refreshed?.scope })
+        staged: asked.staged, wsl: Boolean(tab.wslDistro), tools: !!tab.wslDistro && tab.cli === 'codex', contextId: prepared.contextId, refresh: refreshed?.scope })
       if (detached) {
         revoke = undefined
         return { result: 'paste', reason: 'detached', prompt }
@@ -166,7 +166,7 @@ export function registerGitNoteIpc(): void {
     projectTools().refreshConnections()
     const ownerId = projectTools().gitNotesOwner(tabId, pid)
     if (!ownerId || !projectTools().hasGitNotesBridge(tabId)) {
-      return refused('This session does not have an active Git notes bridge. Use a running local or WSL Copilot session.')
+      return refused('This session does not have an active Git notes bridge. Use a running session that can edit files, or restart this one.')
     }
     const panel = projectTools().resolveGitTab(pid, toolTabId, event.sender.id)
     if (!panel || (panel.ownerId !== undefined ? panel.ownerId !== ownerId : !projectTools().canAccessSharedTab(tabId, pid))) {
@@ -189,7 +189,7 @@ export function registerGitNoteIpc(): void {
       const prepared = notes.prepareReview({ sessionId: tabId, ownerId, profileId: pid, toolTabId,
         target: commit ? { kind: 'commit', ...commit, ...about } : { kind: 'uncommitted', ...about } })
       revoke = prepared.revoke
-      const prompt = composeExplainAllPrompt({ reviewId: prepared.contextId, repoName: repo.name, folder: repo.folder, commit, wsl: Boolean(tab.wslDistro) })
+      const prompt = composeExplainAllPrompt({ reviewId: prepared.contextId, repoName: repo.name, folder: repo.folder, commit, wsl: Boolean(tab.wslDistro), tools: !!tab.wslDistro && tab.cli === 'codex' })
       if (detached) {
         revoke = undefined
         return { result: 'paste', reason: 'detached', prompt }

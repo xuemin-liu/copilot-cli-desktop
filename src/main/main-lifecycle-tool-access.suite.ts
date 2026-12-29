@@ -66,13 +66,21 @@ for (const cli of SESSION_CLIS) test(`WSL ${cli} tools follow its own permission
     assert.equal((await tools.ask(wslTerminal('write', 'own', 'pwd\r'))).ok, false)
     assert.deepEqual(tools.writes, [])
   }
-  // Notes on the Git diff stay with Copilot, also for a raw request and for what Desktop offers.
+  // Every CLI can write notes on the Git diff, but Codex only through the tools that its sandbox does not block.
   const notes = await tools.ask({ kind: 'git-notes', request: { action: 'current' } })
-  assert.equal(/available only to Copilot/.test(notes.message), cli !== 'copilot')
-  assert.equal((await tab()).gitNotesReady, cli === 'copilot')
+  assert.equal(/Codex needs its Desktop session tools/.test(notes.message), cli === 'codex', 'only Codex waits until it accepted its tools')
+  if (cli === 'codex') {
+    for (const accepted of [false, true]) {
+      assert.equal((await tab()).gitNotesReady, false)
+      tools.codexTools(accepted)
+    }
+    assert.doesNotMatch((await tools.ask({ kind: 'git-notes', request: { action: 'current' } })).message, /needs its Desktop session tools/)
+  }
+  assert.equal((await tab()).gitNotesReady, true)
   await assert.doesNotReject(tools.ask(wslTerminal('close', 'own')))
   tools.close()
   assert.equal((await tab()).wslSessionTools, 'restart')
+  assert.equal((await tab()).gitNotesReady, false)
   assert.match((await tools.ask(wslBrowser('recordings'))).message, /original running WSL session/)
 }))
 

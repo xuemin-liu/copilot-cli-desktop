@@ -64,7 +64,7 @@ export interface GitPanelProps {
   selectionKey?: string | undefined
   /** The session whose prompt box receives text, or null when there is none or it lives in another window. `cwd` is the folder it
    * works in; `taskBlocker` says why it cannot take a task that edits files and runs Git. */
-  promptTarget: ({ id: string; cwd?: string | null; manualOnly?: boolean; canSendLine?: boolean; gitNotesReady?: boolean; gitNotesManual?: boolean; questionUnavailable?: string | undefined; fixUnavailable?: string | undefined } & ResolveTarget) | null
+  promptTarget: ({ id: string; cwd?: string | null; manualOnly?: boolean; canSendLine?: boolean; gitNotesReady?: boolean; gitNotesManual?: boolean; gitNotesRefused?: boolean; questionUnavailable?: string | undefined; fixUnavailable?: string | undefined } & ResolveTarget) | null
   /** The active session's worktree folder, when it runs in one: the panel shows that worktree's repository entry. */
   sessionWorktreePath?: string | null | undefined
   /** Every session that runs in a worktree, so the worktree list can say who uses which. */
@@ -1450,8 +1450,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     ? (promptUnavailable ?? 'Open or resume a session in this workspace first.')
     : detached && wsl
       ? 'Return this tab to the panel to send to a WSL session.'
-      : !promptTarget.gitNotesReady
-        ? 'This session does not have an active Git notes bridge. Use a running local or WSL Copilot session.'
+      : promptTarget.gitNotesRefused
+        ? 'This Codex did not accept Desktop’s session tools, which its notes need. Update Codex or check its MCP support, then restart the session.'
+        : !promptTarget.gitNotesReady
+        ? 'This session cannot write Git notes. Use a running session that can edit files, or restart this one.'
         : undefined
 
   const [requestingNotes, setRequestingNotes] = useState(false)

@@ -69,7 +69,7 @@ async function send(tool: unknown, signal?: AbortSignal) {
     // The connection itself was refused, so Desktop received nothing.
     if (['EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException | undefined)?.code ?? '')) {
       throw new BrowserTestRejectedError('The shell sandbox of this CLI blocks the Desktop helper. Nothing was sent. In Codex, use the '
-        + 'session_terminal and session_browser tools. In another CLI, ask the user to run this session without its shell sandbox.')
+        + 'session_terminal, session_browser and session_git_notes tools. In another CLI, ask the user to run this session without its shell sandbox.')
     }
     throw new Error('WSL helper disconnected. Check the outcome before repeating any input. Restart the session to reconnect.')
   } finally {
@@ -218,6 +218,6 @@ async function run(kind: string, command: string, args: string[]) {
 process.umask(0o077)
 const [kind, command = 'status', ...args] = process.argv.slice(2)
 try {
-  if (mcp) await serveCodexMcp(process.stdin, process.stdout, send, () => readFile(directory + '/browser.md', 'utf8'))
+  if (mcp) await serveCodexMcp(process.stdin, process.stdout, send, topic => readFile(`${directory}/${topic}.md`, 'utf8'))
   else console.log(JSON.stringify(await run(kind!, command, args)))
 } catch (error) { console.error(error instanceof Error ? error.message : 'Session tool failed.'); process.exitCode = 1 }

@@ -405,8 +405,8 @@ and refreshed notes to explain why the code matters first, and for replies to an
   switch session, hide the Git panel or close its tab, also in WSL, and the notes are still saved for that file. The
   request ends when the session ends, when the workspace is removed or its WSL setup changes, or after 30 minutes without use.
 - **Add notes sends the request for you.** The session writes the notes, so the request appears in its terminal like any
-  prompt, and its usual approvals apply. In a docked panel Desktop types it and presses Enter by itself, for Copilot on this
-  computer and in WSL, and for Claude Code, Codex and Antigravity on this computer. It does so only when the session is idle
+  prompt, and its usual approvals apply. In a docked panel Desktop types it and presses Enter by itself, for Copilot, Claude Code,
+  Codex and Antigravity, on this computer and in WSL. It does so only when the session is idle
   with an empty prompt box, and only after it sees the request in that box. Otherwise the request is left in the prompt box
   and a message says why: the session is busy, the box already has text, the prompt could not be recognized, or the Git tab is
   in its own window. Press Enter to send it. If you switch session before Desktop presses Enter, nothing is submitted.
@@ -451,9 +451,13 @@ and refreshed notes to explain why the code matters first, and for replies to an
   note without a conversation in another file. Conversations are never removed for you. If only those are left, the panel
   says so, and **Review conversations** shows them by file, where you can clear them.
 - **Only you remove a conversation.** The CLI can delete its own explanations when asked, but not a note with questions.
-- **Host and WSL workspaces.** Supported for eligible Host CLI sessions (Copilot, Claude Code, Codex, Antigravity) and
-  native WSL Copilot sessions (via the WSL session tools socket relay). Detached Git windows stay disabled for WSL
-  sessions.
+- **Host and WSL workspaces.** Supported for eligible sessions of Copilot, Claude Code, Codex and Antigravity on this computer
+  and in WSL, where the CLI must be a Linux version. Detached Git windows stay disabled for WSL sessions.
+  - In WSL, questions on a line or note and **This is wrong** are sent only to Copilot.
+  - Codex in WSL uses its own notes tools, because its sandbox blocks the shell helper. If Codex did not accept them when it
+    started, the panel says so. Update Codex or check its MCP support, then restart the session. Deleting a note needs your approval.
+  - Notes do not work in WSL with Claude Code’s shell sandbox (`/sandbox`) or Antigravity’s `--sandbox` option, or in a
+    session that started in plan mode or with a read-only sandbox.
 - **Privacy and safety.** Notes never modify source files. Sensitive paths (`.env*`, `*.pem`, `*.key`, etc.) and
   multiline private keys (classified independently across old and new file streams) are withheld/redacted from diff
   excerpts, stored quotes, note text, and prompts. All note content is rendered as plain text.

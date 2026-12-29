@@ -190,9 +190,12 @@ export class LinuxSessionRelay {
         }
         await add('browser', this.tools.browserGuide)
         if (this.tools.terminal !== false) await add('terminal', terminalGuide)
-        // Only Copilot gets notes on the Git diff, and only Copilot loads instructions from a folder.
+        // Codex's sandbox blocks the shell helper. Its session tools read the same guide.
+        const notesGuide = this.tools.gitNotesGuide ?? WSL_GIT_NOTES_GUIDE
+        if (this.cli === 'codex') await write('git-notes.md', notesGuide)
+        else await add('git-notes', notesGuide)
+        // Only Copilot loads instructions from a folder.
         if (this.cli === 'copilot') {
-          await add('git-notes', this.tools.gitNotesGuide ?? WSL_GIT_NOTES_GUIDE)
           const desktop = this.tools.desktop === true && !!this.launchId
           if (desktop) await add('desktop', desktopGuide)
           await write('.github/instructions/session-tools.instructions.md', toolInstructions + (desktop

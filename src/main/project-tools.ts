@@ -30,7 +30,7 @@ import { handleGitNotesHttpRequest } from './git-notes-helper.js'
 import { terminalMcpResponse } from './codex-terminal-mcp.js'
 import type { WslToolsEndpoint } from './wsl-client.js'
 import { parseSessionCommand } from './wsl-session-command.js'
-import { sessionBrowserAllowed, sessionTerminalAllowed, sessionToolsSpawnEnvironment, wslBrowserAllowed, wslSessionToolsAllowed, wslTerminalAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
+import { sessionBrowserAllowed, sessionTerminalAllowed, sessionToolsSpawnEnvironment, wslBrowserAllowed, wslGitNotesAllowed, wslSessionToolsAllowed, wslTerminalAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
 import { sessionCliLabel } from './session-cli.js'
 import { writeToBroadcastTargets } from '../../vendor/myterminal/channels.mjs'
 import MyTerminalServices from '../../vendor/myterminal/services.cjs'
@@ -365,10 +365,9 @@ export class ProjectToolService {
   private inBridgeDistro(session: ReturnType<Options['session']>, bridge: Bridge): boolean {
     return session?.wslDistro === bridge.wsl!.distro && this.options.project(bridge.profileId)?.wsl?.name === bridge.wsl!.distro
   }
-  /** In WSL only Copilot works with diff notes. A browser connection of another CLI never carries that right.
-   * There the launched process is enough, so notes keep working in a new conversation, while `connected` ends for the other tools. */
+  /** In WSL the launched process is enough, so notes keep working in a new conversation, while `connected` ends for the other tools. */
   private gitNotesAllowed(session: ReturnType<Options['session']>, bridge?: Bridge): boolean {
-    if (bridge?.wsl) return wslSessionToolsAllowed(session) && this.inBridgeDistro(session, bridge) && bridge.wsl.sameProcess()
+    if (bridge?.wsl) return wslGitNotesAllowed(session, bridge.terminalMcp === true) && this.inBridgeDistro(session, bridge) && bridge.wsl.sameProcess()
     return this.bridgeAllowed(session, bridge)
   }
   private readonly broadcasts = new Set<string>()
@@ -2441,7 +2440,9 @@ export class ProjectToolService {
       const tool = parseSessionCommand(value)
       if (tool.kind === 'git-notes') {
         const ownerId = this.ownerFor(sessionId, profileId)
-        if (!wslSessionToolsAllowed(this.options.session(sessionId))) throw new Error('In WSL, Git diff notes are available only to Copilot CLI.')
+        if (!wslGitNotesAllowed(this.options.session(sessionId), bridge.terminalMcp === true)) {
+          throw new Error('This WSL session cannot use Git diff notes. Codex needs its Desktop session tools. A session that can only read files has no access.')
+        }
         if (!ownerId || this.bridges.get(sessionId) !== bridge || !this.hasGitNotesBridge(sessionId)) {
           throw new Error('Use the original running WSL session. Restart it if disconnected.')
         }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { canCopyWslSkills, sessionBrowserAllowed, sessionDesktopAllowed, sessionTerminalAllowed, sessionToolsSpawnEnvironment, type SessionToolsPolicy } from './session-tools-policy.js'
+import { canCopyWslSkills, sessionBrowserAllowed, sessionDesktopAllowed, sessionTerminalAllowed, sessionToolsSpawnEnvironment, wslGitNotesAllowed, wslSessionToolsAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
 
 test('desktop control requires a native local Copilot session with known shell permissions', () => {
   for (const sessionPermissionPreset of ['default', 'trusted-directory', 'full-auto', 'full-access'] as const) {
@@ -47,6 +47,22 @@ test('browser and terminal eligibility respect the saved harness settings indepe
     assert.equal(sessionTerminalAllowed(session), false)
   }
   assert.equal(sessionTerminalAllowed({}), true)
+})
+
+test('every CLI in WSL can write Git notes, without the rights that stay with Copilot', () => {
+  for (const cli of ['claude', 'codex', 'antigravity'] as const) {
+    const tab = { cli, wslDistro: 'Ubuntu' }
+    assert.equal(wslGitNotesAllowed(tab, true), true)
+    assert.equal(wslGitNotesAllowed(tab, false), cli !== 'codex', 'Codex needs its session tools')
+    assert.equal(wslSessionToolsAllowed(tab), false, 'no desktop control or skill copying')
+    for (const no of [{ sideChat: true }, { remote: true }, { reviewer: true }, { tempReviewer: true }, { wslDistro: undefined },
+      { otherCliConfig: cli === 'codex' ? { sandbox: 'read-only' } : { approval: 'plan' } }]) {
+      assert.equal(wslGitNotesAllowed({ ...tab, ...no } as never, true), false, cli + JSON.stringify(no))
+    }
+  }
+  const copilot = { wslDistro: 'Ubuntu', sessionPermissionPreset: 'default' as const }
+  assert.equal(wslGitNotesAllowed(copilot, false), true)
+  assert.equal(wslGitNotesAllowed({ ...copilot, sessionPermissionPreset: 'read-only' }, false), false)
 })
 
 test('only explicit tool capabilities survive a process environment merge', () => {
