@@ -12,7 +12,7 @@ import { basename, join, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type test from 'node:test'
 import { shardedTest } from './fixtures/sharded-test.js'
-import { checkStagedNotes, stageNotesFixture } from './fixtures/git-notes.js'
+import { checkStagedNotes, stageNotesFixture, summaryAfter, writeStagingFiles } from './fixtures/git-notes.js'
 import { createGitFixture, findGitForTests, folderLink, shellPath } from './fixtures/git-fixture.js'
 import { TRASH_NAME } from './host-path.js'
 import type { GitFixture } from './fixtures/git-fixture.js'
@@ -4263,6 +4263,43 @@ shardedTest('multi-repo summaries expose category counts, linked worktree identi
   await service.getStatus(SUBSCRIBER, PROFILE, alpha.id)
   assert.equal(published.at(-1)?.stale, false, 'non-rescan refresh clears stale once discovery succeeds')
   assert.equal(published.at(-1)?.notes.length, 0, 'recovery clears the earlier discovery error note')
+})
+
+shardedTest('staging any kind of file leaves the summary of all changes current, and an edit does not', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    f.plain(project, 'init', '-q')
+    writeFileSync(join(project, 'changed.txt'), 'one\ntwo\n')
+    f.plain(project, 'add', '.')
+    f.plain(project, 'commit', '-qm', 'initial files')
+    writeStagingFiles(project)
+  })
+  const repo = repoAt(await h.service.subscribe(7, PROFILE), '.')!
+  let { contentStamp } = repo
+  const stageAll = async (edited: boolean) => {
+    h.fixture.plain(h.project, 'add', '.')
+    h.service.requestRefresh(PROFILE)
+    const now = await waitFor(() => {
+      const last = h.events.length > 0 && repoAt(h.events.at(-1)!, '.')
+      return last && last.stagedCount === 10 && !last.unstagedCount && !last.untrackedCount && (last.contentStamp !== contentStamp) === edited && last
+    })
+    contentStamp = now.contentStamp
+  }
+  const summary = await summaryAfter(h.fixture.root, PROFILE, { id: repo.id, folder: h.service.repoFolder(7, PROFILE, repo.id) }, {
+    readRepoStatus: (profile, sender, id) => h.service.getStatus(sender, profile, id),
+    readRepoDiff: (profile, sender, ...args) => h.service.getNotesDiff(sender, profile, ...args),
+    openReads: (profile, sender) => h.service.subscribe(sender, profile),
+    closeReads: (profile, sender) => h.service.unsubscribe(sender, profile),
+  })
+  t.after(() => summary.end())
+  assert.equal(await summary.outdated(), false)
+  await stageAll(false)
+  assert.equal(await summary.outdated(), false)
+  writeFileSync(join(h.project, 'image.bin'), Buffer.from([0, 1, 2, 3, 4]))
+  await stageAll(true)
+  assert.equal(await summary.outdated(), null, 'nobody can compare a binary file')
+  writeFileSync(join(h.project, 'empty.py'), 'pass\n')
+  await stageAll(true)
+  assert.equal(await summary.outdated(), true)
 })
 
 shardedTest('Host Git notes verify staged edits beyond the whole-file preview', { skip }, async t => {

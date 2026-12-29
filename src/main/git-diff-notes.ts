@@ -1716,7 +1716,10 @@ export class GitDiffNotesService {
         continue
       }
       const { kind, truncated, withheldReason } = snapshot.viewDiff
-      parts.push([path, kind === 'text' ? hashText(changeSignature(snapshot.numberedLines)) : kind])
+      // Git and Desktop read a new file in different ways before and after it is staged. An empty one can be a diff with headers
+      // only, and a large one is cut elsewhere, so nothing here may depend on that. `stamp` follows the files without code.
+      const code = kind === 'empty' || (kind === 'text' && !truncated)
+      parts.push([path, code ? hashText(changeSignature(snapshot.numberedLines)) : 'no code'])
       if (kind !== 'text' || withheldReason) {
         files.push({ path, staged, changes: 0, explained: 0, missing: [], reason: withheldReason ?? (kind as Exclude<typeof kind, 'text'>) })
         continue
