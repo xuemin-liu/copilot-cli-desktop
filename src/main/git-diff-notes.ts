@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { mkdir, readFile, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { writeFileAtomic } from './atomic-file.js'
-import { diffFingerprintText, MAX_RENDERED_LINES, numberDiffLines, type NumberedDiffLine } from './git-diff-lines.js'
+import { changeSignature, diffFingerprintText, MAX_RENDERED_LINES, numberDiffLines, type NumberedDiffLine } from './git-diff-lines.js'
 import { agreesWithWhole, coversChangesOnly, GitNoteEvidence, GitNoteRows, type GitNoteFingerprint, type NoteLocation } from './git-note-anchors.js'
 import {
   MAX_PREVIOUS_EXPLANATIONS, regenerationBlocker, type GitNoteRefresh, type GitNoteRefreshRequest,
@@ -11,7 +11,7 @@ import {
 import { GitNotesReads, REPOSITORY_GONE, type GitNotesReader, type GitNotesReadsDeps } from './git-notes-reads.js'
 import { composeLineQuestionPrompt, maskSecrets } from './git-prompt.js'
 import {
-  changedCode, coverChanges, defaultRepo, MAX_REVIEW_FILES, MAX_SUMMARY_CHARS, reviewEntries,
+  coverChanges, defaultRepo, MAX_REVIEW_FILES, MAX_SUMMARY_CHARS, reviewEntries,
   type GitNotesFileCoverage, type GitNotesFileReason, type GitNotesOverview, type GitNotesTarget,
 } from './git-notes-review.js'
 import { GIT_SUBSCRIPTION_MISSING, type GitEntryView, type GitNotesDiff, type GitNotesWithheldReason, type GitRepoStatusView } from './git-types.js'
@@ -1845,7 +1845,7 @@ export class GitDiffNotesService {
         continue
       }
       const { kind, truncated, withheldReason } = snapshot.viewDiff
-      parts.push([path, kind === 'text' ? hashText(changedCode(snapshot.numberedLines)) : kind])
+      parts.push([path, kind === 'text' ? hashText(changeSignature(snapshot.numberedLines)) : kind])
       if (kind !== 'text' || withheldReason) {
         files.push({ path, staged, changes: 0, explained: 0, missing: [], reason: withheldReason ?? (kind as Exclude<typeof kind, 'text'>) })
         continue
