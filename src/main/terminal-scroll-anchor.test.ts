@@ -1,0 +1,258 @@
+import assert from 'node:assert/strict'
+import test, { type TestContext } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import headless from '@xterm/headless'
+import type { Terminal } from '@xterm/xterm'
+import { REPRINT_LIMIT_MS, REPRINT_QUIET_MS, findScrollAnchor, installScrollAnchor, scrollAnchor } from '../renderer/terminal-scroll-anchor.js'
+
+// The browser build scrolls through a scroll bar that headless xterm does not have: scripts/terminal-scroll-check.mjs
+// checks the same behavior in the real app.
+const CLEAR = '\x1b[2J\x1b[3J\x1b[H'
+const line = (index: number): string => `line ${index} ${'some output to read '.repeat(2)}`
+const lines = (count: number, from = 0): string => Array.from({ length: count }, (_, index) => line(from + index)).join('\r\n')
+
+function setup(t: TestContext, options: { cols?: number; rows?: number; scrollback?: number; frameMs?: number } = {}) {
+  const term = new headless.Terminal({ cols: options.cols ?? 100, rows: options.rows ?? 30, scrollback: options.scrollback ?? 1000, allowProposedApi: true })
+  const target = new EventTarget()
+  const frames = new Map<number, ReturnType<typeof setTimeout>>()
+  let frame = 0
+  const anchor = installScrollAnchor(term as unknown as Terminal, {
+    target,
+    requestFrame: callback => { const id = ++frame; frames.set(id, setTimeout(() => { frames.delete(id); callback() }, options.frameMs ?? 5)); return id },
+    cancelFrame: id => { clearTimeout(frames.get(id)); frames.delete(id) },
+  })
+  t.after(() => { anchor.dispose(); for (const timer of frames.values()) clearTimeout(timer); term.dispose() })
+  const write = (data: string): Promise<void> => new Promise(done => term.write(data, done))
+  const text = (row: number): string => term.buffer.active.getLine(row)?.translateToString(true) ?? ''
+  return {
+    term, target, anchor, write,
+    first: () => text(term.buffer.active.viewportY),
+    view: () => ({ top: term.buffer.active.viewportY, base: term.buffer.active.baseY }),
+    settle: () => delay(REPRINT_QUIET_MS + 80),
+    press: (key: string, extra: object = {}) => target.dispatchEvent(Object.assign(new Event('keydown'), { key, ctrlKey: false, metaKey: false, ...extra })),
+    wheel: (ctrlKey = false) => target.dispatchEvent(Object.assign(new Event('wheel'), { ctrlKey })),
+  }
+}
+
+for (const [name, cols, rows] of [['narrower', 60, 30], ['wider', 140, 30], ['shorter', 100, 15], ['taller', 100, 45]] as const) {
+  test(`a view in the middle keeps its line when the terminal gets ${name}, without and with a reprint`, async t => {
+    const { term, write, first, settle, view } = setup(t)
+    await write(lines(400))
+    term.scrollToLine(180)
+    term.resize(cols, rows)
+    assert.match(first(), /^line 180 /)
+    await write(CLEAR)
+    assert.equal(view().top, 0, 'the history is gone for a moment')
+    await write(lines(400))
+    await settle()
+    assert.match(first(), /^line 180 /)
+  })
+}
+
+test('a view at the end stays at the end', async t => {
+  const { term, write, view } = setup(t)
+  await write(lines(400))
+  term.resize(60, 20)
+  await write(CLEAR + lines(400))
+  assert.equal(view().top, view().base)
+  await write('\r\n' + lines(40))
+  assert.equal(view().top, view().base)
+})
+
+test('a view that starts inside a wrapped line keeps its place when the line fits again', async t => {
+  const { term, write, first, view } = setup(t)
+  const long = (index: number) => `long ${index} ${'x'.repeat(140)}`
+  await write(Array.from({ length: 200 }, (_, index) => long(index)).join('\r\n'))
+  term.scrollToLine(201)
+  assert.match(first(), /^x+$/)
+  term.resize(170, 30)
+  await delay(20)
+  assert.match(first(), /^long 100 /)
+  assert.notEqual(view().top, view().base)
+})
+
+test('a clear that arrives before the frame after a resize still finds the place', async t => {
+  const { term, write, first, settle } = setup(t, { frameMs: 200 })
+  await write(lines(400))
+  term.scrollToLine(180)
+  const scroll = term.scrollToLine.bind(term)
+  term.scrollToLine = () => {} // As in the browser, where the first try can miss.
+  term.resize(60, 30)
+  scroll(20)
+  term.scrollToLine = scroll
+  await write(CLEAR + lines(400))
+  await settle()
+  await delay(200)
+  assert.match(first(), /^line 180 /)
+})
+
+test('text wrapped by the CLI itself is found at another width', async t => {
+  const { term, write, first, settle } = setup(t)
+  const words = Array.from({ length: 4000 }, (_, index) => `word${index}`)
+  const wrap = (width: number) => {
+    const rows = ['│ ']
+    for (const word of words) {
+      if (rows.at(-1)!.length + word.length + 1 > width) rows.push('│ ')
+      rows[rows.length - 1] += word + ' '
+    }
+    return [...rows, '─'.repeat(width)].join('\r\n')
+  }
+  await write(wrap(100))
+  term.scrollToLine(150)
+  const word = /word\d+/.exec(first())![0]
+  term.resize(70, 30)
+  await write(CLEAR + wrap(70))
+  await settle()
+  assert.ok(first().split(' ').includes(word), `${word} is in the first row: ${first()}`)
+})
+
+for (const [name, row] of [
+  ['every row repeats', (index: number) => ['Called tool({"wait":45})', '  {"done": false}', '  +1 line', ''][index % 4]!],
+  ['a long run repeats', (index: number) => index >= 120 && index < 240 ? ['Called tool({"wait":45})', '  {"done": false}', '  +1 line', ''][index % 4]! : line(index)],
+] as const) {
+  test(`${name}: a reprint in chunks ends on the same copy, and streaming does not move it`, async t => {
+    const { term, write, view, settle } = setup(t)
+    const rows = Array.from({ length: 400 }, (_, index) => row(index))
+    await write(rows.join('\r\n'))
+    term.scrollToLine(180)
+    await write(CLEAR)
+    for (let from = 0; from < 400; from += 10) {
+      await write((from ? '\r\n' : '') + rows.slice(from, from + 10).join('\r\n'))
+      await delay(6)
+    }
+    await delay(20)
+    assert.equal(view().top, 180)
+    for (let added = 0; added < 80; added += 10) {
+      await write('\r\n' + rows.slice(added, added + 10).join('\r\n'))
+      await delay(10)
+      assert.equal(view().top, 180, `after ${added + 10} streamed rows`)
+    }
+    await settle()
+    assert.equal(view().top, 180)
+  })
+}
+
+test('several clears in a row keep the first place, also with a resize during the reprint', async t => {
+  const { term, write, first, settle } = setup(t)
+  await write(lines(400))
+  term.scrollToLine(180)
+  for (const cols of [90, 80, 70]) {
+    term.resize(cols, 30)
+    await write(CLEAR + lines(60))
+  }
+  term.resize(65, 28)
+  await write(CLEAR + lines(400))
+  await settle()
+  assert.match(first(), /^line 180 /)
+})
+
+test('CSI 2 J and CSI 3 J in separate chunks keep a view that reaches into the last screen', async t => {
+  const { term, write, view, settle } = setup(t)
+  await write(lines(400))
+  term.scrollToLine(365)
+  await write('\x1b[2J')
+  await write('\x1b[3J\x1b[H')
+  await write(lines(400))
+  await settle()
+  assert.deepEqual(view(), { top: 365, base: 370 })
+})
+
+test('blank and symbol rows at the top of the view, and other scripts, keep the place', async t => {
+  const { term, write, view, settle } = setup(t)
+  const rows = Array.from({ length: 400 }, (_, index) => index % 5 === 0 ? '' : index % 5 === 1 ? '}' : `第${index}行 вывод ${index}`)
+  await write(rows.join('\r\n'))
+  term.scrollToLine(180)
+  await write(CLEAR + rows.join('\r\n'))
+  await settle()
+  assert.equal(view().top, 180)
+})
+
+test('when the CLI drops old messages, the view stays on its text or goes to the oldest line left', async t => {
+  for (const [top, expected] of [[250, /^line 250 /], [20, /^Earlier messages/]] as const) {
+    const { term, write, first, settle } = setup(t)
+    await write(lines(400))
+    term.scrollToLine(top)
+    await write(CLEAR + 'Earlier messages are available\r\n' + lines(200, 200))
+    await settle()
+    assert.match(first(), expected)
+  }
+})
+
+test('after a real clear the view follows new output, also when a key is pressed at the empty prompt', async t => {
+  for (const key of [false, true]) {
+    const { term, write, view, press, settle } = setup(t)
+    await write(lines(400))
+    term.scrollToLine(180)
+    await write(CLEAR + '$ ')
+    if (key) press('l')
+    else await delay(REPRINT_LIMIT_MS + 50)
+    await write('\r\n' + lines(100))
+    await settle()
+    assert.equal(view().top, view().base, key ? 'after a key' : 'after the wait')
+    assert.ok(view().base > 0)
+  }
+})
+
+test('the alternate screen is left alone', async t => {
+  const { term, write, first } = setup(t)
+  await write(lines(400))
+  term.scrollToLine(180)
+  await write('\x1b[?1049h' + CLEAR + 'full screen')
+  term.resize(80, 25)
+  await delay(20)
+  assert.equal(term.buffer.active.type, 'alternate')
+  assert.equal(first(), 'full screen')
+})
+
+test('the person\'s own scroll, scroll bar or key wins over a reprint; a zoom or a modifier does not count', async t => {
+  const scrollBar = Object.assign(new Event('pointerdown'), {})
+  for (const [name, act, kept] of [
+    ['wheel', (s: ReturnType<typeof setup>) => s.wheel(), false],
+    ['key', (s: ReturnType<typeof setup>) => s.press('PageUp'), false],
+    ['ctrl wheel', (s: ReturnType<typeof setup>) => s.wheel(true), true],
+    ['ctrl =', (s: ReturnType<typeof setup>) => s.press('=', { ctrlKey: true }), true],
+    ['shift', (s: ReturnType<typeof setup>) => s.press('Shift'), true],
+    ['press on the text', (s: ReturnType<typeof setup>) => s.target.dispatchEvent(scrollBar), true],
+  ] as const) {
+    const s = setup(t, { frameMs: 100 })
+    await s.write(lines(400))
+    s.term.scrollToLine(180)
+    await s.write(CLEAR + lines(100))
+    act(s)
+    s.term.scrollToLine(40)
+    await s.write('\r\n' + lines(300, 100))
+    await s.settle()
+    assert.equal(s.view().top, kept ? 180 : 40, name)
+  }
+})
+
+test('a view brought to the end during a reprint stays there', async t => {
+  const { term, write, view, settle } = setup(t, { frameMs: 100 })
+  await write(lines(400))
+  term.scrollToLine(180)
+  await write(CLEAR + lines(100))
+  term.scrollToBottom()
+  await write('\r\n' + lines(300, 100))
+  await settle()
+  assert.equal(view().top, view().base)
+})
+
+test('disposing gives the terminal its own resize back and stops moving the view', async t => {
+  const { term, write, view, anchor, settle } = setup(t)
+  const wrapped = term.resize
+  anchor.dispose()
+  assert.notEqual(term.resize, wrapped)
+  await write(lines(400))
+  term.scrollToLine(180)
+  await write(CLEAR + lines(400))
+  await settle()
+  assert.equal(view().top, 0, 'plain xterm: this is the behavior the module changes')
+})
+
+test('the nearest copy to the old distance from the end is chosen', () => {
+  const rows = Array.from({ length: 90 }, (_, index) => ['alpha', 'beta', 'gamma'][index % 3]!)
+  const anchor = scrollAnchor(rows, 45, 10)
+  assert.equal(findScrollAnchor(rows, anchor).row, 45)
+  assert.equal(findScrollAnchor(['new', ...rows], anchor).row, 46)
+  assert.equal(findScrollAnchor(['something', 'else'], anchor).row, null)
+})
