@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { GitDiffNote } from './git-diff-notes.js'
-import { GitNotesBar, mergeNoteThreads } from '../renderer/components/GitNotesBar.js'
+import { GitNotesBar, GitNotesLimit, mergeNoteThreads } from '../renderer/components/GitNotesBar.js'
 import { CommentRecovery, GitDiffView, createCommentDraft, createNoteDrafts, diffChangeSignature, diffCommentKey, diffLineKind, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
 import { GitMarkedBar, GitNotesNotice, GitPanel, RepoRow, acquireGitProjectSubscription, applyGitNoteAskOutcome, applyGitNotesRequestOutcome, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
 import { GitRepoOverview, groupOverviewRepos, overviewBranchLabel, overviewStatus } from '../renderer/components/GitRepoOverview.js'
@@ -1247,6 +1247,18 @@ test('note submissions survive card replacement and only clear the version sent'
   assert.equal(drafts.asking(), null)
 })
 
+test('a question to a closed session and a full workspace say what the person can do', () => {
+  const note = { id: 'n-11111111', side: 'new' as const, startLine: 1, endLine: 1, quote: '+const b = 2', redacted: false, body: 'Note',
+    createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', thread: [{ id: 'q-22222222', role: 'user' as const, text: 'Why?',
+      createdAt: '2026-01-01T00:00:00Z', status: 'pending' as const, deliveryState: 'prepared' as const, diffHash: 'a'.repeat(64), sessionClosed: true as const }] }
+  const html = renderToStaticMarkup(<GitDiffView diff={diff(['@@ -0,0 +1 @@', '+const b = 2'].join('\n'))} notes={{ items: [note], canAsk: true,
+    onAsk: async () => true, onRetry: () => {}, onDeleteNote: () => {}, onDeleteQuestion: () => {} }} />)
+  assert.match(html, /session that got this question is closed/)
+  assert.doesNotMatch(html, /git-diff-note-retry/)
+  assert.match(renderToStaticMarkup(<GitNotesLimit profileId="p" full="workspace" onCleared={() => {}} onError={() => {}} />), /never removed for you.*Review conversations/)
+  assert.doesNotMatch(renderToStaticMarkup(<GitNotesLimit profileId="p" full="file" onCleared={() => {}} onError={() => {}} />), /Review conversations/)
+})
+
 test('GitDiffView renders AI Notes as plain text with threads, pending states, unanchored fallback, and drag-selection exclusion', () => {
   const sample = ['@@ -1,2 +1,3 @@', ' const a = 1', '+const b = 2', '+const c = 3'].join('\n')
   const html = renderToStaticMarkup(<GitDiffView
@@ -1397,7 +1409,7 @@ test('Add notes pastes only when nothing was typed and the panel still shows the
   }
   const sent = await run({ result: 'sent' })
   assert.equal(sent[0], 'clear')
-  assert.match(sent[1]!, /^notice:Asked “Claude”.*will appear on this diff/)
+  assert.match(sent[1]!, /^notice:Asked “Claude”.*will appear on its diff/)
   const landed = await run({ result: 'pasted' })
   assert.equal(landed.length, 2)
   assert.match(landed[1]!, /^notice:.*Check the terminal and press Enter to send it\.$/)

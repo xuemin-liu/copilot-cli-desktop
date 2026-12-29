@@ -42,6 +42,10 @@ function fixture() {
     fs.rmSync(base, { recursive: true })
     return
   }
+  if (action === 'conversations') {
+    const store = base + '/copilot-home/session-state/'
+    return process.stdout.write(JSON.stringify(fs.readdirSync(store).filter(id => fs.existsSync(store + id + '/events.jsonl'))))
+  }
   if (action === 'tools-home') {
     const bin = base + '/.local/bin'
     fs.mkdirSync(bin, { recursive: true })
@@ -111,8 +115,12 @@ function fixture() {
   }
   if (action === 'recover') return fs.renameSync(root + '.moved', root)
   if (action === 'git-prompts' || action === 'git-questions') {
-    if (action === 'git-questions') fs.writeFileSync(root + '/A.txt', 'Upper\nreturn counter\n')
-    git('add', 'A.txt')
+    if (action === 'git-questions') {
+      fs.writeFileSync(root + '/A.txt', 'Upper\nreturn counter\n')
+      fs.writeFileSync(root + '/other.txt', 'Another file\n')
+    }
+    git('add', 'A.txt', ...(action === 'git-questions' ? ['other.txt'] : []))
+    if (action === 'git-questions') fs.writeFileSync(root + '/other.txt', 'Another file changed\n')
     return fs.writeFileSync(root + '/A.txt', 'Upper\nreturn counter + 42\n')
   }
   if (action === 'trust') {
@@ -959,7 +967,11 @@ if (!process.versions.electron) {
     await click('.session-git-toggle')
     await click('.git-review .primary-button:enabled')
     await click('.git-group[aria-label="Changes"] .git-entry[title^="A.txt"]')
-    if (gitQuestions) return checkDiffQuestions(win, tab.id)
+    if (gitQuestions) {
+      return checkDiffQuestions(win, tab.id, [
+        { command: '/new', conversation: true }, { command: '/clear', conversation: true }, { command: '/cwd Nested' },
+      ], () => JSON.parse(linux('conversations', temporary)))
+    }
     await click('.git-diff-add')
     await element('.git-diff-cursor')
     await until(async () => (await live())?.screenActivity === 'idle', 'idle Linux CLI prompt')

@@ -261,6 +261,12 @@
 .git-diff-notes-unanchored summary:focus-visible { outline: 2px solid #4f88ff; outline-offset: -2px; }
 .git-diff-notes-bar { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 8px; border-top: 1px solid #252a33; font-size: 11px; color: #929baa; }
 .git-diff-notes-bar button { padding: 4px 9px; font-size: 11px; }
+.git-notes-limit { flex: none; max-height: 40%; overflow-y: auto; scrollbar-width: thin; font-size: 11px; }
+.git-notes-limit button { padding: 3px 8px; font-size: 11px; }
+.git-notes-limit details { margin: 0 8px 6px; }
+.git-notes-limit summary { cursor: pointer; overflow-wrap: anywhere; }
+.git-notes-limit-note { margin: 4px 0; padding: 4px 8px; border-left: 2px solid #252a33; }
+.git-notes-limit-note p { margin: 2px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .git-diff-unanchored { flex-basis: 100%; min-width: 0; max-height: 8em; overflow-y: auto; }
 .git-diff-unanchored ul { margin: 4px 0; padding-left: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .git-diff-add { background: #12301f; color: #7fe0b8; }

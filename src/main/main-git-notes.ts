@@ -21,6 +21,7 @@ import {
 } from './git-diff-notes.js'
 import type {
   GitNotesDiff,
+  GitProjectView,
   GitRepoStatusView,
 } from './git-types.js'
 import { detectApprovalPrompt } from './approval-heuristic.js'
@@ -124,7 +125,22 @@ export function gitDiffNotes(): GitDiffNotesService {
   return gitDiffNotesService ??= new GitDiffNotesService({
     userData: app.getPath('userData'),
     resolveTab: (profileId, toolTabId, senderId) => projectTools().resolveGitTab(profileId, toolTabId, senderId),
+    tabOwner: (profileId, toolTabId) => projectTools().gitTabOwner(profileId, toolTabId),
     canAccessSharedTab: (sessionId, profileId) => projectTools().canAccessSharedTab(sessionId, profileId),
+    sessionExists: sessionId => tabsState.tabs.some(tab => tab.id === sessionId),
+    // The session that was asked runs in this distribution, so a lost WSL connection may be started again for it.
+    openReads: async (profileId, subscriberId): Promise<GitProjectView> => {
+      const remote = wsl.git(profileId, subscriberId, 'open', [profileId, true])
+      if (remote) return await remote as GitProjectView
+      const service = gitServiceInstance()
+      if (!service) throw new Error('The Git panel is not available while the app is closing')
+      return service.subscribe(subscriberId, profileId)
+    },
+    closeReads: (profileId, subscriberId) => {
+      const remote = wsl.git(profileId, subscriberId, 'close', [profileId])
+      if (remote) void remote.catch(() => undefined)
+      else gitServiceInstance()?.unsubscribe(subscriberId, profileId)
+    },
     readRepoStatus: async (profileId, senderId, repoId): Promise<GitRepoStatusView> => {
       const remote = wsl.git(profileId, senderId, 'status', [profileId, repoId])
       if (remote) return await remote as GitRepoStatusView
@@ -197,12 +213,12 @@ export function gitNotesReadiness(
     const sameRecipient = sameSessionRecipient(tabId, session, recipientId)
     // Only rely on the WSL reader's more permissive transcript handling with the Linux idle log guard.
     const status = linuxQuestion ? wslPromptRelays.get(session)?.status : null
-    const composer = linuxQuestion && (status?.idle === false || session.idleCopilotPrompt !== (pasted ? 'draft' : 'empty'))
-      ? null : status?.idle ? session.wslPasteComposer : session.composer
+    const composer = linuxQuestion && (status?.idle === false || session.settledCopilotPrompt !== (pasted ? 'draft' : 'empty'))
+      ? null : (status?.idle ? session.wslPasteComposer : null) ?? session.composer
     const activeOwner = isActiveOwner()
     const turnRunning = tab?.cli || tab?.wslDistro ? session.screenActivity === 'working' || session.screenActivity === 'approval-needed'
       : session.activity !== 'idle' && session.activity !== null
-    const dialogOpen = !tab?.cli && (sessionDialogMayBeOpen(tabId) || (linuxQuestion && !!draft?.panelMayBeOpen) ||
+    const dialogOpen = !tab?.cli && (sessionDialogMayBeOpen(tabId) || (linuxQuestion && !!draft?.panelStillPossible) ||
       (question && (session.copilotApprovalOutsidePrompt || session.copilotApprovalVisible)))
     const trustBlocked = input()?.trust?.blocked() !== false
     const transitioning = inputTransitionPending(tabId)
@@ -285,7 +301,7 @@ export async function checkWslGitQuestionEcho(id: string): Promise<void> {
 /** Type one request and press Enter only once the prompt box is seen holding it. */
 export async function submitGitNotesRequest(
   tabId: string, session: PtySession, prompt: string, read: ReturnType<typeof gitNotesReadiness>,
-  diff: () => 'same' | 'missing' | 'different', wslQuestion = false,
+  diff: () => 'same' | 'different', wslQuestion = false,
 ): Promise<Awaited<ReturnType<typeof runNotesRequestSubmit>>> {
   const type = (data: string): void => {
     quoteTrust.get(session)?.noteInput(data)

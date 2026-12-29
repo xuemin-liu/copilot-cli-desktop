@@ -84,7 +84,7 @@ interface Bridge {
   terminalMcp?: boolean
   terminalGranted?: boolean
   server: Server | null
-  wsl?: { distro: string; current(): boolean; desktop?: WslToolsEndpoint['desktop'] }
+  wsl?: { distro: string; current(): boolean; sameProcess(): boolean; desktop?: WslToolsEndpoint['desktop'] }
   token: string
   endpoint: string
   directory?: string
@@ -134,6 +134,8 @@ interface Options {
   deliverPrompt?(window: BaseWindow, profileId: string, sessionId: string, text: string, current: () => boolean): Promise<{ result: 'pasted' | 'cancelled' } | { result: 'refused'; message: string }>
   /** Ask where to save a recording, from a page window, and write it there; false when the person cancels. */
   saveRecording?(window: BaseWindow, name: string, json: string): Promise<boolean>
+  /** The helpers of this session's process stopped, because it ends or another one takes its place. */
+  bridgeStopped?(sessionId: string): void
   /** Notebook-style AI notes in the Git diff panel, shared by Host HTTP and WSL socket bridges. */
   gitNotesAction?(sessionId: string, profileId: string, ownerId: string, request: unknown): Promise<unknown>
   changed(): void
@@ -357,13 +359,17 @@ export class ProjectToolService {
     return session.browserProfileId ?? sessionId
   }
   private bridgeAllowed(session: ReturnType<Options['session']>, bridge?: Bridge): boolean {
-    if (bridge?.wsl) return wslBrowserAllowed(session) && session?.wslDistro === bridge.wsl.distro
-      && this.options.project(bridge.profileId)?.wsl?.name === bridge.wsl.distro && bridge.wsl.current()
+    if (bridge?.wsl) return wslBrowserAllowed(session) && this.inBridgeDistro(session, bridge) && bridge.wsl.current()
     return sessionBrowserAllowed(session)
   }
-  /** In WSL only Copilot works with diff notes. A browser connection of another CLI never carries that right. */
+  private inBridgeDistro(session: ReturnType<Options['session']>, bridge: Bridge): boolean {
+    return session?.wslDistro === bridge.wsl!.distro && this.options.project(bridge.profileId)?.wsl?.name === bridge.wsl!.distro
+  }
+  /** In WSL only Copilot works with diff notes. A browser connection of another CLI never carries that right.
+   * There the launched process is enough, so notes keep working in a new conversation, while `connected` ends for the other tools. */
   private gitNotesAllowed(session: ReturnType<Options['session']>, bridge?: Bridge): boolean {
-    return this.bridgeAllowed(session, bridge) && (!bridge?.wsl || wslSessionToolsAllowed(session))
+    if (bridge?.wsl) return wslSessionToolsAllowed(session) && this.inBridgeDistro(session, bridge) && bridge.wsl.sameProcess()
+    return this.bridgeAllowed(session, bridge)
   }
   private readonly broadcasts = new Set<string>()
 
@@ -575,6 +581,11 @@ export class ProjectToolService {
     if (!tab || !this.rendersTab(profileId, id, senderId)) return null
     return { ownerId: tab.ownerId, detached: tab.detached === true }
   }
+  /** A Git tab's owner, also while its panel is hidden or another window takes it over. Null once it is closed. */
+  gitTabOwner(profileId: string, id: string): { ownerId: string | undefined } | null {
+    const tab = this.projects.get(profileId)?.tabs.find(entry => entry.id === id && entry.kind === 'git')
+    return tab ? { ownerId: tab.ownerId } : null
+  }
   /** Whether an eligible live session may read a shared workspace Git tab of `profileId`. */
   canAccessSharedTab(sessionId: string, profileId: string): boolean {
     const owner = this.ownerFor(sessionId, profileId)
@@ -593,7 +604,9 @@ export class ProjectToolService {
     const bridge = this.bridges.get(sessionId)
     if (!bridge || this.stopping) return false
     const session = this.options.session(sessionId)
-    return Boolean(bridge.connected && this.ownerFor(sessionId, bridge.profileId) && session && liveSession(session.status) && this.gitNotesAllowed(session, bridge))
+    const owner = this.ownerFor(sessionId, bridge.profileId)
+    return Boolean((bridge.wsl ? owner && !this.releasing.has(owner) : bridge.connected) && owner && session && liveSession(session.status)
+      && this.gitNotesAllowed(session, bridge))
   }
   setToolWindowBounds(profileId: string, id: string, value: ToolWindowBounds): void {
     if (this.stopping) return
@@ -2398,11 +2411,12 @@ export class ProjectToolService {
     return { pageId, state: 'selected' }
   }
 
-  openWslBridge(sessionId: string, profileId: string, distro: string, current: () => boolean, desktop?: WslToolsEndpoint['desktop']): WslToolsEndpoint | undefined {
+  openWslBridge(sessionId: string, profileId: string, distro: string, current: () => boolean, sameProcess: () => boolean,
+    desktop?: WslToolsEndpoint['desktop']): WslToolsEndpoint | undefined {
     const launched = this.options.session(sessionId)
     if (this.stopping || this.bridges.has(sessionId) || !distro || !wslBrowserAllowed(launched)) return
     const bridge: Bridge = {
-      wsl: { distro, current, desktop }, terminalHelperReady: true, server: null, token: '', endpoint: '',
+      wsl: { distro, current, sameProcess, desktop }, terminalHelperReady: true, server: null, token: '', endpoint: '',
       profileId, connected: false, globalAccess: false, pageId: null, uiPageId: null, revision: 0, globalRevision: 0,
     }
     this.bridges.set(sessionId, bridge)
@@ -2424,8 +2438,18 @@ export class ProjectToolService {
     }
     const run = async (value: unknown, signal: AbortSignal, dispatch: () => void) => {
       signal.throwIfAborted()
-      const ownerId = live()
       const tool = parseSessionCommand(value)
+      if (tool.kind === 'git-notes') {
+        const ownerId = this.ownerFor(sessionId, profileId)
+        if (!wslSessionToolsAllowed(this.options.session(sessionId))) throw new Error('In WSL, Git diff notes are available only to Copilot CLI.')
+        if (!ownerId || this.bridges.get(sessionId) !== bridge || !this.hasGitNotesBridge(sessionId)) {
+          throw new Error('Use the original running WSL session. Restart it if disconnected.')
+        }
+        if (!this.options.gitNotesAction) throw new Error('Git diff notes are unavailable.')
+        dispatch()
+        return this.options.gitNotesAction(sessionId, profileId, ownerId, tool.request)
+      }
+      const ownerId = live()
       if (tool.kind === 'desktop') {
         if (!desktop || !wslSessionToolsAllowed(this.options.session(sessionId))) {
           throw new Error('Desktop control requires an eligible WSL Copilot session started with desktop control allowed in Settings.')
@@ -2444,12 +2468,6 @@ export class ProjectToolService {
         live()
         authorizeTerminal()
         return result
-      }
-      if (tool.kind === 'git-notes') {
-        if (!wslSessionToolsAllowed(this.options.session(sessionId))) throw new Error('In WSL, Git diff notes are available only to Copilot CLI.')
-        if (!this.options.gitNotesAction) throw new Error('Git diff notes are unavailable.')
-        dispatch()
-        return this.options.gitNotesAction(sessionId, profileId, ownerId, tool.request)
       }
       // A recording that the person added to the prompt stays readable after its pages have closed, but only to the process
       // whose prompt got it. One started in its place has the same owner and must not read it.
@@ -2687,6 +2705,7 @@ export class ProjectToolService {
     const bridge = this.bridges.get(sessionId)
     if (!bridge) return this.closingBridges.get(sessionId)
     this.bridges.delete(sessionId)
+    this.options.bridgeStopped?.(sessionId)
     const closing = this.closeBridge(bridge)
     this.closingBridges.set(sessionId, closing)
     try { await closing }

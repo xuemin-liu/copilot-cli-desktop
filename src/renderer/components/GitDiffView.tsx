@@ -404,11 +404,12 @@ function NoteCard({ note, notes, drafts, lines }: {
                 {msg.role === 'user' && msg.status === 'pending' && (
                   <>
                     <span className="git-diff-note-pending">
-                      {msg.sending ? 'Sending…' : msg.deliveryState === 'submitted' ? 'Sent — waiting for CLI reply…'
+                      {msg.sending ? 'Sending…' : msg.sessionClosed ? 'The session that got this question is closed. Remove the question and ask again.'
+                        : msg.deliveryState === 'submitted' ? 'Sent — waiting for CLI reply…'
                         : msg.deliveryState === 'manual' ? 'Manual submission. Waiting for a CLI reply.'
                         : msg.diffHash ? 'Submission unconfirmed. Check the CLI prompt before retrying.' : 'Submission unconfirmed. Check the CLI prompt.'}
                     </span>
-                    {!msg.sending && msg.deliveryState === 'prepared' && msg.diffHash && (msg.anchorRevision ?? 0) === (note.anchorRevision ?? 0) && notes.onRetry && (
+                    {!msg.sending && !msg.sessionClosed && msg.deliveryState === 'prepared' && msg.diffHash && (msg.anchorRevision ?? 0) === (note.anchorRevision ?? 0) && notes.onRetry && (
                       <button type="button" className="git-diff-note-retry" disabled={busy || notes.refreshing || !notes.canAsk || !!unavailable}
                         title={unavailable ?? notes.askUnavailable ?? 'Retry this question once the original prompt is empty'}
                         onClick={() => notes.onRetry?.(note.id, msg.id)}>Retry</button>

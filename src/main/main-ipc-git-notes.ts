@@ -15,6 +15,7 @@ import type {
   GitNoteAskOutcome,
   GitNoteAskRequest,
   GitNoteClearSelection,
+  GitNoteRef,
   GitNotesRequestOutcome,
 } from './git-diff-notes.js'
 import {
@@ -113,24 +114,25 @@ export function registerGitNoteIpc(): void {
     const senderId = event.sender.id
     const repo = gitNotesRepo(asked.profileId, senderId, asked.repoId)
     if (!repo) return refused('This repository is no longer available. Rescan repositories and try again.')
-    const diff = () => gitDiffNotes().openDiffMatches(tabId, ownerId, senderId, asked)
-    if (diff() !== 'same') return refused('This session would read another open diff. Close its other Git tab, or select this file there, and try again.')
+    const notes = gitDiffNotes()
+    if (!notes.tabShows(tabId, ownerId, senderId, asked, detached)) return refused('This Git tab changed. Check the displayed diff and try again.')
     gitNotesRequests.add(tabId)
     let revoke: (() => void) | undefined
     try {
-      const prepared = refresh === undefined ? undefined : await gitDiffNotes().prepareRefresh(senderId, asked, tabId, ownerId, refresh)
-      revoke = prepared?.revoke
-      if (prepared && (managedTabs.get(tabId)?.session !== session || !projectTools().hasGitNotesBridge(tabId) ||
-        projectTools().gitNotesOwner(tabId, asked.profileId) !== ownerId || gitNotesRepo(asked.profileId, senderId, asked.repoId)?.folder !== repo.folder ||
-        diff() !== 'same')) return refused('The session or open file changed. Check the file and refresh again.')
+      const refreshed = refresh === undefined ? undefined : await notes.prepareRefresh(senderId, asked, tabId, ownerId, refresh)
+      const prepared = refreshed ?? notes.prepareAdd(senderId, asked, tabId, ownerId, repo)
+      revoke = prepared.revoke
+      if (refreshed && (managedTabs.get(tabId)?.session !== session || !projectTools().hasGitNotesBridge(tabId) ||
+        projectTools().gitNotesOwner(tabId, asked.profileId) !== ownerId)) return refused('The session changed. Check it and refresh again.')
       const prompt = composeAddDiffNotesPrompt({ repoName: repo.name, folder: repo.folder, path: asked.path,
-        staged: asked.staged, wsl: Boolean(tab.wslDistro), refresh: prepared?.scope })
+        staged: asked.staged, wsl: Boolean(tab.wslDistro), contextId: prepared.contextId, refresh: refreshed?.scope })
       if (detached) {
         revoke = undefined
         return { result: 'paste', reason: 'detached', prompt }
       }
       const read = gitNotesReadiness(tabId, session, () => ownsActiveSession(event, tabId, asked.profileId))
-      const outcome = await submitGitNotesRequest(tabId, session, prompt, read, diff)
+      // The request names its own diff, so the person can already open another file or hide the panel.
+      const outcome = await submitGitNotesRequest(tabId, session, prompt, read, () => prepared.pending() ? 'same' : 'different')
       if (outcome.result !== 'changed') revoke = undefined
       if (outcome.result === 'paste') return { ...outcome, prompt }
       if (!outcome.typed) return { result: outcome.result }
@@ -223,6 +225,15 @@ export function registerGitNoteIpc(): void {
     return gitDiffNotes().clearFileNotesFromUi(pid, event.sender.id, validGitRepoId(repoId), validGitFilePath(path), staged, selection)
   })
 
+  ipcMain.handle('desktop:git-notes-conversations', (event, profileId: unknown) =>
+    gitDiffNotes().listConversations(assertGitNotesSender(event, profileId)))
+
+  ipcMain.handle('desktop:git-notes-clear-conversations', (event, profileId: unknown, repoFolder: unknown, path: unknown, staged: unknown, seen: GitNoteRef[]) => {
+    const pid = assertGitNotesSender(event, profileId)
+    if (typeof repoFolder !== 'string' || typeof path !== 'string' || typeof staged !== 'boolean') throw new Error('Invalid note request')
+    return gitDiffNotes().clearConversations(pid, repoFolder, path, staged, seen)
+  })
+
   ipcMain.handle('desktop:git-notes-delete-question', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, noteId: unknown, questionId: unknown) => {
     const pid = assertGitNotesSender(event, profileId)
     if (typeof staged !== 'boolean' || typeof noteId !== 'string' || typeof questionId !== 'string') throw new Error('Invalid question request')
@@ -256,7 +267,7 @@ export function registerGitNoteIpc(): void {
     const ownerId = projectTools().gitNotesOwner(tabId, profileId)
     if (!ownerId || !projectTools().hasGitNotesBridge(tabId)) return refuse('This session has no active Git notes bridge.')
     const notes = gitDiffNotes()
-    const sameTab = () => notes.questionTabMatches(tabId, ownerId, senderId, asked, detached)
+    const sameTab = () => notes.tabShows(tabId, ownerId, senderId, asked, detached)
     const sameOwner = () => ownsActiveSession(event, tabId, profileId) && projectTools().gitNotesOwner(tabId, profileId) === ownerId
     if (!sameTab()) return refuse('This Git tab changed. Check the displayed diff and retry.')
     if (gitNotesRequests.has(tabId)) return refuse('A request is already being sent to this session.')

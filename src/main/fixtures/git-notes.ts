@@ -25,12 +25,14 @@ export function stageNotesFixture(root: string, git: (cwd: string, ...args: stri
 
 export async function checkStagedNotes(
   userData: string, profileId: string, repoId: string, folder: string,
-  reads: Pick<GitDiffNotesDeps, 'readRepoStatus' | 'readRepoDiff'>,
+  reads: Pick<GitDiffNotesDeps, 'readRepoStatus' | 'readRepoDiff' | 'openReads' | 'closeReads'>,
 ): Promise<void> {
   const service = new GitDiffNotesService({
     userData, ...reads,
     resolveTab: () => ({ ownerId: 'owner', detached: false }),
+    tabOwner: () => ({ ownerId: 'owner' }),
     canAccessSharedTab: () => false,
+    sessionExists: () => true,
     resolveRepoFolder: async () => ({ folder, name: 'project' }),
   })
   const request = (value: unknown) => service.handleCliRequest('session', profileId, 'owner', value)

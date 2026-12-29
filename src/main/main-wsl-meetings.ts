@@ -270,11 +270,17 @@ export function wslToolsFor(profile: WorkspaceProfile, cli: WslSession['cli'], r
       if (conversation === null) conversation = id
       else if (id !== conversation) changed = true
     })
-    const currentLaunch = () => {
+    // This process and place, whatever conversation it is in after /new, /clear or /resume.
+    const sameProcess = () => {
       const current = desktopConfig.profiles.find(p => p.id === profile.id)?.wsl
       const live = tabsState.tabs.find(t => t.id === tab.id)
-      if (shuttingDown() || !current || current.name !== target.name || wslKey(current) !== wslKey(target) || !matches(live)
-        || (session.status !== 'running' && session.status !== 'approval-needed')) return false
+      return !shuttingDown() && !!current && current.name === target.name && wslKey(current) === wslKey(target) && matches(live)
+        && (session.status === 'running' || session.status === 'approval-needed')
+    }
+    // Every tool but git-notes depends on this. Notes use `sameProcess`, see `openWslBridge`.
+    const currentLaunch = () => {
+      const live = tabsState.tabs.find(t => t.id === tab.id)
+      if (!live || !sameProcess()) return false
       const id = session.lastSessionId
       if (cli === 'copilot') return !!conversation && id === conversation && live.lastSessionId === conversation
       // The tab hears of the first ID just after the session, or not at all when it cannot take it.
@@ -286,7 +292,7 @@ export function wslToolsFor(profile: WorkspaceProfile, cli: WslSession['cli'], r
       && conversation && wslSessionToolsAllowed(tab)
       ? desktopControl.openWsl(tab.id, () => currentLaunch() && wslSessionToolsAllowed(tabsState.tabs.find(t => t.id === tab.id)))
       : undefined
-    return projectTools().openWslBridge(tab.id, profile.id, target.name, currentLaunch, desktop)
+    return projectTools().openWslBridge(tab.id, profile.id, target.name, currentLaunch, sameProcess, desktop)
   }
 }
 
