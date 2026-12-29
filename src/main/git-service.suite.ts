@@ -491,9 +491,11 @@ shardedTest('shouldPause defers work without losing the subscription', { skip },
   await new Promise(resolve => setTimeout(resolve, 300))
   assert.equal(h.calls.length, before)
   blocked = false
+  const baseline = h.events.length
   writeFileSync(join(h.project, 'a.txt'), 'x\n')
   h.service.requestRefresh(PROFILE)
-  await waitFor(() => h.events.at(-1))
+  const event = await waitFor(() => h.events.length > baseline && h.events.at(-1))
+  assert.equal(repoAt(event, '.')?.changeCount, 1)
 })
 
 shardedTest('opening the panel works while background refreshing is paused, but background requests stay quiet', { skip }, async (t) => {
@@ -2772,10 +2774,10 @@ shardedTest('a message-only amend works with nothing staged, and nothing to chan
   const h = await withTwoCommits(t)
   const { repoId, status } = await open(h)
   const current = await status()
+  const before = localHead(h)
   const same = await h.service.amend(SUBSCRIBER, PROFILE, repoId, 'add second.txt\n', current.generation, null, headOf(h) as { branch: string; headOid: string })
   assert.deepEqual([same.ok, same.reason], [false, 'nothing-staged'])
   assert.match(same.message, /nothing to amend/)
-  const before = localHead(h)
   assert.equal(before, localHead(h), 'nothing moved')
   const renamed = await h.service.amend(SUBSCRIBER, PROFILE, repoId, 'reworded', current.generation, null, headOf(h) as { branch: string; headOid: string })
   assert.equal(renamed.ok, true, `${renamed.reason}: ${renamed.message}`)

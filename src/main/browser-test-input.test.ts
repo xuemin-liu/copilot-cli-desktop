@@ -179,7 +179,14 @@ test('metrics reads the heap and DOM, and growth limits need an earlier metrics 
   const metrics = { action: 'metrics' }
   assert.ok(plan([metrics, assertion]))
   assert.ok(plan([metrics, { action: 'click', selector: '#open' }, { action: 'metrics', since: 1, maxHeapGrowthMb: 5, maxNodeGrowth: 500, collectGarbage: true }]))
-  for (const bad of [{ since: 2 }, { maxHeapGrowthMb: 5 }, { since: 3, maxHeapGrowthMb: -1 }, { since: 3, maxNodeGrowth: 1.5 }, { collectGarbage: 'yes' }, { selector: '#x' }]) {
-    assert.throws(() => plan([metrics, { action: 'click', selector: '#open' }, { action: 'metrics', ...bad }, assertion]), /Invalid browser test/, JSON.stringify(bad))
+  for (const [bad, reason] of [
+    [{ since: 2 }, /Invalid browser test/],
+    [{ maxHeapGrowthMb: 5 }, /growth limits need since/],
+    [{ since: 1, maxHeapGrowthMb: -1 }, /maxHeapGrowthMb must be/],
+    [{ since: 1, maxNodeGrowth: 1.5 }, /maxNodeGrowth must be/],
+    [{ collectGarbage: 'yes' }, /Invalid browser test/],
+    [{ selector: '#x' }, /Invalid browser test/],
+  ] as const) {
+    assert.throws(() => plan([metrics, { action: 'click', selector: '#open' }, { action: 'metrics', ...bad }, assertion]), reason, JSON.stringify(bad))
   }
 })

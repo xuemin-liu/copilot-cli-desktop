@@ -43,20 +43,23 @@ test('check summary is bound to the current head and never passes partial, malfo
 test('fixed GraphQL request declines redirects, excludes PR bodies and checks current authorization before dispatch', async () => {
   const controller = new AbortController()
   let calls = 0
+  let sent: { endpoint: unknown; init: RequestInit | undefined } | undefined
+  // Only recorded here: the preview turns anything the request throws into 'unavailable', a failed assertion too.
   const request: typeof fetch = async (endpoint, init) => {
     calls++
-    assert.equal(endpoint, 'https://api.github.com/graphql')
-    assert.equal(init?.method, 'POST')
-    assert.equal(init?.redirect, 'manual')
-    const body = JSON.parse(String(init?.body))
-    assert.match(body.query, /followRenames: false/)
-    assert.doesNotMatch(body.query, /\b(?:mutation|body|bodyHTML)\b/)
-    assert.deepEqual(body.variables, { owner: 'example', repo: 'repo', number: 609 })
+    sent = { endpoint, init }
     return new Response(null, { status: 302, headers: { Location: 'https://example.org/' } })
   }
   const token = async () => 'fake_token'
   assert.deepEqual(await readTerminalPullPreview(target, '.', controller.signal, () => true, token, request), { kind: 'unavailable' })
   assert.equal(calls, 1)
+  assert.equal(sent?.endpoint, 'https://api.github.com/graphql')
+  assert.equal(sent.init?.method, 'POST')
+  assert.equal(sent.init.redirect, 'manual')
+  const body = JSON.parse(String(sent.init.body))
+  assert.match(body.query, /followRenames: false/)
+  assert.doesNotMatch(body.query, /\b(?:mutation|body|bodyHTML)\b/)
+  assert.deepEqual(body.variables, { owner: 'example', repo: 'repo', number: 609 })
   assert.deepEqual(await readTerminalPullPreview(target, '.', controller.signal, () => true, async () => null, request), { kind: 'signed-out' })
   assert.equal(calls, 1)
   let current = true
