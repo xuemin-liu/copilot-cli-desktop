@@ -15,6 +15,7 @@ import type {
   GitNoteAskOutcome,
   GitNoteAskRequest,
   GitNoteClearSelection,
+  GitNoteRef,
   GitNotesRequestOutcome,
 } from './git-diff-notes.js'
 import {
@@ -223,6 +224,15 @@ export function registerGitNoteIpc(): void {
     const pid = assertGitNotesSender(event, profileId)
     if (typeof staged !== 'boolean') throw new Error('Invalid note request')
     return gitDiffNotes().clearFileNotesFromUi(pid, event.sender.id, validGitRepoId(repoId), validGitFilePath(path), staged, selection)
+  })
+
+  ipcMain.handle('desktop:git-notes-conversations', (event, profileId: unknown) =>
+    gitDiffNotes().listConversations(assertGitNotesSender(event, profileId)))
+
+  ipcMain.handle('desktop:git-notes-clear-conversations', (event, profileId: unknown, repoFolder: unknown, path: unknown, staged: unknown, seen: GitNoteRef[]) => {
+    const pid = assertGitNotesSender(event, profileId)
+    if (typeof repoFolder !== 'string' || typeof path !== 'string' || typeof staged !== 'boolean') throw new Error('Invalid note request')
+    return gitDiffNotes().clearConversations(pid, repoFolder, path, staged, seen)
   })
 
   ipcMain.handle('desktop:git-notes-delete-question', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, noteId: unknown, questionId: unknown) => {

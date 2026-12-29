@@ -167,7 +167,7 @@ export interface Harness {
   mockChatReviewers(reply?: string): { root: string; op: string; turn?: import('./wsl-protocol.js').LinuxReviewTurn; code?: { head: string } }[]
   /** The browser and terminal connection that a launch of this tab opens, with fake panes. Null when it gets none. */
   wslTools(tabId: string, launch?: { config?: Record<string, string>; sessionId?: string | null; cli?: SessionCli; root?: string; rule?: 'review' | 'delivery' }): {
-    ask(tool: object): Promise<{ ok: boolean; message: string; rejected?: true }>
+    ask(tool: object, caller?: string): Promise<{ ok: boolean; message: string; rejected?: true }>
     terminal: boolean; writes: string[]; during: (() => void) | undefined
     desktop?: import('./desktop-control.js').WslDesktopEndpoint
     codexTools(ready: boolean): void; close(): void; replaceProcess(): void
@@ -1437,7 +1437,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             draft.quiet=()=>true
             Object.defineProperties(session,{
               bracketedPaste:{get:()=>true},screenActivity:{get:()=>'idle'},
-              idleCopilotPrompt:{get:()=>echo?'draft':'empty'},
+              idleCopilotPrompt:{get:()=>echo?'draft':'empty'},settledCopilotPrompt:{get:()=>echo?'draft':'empty'},
               copilotInputFrame:{get:()=>echo?{body:echo.split('\\n'),empty:false,controls:'',outside:scenario==='approval'?'Allow this command?':''}:null},
               wslPasteComposer:{get:()=>echo?{state:'text',cursorAtEnd:true,text:echo.replace(/\\s+/g,'')}:{state:'empty'}}
             })
@@ -1712,7 +1712,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               { id: 'ssh', kind: 'ssh', ownerId }, { id: 'windows', kind: 'local', ownerId }, { ...pane, id: 'rocky', terminal: { distro: 'Rocky10' }, ownerId });
             tools.splits.set('pane', { profileId: profile.id, parentId: 'own', tab: { ...pane, id: 'pane', ownerId } });
             const state = { writes, during: undefined, terminal: endpoint.terminal, desktop: endpoint.desktop, codexTools: endpoint.codexTools, close: endpoint.close,
-              ask: tool => endpoint.request({ tool }, new AbortController().signal),
+              ask: (tool, caller) => endpoint.request({ tool, ...(caller ? { caller } : {}) }, new AbortController().signal),
               replaceProcess() { managedTabs.set(tabId, { session: Object.create(session) }); },
               record(log) {
                 tools.recordingOwner = () => ({ profileId: profile.id, owner: ownerId });
@@ -1957,7 +1957,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             if (!realScreen) Object.defineProperties(session, {
               bracketedPaste: { get: () => true },
               screenActivity: { get: () => control.screen === 'approval' ? 'approval-needed' : 'idle' },
-              idleCopilotPrompt: { get: () => control.screen },
+              idleCopilotPrompt: { get: () => control.screen }, settledCopilotPrompt: { get: () => control.screen },
               wslPasteComposer: { get: () => control.screen === 'empty' ? { state: 'empty' } : session.composer },
               copilotInputFrame: { get: () => control.screen === 'draft' ? { empty: false, controls: '', outside: '',
                 body: displayed()?.split('\\n') ?? [] } : null },

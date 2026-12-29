@@ -515,6 +515,8 @@ for (const where of ['host', 'wsl'] as const) {
         assert.equal(log[2].conversation, slash ? 'possible' : 'stable')
         assert.equal(log[2].strict, transcript ? null : 'empty')
         assert.equal(log[2].wsl, 'empty')
+        assert.equal(log[2].frameEmpty, true)
+        assert.equal(log[2].outputQuiet, true)
         assert.deepEqual(log[3].failed, [])
         for (const secret of [id, report.profileId, noteId, sent.questionId, linux.identity, 'src/a.ts', 'Ubuntu', 'Test note',
           'Private question', 'Earlier prose', 'A reply from the CLI', '+new', '/rep']) assert.ok(!JSON.stringify(log).includes(secret))

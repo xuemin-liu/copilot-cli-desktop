@@ -131,6 +131,7 @@ export function gitDiffNotes(): GitDiffNotesService {
     resolveTab: (profileId, toolTabId, senderId) => projectTools().resolveGitTab(profileId, toolTabId, senderId),
     tabOwner: (profileId, toolTabId) => projectTools().gitTabOwner(profileId, toolTabId),
     canAccessSharedTab: (sessionId, profileId) => projectTools().canAccessSharedTab(sessionId, profileId),
+    sessionExists: sessionId => tabsState.tabs.some(tab => tab.id === sessionId),
     // The session that was asked runs in this distribution, so a lost WSL connection may be started again for it.
     openReads: async (profileId, subscriberId): Promise<GitProjectView> => {
       const remote = wsl.git(profileId, subscriberId, 'open', [profileId, true])
@@ -218,12 +219,14 @@ export function gitNotesReadiness(
     const sameRecipient = sameSessionRecipient(tabId, session, recipientId)
     // Only rely on the WSL reader's more permissive transcript handling with the Linux idle log guard.
     const status = linuxQuestion ? wslPromptRelays.get(session)?.status : null
-    const composer = linuxQuestion && (status?.idle === false || session.idleCopilotPrompt !== (pasted ? 'draft' : 'empty'))
-      ? null : status?.idle || verified ? session.wslPasteComposer : session.composer
+    const blocked = linuxQuestion && (status?.idle === false || session.settledCopilotPrompt !== (pasted ? 'draft' : 'empty'))
+    // The extra proof requires a fully idle frame. Ordinary questions also accept known local-command redraws.
+    const composer = blocked ? null : verified ? session.wslPasteComposer
+      : (status?.idle ? session.wslPasteComposer : null) ?? session.composer
     const activeOwner = isActiveOwner()
     const turnRunning = tab?.cli || tab?.wslDistro ? session.screenActivity === 'working' || session.screenActivity === 'approval-needed'
       : session.activity !== 'idle' && session.activity !== null
-    const dialogOpen = !tab?.cli && (sessionDialogMayBeOpen(tabId) || (linuxQuestion && !!draft?.panelMayBeOpen) ||
+    const dialogOpen = !tab?.cli && (sessionDialogMayBeOpen(tabId) || (linuxQuestion && !!draft?.panelStillPossible) ||
       (question && (session.copilotApprovalOutsidePrompt || session.copilotApprovalVisible)))
     const trustBlocked = input()?.trust?.blocked() !== false
     const transitioning = inputTransitionPending(tabId)
@@ -313,6 +316,10 @@ export function wslNoteAskReadiness(tabId: string, session: PtySession, read: Re
   let latest: NotesRequestState
   let refusal: string | undefined
   const sample = (pasted?: string) => latest = read(pasted, proof?.(pasted !== undefined))
+  const outputQuiet = () => {
+    const lastOutput = sessionLastOutputAt.get(tabId)
+    return lastOutput !== undefined && Date.now() - lastOutput >= MEETING_SETTLE_MS
+  }
   const record = (stage: 'initial' | 'before-paste' | 'changed' | 'pasted', state: NotesRequestState,
     checks?: AskChecks, initialFailures?: AskChecks['failed'], change?: AskChange) => {
     const draft = promptDrafts.get(tabId)
@@ -320,13 +327,15 @@ export function wslNoteAskReadiness(tabId: string, session: PtySession, read: Re
     // Explicit allowlist. In particular never spread a state, frame, relay response or composer into the log.
     const diagnostic = {
       stage, failed: change ? [...(checks?.failed ?? []), change] : checks?.failed, initialFailures,
-      screen: session.screenDiagnostic, prompt: session.idleCopilotPrompt,
+      screen: session.screenDiagnostic, prompt: session.idleCopilotPrompt, settled: session.settledCopilotPrompt,
+      frameEmpty: session.copilotInputFrame?.empty === true, outputQuiet: outputQuiet(),
       strict: session.composer?.state ?? null, wsl: session.wslPasteComposer?.state ?? null,
       workflow: !relay ? 'absent' : !relay.connected ? 'disconnected' : relay.status?.idle === true ? 'idle'
         : relay.status?.idle === false ? 'active' : relay.awaitingRefresh ? 'stale' : 'unknown',
       tools: wslGitQuestionRelays.get(session)?.connected === true, proof: state.wslProof ?? 'unused',
       conversation: draft?.explicitResumePending ? 'explicit' : draft?.awaitingConversation ? 'possible' : 'stable',
-      panel: draft?.panelMayBeOpen === true, dialog: sessionDialogMayBeOpen(tabId), recalled: draft?.mayHaveRecalled === true,
+      panel: draft?.panelMayBeOpen === true, panelStillPossible: draft?.panelStillPossible === true,
+      dialog: sessionDialogMayBeOpen(tabId), recalled: draft?.mayHaveRecalled === true,
       approvalVisible: session.copilotApprovalVisible, approvalOutside: session.copilotApprovalOutsidePrompt,
       approvalPending: state.approvalPending, draftEmpty: state.draftEmpty, draftQuiet: state.draftQuiet,
       activeOwner: state.activeOwner, sameRecipient: state.sameRecipient, bridgeReady: state.bridgeReady,
@@ -341,11 +350,9 @@ export function wslNoteAskReadiness(tabId: string, session: PtySession, read: Re
       const state = sample()
       const checks = notesRequestChecks(state)
       const draft = promptDrafts.get(tabId)
-      const lastOutput = sessionLastOutputAt.get(tabId)
       if (checks.reason === 'unverified' && checks.failed.every(key => key === 'composer' || key === 'awaitingConversation')
         && draft && !draft.explicitResumePending && session.idleCopilotPrompt === 'empty'
-        && session.wslPasteComposer?.state === 'empty' && session.copilotInputFrame?.empty
-        && lastOutput !== undefined && Date.now() - lastOutput >= MEETING_SETTLE_MS) {
+        && session.wslPasteComposer?.state === 'empty' && session.copilotInputFrame?.empty && outputQuiet()) {
         proof = await verifyWslQuestion(tabId, session)
         const verified = sample()
         record('initial', verified, notesRequestChecks(verified), checks.failed)

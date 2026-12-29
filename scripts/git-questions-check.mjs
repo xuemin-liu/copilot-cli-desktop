@@ -49,7 +49,8 @@ export function diffQuestionReply(request) {
 }
 
 /** Real renderer, PTY, Copilot and reply helper. The only model is the loopback fixture above. */
-export async function checkDiffQuestions(win, tabId, beforeFollowUp) {
+/** `conversations` lists the IDs that Linux Copilot has stored. The desktop keeps showing the conversation that it launched. */
+export async function checkDiffQuestions(win, tabId, { commands = [], conversations = () => [], beforeFollowUp } = {}) {
   const ui = code => win.webContents.executeJavaScript(code)
   const wait = async (code, label, timeout = 60_000) => {
     for (const end = Date.now() + timeout; Date.now() < end; await delay(100)) {
@@ -72,8 +73,10 @@ export async function checkDiffQuestions(win, tabId, beforeFollowUp) {
   await wait(`window.copilotDesktop.getTabBacklog(${JSON.stringify(tabId)}).then(text => text.includes('commands'))`, 'initial Copilot prompt', 90_000)
   const session = managedTabs.get(tabId).session
   const { MEETING_SETTLE_MS, sessionLastOutputAt } = await import('../dist/src/main/main-meeting-delivery.js')
-  const read = gitNotesReadiness(tabId, session, () => true, 'inline')
+  const readiness = () => gitNotesReadiness(tabId, session, () => true, 'inline')
   const waitForIdle = async (afterSlash = false) => {
+    // Read anew each time, as the panel does: the conversation can be another one by then.
+    const read = readiness()
     for (const end = Date.now() + 60_000; Date.now() < end; await delay(200)) {
       // A resumed CLI can repaint its startup notices after the first empty frame.
       const settled = Date.now() - sessionLastOutputAt.get(tabId) >= MEETING_SETTLE_MS
@@ -115,7 +118,7 @@ export async function checkDiffQuestions(win, tabId, beforeFollowUp) {
     const question = 'Please explain ' + key + (key === 'ask-add' ? '. Why does it say Do you want to proceed?'
       : existing ? '. Does this allow null?' : '')
     if (key !== 'ask-add') await waitForIdle(next)
-    if (key === 'ask-again') await beforeFollowUp(session, read)
+    if (key === 'ask-again') await beforeFollowUp(session, readiness())
     if (key === 'ask-note') await seedNote()
     const follow = key === 'ask-follow' || existing
     const kind = existing ? 'context' : follow ? 'add' : key.slice(4)
@@ -193,5 +196,69 @@ export async function checkDiffQuestions(win, tabId, beforeFollowUp) {
   if (beforeFollowUp) {
     await askQuestion('ask-again')
     await askQuestion('ask-next')
+  }
+
+  // The same process goes on in another conversation or folder. Notes and questions still work there.
+  const backlog = () => ui(`window.copilotDesktop.getTabBacklog(${JSON.stringify(tabId)})`)
+  const plain = text => text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\s/g, '')
+  for (const { command, conversation } of commands) {
+    // The redrawn transcript can quote a question that looks like an approval. The person can still type, so only the screen counts.
+    for (const end = Date.now() + 60_000; session.screenActivity !== 'idle' || session.composer?.state !== 'empty'; await delay(200)) {
+      assert.ok(Date.now() < end, 'no idle prompt for ' + command)
+    }
+    const before = conversations()
+    await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tabId)}, ${JSON.stringify(command)})`)
+    await delay(800)
+    await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tabId)}, '\\r')`)
+    await delay(3000)
+    await waitForIdle()
+    const state = await ui(`window.copilotDesktop.getState().then(s => s.tabs.find(t => t.id === ${JSON.stringify(tabId)}))`)
+    assert.equal(state.gitNotesReady, true, 'notes are offered after ' + command)
+    console.log('After', command, 'the other tools are', state.wslSessionTools)
+
+    const answered = `[...document.querySelectorAll('.git-diff-note')].find(node => node.textContent.includes('answer-ask-add'))`
+    const answers = `[...${answered}.querySelectorAll('.git-diff-note-msg-assistant')].filter(node => node.textContent.includes('answer-ask-follow')).length`
+    const count = await ui(answers)
+    await ui(`${answered}.querySelector('.git-diff-note-actions button[title="Ask a follow-up question about this line"]').click()`)
+    await wait(`!!${answered}.querySelector('.git-diff-note-ask-form textarea')`, 'question editor after ' + command)
+    await ui(`(() => {
+      const area = ${answered}.querySelector('.git-diff-note-ask-form textarea')
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(area, ${JSON.stringify('Please explain ask-follow after ' + command.split(' ')[0].slice(1))})
+      area.dispatchEvent(new Event('input', { bubbles: true }))
+    })()`)
+    await wait(`!!${answered}.querySelector('.git-diff-note-ask-form button:first-child:enabled')`, 'Ask after ' + command)
+    await ui(`${answered}.querySelector('.git-diff-note-ask-form button:first-child').click()`)
+    await wait(answers + ' === ' + (count + 1), 'inline answer after ' + command)
+    // Copilot stores a new conversation with its first message.
+    for (const end = Date.now() + 30_000; conversation && conversations().every(id => before.includes(id)); await delay(1000)) {
+      assert.ok(Date.now() < end, command + ' started no other conversation\n' + plain(await backlog()).slice(-400))
+    }
+
+    // This thread quotes an approval question. In a new conversation the badge that this can leave stays until a key is pressed.
+    for (const end = Date.now() + 60_000; session.screenActivity !== 'idle' || session.composer?.state !== 'empty'
+      || Date.now() - sessionLastOutputAt.get(tabId) < 2000; await delay(200)) {
+      assert.ok(Date.now() < end, 'no idle prompt after the answer to ' + command)
+    }
+    if (session.status === 'approval-needed') {
+      console.log('Pressing Esc to clear the badge of a quoted approval question')
+      await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tabId)}, '\\x1b')`)
+      await delay(1000)
+    }
+    await waitForIdle()
+    seen.length = 0
+    service.handleCliRequest = async (tab, profile, owner, request) => {
+      const step = { action: request.action }
+      seen.push(step)
+      try { return await handle(tab, profile, owner, request) } catch (error) { step.error = String(error); throw error }
+    }
+    await click('.git-diff-add-notes:enabled')
+    // The turn is over once the screen is idle again and stays so. Counting its lines fails, as /clear removes earlier ones.
+    for (const end = Date.now() + 90_000; seen.length < 2 || session.screenActivity !== 'idle'
+      || Date.now() - sessionLastOutputAt.get(tabId) < 2000; await delay(200)) {
+      assert.ok(Date.now() < end, 'Add notes after ' + command + ' ' + JSON.stringify(seen) + '\n' + plain(await backlog()).slice(-600))
+    }
+    service.handleCliRequest = handle
+    assert.deepEqual(seen, [{ action: 'list' }, { action: 'add' }])
+    console.log('Ask and Add notes work after', command)
   }
 }

@@ -155,6 +155,7 @@ export class PtySession extends EventEmitter {
   }
 
   get idleCopilotPrompt() { return this.screen?.idleCopilotPrompt ?? null }
+  get settledCopilotPrompt() { return this.screen?.settledCopilotPrompt ?? null }
   get emptyCopilotInput() { return this.screen?.emptyCopilotInput === true }
   get wslPasteComposer() { return this.screen?.wslPasteComposer ?? null }
   get copilotApprovalVisible() { return (this.screen ?? this.composerScreen)?.copilotApprovalVisible === true }
