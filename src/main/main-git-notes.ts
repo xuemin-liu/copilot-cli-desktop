@@ -77,6 +77,7 @@ import {
 import {
   desktopSendsStarting,
   desktopSendTurns,
+  sameConversation,
   sameSessionRecipient,
 } from './main-desktop-sends.js'
 import {
@@ -245,6 +246,7 @@ export function gitNotesReadiness(
   const question = mode !== 'notes'
   const recipientId = tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId ?? null
   let clearedTranscript = false
+  let recallSettled = false
   // The other CLIs' prompt boxes and trust screens are followed apart from Copilot's.
   const input = () => {
     const other = otherCliInput.get(tabId)
@@ -255,10 +257,10 @@ export function gitNotesReadiness(
   return (pasted?: string, proof?: NotesRequestState['wslProof']): NotesRequestState => {
     const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
     const draft = input()?.draft
-    const linuxQuestion = question && !!tab?.wslDistro
+    const linuxQuestion = question && !!tab?.wslDistro && !tab.cli
     const inline = linuxQuestion && mode === 'inline'
     const verified = inline && proof === 'idle'
-    const sameRecipient = sameSessionRecipient(tabId, session, recipientId)
+    const sameRecipient = sameConversation(tabId, session, recipientId)
     // Only rely on the WSL reader's more permissive transcript handling with the Linux idle log guard.
     const status = linuxQuestion ? wslPromptRelays.get(session)?.status : null
     const blocked = linuxQuestion && (status?.idle === false || session.settledCopilotPrompt !== (pasted ? 'draft' : 'empty'))
@@ -285,6 +287,14 @@ export function gitNotesReadiness(
         draft.approvalEnded()
       }
     }
+    if (tab?.cli) {
+      const usable = activeOwner && sameRecipient && !turnRunning && !trustBlocked && !transitioning && !reservedTurn
+      const settled = usable && !pasted && composer?.state === 'empty' && draft?.quiet() === true && !heldInput.has(tabId)
+        && Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) >= MEETING_SETTLE_MS
+      // Enter on a recalled prompt can have been a /resume. This empty prompt box and the unchanged conversation show that it was not.
+      if (!pasted) recallSettled = settled && !draft?.explicitResumePending
+      if (settled || (usable && pasted && pasteLanded(composer, pasted))) session.clearQuotedApproval()
+    }
     return {
       turnRunning,
       // Clearing a verified echo can replace the tab's status synchronously.
@@ -301,7 +311,7 @@ export function gitNotesReadiness(
       beforeFirstEnter: draft?.beforeFirstEnter === true,
       approvalPending: draft?.approvalPending === true,
       // This check belongs to one click. Do not clear the draft's guard for other consumers.
-      awaitingConversation: draft?.awaitingConversation === true && (!verified || draft.explicitResumePending),
+      awaitingConversation: draft?.awaitingConversation === true && (!(verified || recallSettled) || draft.explicitResumePending),
       approvalEchoPending: question && !!pasted && session.status === 'approval-needed'
         && (clearedTranscript || detectApprovalPrompt(pasted) || session.copilotApprovalEchoPending),
       dialogOpen,

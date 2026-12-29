@@ -314,22 +314,22 @@ In WSL, the docked Git panel uses the active session in the same workspace and d
 an idle Linux Copilot prompt on screen before attaching a line. During a turn, or if the prompt is uncertain after a
 command, Enter goes through unchanged. Use **Add to prompt** beside the selected line to paste the excerpt manually
 when the CLI is ready. Other WSL CLIs always use that manual action. All eligible WSL sessions can paste diffs,
-comments and commit-message requests for review. Unattended automatic tasks remain unavailable in WSL. **Ask** and
-**Confirm & Send** can send directly to an idle, empty Copilot prompt in a docked WSL session. **Add notes** and
-**Explain all changes** do so for every CLI.
+comments and commit-message requests for review. Unattended automatic tasks remain unavailable in WSL. **Ask**,
+**Confirm & Send**, **This is wrong**, **Add notes** and **Explain all changes** send directly to an idle, empty prompt
+of every CLI in a docked WSL session.
 
 - **Add to prompt** puts the selected diff in the prompt box of the active session. Nothing is sent: review it and press
   Enter. The text is kept under 11,000 characters and says how many lines were left out. With **Whole file** on, it still
   adds the changes with their usual context, not the whole file.
 - **Ask about one line.** Select **+** beside an added, deleted or context line, type your question and choose **Ask** or press Enter.
   Shift+Enter or Alt+Enter starts a new line. Esc cancels the edit.
-  Desktop sends the question with the file, line number and nearby code to the active Copilot session. It uses the old
+  Desktop sends the question with the file, line number and nearby code to the active session, whichever CLI it runs. It uses the old
   number for a deletion. You can also open **✎** and ask without changing the saved comment. The question and answer
   appear under that line, in an existing matching thread if there is one. Choose **Ask follow-up** to continue or
   **Remove** to delete the thread. Desktop keeps these conversations in its app data, outside your repository.
-  If a running Copilot session has no Git notes helper, **Ask** is disabled. When the shortcut says to read the
+  If a running session has no Git notes helper, **Ask** is disabled. When the shortcut says to read the
   reply in the CLI, Enter sends there directly. That shortcut does not create an inline conversation.
-- **If Ask cannot send.** Use a docked Git panel with a running local or WSL Copilot session. Desktop checks the
+- **If Ask cannot send.** Use a docked Git panel with a running session on this computer or in WSL. Desktop checks the
   displayed diff and waits for the paste to appear in an idle, empty prompt before pressing Enter. If the prompt is
   busy or already contains text, your draft stays in the editor for **Retry**. If the diff changes, copy the draft
   and select the line again. If the panel says **Submission unconfirmed**, check the CLI prompt before retrying.
@@ -432,14 +432,16 @@ and refreshed notes to explain why the code matters first, and for replies to an
   archived notes and earlier explanations. The separate clear button for the previous side affects only that group.
 - **Ask follow-up questions inline.** Click **Ask** or **Ask follow-up** on an AI Note, type your question and press
   Enter or choose **Confirm & Send**. Ctrl+Enter (Cmd+Enter on Mac) also confirms. Shift+Enter or Alt+Enter starts
-  a new line. Esc cancels the question. The same checks apply as for a line question. For other local CLIs and
-  detached local Git windows, the AI Note editor offers **Add to prompt** for manual submission.
+  a new line. Esc cancels the question. The same checks apply as for a line question. **Add to prompt** is offered in
+  detached local Git windows, and beside **Confirm & Send** for Claude Code, Codex and Antigravity. Use it if Desktop cannot
+  recognize the prompt box of a newer version.
 - **Say what is wrong.** Choose **This is wrong** on an AI Note or a question, write what should happen instead, and choose **Ask for a fix**.
   The session checks your point, changes the code only if you are right, runs the tests that cover it and answers on the note. It is told not to
   commit or stage. The note then moves to the changed lines with a new explanation, and the earlier one stays under **Previous explanations**.
   Desktop only moves a note to lines that the current diff shows. If the answer names no such lines, the conversation stays readable below the diff.
-  - This works for Copilot on this computer and in WSL. For Claude Code, Codex and Antigravity the request goes to the prompt box for you to send.
-  - A session that can only read files refuses, such as a **Restricted** one, a side chat or a reviewer.
+  - This works for every CLI on this computer and in WSL.
+  - A session that can only read files refuses, such as a **Restricted** one, one started in plan mode, a side chat or a reviewer.
+    Desktop does not see a mode that you change inside the CLI.
   - On a commit, the fix is made in your current files. The commit and its note stay as they are.
 - **Keep a draft.** A follow-up you have typed stays on its note while you look at other files.
 - **Waiting for a reply.** A sent question stays pending until the CLI calls the Git notes helper’s `reply` command
@@ -454,7 +456,6 @@ and refreshed notes to explain why the code matters first, and for replies to an
 - **Only you remove a conversation.** The CLI can delete its own explanations when asked, but not a note with questions.
 - **Host and WSL workspaces.** Supported for eligible sessions of Copilot, Claude Code, Codex and Antigravity on this computer
   and in WSL, where the CLI must be a Linux version. Detached Git windows stay disabled for WSL sessions.
-  - In WSL, questions on a line or note and **This is wrong** are sent only to Copilot.
   - Codex in WSL uses its own notes tools, because its sandbox blocks the shell helper. If Codex did not accept them when it
     started, the panel says so. Update Codex or check its MCP support, then restart the session. Deleting a note needs your approval.
   - Notes do not work in WSL with Claude Code’s shell sandbox (`/sandbox`) or Antigravity’s `--sandbox` option, or in a

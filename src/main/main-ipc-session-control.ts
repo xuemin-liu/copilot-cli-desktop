@@ -257,7 +257,7 @@ export function registerSessionControlIpc(): void {
     } else {
       // Even an empty Copilot Enter needs the redraw and idle checks before the next paste.
       notePromptInput(tabId, data, sessionDialogMayBeOpen(tabId), true)
-      noteOtherCliInput(tabId, data, Boolean(tab?.wslDistro && session?.screenActivity === 'approval-needed'))
+      noteOtherCliInput(tabId, data, session?.screenActivity === 'approval-needed')
     }
     let voiceArmed = false
     if (session && tab?.cli === 'codex' && !isPassiveTerminalInput(data)) {

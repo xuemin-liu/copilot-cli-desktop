@@ -1322,7 +1322,10 @@ export class GitDiffNotesService {
   }
 
   /** Prepare one bound question. Only main holds the returned guard, never the renderer. */
-  async createQuestionFromUi(input: GitNoteAskRequest & { senderId: number; recipientId: string | null }) {
+  /** Questions to a process that had no conversation ID yet. Its first ID does not make it another recipient. */
+  private readonly beforeFirstId = new WeakMap<object, Set<string>>()
+
+  async createQuestionFromUi(input: GitNoteAskRequest & { senderId: number; recipientId: string | null; process?: object | undefined }) {
     const { profileId, senderId, repoId, path, staged, wholeFile, target, tabId, recipientId } = input
     if (!target || typeof target !== 'object' || Array.isArray(target)) throw new Error('Invalid question target.')
     if (target.kind === 'line') {
@@ -1336,6 +1339,8 @@ export class GitDiffNotesService {
     }
     if (typeof input.question !== 'string' || input.question.length > MAX_NOTE_QUESTION_CHARS) throw new Error('Invalid question.')
     const recipientHash = recipientId ? hashText(recipientId) : undefined
+    const sameRecipient = (message: GitDiffNoteMessage): boolean => message.recipientHash === recipientHash
+      || (message.recipientHash === undefined && !!input.process && !!this.beforeFirstId.get(input.process)?.has(message.id))
     const cleaned = maskAndClean(input.question, MAX_NOTE_QUESTION_CHARS)
     if (input.fix && target.kind === 'line') throw new Error('Ask for a fix on a note.')
     if (!cleaned && target.kind !== 'retry') throw new Error('Enter a question first.')
@@ -1387,7 +1392,7 @@ export class GitDiffNotesService {
       } else {
         note = bucket.notes.find(n => n.id === target.noteId)
         if (!note) throw new Error('This note is no longer present.')
-        if (target.kind === 'note' && target.manual && note.kind === 'question') throw new Error('Line questions require docked Copilot.')
+        if (target.kind === 'note' && target.manual && note.kind === 'question') throw new Error('Line questions need a docked Git panel.')
       }
       const anchor = range(note.side, note.startLine, note.endLine)
       if (note.stale || note.unanchored || !anchor || (!anchor.redacted && !snapshot.rows.matches(note))) {
@@ -1399,7 +1404,7 @@ export class GitDiffNotesService {
         const previous = note.thread.find(m => m.id === target.questionId && m.role === 'user')
         if (!previous || previous.status !== 'pending' || previous.deliveryState !== 'prepared' ||
           (previous.anchorRevision ?? 0) !== (note.anchorRevision ?? 0) ||
-          previous.targetSessionId !== tabId || previous.recipientHash !== recipientHash || previous.diffHash !== input.diffHash) {
+          previous.targetSessionId !== tabId || !sameRecipient(previous) || previous.diffHash !== input.diffHash) {
           throw new Error('Only an unconfirmed question on its original diff and session can be retried.')
         }
         message = previous
@@ -1420,6 +1425,7 @@ export class GitDiffNotesService {
         advanceRevision(note)
         note.updatedAt = now
         await this.saveWorkspace(profileId, data)
+        if (input.process && !recipientHash) this.beforeFirstId.set(input.process, (this.beforeFirstId.get(input.process) ?? new Set()).add(message.id))
         if (madeRoom) this.notifyRoomMade(profileId, [madeRoom])
       }
       const noteId = note.id

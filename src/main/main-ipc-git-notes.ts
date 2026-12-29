@@ -45,6 +45,7 @@ import {
   validGitRepoId,
   wslNoteAskReadiness,
 } from './main-git-notes.js'
+import { sessionCliLabel } from './session-cli.js'
 import { managedTabs } from './main-state.js'
 import { sessionStateOf } from './main-git-runtime.js'
 import { assertTrustedIpcSender } from './main-paths.js'
@@ -53,7 +54,8 @@ import {
   ownsSessionTerminal,
 } from './main-session-windows.js'
 import {
-  sameSessionRecipient,
+  firstConversations,
+  sameConversation,
   sendSessionTask,
 } from './main-desktop-sends.js'
 import {
@@ -233,11 +235,12 @@ export function registerGitNoteIpc(): void {
     const eligible = (): boolean => {
       const tab = tabsState.tabs.find(candidate => candidate.id === tabId && candidate.workspaceProfileId === profileId)
       // gitNotesOwner verifies the workspace and excludes remote, side chat and reviewer sessions without requiring a bridge.
-      return !!tab && !tab.cli && !!projectTools().gitNotesOwner(tabId, profileId)
+      return !!tab && !!projectTools().gitNotesOwner(tabId, profileId)
         && ownsActiveSession(event, tabId, profileId)
     }
-    if (initialTab?.status !== 'running' || !session || !eligible()) return refused('Open an active, docked Host or WSL Copilot session to send a line question.')
+    if (initialTab?.status !== 'running' || !session || !eligible()) return refused('Open an active, docked session on this computer or in WSL to send a line question.')
     const recipient = initialTab.lastSessionId
+    const cliName = sessionCliLabel(initialTab.cli ?? 'copilot')
     // Enter may explicitly target the CLI when the tab lacks a reply helper. Never fall back here from an inline Ask.
     const read = gitNotesReadiness(tabId, session, eligible, 'cli-only')
     const panel = projectTools().resolveGitTab(profileId, toolTabId, senderId)
@@ -250,15 +253,15 @@ export function registerGitNoteIpc(): void {
     try {
       const prompt = await gitDiffNotes().prepareLineQuestion(senderId, asked, anchor, question)
       const current = projectTools().resolveGitTab(profileId, toolTabId, senderId)
-      if (!eligible() || !sameSessionRecipient(tabId, session, recipient) || !current || current.detached
+      if (!eligible() || !sameConversation(tabId, session, recipient) || !current || current.detached
         || current.ownerId !== panel.ownerId || gitNotesRepo(profileId, senderId, repoId)?.folder !== repo.folder) {
         return refused('The session or Git panel changed before the question could be sent.')
       }
-      const outcome = await submitGitNotesRequest(tabId, session, prompt, read, () => 'same', !!initialTab.wslDistro)
+      const outcome = await submitGitNotesRequest(tabId, session, prompt, read, () => 'same', !!initialTab.wslDistro && !initialTab.cli)
       if (outcome.result === 'paste') {
-        if (outcome.reason === 'busy') return refused('Copilot is busy. Wait for it to finish and try again.')
+        if (outcome.reason === 'busy') return refused(`${cliName} is busy. Wait for it to finish and try again.`)
         if (outcome.reason === 'draft') return refused('The CLI prompt already contains text. Review it before trying again.')
-        return refused('Desktop could not verify an idle, empty Copilot prompt. Check the session and try again.')
+        return refused(`Desktop could not verify an idle, empty ${cliName} prompt. Check the session and try again.`)
       }
       if (!outcome.typed) return { result: outcome.result }
       keepUnsentInput(tabId, outcome.typed)
@@ -330,11 +333,12 @@ export function registerGitNoteIpc(): void {
     const { profileId, path } = asked
     const senderId = event.sender.id
     const refuse = (message: string): GitNoteAskOutcome => ({ result: 'refused', message })
-    const blocked = (reason: NotesRequestPasteReason) => refuse(reason === 'busy'
-      ? 'Copilot is busy. Retry when it is idle.'
-      : reason === 'draft' ? 'The Copilot prompt already has text. Retry when it is empty.'
-        : 'Could not verify an empty Copilot prompt. Check the session and retry.')
     const tab = tabsState.tabs.find(t => t.id === tabId && t.workspaceProfileId === profileId)
+    const cliName = sessionCliLabel(tab?.cli ?? 'copilot')
+    const blocked = (reason: NotesRequestPasteReason) => refuse(reason === 'busy'
+      ? `${cliName} is busy. Retry when it is idle.`
+      : reason === 'draft' ? `The ${cliName} prompt already has text. Retry when it is empty.`
+        : `Could not verify an empty ${cliName} prompt. Check the session and retry.`)
     const session = managedTabs.get(tabId)?.session
     if (!tab || !session?.acceptsInput) return refuse('Open or resume a session in this workspace first.')
     // A retry keeps what the first request asked for, and that session has not become read-only since.
@@ -344,9 +348,9 @@ export function registerGitNoteIpc(): void {
     const detached = toolWindows.forSender(event.sender)?.kind === 'git'
     const manual = target?.kind === 'note' && target.manual === true
     // Only the explicit Add to prompt action for existing AI notes can request manual insertion.
-    if (manual ? tab.wslDistro || (!tab.cli && !detached)
-      : detached || tab.cli || tab.remote || tab.sideChat || tab.reviewer || tab.tempReviewer || (tab.wslDistro && !recipientId)) {
-      return refuse('Use a docked Git panel with a local or WSL Copilot session to ask a question.')
+    if (manual ? tab.cli ? detached && tab.wslDistro : tab.wslDistro || !detached
+      : detached || tab.remote || tab.sideChat || tab.reviewer || tab.tempReviewer || (tab.wslDistro && !tab.cli && !recipientId)) {
+      return refuse('Use a docked Git panel with a session on this computer or in WSL to ask a question.')
     }
     projectTools().refreshConnections()
     const ownerId = projectTools().gitNotesOwner(tabId, profileId)
@@ -358,7 +362,7 @@ export function registerGitNoteIpc(): void {
     gitNotesRequests.add(tabId)
     try {
       const read = gitNotesReadiness(tabId, session, sameOwner, 'inline')
-      const wslAsk = !manual && tab.wslDistro ? wslNoteAskReadiness(tabId, session, read) : undefined
+      const wslAsk = !manual && tab.wslDistro && !tab.cli ? wslNoteAskReadiness(tabId, session, read) : undefined
       if (wslAsk) {
         const refusal = await wslAsk.initial()
         if (refusal) return refuse(refusal)
@@ -370,7 +374,8 @@ export function registerGitNoteIpc(): void {
         const reason = notesRequestBlocker(read())
         if (reason) return blocked(reason)
       }
-      const created = await notes.createQuestionFromUi({ ...asked, tabId, target, question, diffHash, senderId, recipientId, ...(fix && { fix }) })
+      const created = await notes.createQuestionFromUi({ ...asked, tabId, target, question, diffHash, senderId, recipientId, ...(fix && { fix }),
+        ...(tab.cli && (!recipientId || firstConversations.get(session) === recipientId) && { process: session }) })
       const { note, questionId, repoFolder } = created
       let keep = target.kind === 'retry'
       try {
@@ -380,7 +385,7 @@ export function registerGitNoteIpc(): void {
         }
         projectTools().refreshConnections()
         const change = !sameTab() ? 'gitTab'
-          : !session.acceptsInput || !sameSessionRecipient(tabId, session, recipientId) ? 'session'
+          : !session.acceptsInput || !sameConversation(tabId, session, recipientId) ? 'session'
           : !projectTools().hasGitNotesBridge(tabId) ? 'bridge'
           : projectTools().gitNotesOwner(tabId, profileId) !== ownerId ? 'owner'
           : !created.pending() ? 'question' : null
@@ -392,7 +397,7 @@ export function registerGitNoteIpc(): void {
           repoName: created.repoName, folder: repoFolder, path, staged, commit: notes.commitId, fix: created.fix, noteId: note.id, questionId,
           side: note.side, startLine: note.startLine, endLine: note.endLine, title: note.title, noteBody: note.body,
           excerpt: created.excerpt, sensitive: created.sensitive, withheldReason: created.withheldReason,
-          question: created.question, wsl: !!tab.wslDistro,
+          question: created.question, wsl: !!tab.wslDistro, tools: !!tab.wslDistro && tab.cli === 'codex',
           history: note.thread.filter(m => m.id !== questionId).map(m => ({ role: m.role, text: m.text })),
         })
         if (manual) {
@@ -402,7 +407,7 @@ export function registerGitNoteIpc(): void {
         // writePromptPaste records the person's takeover via notePromptInput before waiting for Enter.
         // Once typed, this self-contained question can still be answered if the person browses to another file.
         const outcome = await submitGitNotesRequest(tabId, session, prompt, read,
-          () => created.pending() ? 'same' : 'different', !!tab.wslDistro, wslAsk)
+          () => created.pending() ? 'same' : 'different', !!tab.wslDistro && !tab.cli, wslAsk)
         if (outcome.result === 'paste') return wslAsk?.refusal ? refuse(wslAsk.refusal) : blocked(outcome.reason)
         keep = true
         if (outcome.typed) keepUnsentInput(tabId, outcome.typed)

@@ -44,7 +44,7 @@ export function fixBlocker(tab: { cli?: OtherCli | undefined; sessionPermissionP
   otherCliConfig?: PerCliConfig | undefined; sideChat?: boolean | undefined; reviewer?: unknown; tempReviewer?: unknown }): string | undefined {
   const { approval, sandbox } = tab.otherCliConfig ?? {}
   const readsOnly = tab.sideChat || tab.reviewer || tab.tempReviewer ||
-    (tab.cli ? tab.cli === 'codex' && sandbox === 'read-only' && approval !== 'allow-all' : tab.sessionPermissionPreset === 'read-only')
+    (tab.cli ? approval === 'plan' || (tab.cli === 'codex' && sandbox === 'read-only' && approval !== 'allow-all') : tab.sessionPermissionPreset === 'read-only')
   return readsOnly ? 'This session can only read files. Switch to a session that can edit them to ask for a fix.' : undefined
 }
 

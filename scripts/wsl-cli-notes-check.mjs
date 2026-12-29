@@ -66,6 +66,15 @@ function serveModel() {
   // Like a real answer: list, read each file, add its notes, then save the summary.
   const next = (prompt, results) => {
     const flat = results.map(text => text.replaceAll('\\', '').replace(/\s/g, ''))
+    const questionId = prompt.match(/\(questionId: `([^`]+)`\)/)?.[1]
+    if (questionId) {
+      const reply = { action: 'reply', noteId: prompt.match(/in thread `([^`]+)`/)[1], questionId }
+      const fix = prompt.includes('What the person says is wrong')
+      if (fix && !flat.length) return { shell: "sed -i 's/+ 42/+ 43/' a.txt && grep -c 'counter + 43' a.txt" }
+      if (flat.length === (fix ? 1 : 0)) return { request: fix ? { ...reply, text: 'Fixed as asked. Not tested.',
+        fixed: { startLine: 2, endLine: 2, title: 'Fixed by the check', body: 'The answer is 43 higher.' } } : { ...reply, text: 'Answered by the check.' } }
+      return { text: 'CHECK-DONE question' }
+    }
     const id = prompt.match(/(?:review|notes)-[0-9a-f]{32}/)[0]
     const note = (startLine, side = 'new') => ({ side, startLine, endLine: startLine, title: 'Explained by the check', body: 'Requested note. Not tested.' })
     const list = contextId => ({ action: 'list', contextId })
@@ -91,24 +100,29 @@ function serveModel() {
     const helper = 'sh "$COPILOT_DESKTOP_GIT_NOTES_HELPER" '
     if (request.action === 'list') return helper + 'list ' + request.contextId
     if (request.action === 'summary') return `echo '${request.text}' | ${helper}summary ${request.contextId}`
-    return `echo '${JSON.stringify(request)}' | ${helper}add`
+    return `echo '${JSON.stringify(request)}' | ${helper}${request.action}`
   }
   const textOf = value => typeof value === 'string' ? value : Array.isArray(value) ? value.map(part => part.text ?? '').join('\n') : JSON.stringify(value ?? '')
-  const asks = /(?:review|notes)-[0-9a-f]{32}/
+  const asks = /(?:review|notes)-[0-9a-f]{32}|\(questionId: `/
   let calls = 0
   const claude = body => {
     const messages = body.messages ?? []
     const parts = messages.flatMap(message => (Array.isArray(message.content) ? message.content : [{ type: 'text', text: message.content }]).map(part => ({ ...part, role: message.role })))
-    const at = parts.findLastIndex(part => part.role === 'user' && part.type === 'text' && asks.test(part.text) && /Desktop's Git diff panel/.test(part.text))
+    const at = parts.findLastIndex(part => part.role === 'user' && part.type === 'text' && asks.test(part.text) && /Desktop's Git diff panel|this Git diff in thread/.test(part.text))
     if (at < 0 || !body.tools?.some(tool => tool.name === 'Bash')) return { text: 'Ready.' }
     const answer = next(parts[at].text, parts.slice(at).filter(part => part.type === 'tool_result').map(part => textOf(part.content)))
-    return answer.request ? { tool: { id: 'toolu_check' + ++calls, name: 'Bash', input: { command: command(answer.request), description: 'Explain the test change' } } } : answer
+    return answer.request || answer.shell ? { tool: { id: 'toolu_check' + ++calls, name: 'Bash', input: { command: answer.shell ?? command(answer.request), description: 'Explain the test change' } } } : answer
   }
   const codex = body => {
     const items = body.input ?? []
     const at = items.findLastIndex(item => item.role === 'user' && asks.test(textOf(item.content)))
     if (at < 0) return { text: 'Ready.' }
     const answer = next(textOf(items[at].content), items.slice(at).filter(item => item.type === 'function_call_output').map(item => textOf(item.output?.content ?? item.output)))
+    if (answer.shell) {
+      const tool = (body.tools ?? []).find(entry => ['exec_command', 'shell_command'].includes(entry.name))
+      return tool ? { tool: { name: tool.name, arguments: JSON.stringify({ [tool.name === 'exec_command' ? 'cmd' : 'command']: answer.shell }) } }
+        : { text: 'CHECK-FAILED: Codex offers no shell but ' + JSON.stringify((body.tools ?? []).map(entry => entry.name ?? entry.type)) }
+    }
     if (!answer.request) return answer
     const wanted = 'session_git_notes_' + (answer.request.action === 'list' ? 'read' : 'write')
     for (const tool of body.tools ?? []) {
@@ -230,7 +244,7 @@ if (!process.versions.electron) {
     closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
   dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
 
-  let win, tabId
+  let win, tabId, state = () => ''
   const ui = code => win.webContents.executeJavaScript(code)
   const ipc = (method, ...args) => ui('window.copilotDesktop.' + method + '(...' + JSON.stringify(args) + ')')
   const tab = async () => (await ipc('getState')).tabs.find(entry => entry.id === tabId)
@@ -241,7 +255,7 @@ if (!process.versions.electron) {
       if (value) return value
     }
     const panel = await ui('document.querySelector(".git-panel")?.innerText.slice(0, 1200) ?? ""')
-    throw Error(`Timed out waiting for ${label}\nPanel: ${panel}\nTab: ${JSON.stringify(await tab())}\nTerminal: ${await screen()}`)
+    throw Error(`Timed out waiting for ${label}\nPanel: ${panel}\nSession: ${state()}\nTab: ${JSON.stringify(await tab())}\nTerminal: ${await screen()}`)
   }
   const click = async (selector, label = selector) => {
     await until(() => ui(`!!document.querySelector(${JSON.stringify(selector)})`), label)
@@ -261,15 +275,20 @@ if (!process.versions.electron) {
     const { managedTabs } = await import('../dist/src/main/main-state.js')
     const { sessionLastOutputAt } = await import('../dist/src/main/main-meeting-delivery.js')
     const session = managedTabs.get(tabId).session
+    state = () => JSON.stringify({ activity: session.screenActivity, composer: session.composer, quietMs: Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) })
     const idle = label => until(() => session.screenActivity !== 'working' && session.composer?.state === 'empty'
       && Date.now() - sessionLastOutputAt.get(tabId) > 2000, 'an idle, empty prompt box ' + label, 40_000)
     await until(async () => (await tab()).gitNotesReady, 'notes for this session')
-    // Claude Code can first ask whether auto mode should be the default. Escape declines.
-    if (cli === 'claude' && await until(async () => session.composer?.state === 'empty' ? 'ready'
-      : /esc\s*to\s*decline/.test(await screen()) && 'asks', 'the first screen of Claude Code') === 'asks') {
-      await delay(1000)
-      await ipc('writeTab', tabId, '\x1b')
-    }
+    // Claude Code can first ask whether auto mode should be the default, also after it showed its prompt box. Escape declines.
+    let declined = cli !== 'claude'
+    await until(async () => {
+      if (!declined && session.composer?.state !== 'empty' && /esc\s*to\s*decline/.test(await screen())) {
+        declined = true
+        await delay(1000)
+        await ipc('writeTab', tabId, '\x1b')
+      }
+      return Date.now() - sessionLastOutputAt.get(tabId) > 3000 && session.composer?.state === 'empty'
+    }, 'the first prompt box')
     await idle('at the start')
     console.log('Started', cli, (await tab()).cliVersion, 'conversation known:', !!session.lastSessionId)
 
@@ -293,16 +312,36 @@ if (!process.versions.electron) {
       assert.deepEqual(seen.filter(step => step.error), [])
       await idle('after ' + label)
       console.log(label, JSON.stringify(seen.splice(0).map(step => step.action)), 'approvals:', approvals)
-      assert.equal(approvals, 0, 'writing notes asks for no approval')
+      assert.equal(approvals, 0, label + ' asks for no approval')
     }
 
     await click('.session-git-toggle')
     await click('.git-group[aria-label="Changes"] .git-entry[title^="a.txt"]')
+    const ask = async (scope, form, open, question) => {
+      await click(scope + ' ' + open, open)
+      await until(() => ui(`!!document.querySelector(${JSON.stringify(scope + ' ' + form + ' textarea')})`), 'the editor for ' + question)
+      await ui(`(() => {
+        const area = document.querySelector(${JSON.stringify(scope + ' ' + form + ' textarea')})
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(area, ${JSON.stringify(question)})
+        area.dispatchEvent(new Event('input', { bubbles: true }))
+      })()`)
+      await click(`${scope} ${form} ${form.includes('comment') ? '.git-diff-ask' : 'button:first-child'}:enabled`, 'send ' + question)
+    }
+    const shows = text => `[...document.querySelectorAll(".git-diff-note")].some(node => node.textContent.includes(${JSON.stringify(text)}))`
+    // The first prompt of the conversation, which Codex has no ID for yet.
+    const added = '.git-diff-row:has(> .git-diff-add)'
+    await ask(added, '.git-diff-comment-editor', '.git-diff-gutter:enabled', 'Do you want to continue with this name?')
+    await answered(shows('Answered by the check.'), 'Ask about a line')
+    console.log('Conversation known:', !!session.lastSessionId)
     await click('.git-diff-add-notes:enabled', 'Add notes')
     await answered('[...document.querySelectorAll(".git-diff-note-body")].some(node => node.textContent.includes("Requested note"))', 'Add notes')
     await click('.git-notes-explain-all:enabled', 'Explain all changes')
     await answered('/^Notes explain all [1-9]/.test(document.querySelector(".git-notes-coverage")?.textContent ?? "") && !!document.querySelector(".git-notes-summary-text")?.textContent.startsWith("Asked with the button")', 'Explain all changes')
     console.log('The panel says:', await ui('document.querySelector(".git-notes-coverage").textContent'))
+    const noted = '.git-diff-lines .git-diff-note:has(.git-diff-note-body)'
+    await ask(noted, '.git-diff-note-ask-form', '.git-diff-note-wrong:enabled', 'It should add 43.')
+    await answered(shows('Fixed by the check'), 'This is wrong')
+    assert.match(await ui('document.querySelector(".git-diff-lines").innerText'), /return counter \+ 43/)
     clearInterval(watch)
   }
   run().then(() => app.quit(), async error => {

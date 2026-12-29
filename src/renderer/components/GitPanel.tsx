@@ -64,7 +64,7 @@ export interface GitPanelProps {
   selectionKey?: string | undefined
   /** The session whose prompt box receives text, or null when there is none or it lives in another window. `cwd` is the folder it
    * works in; `taskBlocker` says why it cannot take a task that edits files and runs Git. */
-  promptTarget: ({ id: string; cwd?: string | null; manualOnly?: boolean; canSendLine?: boolean; gitNotesReady?: boolean; gitNotesManual?: boolean; gitNotesRefused?: boolean; questionUnavailable?: string | undefined; fixUnavailable?: string | undefined } & ResolveTarget) | null
+  promptTarget: ({ id: string; cwd?: string | null; manualOnly?: boolean; canSendLine?: boolean; gitNotesReady?: boolean; gitNotesPaste?: boolean; gitNotesRefused?: boolean; questionUnavailable?: string | undefined; fixUnavailable?: string | undefined } & ResolveTarget) | null
   /** The active session's worktree folder, when it runs in one: the panel shows that worktree's repository entry. */
   sessionWorktreePath?: string | null | undefined
   /** Every session that runs in a worktree, so the worktree list can say who uses which. */
@@ -1459,17 +1459,16 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const [requestingNotes, setRequestingNotes] = useState(false)
   const [askingQuestion, setAskingQuestion] = useState(false)
   const questionInFlight = useRef(false)
-  const manualNotes = canUseGitNotes && !wsl && (detached || !!promptTarget?.gitNotesManual)
+  const manualNotes = canUseGitNotes && !wsl && detached
+  const canPasteNotes = canUseGitNotes && !detached && !!promptTarget?.gitNotesPaste
   const askUnavailable = gitNotesUnavailable ?? promptTarget?.questionUnavailable ??
     (!toolTabId || detached ? 'Open this file in a docked Git tab to ask inline.'
-      : promptTarget?.gitNotesManual || promptTarget?.manualOnly ? 'Switch to Copilot to ask inline.'
-        : !active || !diffReady ? 'Wait for the diff to refresh.'
-          : requestingNotes || askingQuestion ? 'A request is already being sent.' : undefined)
+      : !active || !diffReady ? 'Wait for the diff to refresh.'
+        : requestingNotes || askingQuestion ? 'A request is already being sent.' : undefined)
   const canAsk = !askUnavailable
   const commitAskUnavailable = gitNotesUnavailable ?? promptTarget?.questionUnavailable ??
     (!toolTabId || detached ? 'Open this commit in a docked Git tab to ask inline.'
-      : promptTarget?.gitNotesManual || promptTarget?.manualOnly ? 'Switch to Copilot to ask inline.'
-        : requestingNotes || askingQuestion ? 'A request is already being sent.' : undefined)
+      : requestingNotes || askingQuestion ? 'A request is already being sent.' : undefined)
   const notesScope = JSON.stringify([profileId, toolTabId, diffKey, repo?.id, selection?.path, selection?.staged, wholeFile, promptTarget?.id, active, tab, showOverview])
   const currentNotesScope = useRef<string | null>(notesScope)
   useLayoutEffect(() => {
@@ -1560,7 +1559,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     const manual = target.kind === 'note' && target.manual
     const place = commit ?? (selection && diffReady && repo ? { ...selection, repoId: repo.id, wholeFile, diff: diff.value, isSame: () => true } : null)
     if (!repo || !place || !toolTabId || !promptTarget || !window.copilotDesktop.gitNotesAsk ||
-      questionInFlight.current || requestingNotes || !(manual ? manualNotes : commit ? !commitAskUnavailable : canAsk)) return false
+      questionInFlight.current || requestingNotes || !(manual ? manualNotes || canPasteNotes : commit ? !commitAskUnavailable : canAsk)) return false
     const owner = { id: repo.id, key: repo.relativePath }
     const area = commit ? 'history' as const : 'diff' as const
     const { path, staged, repoId } = place
@@ -1632,7 +1631,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
 
   const lineUnavailable = !promptTarget ? noPromptTarget
     : detached ? 'Return this Git tab to the panel to send a question.'
-    : !active || !toolTabId || !promptTarget.canSendLine ? 'Open a running Host or WSL Copilot session to send a question.'
+    : !active || !toolTabId || !promptTarget.canSendLine ? 'Open a running session on this computer or in WSL to send a question.'
     : requestingNotes || askingQuestion ? 'A request is already being sent.'
     : undefined
 
@@ -2334,8 +2333,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                             } } : {}),
                             onReattach: (...args) => keepSubscribed(reattachNote(...args)),
                             onRegenerate: note => requestAiNotes({ mode: 'regenerate', noteId: note.id, revision: note.revision ?? 0 }),
-                            canAsk, manual: manualNotes, askUnavailable, fixUnavailable: promptTarget?.fixUnavailable,
-                            onAsk: (noteId, question, fix) => keepSubscribed(askQuestion({ kind: 'note', noteId, manual: manualNotes }, question, undefined, fix)),
+                            canAsk, manual: manualNotes, canPaste: canPasteNotes, askUnavailable, fixUnavailable: promptTarget?.fixUnavailable,
+                            onAsk: (noteId, question, fix, paste) => keepSubscribed(askQuestion({ kind: 'note', noteId, manual: manualNotes || !!paste }, question, undefined, fix)),
                             onRetry: (noteId, questionId) => { void keepSubscribed(askQuestion({ kind: 'retry', noteId, questionId }, '')) },
                             onDeleteNote: deleteAiNote,
                             onDeleteQuestion: deleteAiNoteQuestion,
@@ -2418,7 +2417,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                 {...(wsl ? { history, scope: JSON.stringify([selectionKey, stateKey, repo.headOid]) } : {})}
                 profileId={profileId} repoId={repo.id} headOid={repo.headOid}
                 notes={{
-                  folder: repo.folder, toolTabId, active, busy: notesBusy, manual: manualNotes, drafts: noteDrafts,
+                  folder: repo.folder, toolTabId, active, busy: notesBusy, manual: manualNotes, canPaste: canPasteNotes, drafts: noteDrafts,
                   targetTitle: promptTarget?.title, unavailable: gitNotesUnavailable, askUnavailable: commitAskUnavailable,
                   fixUnavailable: promptTarget?.fixUnavailable,
                   feedback: feedbackAt('history'), keepSubscribed,
