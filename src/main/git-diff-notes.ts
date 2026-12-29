@@ -1661,12 +1661,16 @@ export class GitDiffNotesService {
       if (!saved?.notes.length) return
       let done = saved.notes.filter(note => !this.isSending(note))
       const status = await this.deps.readRepoStatus(profileId, senderId, repoId)
-      if (status.truncated && !findEntryOnSide(status, path, staged)) return
-      if (findEntryOnSide(status, path, staged)) {
-        // The file has more changes. Only a note that is proven to be off the uncommitted code can go.
-        const view = await this.reconcile(this.cloneWorkspace(data), await this.loadAuthoritativeDiff(profileId, senderId, repoId, path, staged, false, status))
-        const gone = new Set(view.target.notes.filter(note => ['missing', 'changed'].includes(view.locations.get(note.id) ?? '')).map(note => note.id))
-        done = done.filter(note => gone.has(note.id))
+      // The file can have more changes, and staging may have moved the code to the other side. Only a note whose lines
+      // are proven to be a change on neither side can go.
+      for (const side of [staged, !staged]) {
+        if (!done.length) return
+        if (!findEntryOnSide(status, path, side)) {
+          if (status.truncated) return
+          continue
+        }
+        const evidence = await this.evidence(await this.loadAuthoritativeDiff(profileId, senderId, repoId, path, side, false, status), [], done)
+        done = done.filter(note => evidence.find(note) === null)
       }
       if (!done.length) return
       const taken = await take(done.map(note => this.cloneNote(note)))
@@ -1690,6 +1694,8 @@ export class GitDiffNotesService {
     const taken = new Set<string>()
     if (snapshot.viewDiff.kind !== 'text' || snapshot.viewDiff.withheldReason) return taken
     const { repoFolder } = snapshot
+    // A note on unchanged lines needs the whole file: the same lines can be there again, out of sight.
+    const evidence = await this.evidence(snapshot, [], notes)
     return this.enqueue(profileId, async () => {
       const data = await this.loadWorkspace(profileId)
       const known = new Set(Object.values(data.buckets).flatMap(bucket => bucket.notes.map(note => note.id)))
@@ -1698,11 +1704,12 @@ export class GitDiffNotesService {
       let added = false
       for (const note of notes) {
         if (known.has(note.id)) { taken.add(note.id); continue }
-        const startLine = snapshot.rows.find(note)
+        const startLine = evidence.find(note)
         if (typeof startLine !== 'number') continue
         const endLine = startLine + note.endLine - note.startLine
         const range = snapshot.rows.range(note.side, startLine, endLine)
-        if (!range || bucket.notes.length >= MAX_NOTES_PER_FILE || this.totalNotes(data) >= MAX_NOTES_PER_WORKSPACE) continue
+        if (!range || bucket.notes.length >= MAX_NOTES_PER_FILE || this.totalNotes(data) >= MAX_NOTES_PER_WORKSPACE ||
+          bucket.notes.some(other => occupiesRange(other, note.kind, note.side, startLine, endLine))) continue
         const { stale: _stale, unanchored: _unanchored, location: _location, sourceStaged: _side, ...kept } = note
         bucket.notes.push({ ...kept, ...range, startLine, endLine })
         taken.add(note.id)
@@ -1950,7 +1957,7 @@ export class GitDiffNotesService {
   private removable(data: StoredWorkspaceNotes, repoFolder: string, path: string): { bucket: StoredBucket; note: GitDiffNote } | undefined {
     let oldest: { bucket: StoredBucket; note: GitDiffNote } | undefined
     for (const bucket of Object.values(data.buckets)) {
-      if (bucket.repoFolder === repoFolder && bucket.path === path) continue
+      if (this.home(bucket.repoFolder) === this.home(repoFolder) && bucket.path === path) continue
       for (const note of bucket.notes) {
         if (!note.kind && !note.thread.length && !this.isSending(note) && (!oldest || note.updatedAt < oldest.note.updatedAt)) oldest = { bucket, note }
       }

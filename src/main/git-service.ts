@@ -3,7 +3,7 @@ import { lstatSync } from 'node:fs'
 import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
-import { branchListArgs, commitArgs, commitOid, commitDiffTreeArgs, configGetArgs, headMessageArgs, headParentsArgs, headTreesArgs, publicationBranchesArgs, publishedRefsArgs, createBranchArgs, diffArgs, fastForwardArgs, fetchArgs, fetchRefspecsArgs, headRefArgs, logArgs, pushArgs, refFormatArgs, remoteListArgs, remoteUrlArgs, restoreArgs, stageArgs, stagedRawArgs, statusArgs, switchArgs, trackingArgs, unstageArgs, upstreamConfigArgs, worktreeListArgs, defaultBranchRefArgs, isAncestorArgs, verifyRefArgs, worktreeRemoveArgs, worktreeStatusArgs } from './git-commands.js'
+import { branchListArgs, commitArgs, commitOid, commitDiffTreeArgs, commitRenamesArgs, configGetArgs, headMessageArgs, headParentsArgs, headTreesArgs, publicationBranchesArgs, publishedRefsArgs, createBranchArgs, diffArgs, fastForwardArgs, fetchArgs, fetchRefspecsArgs, headRefArgs, logArgs, pushArgs, refFormatArgs, remoteListArgs, remoteUrlArgs, restoreArgs, stageArgs, stagedRawArgs, statusArgs, switchArgs, trackingArgs, unstageArgs, upstreamConfigArgs, worktreeListArgs, defaultBranchRefArgs, isAncestorArgs, verifyRefArgs, worktreeRemoveArgs, worktreeStatusArgs } from './git-commands.js'
 import { branchNameProblem, describeSwitchFailure } from './git-branch.js'
 import { DiscardRefused, checkSnapshotable, checkTrashable, pruneSnapshots, saveSnapshot, stampFiles } from './git-discard.js'
 import type { Snapshot } from './git-discard.js'
@@ -1025,8 +1025,16 @@ export class GitService {
     const { text, truncated } = boundText(changes.stdout, MAX_DIFF_BYTES)
     const binary = !/^@@/m.test(text) && /^(?:Binary files .+ differ|GIT binary patch)$/m.test(text)
     const kind = !text.trim() ? 'empty' as const : binary ? 'binary' as const : 'text' as const
+    let originalPath: string | null = null
+    if (parent && /^new file mode /m.test(text.split('\n@@', 1)[0]!)) {
+      // A file with secrets stays withheld under its new name, as it was while the rename was staged.
+      const renames = await runner.run({ cwd: root, args: commitRenamesArgs(oid, parent), signal, maxStdoutBytes: MAX_DIFF_BYTES * 4 })
+      if (!gitSucceeded(renames) || renames.stdoutTruncated) throw new Error(describeFailure(renames, 'git diff-tree', root))
+      const fields = renames.stdout.toString('utf8').split('\0')
+      for (let i = 0; i + 2 < fields.length; i += 3) if (fields[i + 2] === path) originalPath = fields[i + 1]!
+    }
     return inspectNotesDiff({ entryId: oid, path, kind, text: kind === 'text' ? text : '', truncated: changes.stdoutTruncated || truncated, added: null, deleted: null },
-      { entry: { kind: 'changed', originalPath: null }, runner, root, signal, wholeArgs: commitDiffTreeArgs(oid, parent, path, true) }, false, wholeFile)
+      { entry: { kind: 'changed', originalPath }, runner, root, signal, wholeArgs: commitDiffTreeArgs(oid, parent, path, true) }, false, wholeFile)
   }
 
   // ---- trust --------------------------------------------------------------------------------------

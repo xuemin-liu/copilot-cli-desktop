@@ -77,20 +77,20 @@ export class GitCommitNotes {
     return this.open(profileId, oid).notes
   }
 
-  /** The notes of a commit that the person or a session looks at. Notes written before the commit come along first. */
-  async prepare(profileId: string, senderId: number, repoId: string, oid: string): Promise<GitDiffNotesService> {
+  /** The notes of a commit that the person or a session looks at. Notes written before the commit come along first, of one file or of all. */
+  async prepare(profileId: string, senderId: number, repoId: string, oid: string, file?: string): Promise<GitDiffNotesService> {
     const commit = this.open(profileId, oid)
-    const taking = commit.taking.then(() => this.takeOver(commit, senderId, repoId))
+    const taking = commit.taking.then(() => this.takeOver(commit, senderId, repoId, file))
     // The notes stay where they are and the next look tries again.
     commit.taking = taking.catch(() => undefined)
     await commit.taking
     return commit.notes
   }
 
-  private async takeOver({ profileId, notes, details }: OpenedCommit, senderId: number, repoId: string): Promise<void> {
+  private async takeOver({ profileId, notes, details }: OpenedCommit, senderId: number, repoId: string, file?: string): Promise<void> {
     const repo = await this.deps.resolveRepoFolder(profileId, senderId, repoId)
     if (!repo) return
-    const saved = await this.working.filesWithNotes(profileId, repo.folder)
+    const saved = (await this.working.filesWithNotes(profileId, repo.folder)).filter(({ path }) => file === undefined || path === file)
     if (!saved.length) return
     const { committedAt, files } = await (details ?? this.deps.readCommitDetails(profileId, senderId, repoId, notes.commitId!))
     const paths = new Set(files.map(file => file.path))
