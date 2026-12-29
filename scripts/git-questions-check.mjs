@@ -124,6 +124,14 @@ export async function checkDiffQuestions(win, tabId, { commitAll, commands = [],
     await delay(1000)
   }
   const readiness = () => gitNotesReadiness(tabId, session, () => true, 'inline')
+  const stateNow = () => JSON.stringify({ screen: session.screenDiagnostic, activity: session.activity, status: session.status,
+    composer: session.composer, quietMs: Date.now() - sessionLastOutputAt.get(tabId), readiness: readiness()() })
+  // Ten seconds apart, to tell a slow session from one that Desktop no longer follows.
+  const sessionState = async () => {
+    const first = stateNow()
+    await delay(10_000)
+    return first + '\n10 seconds later: ' + stateNow() + '\n' + plain(await backlog()).slice(-900)
+  }
   const waitForIdle = async (afterSlash = false) => {
     // Read anew each time, as the panel does: the conversation can be another one by then.
     const read = readiness()
@@ -280,7 +288,10 @@ export async function checkDiffQuestions(win, tabId, { commitAll, commands = [],
     })()`)
     await wait(`!!${answered}.querySelector('.git-diff-note-ask-form button:first-child:enabled')`, 'Ask after ' + command)
     await ui(`${answered}.querySelector('.git-diff-note-ask-form button:first-child').click()`)
-    await wait(answers + ' === ' + (count + 1), 'inline answer after ' + command)
+    const asked = stateNow()
+    await wait(answers + ' === ' + (count + 1), 'inline answer after ' + command).catch(async error => {
+      throw Error(error.message + '\nWhen asked: ' + asked + '\nNow: ' + await sessionState())
+    })
     // Copilot stores a new conversation with its first message.
     for (const end = Date.now() + 30_000; conversation && conversations().every(id => before.includes(id)); await delay(1000)) {
       assert.ok(Date.now() < end, command + ' started no other conversation\n' + plain(await backlog()).slice(-400))
@@ -289,7 +300,7 @@ export async function checkDiffQuestions(win, tabId, { commitAll, commands = [],
     // This thread quotes an approval question. In a new conversation the badge that this can leave stays until a key is pressed.
     for (const end = Date.now() + 60_000; session.screenActivity !== 'idle' || session.composer?.state !== 'empty'
       || Date.now() - sessionLastOutputAt.get(tabId) < 2000; await delay(200)) {
-      assert.ok(Date.now() < end, 'no idle prompt after the answer to ' + command)
+      if (Date.now() >= end) assert.fail('no idle prompt after the answer to ' + command + ' ' + await sessionState())
     }
     await clearQuotedBadge()
     await waitForIdle()
@@ -331,7 +342,7 @@ export async function checkDiffQuestions(win, tabId, { commitAll, commands = [],
     await wait('!document.querySelector(".git-panel")?.getBoundingClientRect().width', 'hidden Git panel')
     for (const end = Date.now() + 120_000; !seen.some(step => step.action === 'summary') || (session.screenActivity ?? session.activity) !== 'idle'
       || Date.now() - sessionLastOutputAt.get(tabId) < 2000; await delay(200)) {
-      if (Date.now() >= end) assert.fail('Explain all changes ' + label + ' ' + JSON.stringify(seen) + '\nThe panel said: ' + await ui(messages) + '\nStatus: ' + session.status + '\n' + plain(await backlog()).slice(-900))
+      if (Date.now() >= end) assert.fail('Explain all changes ' + label + ' ' + JSON.stringify(seen) + '\nThe panel said: ' + await ui(messages) + '\n' + await sessionState())
     }
     requests.handleCliRequest = handle
     assert.deepEqual(seen.filter(step => step.error), [])
