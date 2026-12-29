@@ -67,7 +67,9 @@ export function diffQuestionReply(request) {
   if (!key) return
   const done = (text) => ({ role: 'assistant', content: text })
   if (messages.slice(index + 1).some(m => m.role === 'tool')) return done('Finished ' + key)
+  // A fix request shows them in the JSON of the reply.
   const ids = content.match(/reply (n-[0-9a-f]{8,16} q-[0-9a-f]{8,16})\b/)?.[1]
+    ?? content.match(/noteId\W+(n-[0-9a-f]{8,16})\W+questionId\W+(q-[0-9a-f]{8,16})/)?.slice(1).join(' ')
   const [line, quote] = key === 'ask-commit' ? ['line 2', '+return counter + 43'] : key === 'ask-del' ? ['old line 2', '-return counter']
     : key === 'ask-context' || key === 'ask-note' ? ['line 1', 'Upper'] : ['line 2', '+return counter + 42']
   if (!ids || !content.includes(line + ' of ') || !content.includes(quote) ||
