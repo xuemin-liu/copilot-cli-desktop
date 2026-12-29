@@ -27,6 +27,7 @@ import {
 } from './main-lifecycle.harness.suite.js'
 import {
   configure,
+  passTime,
   pause,
   SOURCE,
   waitFor,
@@ -535,7 +536,7 @@ test('a live join after /resume registers the resumed conversation and delivers 
     + line('assistant.turn_end', { turnId: 'finish' }))
   await harness.refreshRecords(tabId)
   terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
-  await pause(1600)
+  await passTime(1600)
   await harness.pumpMeetingDelivery()
   assert.deepEqual(terminal.written, [], 'the earlier conversation could still receive terminal input')
 
@@ -581,7 +582,7 @@ test('a host whose CLI retains another conversation gets the round digest once t
     line('assistant.turn_end', { turnId: 'host-1' }))
   await h.refreshRecords(hostId)
   hostSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
-  await pause(1600)
+  await passTime(1600)
   await h.pumpMeetingDelivery()
   assert.match(h.meetingBlockReason(hostId) ?? '', /^Keep the conversation in this meeting open, and close the other running conversations/, 'the meeting bar says which conversation to keep')
 
@@ -600,7 +601,7 @@ test('a host whose CLI retains another conversation gets the round digest once t
     line('assistant.turn_end', { turnId: 'rev-join-1' }))
   await h.refreshRecords(reviewerId)
   reviewerSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
-  await pause(1600)
+  await passTime(1600)
   await waitFor(async () => {
     await h.pumpMeetingDelivery()
     return reviewerSpawn.written
@@ -614,6 +615,7 @@ test('a host whose CLI retains another conversation gets the round digest once t
   assert.equal((await h.request('desktop:get-state')).meetings![0]!.stage, 'host')
 
   await h.pumpMeetingDelivery()
+  // In real time: the app's own delivery timer tries again meanwhile, and that must not type anything either.
   await pause(2300)
   await h.pumpMeetingDelivery()
   assert.ok(!hostSpawn.written.some(chunk => chunk.includes('Four agreed findings.')), 'nothing is typed while the CLI holds two conversations')
@@ -625,7 +627,7 @@ test('a host whose CLI retains another conversation gets the round digest once t
   await rm(lockPath(FORK, 7700))
   await h.refreshRecords(hostId)
   hostSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
-  await pause(1600)
+  await passTime(1600)
   await waitFor(async () => {
     await h.pumpMeetingDelivery()
     return (await h.request('desktop:get-state')).workflowDeliveries?.find(d => d.scope === `meeting/${meetingId}` && d.sessionId === hostSessionId && d.state !== 'cancelled')?.state
@@ -758,13 +760,14 @@ test('a slash-command join that switches the tab to the resumed conversation cle
   assert.equal(joined.ok, true, joined.message)
   await r.finishTurn('join')
   r.staleHints()
-  await pause(1600)
+  await passTime(1600)
   assert.match(harness.meetingBlockReason(r.tabId) ?? '', /^Keep the conversation in this meeting open/, 'the retained conversation is the reason, not a dialog')
 
   // Up recalls history once the command is known to have opened no dialog. While the other conversation is retained, no
   // Ctrl+C goes in to clear it, and nothing is pasted.
   await r.type('\x1b[A')
   const written = r.terminal.written.length
+  // In real time: the app's own delivery timer tries again meanwhile, and that must not type anything either.
   await pause(5_200)
   await harness.pumpMeetingDelivery()
   assert.deepEqual(r.terminal.written.slice(written), [], 'no input reaches a terminal that another conversation may receive')
@@ -785,7 +788,7 @@ test('a slash-command start that switches the tab clears its dialog flag too (#3
   assert.equal(started.ok, true, started.message)
   await r.finishTurn('start')
   r.staleHints()
-  await pause(1600)
+  await passTime(1600)
   assert.doesNotMatch(harness.meetingBlockReason(r.tabId) ?? '', /dialog|prompt box/, 'the accepted command opened no dialog')
 }))
 
@@ -815,7 +818,7 @@ for (const when of ['after the record of the accepted prompt', 'before the recor
     await r.finishTurn('join')
     // /model drew its picker after the footer.
     r.terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n Select a model  ↑/↓ to navigate · Enter to select · Esc to cancel\r\n')
-    await pause(1600)
+    await passTime(1600)
     const written = r.terminal.written.length
     await r.closeOther()
     await harness.pumpMeetingDelivery()
@@ -836,7 +839,7 @@ test('two late records of submissions dropped at the cap cannot prove the newest
   assert.equal(joined.ok, true, joined.message)
   await r.finishTurn('join')
   r.terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n Select a model  ↑/↓ to navigate · Enter to select · Esc to cancel\r\n')
-  await pause(1600)
+  await passTime(1600)
   const written = r.terminal.written.length
   await r.closeOther()
   await harness.pumpMeetingDelivery()
@@ -868,7 +871,7 @@ for (const ended of ['dismissed with Esc', 'ended by an aborted turn', 'answered
   assert.equal(joined.ok, true, joined.message)
   await r.finishTurn('join')
   r.staleHints()
-  await pause(1600)
+  await passTime(1600)
   const written = r.terminal.written.length
   await r.closeOther()
   await waitFor(async () => {
@@ -927,7 +930,7 @@ for (const redraw of ['the footer', 'only the prompt line', 'an approval dismiss
   assert.equal(joined.ok, true, joined.message)
   await r.finishTurn('join')
   r.terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n Select a model  ↑/↓ to navigate · Enter to select · Esc to cancel\r\n')
-  await pause(1600)
+  await passTime(1600)
   const written = r.terminal.written.length
   await r.closeOther()
   await harness.pumpMeetingDelivery()
@@ -959,7 +962,7 @@ test('a recalled prompt is cleared with Ctrl+C only after a fresh check finds no
   terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
   await h.request('desktop:write-tab', tabId, '\x1b[A')
   // Keep the background pump idle while the recalled prompt's quiet period elapses.
-  await pause(5_200)
+  await passTime(5_200)
   const written = terminal.written.length
 
   // The person discards the handoff the clear was for while the check reads the store: nothing is left to make room for.
@@ -1003,7 +1006,7 @@ test('a slash-command join refused while the tab switches clears its dialog flag
   assert.equal((await r.helper('join')).ok, false, 'there is no such meeting')
   await r.finishTurn('join')
   r.staleHints()
-  await pause(1600)
+  await passTime(1600)
   await r.closeOther()
   assert.equal((await harness.request('desktop:get-state')).tabs.find(tab => tab.id === r.tabId)?.lastSessionId, FORK, 'alone, the resumed conversation is the tab\'s')
   assert.doesNotMatch(harness.meetingBlockReason(r.tabId) ?? '', /dialog|prompt box/, 'the command started a turn, so no dialog holds back composed tasks')
@@ -1076,7 +1079,7 @@ for (const kind of ['post', 'add-dir'] as const) test(`restored meeting ${kind} 
   await harness.refreshRecords(tab.id)
   await harness.request('desktop:write-tab', tab.id, '\x1b[?1;2c\x1b]11;rgb:0000/0000/0000\x1b\\')
   spawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
-  await pause(1_600)
+  await passTime(1_600)
   harness.queueMeetingDelivery(tab.id, kind)
   await harness.pumpMeetingDelivery()
   assert.ok(spawn.written.some(text => text.includes('automatic meeting material')), 'initial no-owner recipient takes its first delivery')
@@ -1103,11 +1106,11 @@ for (const kind of ['post', 'add-dir'] as const) test(`automatic meeting ${kind}
   await harness.refreshRecords(tab.id)
   const spawn = harness.spawns[0]!
   spawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
-  await pause(1_600)
+  await passTime(1_600)
   harness.queueMeetingDelivery(tab.id, kind)
   await harness.pumpMeetingDelivery()
   assert.ok(spawn.written.some(text => text.includes('automatic meeting material')), 'unique recipient takes the delivery')
-  await pause(2_400) // Let Enter submit and the prompt draft become quiet again.
+  await passTime(2_400) // Let Enter submit and the prompt draft become quiet again.
   const before = spawn.written.length
   await writeFile(join(dirname(path(b)), 'inuse.11.lock'), '')
   await appendFile(path(b), line('session.resume', { resumeTime: new Date().toISOString() }))

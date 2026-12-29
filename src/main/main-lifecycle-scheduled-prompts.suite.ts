@@ -20,6 +20,7 @@ import {
 } from './main-lifecycle.harness.suite.js'
 import {
   configure,
+  passTime,
   pause,
   SOURCE,
   waitFor,
@@ -41,7 +42,7 @@ async function desktopSendSession(h:Harness,directory:string){
       +line('assistant.message',{interactionId:id,phase:'final_answer',content:answer,toolRequests:[]})+line('assistant.turn_end',{turnId:id}))
     await h.refreshRecords(tab)
   }
-  const ready=async()=>{spawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n');await pause(1600)}
+  const ready=async()=>{spawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n');await passTime(1600)}
   /** The pasted desktop text whose first line names `kind`, as it went to the terminal. */
   const typed=(kind:string):string[]=>spawn.written.filter(chunk=>chunk.startsWith(`\x1b[200~[Copilot CLI Desktop · ${kind} · `)).map(chunk=>chunk.slice(6,-6))
   return {tab,spawn,turn,ready,typed,log,line}
@@ -109,7 +110,7 @@ test('keep going stops for the person: typing turns it off, and a person prompt 
   let loop=(await h.request('desktop:get-state')).keepGoing![0]!
   assert.equal(loop.stopReason,'person-typed');assert.equal(loop.needsAttention,false)
   h.keepGoingDue(tab);h.desktopSendTick();await pause(400);assert.equal(typed('keep going').length,0)
-  await h.request('desktop:write-tab',tab,'\x03');await pause(2100)
+  await h.request('desktop:write-tab',tab,'\x03');await passTime(2100)
   await h.request('desktop:keep-going-set',tab,true,{delaySeconds:20})
   h.keepGoingDue(tab);h.desktopSendTick()
   await waitFor(()=>typed('keep going'),texts=>texts.length===1,'the nudge is pasted')
@@ -393,7 +394,7 @@ test('a temporary schedule edit lock leaves the editor retryable and unrelated p
   } finally { lock.close() }
   assert.equal((await h.request('desktop:get-state')).schedules!.length, 2)
   await save()
-  await pause(2150)
+  await passTime(2150)
   await waitFor(() => { h.desktopSendTick(); return typed('scheduled') }, texts => texts.length === 1, 'unrelated prompt retries after unlock')
   assert.match(typed('scheduled')[0]!, /Run now/)
 }))
@@ -411,7 +412,7 @@ test('a failed schedule begin under a persistent write lock leaves no queued row
   try{
     lock.exec('BEGIN IMMEDIATE')
     await h.request('desktop:automation-pause',false)
-    h.desktopSendTick();await pause(2_150)
+    h.desktopSendTick();await passTime(2_150)
     h.desktopSendTick();await pause(280)
     assert.deepEqual(journal.prepare('SELECT state FROM deliveries').all(),[],'repeated attempts do not accumulate cancelled rows')
     assert.deepEqual(typed('scheduled'),[])

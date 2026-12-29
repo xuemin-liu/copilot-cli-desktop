@@ -38,6 +38,7 @@ import type { SessionCli } from './session-cli.js'
 import { RecordingLog } from './browser-recording.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
 import type { CompletedTurn } from './meeting-turns.js'
+import { resetTestClock } from './fixtures/test-clock.js'
 
 export const FORK = '22222222-2222-4222-8222-222222222222'
 export interface Harness {
@@ -2783,6 +2784,7 @@ export async function fixture(action: (harness: Harness, directory: string) => P
   const previousCopilotHome = process.env.COPILOT_HOME
   process.env.COPILOT_HOME = directory
   let harness: Harness | undefined
+  resetTestClock()
   try {
     const bundlePath = join(directory, 'main-harness.mjs')
     await writeFile(bundlePath, await lifecycleBundleBytes())
@@ -2790,6 +2792,7 @@ export async function fixture(action: (harness: Harness, directory: string) => P
     await action(harness, directory)
   } finally {
     await harness?.cleanup()
+    resetTestClock()
     if (previousCopilotHome === undefined) delete process.env.COPILOT_HOME
     else process.env.COPILOT_HOME = previousCopilotHome
     // A session log or config write can still land while the folder is removed (ENOTEMPTY on a slow runner): retry.

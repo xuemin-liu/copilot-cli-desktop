@@ -7,6 +7,7 @@ import {
 import { EMPTY_COPILOT_CAPABILITIES } from './copilot-command.js'
 import { fixture } from './main-lifecycle.harness.suite.js'
 import {
+  passTime,
   pause,
   waitFor,
 } from './main-lifecycle.helpers.suite.js'
@@ -157,7 +158,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
         assert.equal((await h.request('desktop:get-state')).keepGoing![0]!.stopReason, 'person-typed')
         return
       }
-      await pause(2150)
+      await passTime(2150)
       for (let i = 0; i < 3; i++) { h.desktopSendTick(); await pause(80) }
       if (action !== 'delivery quoted reply' && !action.endsWith('retained')) {
         assert.deepEqual(pasted(), [])
@@ -428,7 +429,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
         frame()
       }
     }
-    await pause(2150)
+    await passTime(2150)
     for (let tick = 0; tick < 3; tick++) { h.desktopSendTick(); await pause(60) }
     if (action === 'skill after command' || action === 'project skill') {
       assert.equal(pasted().length, 0, 'an unlogged skill still owns the composer')
@@ -464,7 +465,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       assert.equal(before.unconfirmed, true)
       await assert.rejects(async () => h.request('desktop:schedule-occurrence', held.id, 'send-now'), /Confirm/)
       frame()
-      await pause(1700) // Wait for the redrawn prompt to settle before the next delivery tick.
+      await passTime(1700) // Wait for the redrawn prompt to settle before the next delivery tick.
       await assert.rejects(async () => h.request('desktop:schedule-occurrence', held.id, 'send-now-here', before.token), /changed again/)
       assert.deepEqual(pasted(), [])
       await h.request('desktop:schedule-occurrence', held.id, 'send-now-here', (await confirmation()).token)
@@ -517,7 +518,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       await h.request('desktop:delivery-action', (await uncertain())!.id, 'discard')
       frame()
       await schedule('Next prompt')
-      await pause(2150)
+      await passTime(2150)
       for (let i = 0; i < 3; i++) { h.desktopSendTick(); await pause(80) }
       assert.equal(pasted().length, 1)
       h.expireReceiptWait(tab)
@@ -604,7 +605,7 @@ for (const interveningInput of ['none', 'submitted before', 'submitted after', '
     const schedule = (text: string) => h.request('desktop:schedule-create', tab, { recipient: control.recipient, text, kind: 'once', at: Date.now() })
     spawn.emitData(frame())
     await tick()
-    await pause(1650)
+    await passTime(1650)
     const countdown = interveningInput === 'schedule during countdown'
     const due = async () => (await h.request('desktop:get-state')).keepGoing![0]!.dueAt
     if (countdown) {
@@ -624,7 +625,7 @@ for (const interveningInput of ['none', 'submitted before', 'submitted after', '
       await waitFor(() => spawn.written.includes('\r'), Boolean, 'buffered manual Enter')
       assert.deepEqual(spawn.written.slice(-3), ['\x03', 'hello', '\r'])
       spawn.emitData(frame('', '● Working esc esc edit prompt') + frame())
-      await pause(2150)
+      await passTime(2150)
       for (let i = 0; i < 3; i++) await tick()
       assert.equal(pasted().length, 1, 'unlogged manual input stays protected')
       status.userMessages = 2
@@ -671,7 +672,7 @@ for (const interveningInput of ['none', 'submitted before', 'submitted after', '
     assert.equal((await h.request('desktop:get-state')).schedules!.filter(row => row.state === 'ended').length, 1)
     status.recorded = false
     status.end = null
-    await pause(2150)
+    await passTime(2150)
     for (let i = 0; i < 3; i++) await tick()
     if (interveningInput.startsWith('submitted')) {
       assert.equal(pasted().length, 1, 'the scheduled receipt cannot also acknowledge the manual Enter')
@@ -792,7 +793,7 @@ test('WSL desktop sends recheck the recipient after paste, cancel on manual inpu
   await h.request('desktop:write-tab', tab, '\x1b[A')
   await h.request('desktop:write-tab', tab, '\r')
   const priorInputs = spawn.written.length
-  await pause(2100) // PromptDraft requires two seconds without input.
+  await passTime(2100) // PromptDraft requires two seconds without input.
   h.desktopSendTick()
   await pause(50)
   assert.equal(pasted().length, 1, 'the recalled prompt is still unacknowledged')

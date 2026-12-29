@@ -15,6 +15,7 @@ import {
 } from './main-lifecycle.harness.suite.js'
 import {
   configure,
+  passTime,
   pause,
   SOURCE,
   waitFor,
@@ -26,7 +27,7 @@ test('failed restart setup restores pending input only to the original live proc
     const {profile}=configure(h,directory);profile.defaultResumeMode='new'
     const opened=await h.createMain(),id=opened.activeTabId!,old=h.spawns[0]!
     old.emitData('\x1b[?2004h <- open sidebar\r\n')
-    await pause(1_650)
+    await passTime(1_650)
     if(kind==='context'){
       await h.request('desktop:write-tab',id,'person draft')
       assert.deepEqual(await h.request('desktop:write-tab',id,'\r','Git cursor context'),{gitCursorContextAttached:true})
@@ -99,7 +100,7 @@ test('failed restart setup never restores held input after a native conversation
   for(const id of [SOURCE,FORK]){await mkdir(dirname(path(id)),{recursive:true});await writeFile(path(id),line('session.start',{sessionId:id,startTime:new Date().toISOString()}))}
   await h.restoreSaved();const id=(await h.request('desktop:get-state')).activeTabId!,old=h.spawns[0]!
   h.configureBinding(id,7700,[7700]);await writeFile(join(dirname(path(SOURCE)),'inuse.7700.lock'),'');await h.refreshRecords(id)
-  old.emitData('\x1b[?2004h <- open sidebar\r\n');await pause(1650)
+  old.emitData('\x1b[?2004h <- open sidebar\r\n');await passTime(1650)
   h.deferTaskEnter();h.queueMeetingDelivery(id,'post','Original A handoff');await h.pumpMeetingDelivery()
   assert.ok(old.written.some(text=>text.includes('Original A handoff')))
   await h.request('desktop:write-tab',id,'held A keys');const pasted=[...old.written]
@@ -131,13 +132,13 @@ test('a command dialog keeps out every automatic sender, not only meetings, unti
   await h.request('desktop:write-tab',id,'/model');await h.request('desktop:write-tab',id,'\r')
   pty.emitData(' <- open sidebar\r\n Search models\r\n Scanning local providers · ↑/↓ to navigate · enter to select\r\n')
   await h.request('desktop:write-tab',id,'\x1b[B')
-  await pause(2100)
+  await passTime(2100)
   const before=[...pty.written]
   assert.equal(h.automaticPaste(id,()=>true).result,'busy','automatic work')
   assert.equal(h.composedPaste(id).result,'busy','a composed task')
   assert.deepEqual(pty.written,before,'nothing went into the dialog')
   // Esc closes it, and the session can take work again.
   await h.request('desktop:write-tab',id,'\x1b')
-  await pause(2100)
+  await passTime(2100)
   assert.equal(h.composedPaste(id).result,'sent')
 }))

@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process'
 import {
   access,
   mkdir,
+  utimes,
   writeFile,
 } from 'node:fs/promises'
 import { writeFileSync } from 'node:fs'
@@ -107,7 +108,10 @@ export const previewSwitch = (h: Harness, tabId: string) => h.request<AgentSwitc
 /** Copilot keeps a session's name in `<COPILOT_HOME>/session-state/<id>/workspace.yaml`; the fixture's COPILOT_HOME is `directory`. */
 export async function writeSessionName(directory: string, sessionId: string, name: string): Promise<void> {
   await mkdir(join(directory, 'session-state', sessionId), { recursive: true })
-  await writeFile(join(directory, 'session-state', sessionId, 'workspace.yaml'), `id: ${sessionId}\nname: ${name}\nuser_named: false\n`)
+  const file = join(directory, 'session-state', sessionId, 'workspace.yaml')
+  await writeFile(file, `id: ${sessionId}\nname: ${name}\nuser_named: false\n`)
+  // The app compares this time with its own clock, which `passTime` may have moved.
+  await utimes(file, new Date(), new Date())
 }
 
 export async function waitFor<T>(read: () => Promise<T> | T, done: (value: T) => boolean, label: string, timeoutMs = 8_000): Promise<T> {
@@ -121,6 +125,9 @@ export async function waitFor<T>(read: () => Promise<T> | T, done: (value: T) =>
   return value
 }
 
+export { passTime } from './fixtures/test-clock.js'
+
+/** Real time, for a check that nothing happens by itself. To get past a quiet period of the app, use `passTime`. */
 export const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
 export function checkoutGate() {

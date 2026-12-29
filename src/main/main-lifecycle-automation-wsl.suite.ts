@@ -30,6 +30,7 @@ import {
   configure,
   linuxReviews,
   localReviewBranches,
+  passTime,
   pause,
   randomSessionId,
   REVIEW_PROMPT,
@@ -691,7 +692,7 @@ for (const scenario of ['idle', 'permission', 'boxed permission', 'quoted permis
     assert.ok(spawn.written.includes('\r'))
     if (boxed) spawn.emitData('\x1b[2J\x1b[HWorking')
     h.sessionScreen(tab.id, 'working')
-    await pause(2100) // An emptied draft alone cannot tell whether the person took over.
+    await passTime(2100) // An emptied draft alone cannot tell whether the person took over.
   }
   h.sessionScreen(tab.id, 'idle')
   h.advanceRuleClock(11000)
