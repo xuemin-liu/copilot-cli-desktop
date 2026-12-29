@@ -310,6 +310,9 @@ export async function checkDiffQuestions(win, tabId, { commitAll, commands = [],
     console.log('Ask and Add notes work after', command)
   }
 
+  // Like Add notes, Explain all changes keeps the strict guard, and this fixture counts what was sent.
+  if (beforeFollowUp) return
+
   // Everything at once: with the button, then asked in the chat. The panel is hidden while the CLI works.
   const summary = 'document.querySelector(".git-notes-summary-text")?.textContent ?? ""'
   const explainAll = async (label, start, first) => {
