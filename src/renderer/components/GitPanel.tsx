@@ -1195,7 +1195,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const sameDisplay = aiNotes?.key === notesKey && aiNotes.diffKey === diff?.key && aiNotes.display === display
   const currentAiNotes = sameDisplay ? aiNotes.items : []
   // A failed read settles this layout without making the notes ready for actions.
-  const notesSettled = sameDisplay || (notesFailure?.key === notesKey && notesFailure.diffKey === diff?.key && notesFailure.display === display)
+  const failedDisplay = notesFailure?.key === notesKey && notesFailure.diffKey === diff?.key && notesFailure.display === display
   // Report the currently visible diff selection to main so the CLI's `git-notes current` knows which file is open.
   useEffect(() => {
     if (!toolTabId || !window.copilotDesktop.gitDiffContext) return
@@ -2266,7 +2266,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                       {diff && diff.scope === diffScope && (
                         <GitDiffView key={diff.scope} diff={diff.value} cursor={activeCursor}
                           {...(wsl && !noteJump ? { scroll: {
-                            memory: diffScroll, display, active, pendingNotes: !notesSettled && !!window.copilotDesktop.gitNotesGet,
+                            memory: diffScroll, display, active,
+                            noteLayout: sameDisplay ? 'ready' : failedDisplay || !window.copilotDesktop.gitNotesGet ? 'unavailable' : 'pending',
                           } } : {})}
                           {...(wholeFile ? { navigation: { toolbar: changeToolbar, ready: diffReady } } : {})}
                           {...(detached || !diffReady ? {} : { onCursor: (anchor: DiffCursor) => setCursor({ scope: cursorScope, diffText: diff.value.text, anchor, id: ++cursorSequence.current, declined: false }) })}

@@ -278,6 +278,7 @@ if (!process.versions.electron) {
     let drafts, holdStatus, prepared, removeNote
     let sends = 0, preparing = false, notesRequest, refuseQuestion = false
     let stagedNotesReads = 0, readingNotes
+    let noteAbove = true
     let unsentText = '', dismissedUnsent
     const lineRequests = []
     const noteAttempts = []
@@ -332,7 +333,10 @@ if (!process.versions.electron) {
       ipcMain.handle('desktop:git-notes-get', async (event, profileId, repoId, path, staged, wholeFile, threadDiffHash) => {
         if (path === 'reading.txt') {
           if (readingNotes) { readingNotes.waiting = true; await readingNotes.promise }
-          return { notes: [{ id: 'reading', side: 'new', startLine: 10, endLine: 10, body: 'Explanation\n'.repeat(25), thread: [] }] }
+          // The lower note tells us when the response has rendered even if the upper one was removed.
+          const notes = [{ id: 'below', side: 'new', startLine: 200, endLine: 200, body: 'Later in the file', thread: [] }]
+          if (noteAbove) notes.unshift({ id: 'reading', side: 'new', startLine: 10, endLine: 10, body: 'Explanation\n'.repeat(25), thread: [] })
+          return { notes }
         }
         if (path === 'b.txt' && staged) {
           if (++stagedNotesReads === 1) return { notes: [], withheldReason: 'unavailable' }
@@ -1851,7 +1855,7 @@ ${point.missing}`)
           const rect = line.getBoundingClientRect()
           return rect.bottom > top && rect.top < top + lines.clientHeight
         })
-        return { top: lines.scrollTop, left: lines.scrollLeft, row: row?.dataset.lineNumber }
+        return { top: lines.scrollTop, left: lines.scrollLeft, row: row?.dataset.lineNumber, rowTop: row?.getBoundingClientRect().top - top }
       })()`)
       const scroll = async (top, left) => {
         await ui(`${pre}.scrollTo(${left}, ${top})`)
@@ -1862,8 +1866,9 @@ ${point.missing}`)
       }
       const note = '!!document.querySelector(".git-diff-lines [data-note-id=reading]")'
       const annotated = async () => {
-        await until(note, 'long annotated diff restored')
+        await until('!!document.querySelector(".git-diff-lines [data-note-id=below]")', 'long annotated diff restored')
         await frames()
+        assert.equal(await ui(note), noteAbove)
       }
       const showReading = async () => {
         await ui('window.__setTool("git")')
@@ -1873,8 +1878,9 @@ ${point.missing}`)
         await showReading()
         await annotated()
       }
-      const holdNotesOnReturn = async () => {
+      const holdNotesOnReturn = async (above = noteAbove) => {
         await hide()
+        noteAbove = above
         readingNotes = Promise.withResolvers()
         await showReading()
         await waitFor(() => readingNotes.waiting, 'notes read started')
@@ -1899,6 +1905,21 @@ ${point.missing}`)
       await hide()
       await returnToFile()
       assert.deepEqual(await position(), middle, 'switching twice without scrolling keeps the position')
+
+      // Add notes can finish while the reader uses another tool. Check both changes in layout.
+      await holdNotesOnReturn(false)
+      await releaseNotes()
+      const afterRemoval = await position()
+      const beforeAddition = await scroll(1700, 95)
+      await holdNotesOnReturn(true)
+      await releaseNotes()
+      const afterAddition = await position()
+      for (const [before, after, action] of [[beforeAddition, afterAddition, 'adding'], [middle, afterRemoval, 'removing']]) {
+        assert.equal(after.row, before.row, `${action} a note above the reader preserves the row`)
+        assert.ok(Math.abs(after.rowTop - before.rowTop) <= 1, `${action} a note preserves the offset within the row`)
+        assert.equal(after.left, before.left)
+      }
+      assert.ok(afterAddition.top > beforeAddition.top && afterRemoval.top < middle.top, 'offsets follow the changed layout')
 
       // A draft remounts with autofocus, and until then the old offset is past the end of the diff.
       await clickByText('.git-diff-note-actions button', 'Ask')

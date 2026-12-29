@@ -552,14 +552,35 @@ function selectedCursor(root: HTMLElement, range: Range, rows: NumberedDiffLine[
 }
 
 export interface DiffScroll {
-  position: { display: string; top: number; left: number } | null
+  position: { display: string; top: number; left: number; row: { index: number; offset: number } | null } | null
 }
 
 interface ScrollRestore {
   memory: DiffScroll
   display: string
   active: boolean
-  pendingNotes: boolean
+  noteLayout: 'pending' | 'ready' | 'unavailable'
+}
+
+function diffRows(pre: HTMLPreElement) {
+  // Whole file wraps the same rows in a content span for change navigation.
+  const first = pre.firstElementChild
+  return first?.classList.contains('git-diff-content') ? first.children : pre.children
+}
+
+function firstVisibleRow(pre: HTMLPreElement) {
+  if (!pre.scrollTop) return null
+  const rows = diffRows(pre)
+  const top = pre.getBoundingClientRect().top
+  // Each row includes its notes. Find the one crossing the top without measuring the entire diff.
+  let low = 0, high = rows.length
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2)
+    if (rows[mid]!.getBoundingClientRect().bottom <= top) low = mid + 1
+    else high = mid
+  }
+  const row = rows[low]
+  return row ? { index: low, offset: top - row.getBoundingClientRect().top } : null
 }
 
 function readViewport(pre: HTMLPreElement) {
@@ -568,7 +589,7 @@ function readViewport(pre: HTMLPreElement) {
 }
 
 function useDiffScroll(root: RefObject<HTMLPreElement | null>, scroll: ScrollRestore | undefined) {
-  const { memory, display, active, pendingNotes } = scroll ?? {}
+  const { memory, display, active, noteLayout } = scroll ?? {}
   const pending = useRef<{ applied?: ReturnType<typeof readViewport> } | null>(null)
   const cancel = (): void => { pending.current = null }
 
@@ -580,7 +601,7 @@ function useDiffScroll(root: RefObject<HTMLPreElement | null>, scroll: ScrollRes
     pending.current = memory.position ? {} : null
     const save = (): void => {
       if (pending.current || !pre.clientHeight || !pre.clientWidth) return
-      memory.position = { display, top: pre.scrollTop, left: pre.scrollLeft }
+      memory.position = { display, top: pre.scrollTop, left: pre.scrollLeft, row: firstVisibleRow(pre) }
     }
     const moved = (): void => {
       // A scroll at unchanged dimensions can also come from a scrollbar drag or a programmatic jump.
@@ -604,11 +625,20 @@ function useDiffScroll(root: RefObject<HTMLPreElement | null>, scroll: ScrollRes
     const pre = root.current
     const target = memory?.position
     if (!pending.current || !active || !target || !pre?.clientHeight || !pre.clientWidth) return
-    // Show the provisional position immediately. Notes can enlarge the scroll range, move Chromium's
-    // scroll anchor or focus a restored editor. Correct once after that commit unless the reader moved.
-    pre.scrollTo(target.left, target.top)
-    pending.current = pendingNotes ? { applied: readViewport(pre) } : null
-  }, [root, memory, display, active, pendingNotes])
+    // Use the pixel offset until notes load. The same diff has the same rows, but notes may have
+    // appeared or disappeared above the reader while hidden. A restored editor can also take focus.
+    let top = target.top
+    if (noteLayout === 'ready' && target.row) {
+      const rect = diffRows(pre)[target.row.index]?.getBoundingClientRect()
+      if (rect) {
+        // If the reader was inside a note that disappeared, keep its code line in view.
+        const offset = target.row.offset < rect.height ? target.row.offset : 0
+        top = pre.scrollTop + rect.top - pre.getBoundingClientRect().top + offset
+      }
+    }
+    pre.scrollTo(target.left, top)
+    pending.current = noteLayout === 'pending' ? { applied: readViewport(pre) } : null
+  }, [root, memory, display, active, noteLayout])
 
   // React capture includes the change toolbar rendered through a portal outside the scroller.
   if (!memory) return
