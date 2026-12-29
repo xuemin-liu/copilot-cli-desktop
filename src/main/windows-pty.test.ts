@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { setImmediate as turn, setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { ConsoleCheckError, observeConsole } from './fixtures/windows-pty-console.js'
 import { checkFallbackTarget, FallbackCheckError, spawnFallbackTarget } from './fixtures/windows-pty-fallback.js'
 import { PtySession } from './pty-session.js'
 import { observeReviewerPty } from './reviewer-slots.js'
@@ -154,6 +155,92 @@ test('a tree stop waits for helper exit, including after loss, and credits follo
 })
 
 const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true } catch { return false } }
+
+function consoleInventory() {
+  return new Map([
+    [0, [{ pid: 100, created: 10n }]], // browser
+    [100, [{ pid: 200, created: 20n }]], // helper
+    [200, [{ pid: 300, created: 20n }, { pid: 400, created: 22n }]], // shell and console
+  ])
+}
+
+test('console cleanup tracks original children across parents and ignores stale and reused PIDs', () => {
+  const processes = consoleInventory()
+  const browser = processes.get(0)!
+  const children = processes.get(200)!
+  const [shell, host] = children
+  const other = { pid: 500, created: 23n }
+  const stale = { pid: 600, created: 19n }
+  children.push(other, stale)
+  const checked: number[] = []
+  const observation = observeConsole(100, 300, () => processes, (members, candidate) => {
+    assert.deepEqual(members, [candidate, 300])
+    checked.push(candidate)
+    return candidate === 400
+  })
+  assert.deepEqual(checked, [400, 500])
+  assert.equal(observation.gone(), false)
+  assert.equal(observation.failure(), 'console host left behind {"shell":1,"console":1,"other":1,"stale":1}')
+
+  // The old helper group has disappeared. Every original identity still matters.
+  processes.delete(200)
+  processes.delete(100)
+  for (const [index, child] of [shell!, host!, other].entries()) {
+    processes.set(700, [child, stale])
+    assert.equal(observation.gone(), false)
+    assert.equal(observation.failure(), 'console host left behind ' + JSON.stringify({
+      shell: Number(index === 0), console: Number(index === 1), other: Number(index === 2), stale: 1,
+    }))
+  }
+  processes.set(700, [stale, { ...shell!, created: 50n }, { ...host!, created: 51n }, { ...other, created: 52n }])
+  assert.equal(observation.gone(), true)
+  processes.clear()
+  processes.set(0, browser)
+  assert.equal(observation.gone(), true)
+})
+
+test('console capture requires a valid browser, helper, shell and one confirmed host', () => {
+  const capture = (change: (p: ReturnType<typeof consoleInventory>) => void,
+    client = (_members: readonly number[], pid: number): boolean => pid === 400) => {
+    const processes = consoleInventory()
+    change(processes)
+    return observeConsole(100, 300, () => processes, client)
+  }
+  assert.throws(() => capture(p => p.delete(0)), /missing browser/)
+  assert.throws(() => capture(p => p.delete(100)), /invalid helper/)
+  assert.throws(() => capture(p => { p.set(700, p.get(100)!); p.delete(100) }), /invalid helper/)
+  assert.throws(() => capture(p => { p.get(100)![0]!.created = 9n }), /invalid helper/)
+  assert.throws(() => capture(p => p.get(200)!.shift()), /missing shell/)
+  assert.throws(() => capture(p => { p.get(200)![0]!.created = 19n }), /shell predates helper/)
+  assert.throws(() => capture(p => p.get(200)!.pop()), /expected one host, found 0/)
+  assert.throws(() => capture(() => {}, () => false), /expected one host, found 0/)
+  assert.throws(() => capture(p => p.get(200)!.push({ pid: 500, created: 23n }), () => true), /expected one host, found 2/)
+  assert.throws(() => capture(() => {}, () => { throw new Error('private') }),
+    new ConsoleCheckError('console capture: console query failed'))
+  assert.throws(() => capture(p => p.set(700, [{ pid: 400, created: 30n }])), /duplicate process/)
+})
+
+test('console cleanup fails closed on a missing or inconsistent inventory', () => {
+  let processes = consoleInventory()
+  let unavailable = false
+  const read = () => {
+    if (unavailable) throw new Error('private')
+    return processes
+  }
+  const observation = observeConsole(100, 300, read, () => true)
+  processes = new Map()
+  assert.throws(observation.gone, /browser identity missing or changed/)
+  processes.set(0, [{ pid: 100, created: 10n }, { pid: 300, created: -1n }])
+  assert.throws(observation.gone, /invalid process identity/)
+  processes.set(0, [{ pid: 100, created: 11n }])
+  assert.throws(observation.gone, /browser identity missing or changed/)
+  processes.set(1, [{ pid: 100, created: 10n }])
+  assert.throws(observation.gone, /duplicate process/)
+  unavailable = true
+  assert.throws(observation.gone, new ConsoleCheckError('console cleanup: process inventory unavailable'))
+  assert.throws(() => observeConsole(100, 300, read, () => true),
+    new ConsoleCheckError('console capture: process inventory unavailable'))
+})
 
 test('fallback requires a live child signal and restores the native loader before inspecting or reaping', async t => {
   for (const mode of ['missing', 'exited', 'silent', 'refused', 'cached', 'threw', 'success']) {
