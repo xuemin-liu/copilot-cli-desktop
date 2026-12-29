@@ -376,7 +376,9 @@ and refreshed notes to explain why the code matters first, and for replies to an
   uncommitted changes in the Git panel”*. No file has to be open. The session writes a short summary and notes for each file, staged and
   unstaged. **What changed** then shows the summary and how many changes the notes explain. One change is one unbroken run of
   added and deleted lines. **Not explained** lists the rest by file, also binary, withheld and too large files with the reason. Click a
-  file to open it. The count comes from Desktop, not from the session. If the files change later, the summary says so.
+  file to open it. The count comes from Desktop, not from the session. If the files change later, the summary says so. Staging alone does not count
+  as a change, except for a renamed file or one that also has unstaged changes. An edited binary or too large file, or one past the
+  limit, is only seen by its size and time, so the summary then says that the files may have changed.
   From the chat, a session that runs in a linked worktree starts with that worktree. One request covers up to 300 files. With
   more than 50 changed files, choose **Check files** to count them.
 - **Explain a commit.** In **History**, select a commit. It has its own **What changed** with a summary, a count and **Explain this

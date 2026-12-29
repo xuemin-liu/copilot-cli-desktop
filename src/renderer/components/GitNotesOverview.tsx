@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState, type JSX } from 'react'
+import { useCallback, useContext, useEffect, useRef, useState, type JSX } from 'react'
 import type { GitNotesFileCoverage, GitNotesFileReason, GitNotesOverview as Overview } from '../../main/git-notes-review.js'
 import { gitNotesWithheldMessage } from '../../main/git-prompt.js'
 import { errorMessage } from '../errors.js'
+import { GitRequestContext } from '../git-request.js'
 
 /** Reading more files than this takes a while, so that waits for the person. */
 const AUTOMATIC_FILES = 50
@@ -80,25 +81,33 @@ export function GitNotesOverview({ profileId, repoId, folder, commit, changeCoun
   const [asked, setAsked] = useState(false)
   const [reload, setReload] = useState({})
   const inFlight = useRef(false)
-  const again = useRef(false)
+  const again = useRef<'soon' | 'now' | null>(null)
   const took = useRef(0)
-  const read = useCallback(async (): Promise<void> => {
+  const { readSucceeded, reportError } = useContext(GitRequestContext)
+  /** `now` is for a click. Changes can wait, see below. */
+  const read = useCallback(async (now = false): Promise<void> => {
     // One read at a time. A change meanwhile asks for one more, however many there were.
-    if (inFlight.current) { again.current = true; return }
+    if (inFlight.current) { again.current = now ? 'now' : again.current ?? 'soon'; return }
     inFlight.current = true
     setReading(true)
     const started = Date.now()
     try {
-      setOverview(await window.copilotDesktop.gitNotesOverview(profileId, repoId))
-      setError(null)
-    } catch (cause) { setError(errorMessage(cause)) }
+      const next = await window.copilotDesktop.gitNotesOverview(profileId, repoId)
+      if (again.current !== 'now' && readSucceeded()) { setOverview(next); setError(null) }
+    } catch (cause) { if (!reportError(cause)) setError(errorMessage(cause)) }
     finally {
       inFlight.current = false
       took.current = Date.now() - started
       setReading(false)
-      if (again.current) { again.current = false; setReload({}) }
+      const next = again.current
+      again.current = null
+      if (next === 'now') void latest.current(true)
+      else if (next) setReload({})
     }
-  }, [profileId, repoId])
+  }, [profileId, repoId, readSucceeded, reportError])
+  // After a reconnect, a click that waited needs the connection of that moment.
+  const latest = useRef(read)
+  useEffect(() => { latest.current = read }, [read])
   const automatic = active && (asked || changeCount <= AUTOMATIC_FILES)
   useEffect(() => {
     if (!automatic) return
@@ -110,7 +119,11 @@ export function GitNotesOverview({ profileId, repoId, folder, commit, changeCoun
     if (payload.profileId === profileId && payload.repoFolder === folder && payload.commit === commit) setReload({})
   }), [profileId, folder, commit])
   const clearSummary = (): void => {
-    void window.copilotDesktop.gitNotesClearSummary(profileId, repoId).catch(cause => setError(errorMessage(cause)))
+    void window.copilotDesktop.gitNotesClearSummary(profileId, repoId).then(() => {
+      setOverview(current => current && { ...current, summary: null })
+      // A read that is under way may still bring the old one.
+      if (inFlight.current) again.current = 'now'
+    }, cause => { if (!reportError(cause)) setError(errorMessage(cause)) })
   }
   return (
     <section className="git-notes-overview" aria-label="What changed">
@@ -121,11 +134,11 @@ export function GitNotesOverview({ profileId, repoId, folder, commit, changeCoun
           {busy ? 'Asking…' : commit ? 'Explain this commit' : 'Explain all changes'}
         </button>
         {!automatic && active && <button type="button" onClick={() => setAsked(true)}>Check {changeCount} files</button>}
-        {overview?.files.some(file => file.reason === 'not-checked') && !reading && <button type="button" onClick={() => setReload({})}>Check again</button>}
+        {overview?.files.some(file => file.reason === 'not-checked') && !reading && <button type="button" onClick={() => void read(true)}>Check again</button>}
         {reading && !overview && <span role="status">Reading the changes…</span>}
       </div>
       {error && <p className="git-message git-message-error" role="alert">What the notes explain could not be checked: {error}{' '}
-        <button type="button" onClick={() => setReload({})}>Try again</button></p>}
+        <button type="button" disabled={reading} onClick={() => void read(true)}>Try again</button></p>}
       {overview && <GitNotesOverviewView overview={overview} onOpen={onOpen} onClearSummary={clearSummary} />}
     </section>
   )
