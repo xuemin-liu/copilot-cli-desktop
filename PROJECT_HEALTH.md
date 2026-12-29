@@ -14,7 +14,7 @@ publish or hold. One person can fill all three roles.
 | --- | --- |
 | Every change | [CI](.github/workflows/ci.yml) uses the push for same-repository branches and the pull request for forks. All seven build and unit-test jobs (three Windows, two Linux, two macOS) must pass for automatic tagging. Check branch rules separately for merge enforcement. |
 | Once per OS in CI | Type checking includes import, IPC and style checks. Script tests and native file-tab clipboard tests run on each OS. macOS and Linux also build and audit unsigned packages. |
-| Optional CI trials | Windows terminal links and Linux parallel GUI sessions with a pinned Copilot CLI can fail without failing the job. Inspect the individual step results. |
+| Optional CI trials | Windows terminal links and Linux parallel GUI sessions with a pinned Copilot CLI can fail without failing the job. Check the [pilot reports](#gui-pilot-reports). |
 | Windows release build | Tags, changes to the Windows release workflow on a PR and manual build checks exercise Windows packaging and packaged startup. The release build also runs `smoke` and `cli:smoke`. Both can skip without Copilot. The former checks terminal startup and shutdown. The latter only checks controller state and CLI discovery. |
 | Affected changes | Verify session start, resume, independent fork, restart and stop, paste and focus across pop-outs, crash recovery, migration and worktree cleanup as applicable. Use a disposable workspace, a registered WSL distribution for Linux sessions on Windows, and actual packaged launch on macOS and Linux. Record untested combinations. |
 
@@ -23,6 +23,23 @@ For example, run `corepack pnpm migration:smoke` for a synthetic transfer and
 `corepack pnpm window-recovery:check` for renderer recovery. Treat unclassified checks as
 manual. Record the commit, OS, CLI version, result and evidence link. Distinguish failed,
 skipped and unavailable checks. Only an executed pass satisfies a release requirement.
+
+## GUI pilot reports
+
+Open the final Windows or Linux job summary or download
+`gui-pilot-<OS>-<run ID>-<attempt>` from the CI run within 21 days. Read the
+[step outcome](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#steps-context)
+in `gui-pilot.json`. A failure can be setup, the check or a timeout. Consult the
+step log to distinguish them. Duration includes setup and can be unavailable.
+The CLI version is the required pin. A missing report is a gap, even on a green job.
+
+For each pilot, observe at least **14 days and 20 executed main pushes** before
+considering promotion. Count distinct CI run IDs on attempt one with outcome
+`success` or `failure`. Exclude PRs, forks and manual runs. List skips, cancellations,
+missing evidence and rerun recoveries separately. Restart the window when the
+check or its CLI pin changes. Investigate unexplained gaps or false failures and
+verify a deliberate failure before promotion. Keep Linux advisory while setup
+depends on live package installs.
 
 ## Respond to failures
 
