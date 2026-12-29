@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { repository } from './test/meeting-repository.js'
+import { copilotFixture } from './test/linux-copilot.js'
 import { folderChanges } from './meeting-folder-changes.js'
 import { MeetingReviewerRegistry } from './meeting-reviewers.js'
 import { createHash } from 'node:crypto'
@@ -127,8 +128,7 @@ test('Linux discussion prompts identify the individual review in shared replies'
   const mailbox = new GuestMailbox(clock())
   const answers = ['B violates the minimum', 'B is valid']
   const shared = answers.join('\n')
-  const echo = { cli: 'copilot' as const, program: process.execPath, env: process.env,
-    args: ['-e', "console.log(require('node:fs').readFileSync(0, 'utf8').replace('Receipt: ', ''))"] }
+  const echo = copilotFixture("return input.split('\\nReceipt: ')[0]")
   const prompts = await Promise.all(answers.map(async (answer, index) => {
     const { seat } = mailbox.invite('K7QF', 'Linux ' + index, null, { managed: true, granted: true, wsl: true })
     mailbox.enqueue(seat.id, delivery(1))

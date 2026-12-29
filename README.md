@@ -800,6 +800,8 @@ Desktop runs each configured reviewer in the same distribution, in a private det
 of the Linux commit. A trusted repository with a local commit is enough, including a linked worktree.
 No remote, Windows clone or Windows Git credentials are required. Install and sign in to the selected
 Linux CLIs first. Desktop sends the verified snapshot to each read-only reviewer on standard input.
+For Copilot reviewers, Desktop disables account history sync and checks that the CLI received the
+complete prompt and returned the expected receipt. Copilot can still save the review in its local session history.
 If startup fails, correct the reported problem and choose **Retry**. Changed files or settings need a
 fresh request. A reviewer replaced during a round needs a new full round before sign-off.
 Closing the meeting stops reviewers and removes clean private checkouts. Inspect any path Desktop
@@ -1267,6 +1269,8 @@ commits, terminal and CLI working folders, restart, restoration and process clea
 session storage and submits no prompts by default. Add `--meetings` to check hosting, joining, reviewer votes
 and PR workflows with Linux Copilot, a mock model, a private Linux reviewer fixture and a Linux loopback forge.
 For the hosted meeting, PR and delivery checks alone, use `--review-meetings`.
+Use `--local-review` to run two real Linux Copilot reviewers against a large synthetic patch in a
+repository with no remote. A loopback model verifies the snapshot before replying and voting.
 Use `--meeting-chat` for two private Chat rounds and a direct invitation from a Windows host.
 Set `WSL_CHECK_COPILOT` to the absolute Linux path of the Copilot version listed in the WSL toolbar
 if your distribution defaults to a different version.
