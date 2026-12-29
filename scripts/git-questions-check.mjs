@@ -125,6 +125,14 @@ export async function checkDiffQuestions(win, tabId, commitAll, commands = [], c
   await wait(`window.copilotDesktop.getTabBacklog(${JSON.stringify(tabId)}).then(text => text.includes('commands'))`, 'initial Copilot prompt', 90_000)
   const session = managedTabs.get(tabId).session
   const { MEETING_SETTLE_MS, sessionLastOutputAt } = await import('../dist/src/main/main-meeting-delivery.js')
+  // A question can quote an approval prompt. The badge that this can leave stays until a key is pressed. Until then Desktop
+  // only puts a request into the prompt box, and the panel says so.
+  const clearQuotedBadge = async () => {
+    if (session.status !== 'approval-needed') return
+    console.log('Pressing Esc to clear the badge of a quoted approval question')
+    await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tabId)}, '\\x1b')`)
+    await delay(1000)
+  }
   const waitForIdle = async () => {
     // Read anew each time, as the panel does: the conversation can be another one by then.
     const read = gitNotesReadiness(tabId, session, () => true, 'inline')
@@ -273,11 +281,7 @@ export async function checkDiffQuestions(win, tabId, commitAll, commands = [], c
       || Date.now() - sessionLastOutputAt.get(tabId) < 2000; await delay(200)) {
       assert.ok(Date.now() < end, 'no idle prompt after the answer to ' + command)
     }
-    if (session.status === 'approval-needed') {
-      console.log('Pressing Esc to clear the badge of a quoted approval question')
-      await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tabId)}, '\\x1b')`)
-      await delay(1000)
-    }
+    await clearQuotedBadge()
     await waitForIdle()
     seen.length = 0
     requests.handleCliRequest = async (tab, profile, owner, request) => {
@@ -300,6 +304,8 @@ export async function checkDiffQuestions(win, tabId, commitAll, commands = [], c
   const summary = 'document.querySelector(".git-notes-summary-text")?.textContent ?? ""'
   const explainAll = async (label, start, first) => {
     await waitForIdle()
+    await clearQuotedBadge()
+    await waitForIdle()
     seen.length = 0
     requests.handleCliRequest = async (tab, profile, owner, request) => {
       const step = { action: request.action }
@@ -307,11 +313,12 @@ export async function checkDiffQuestions(win, tabId, commitAll, commands = [], c
       try { return await handle(tab, profile, owner, request) } catch (error) { step.error = String(error); throw error }
     }
     await start()
+    const messages = '[...document.querySelectorAll(".git-panel .git-message")].map(node => node.textContent).join(" | ")'
     await click('.session-git-toggle')
     await wait('!document.querySelector(".git-panel")?.getBoundingClientRect().width', 'hidden Git panel')
     for (const end = Date.now() + 120_000; !seen.some(step => step.action === 'summary') || (session.screenActivity ?? session.activity) !== 'idle'
       || Date.now() - sessionLastOutputAt.get(tabId) < 2000; await delay(200)) {
-      assert.ok(Date.now() < end, 'Explain all changes ' + label + ' ' + JSON.stringify(seen) + '\n' + plain(await backlog()).slice(-900))
+      if (Date.now() >= end) assert.fail('Explain all changes ' + label + ' ' + JSON.stringify(seen) + '\nThe panel said: ' + await ui(messages) + '\nStatus: ' + session.status + '\n' + plain(await backlog()).slice(-900))
     }
     requests.handleCliRequest = handle
     assert.deepEqual(seen.filter(step => step.error), [])

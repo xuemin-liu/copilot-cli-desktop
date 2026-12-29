@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { mkdir, readFile, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { writeFileAtomic } from './atomic-file.js'
-import { changeSignature, diffFingerprintText, MAX_RENDERED_LINES, numberDiffLines, type NumberedDiffLine } from './git-diff-lines.js'
+import { diffChangeSignature, diffFingerprintText, MAX_RENDERED_LINES, numberDiffLines, type NumberedDiffLine } from './git-diff-lines.js'
 import { agreesWithWhole, coversChangesOnly, GitNoteEvidence, GitNoteRows, type GitNoteFingerprint, type NoteLocation } from './git-note-anchors.js'
 import {
   MAX_PREVIOUS_EXPLANATIONS, regenerationBlocker, type GitNoteRefresh, type GitNoteRefreshRequest,
@@ -1897,11 +1897,13 @@ export class GitDiffNotesService {
     const files: GitNotesFileCoverage[] = []
     // Staging moves a change to the other side without changing it, so the side does not count.
     const parts: [path: string, content: string][] = []
+    let unread = false
     for (const { entry, staged } of entries.slice(0, MAX_REVIEW_FILES)) {
       const { path } = entry
       const none = (reason: GitNotesFileReason): void => {
         files.push({ path, staged, changes: 0, explained: 0, missing: [], reason })
         parts.push([path, reason])
+        unread = true
       }
       if (entry.isDirectory) { none('directory'); continue }
       if (Date.now() > until) { none('not-checked'); continue }
@@ -1913,7 +1915,11 @@ export class GitDiffNotesService {
         continue
       }
       const { kind, truncated, withheldReason } = snapshot.viewDiff
-      parts.push([path, kind === 'text' ? hashText(changeSignature(snapshot.numberedLines)) : kind])
+      // Git and Desktop read a new file in different ways before and after it is staged. An empty one can be a diff with headers
+      // only, and a large one is cut elsewhere, so nothing here may depend on that. `numberedLines` counts headers to its limit.
+      const code = kind === 'empty' || (kind === 'text' && !truncated)
+      parts.push([path, code ? hashText(diffChangeSignature(snapshot.viewDiff.text)) : 'no code'])
+      if (!code || withheldReason) unread = true
       if (kind !== 'text' || withheldReason) {
         files.push({ path, staged, changes: 0, explained: 0, missing: [], reason: withheldReason ?? (kind as Exclude<typeof kind, 'text'>) })
         continue
@@ -1927,7 +1933,7 @@ export class GitDiffNotesService {
     const partial = files.some(file => file.reason === 'not-checked' || file.reason === 'unavailable')
     const moreFiles = Math.max(entries.length, status.truncated ? status.totalEntries : 0) - files.length
     // Binary files and the like always look the same here. Their size and time tell when they may have changed.
-    const stamp = moreFiles > 0 || files.some(file => file.reason && file.reason !== 'empty') ? status.summary.contentStamp : undefined
+    const stamp = moreFiles > 0 || unread ? status.summary.contentStamp : undefined
     const saved = data.summaries[this.home(repoFolder)]
     const same = saved?.changes === changes
     const unsure = same ? saved.stamp !== stamp : partial || saved?.partial
