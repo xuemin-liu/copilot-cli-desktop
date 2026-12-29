@@ -11,7 +11,7 @@ import {
 import { GitNotesReads, REPOSITORY_GONE, type GitNotesReader, type GitNotesReadsDeps } from './git-notes-reads.js'
 import { composeLineQuestionPrompt, maskSecrets } from './git-prompt.js'
 import {
-  coverChanges, defaultRepo, MAX_REVIEW_FILES, MAX_SUMMARY_CHARS, reviewEntries,
+  changedCode, coverChanges, defaultRepo, MAX_REVIEW_FILES, MAX_SUMMARY_CHARS, reviewEntries,
   type GitNotesFileCoverage, type GitNotesFileReason, type GitNotesOverview, type GitNotesTarget,
 } from './git-notes-review.js'
 import { GIT_SUBSCRIPTION_MISSING, type GitEntryView, type GitNotesDiff, type GitNotesWithheldReason, type GitRepoStatusView } from './git-types.js'
@@ -271,6 +271,8 @@ interface StoredSummary {
   changes: string
   /** Not every file could be read then, so a difference proves nothing. */
   partial?: true
+  /** Size and time of the changed files, for those whose content nobody could compare. */
+  stamp?: string
 }
 
 interface StoredWorkspaceNotes {
@@ -564,7 +566,7 @@ export class GitDiffNotesService {
   // These guards live only for the duration of an IPC send, including the wait for a paste echo.
   private readonly sending = new Set<string>()
   /** What `targets` offered to a session. It picks one of these and never names a folder itself. */
-  private readonly targets = new Map<string, Map<string, { profileId: string; target: GitNotesTarget }>>()
+  private readonly targets = new Map<string, { profileId: string; offered: Map<string, GitNotesTarget> }>()
   private contextSeq = 0
 
   constructor(private readonly deps: GitDiffNotesDeps) {
@@ -629,9 +631,9 @@ export class GitDiffNotesService {
       }
       const summaries = Object.create(null) as Record<string, StoredSummary>
       for (const [folder, entry] of Object.entries((raw as { summaries?: unknown }).summaries ?? {})) {
-        const { text, savedAt, changes, partial } = (entry ?? {}) as Partial<StoredSummary>
+        const { text, savedAt, changes, partial, stamp } = (entry ?? {}) as Partial<StoredSummary>
         if (typeof text === 'string' && typeof savedAt === 'string' && typeof changes === 'string') {
-          summaries[folder] = { text: maskAndClean(text, MAX_SUMMARY_CHARS), savedAt: savedAt.slice(0, 32), changes, ...(partial === true && { partial }) }
+          summaries[folder] = { text: maskAndClean(text, MAX_SUMMARY_CHARS), savedAt: savedAt.slice(0, 32), changes, ...(partial === true && { partial }), ...(typeof stamp === 'string' && { stamp: stamp.slice(0, 64) }) }
         }
       }
       const loaded: StoredWorkspaceNotes = { version: 1, buckets, summaries }
@@ -740,9 +742,7 @@ export class GitDiffNotesService {
         if (ctx.profileId === profileId) contexts.delete(id)
       }
     }
-    for (const offered of this.targets.values()) {
-      for (const [id, { profileId: owner }] of offered) if (owner === profileId) offered.delete(id)
-    }
+    for (const [sessionId, asked] of this.targets) if (asked.profileId === profileId) this.targets.delete(sessionId)
   }
 
   /** Remove all cached contexts and persisted notes when a workspace is removed. */
@@ -1573,12 +1573,14 @@ export class GitDiffNotesService {
   /** Offer the repositories of the workspace, the one that the session works in first. */
   private async listTargets(sessionId: string, profileId: string) {
     if (!this.deps.canAccessSharedTab(sessionId, profileId)) throw new Error('This session cannot read the Git panel of this workspace now. Ask the person to open its tab.')
+    // In place before the reads, so a session or workspace that ends meanwhile takes it away.
+    const offered = new Map<string, GitNotesTarget>()
+    this.targets.set(sessionId, { profileId, offered })
     const reader = this.reads.hold(profileId)
     try {
       const { subscriberId, repos } = await reader.repos()
       const first = defaultRepo(repos, this.deps.sessionFolder(sessionId))
       const listed = [...first ? [first] : [], ...repos.filter(repo => repo !== first)].slice(0, MAX_TARGETS)
-      const offered = new Map<string, { profileId: string; target: GitNotesTarget }>()
       const targets = []
       for (const repo of listed) {
         const about = { repoName: repo.name, repoFolder: repo.folder, branch: repo.branch, default: repo === first }
@@ -1589,10 +1591,9 @@ export class GitDiffNotesService {
           continue
         }
         const targetId = 'target-' + randomBytes(16).toString('hex')
-        offered.set(targetId, { profileId, target: { kind: 'uncommitted', repoFolder: repo.folder, repoName: repo.name } })
+        offered.set(targetId, { kind: 'uncommitted', repoFolder: repo.folder, repoName: repo.name })
         targets.push({ targetId, kind: 'uncommitted', ...about, changedFiles: reviewEntries(status).length + (status.truncated ? '+' : '') })
       }
-      this.targets.set(sessionId, offered)
       return { targets, ...(repos.length > listed.length && { moreRepositories: repos.length - listed.length }) }
     } finally { reader.release() }
   }
@@ -1656,11 +1657,11 @@ export class GitDiffNotesService {
     const text = maskAndClean(raw, MAX_SUMMARY_CHARS)
     if (!text) throw new Error('The summary is empty.')
     const { repoFolder } = ctx
-    const { overview, changes, partial } = await ctx.reader.read(repoFolder, (reader, repoId) => this.measure(profileId, reader, repoId))
+    const { overview, ...measured } = await ctx.reader.read(repoFolder, (reader, repoId) => this.measure(profileId, reader, repoId))
     await this.enqueue(profileId, async () => {
       check()
       const data = await this.loadWorkspace(profileId)
-      data.summaries[repoFolder] = { text, savedAt: new Date().toISOString(), changes, ...(partial && { partial }) }
+      data.summaries[repoFolder] = { text, savedAt: new Date().toISOString(), ...measured }
       await this.saveWorkspace(profileId, data)
     })
     this.deps.onChanged?.({ profileId, repoFolder })
@@ -1689,7 +1690,7 @@ export class GitDiffNotesService {
    * Read every changed file and count which changes a current explanation covers. This takes a while, so it works on a copy
    * outside the queue: replies and other notes go on meanwhile, and nothing is saved here.
    */
-  private async measure(profileId: string, senderId: number, repoId: string, budget = REVIEW_READ_MS): Promise<{ overview: GitNotesOverview; changes: string; partial: boolean }> {
+  private async measure(profileId: string, senderId: number, repoId: string, budget = REVIEW_READ_MS): Promise<Pick<StoredSummary, 'changes' | 'partial' | 'stamp'> & { overview: GitNotesOverview }> {
     const until = Date.now() + budget
     const status = await this.deps.readRepoStatus(profileId, senderId, repoId)
     if (status.summary.state !== 'ready') throw new Error('Git could not read this repository, or its settings need a review in the Git panel first.')
@@ -1697,12 +1698,13 @@ export class GitDiffNotesService {
     const data = await this.enqueue(profileId, () => this.loadWorkspace(profileId))
     const entries = reviewEntries(status)
     const files: GitNotesFileCoverage[] = []
-    const parts: string[] = []
+    // Staging moves a change to the other side without changing it, so the side does not count.
+    const parts: [path: string, content: string][] = []
     for (const { entry, staged } of entries.slice(0, MAX_REVIEW_FILES)) {
       const { path } = entry
       const none = (reason: GitNotesFileReason): void => {
         files.push({ path, staged, changes: 0, explained: 0, missing: [], reason })
-        parts.push(JSON.stringify([path, staged, reason]))
+        parts.push([path, reason])
       }
       if (entry.isDirectory) { none('directory'); continue }
       if (Date.now() > until) { none('not-checked'); continue }
@@ -1714,7 +1716,7 @@ export class GitDiffNotesService {
         continue
       }
       const { kind, truncated, withheldReason } = snapshot.viewDiff
-      parts.push(JSON.stringify([path, staged, snapshot.diffHash]))
+      parts.push([path, kind === 'text' ? hashText(changedCode(snapshot.numberedLines)) : kind])
       if (kind !== 'text' || withheldReason) {
         files.push({ path, staged, changes: 0, explained: 0, missing: [], reason: withheldReason ?? (kind as Exclude<typeof kind, 'text'>) })
         continue
@@ -1724,12 +1726,17 @@ export class GitDiffNotesService {
       files.push({ path, staged, ...coverChanges(snapshot.numberedLines, current),
         ...((truncated || snapshot.numberedLines.length > MAX_RENDERED_LINES) && { reason: 'too-many-lines' as const }) })
     }
-    const changes = hashText(parts.join('\n'))
+    const changes = hashText(JSON.stringify(parts.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)))
     const partial = files.some(file => file.reason === 'not-checked' || file.reason === 'unavailable')
+    const moreFiles = Math.max(entries.length, status.truncated ? status.totalEntries : 0) - files.length
+    // Binary files and the like always look the same here. Their size and time tell when they may have changed.
+    const stamp = moreFiles > 0 || files.some(file => file.reason && file.reason !== 'empty') ? status.summary.contentStamp : undefined
     const saved = data.summaries[repoFolder]
-    return { changes, partial, overview: {
-      repoFolder, files, moreFiles: Math.max(entries.length, status.truncated ? status.totalEntries : 0) - files.length,
-      summary: saved ? { text: saved.text, savedAt: saved.savedAt, outdated: saved.changes === changes ? false : partial || saved.partial ? null : true } : null,
+    const same = saved?.changes === changes
+    const unsure = same ? saved.stamp !== stamp : partial || saved?.partial
+    return { changes, ...(partial && { partial }), ...(stamp && { stamp }), overview: {
+      repoFolder, files, moreFiles,
+      summary: saved ? { text: saved.text, savedAt: saved.savedAt, outdated: unsure ? null : !same } : null,
     } }
   }
 
@@ -1930,10 +1937,16 @@ export class GitDiffNotesService {
 
     if (request.action === 'targets') return this.listTargets(sessionId, profileId)
     if (request.action === 'open') {
-      const offered = this.targets.get(sessionId)?.get(request.targetId)
-      if (!offered || offered.profileId !== profileId) throw new Error('This target is no longer valid. Run targets again.')
-      const { contextId } = this.prepareReview({ sessionId, ownerId, profileId, toolTabId: '', target: offered.target })
-      return this.listReview(sessionId, profileId, ownerId, contextId)
+      const asked = this.targets.get(sessionId)
+      const target = asked?.profileId === profileId ? asked.offered.get(request.targetId) : undefined
+      if (!target) throw new Error('This target is no longer valid. Run targets again.')
+      const { contextId, revoke } = this.prepareReview({ sessionId, ownerId, profileId, toolTabId: '', target })
+      try { return await this.listReview(sessionId, profileId, ownerId, contextId) }
+      catch (error) {
+        // The session never got the ID.
+        revoke()
+        throw error
+      }
     }
     if (request.action === 'summary') return this.saveSummary(sessionId, profileId, ownerId, request.contextId, request.text)
     if ((request.action === 'list' || request.action === 'add') && request.contextId?.startsWith('review-')) {

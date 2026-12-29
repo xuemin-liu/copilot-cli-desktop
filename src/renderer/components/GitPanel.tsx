@@ -1465,7 +1465,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   }, [notesScope])
 
   const promptTargetId = useRef<string | undefined>(undefined)
-  useLayoutEffect(() => { promptTargetId.current = promptTarget?.id }, [promptTarget?.id])
+  useLayoutEffect(() => {
+    promptTargetId.current = promptTarget?.id
+    return () => { promptTargetId.current = undefined }
+  }, [promptTarget?.id])
 
   const [reattaching, setReattaching] = useState(false)
   const notesBusy = askingQuestion || requestingNotes || reattaching

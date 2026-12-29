@@ -21,6 +21,7 @@ async function fixture(t: TestContext) {
   const state = {
     files: [{ path: 'a.ts', text: HUNK }, { path: 'b.ts', text: HUNK, staged: true }] as TestFile[],
     sessionFolder: null as string | null, access: true, repoState: 'ready' as GitRepoSummary['state'], reads: 0, fail: false,
+    stamp: 'stamp-1', opened: 0, beforeStatus: async (): Promise<void> => {},
   }
   const repos = [
     { id: 'repo-1', name: 'demo', folder: '/work/demo', kind: 'project', branch: 'main' },
@@ -32,14 +33,15 @@ async function fixture(t: TestContext) {
     userData,
     resolveTab: () => null, tabOwner: () => null,
     canAccessSharedTab: () => state.access, sessionExists: () => true, sessionFolder: () => state.sessionFolder,
-    openReads: async (_profile, subscriber) => { held.add(subscriber); return { repos } as GitProjectView },
+    openReads: async (_profile, subscriber) => { state.opened++; held.add(subscriber); return { repos } as GitProjectView },
     closeReads: (_profile, subscriber) => { held.delete(subscriber) },
     resolveRepoFolder: async (_profile, _sender, id) => repos.find(repo => repo.id === id) ?? null,
     readRepoStatus: async (_profile, _sender, id) => {
+      await state.beforeStatus()
       const repo = repos.find(candidate => candidate.id === id)!
       const entries = state.files.map((file, index) => ({ id: 'e1-' + index, path: file.path, originalPath: null, kind: 'changed',
         index: 'M', worktree: 'M', isDirectory: file.directory === true, submodule: false }) as GitEntryView)
-      return { repoId: id, generation: 1, summary: { ...repo, state: state.repoState }, truncated: false, totalEntries: entries.length,
+      return { repoId: id, generation: 1, summary: { ...repo, state: state.repoState, contentStamp: state.stamp }, truncated: false, totalEntries: entries.length,
         staged: entries.filter((_, i) => state.files[i]!.staged), unstaged: entries.filter((_, i) => !state.files[i]!.staged),
         untracked: [], conflicted: [] } as unknown as GitRepoStatusView
     },
@@ -149,6 +151,51 @@ test('a file that could not be read leaves open whether the summary is outdated'
   fx.state.fail = false
   const later = new GitDiffNotesService(fx.deps)
   assert.deepEqual({ ...(await later.overview(PROFILE, 10, 'repo-1')).summary, savedAt: '' }, { text: 'Written while Git failed', savedAt: '', outdated: null })
+})
+
+test('staging does not make a summary outdated, also for a new file, but an edit does', async t => {
+  const fx = await fixture(t)
+  const added = ['@@ -0,0 +1,2 @@', '+one', '+two']
+  fx.state.files = [{ path: 'a.ts', text: HUNK }, { path: 'new.ts', text: ['diff --git a/new.ts b/new.ts', '--- /dev/null', '+++ b/new.ts', ...added].join('\r\n') }]
+  const review = await fx.open()
+  await fx.ask({ action: 'summary', contextId: review.reviewId, text: 'Done' })
+  const outdated = async () => (await fx.service.overview(PROFILE, 10, 'repo-1')).summary?.outdated
+  fx.state.stamp = 'stamp-2'
+  fx.state.files = [{ path: 'new.ts', staged: true, text: ['diff --git a/new.ts b/new.ts', 'new file mode 100644', 'index 0000000..814f4a4', '--- /dev/null', '+++ b/new.ts', ...added].join('\n') },
+    { path: 'a.ts', staged: true, text: HUNK }]
+  assert.equal(await outdated(), false)
+  fx.state.files[1]!.text = HUNK.replace('+six', '+SIX')
+  assert.equal(await outdated(), true)
+  fx.state.files = [{ path: 'a.ts', text: HUNK }]
+  assert.equal(await outdated(), true, 'a file less')
+})
+
+test('a changed binary file or one beyond the limit leaves open whether the summary is outdated', async t => {
+  const fx = await fixture(t)
+  for (const files of [[{ path: 'logo.png', kind: 'binary' as const }], Array.from({ length: 305 }, (_, i) => ({ path: `f${i}.ts`, text: HUNK }))]) {
+    fx.state.files = files
+    const review = await fx.open()
+    await fx.ask({ action: 'summary', contextId: review.reviewId, text: 'Done' })
+    const outdated = async () => (await new GitDiffNotesService(fx.deps).overview(PROFILE, 10, 'repo-1')).summary?.outdated
+    assert.equal(await outdated(), false)
+    fx.state.stamp += '-edited'
+    assert.equal(await outdated(), null)
+  }
+})
+
+test('looking for targets opens the reads once, and nothing stays from a call that failed or ended', async t => {
+  const fx = await fixture(t)
+  const { targets } = await fx.ask({ action: 'targets' })
+  assert.equal(fx.state.opened, 1)
+  fx.state.repoState = 'needs-review'
+  await assert.rejects(fx.ask({ action: 'open', targetId: targets[0].targetId }), /settings need a review/)
+  assert.equal(fx.held.size, 0, 'a request whose ID nobody got is gone')
+  fx.state.repoState = 'ready'
+  for (const end of [() => fx.service.endSession('session-a'), () => fx.service.invalidateWorkspace(PROFILE)]) {
+    fx.state.beforeStatus = async () => { fx.state.beforeStatus = async () => {}; end() }
+    const late = await fx.ask({ action: 'targets' })
+    await assert.rejects(fx.ask({ action: 'open', targetId: late.targets[0].targetId }), /no longer valid/)
+  }
 })
 
 test('files keep their number while others come and go, and more than the limit is reported', async t => {

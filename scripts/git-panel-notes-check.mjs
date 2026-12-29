@@ -48,6 +48,15 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
     },
     onChanged: payload => window.webContents.send('desktop:git-notes-changed', payload),
   })
+  // A slow read of all changes, so a click that waits for the pause between reads would show.
+  const overview = { reads: 0, summary: { text: 'Names are in capitals.', savedAt: '', outdated: false }, reason: 'not-checked' }
+  ipcMain.handle('desktop:git-notes-overview', async () => {
+    overview.reads++
+    const { summary, reason } = overview
+    await new Promise(resolve => setTimeout(resolve, 3000))
+    return { repoFolder: '', files: reason ? [{ path: 'b.txt', staged: true, changes: 0, explained: 0, missing: [], reason }] : [], moreFiles: 0, summary }
+  })
+  ipcMain.handle('desktop:git-notes-clear-summary', () => { overview.summary = null })
   let seeded
   ipcMain.handle('desktop:git-diff-context', (event, ...args) => notes.reportDiffContext(event.sender.id, ...args))
   ipcMain.handle('desktop:git-notes-get', async (event, profile, repo, ...args) => {
@@ -73,6 +82,22 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
 
   return async ({ ui, until, click, clickByText, screenshot, replaceEditorText }) => {
     await until('!!document.querySelector(".git-group")', 'file list')
+    // A click acts at once, however long the reads take.
+    const within = async (expression, what) => {
+      const started = Date.now()
+      await until(expression, what)
+      assert.ok(Date.now() - started < 2500, `${what} took ${Date.now() - started} ms`)
+    }
+    const button = text => `[...document.querySelectorAll('.git-notes-overview button')].some(node => node.textContent === '${text}')`
+    await until(button('Remove summary') + ' && ' + button('Check again'), 'a summary, and files that were not looked at')
+    await clickByText('.git-notes-overview button', 'Remove summary')
+    await within('!document.querySelector(".git-notes-summary")', 'the summary goes')
+    const { reads } = overview
+    overview.reason = null
+    await clickByText('.git-notes-overview button', 'Check again')
+    await within(`!(${button('Check again')})`, 'a new read starts')
+    assert.equal(overview.reads, reads + 1)
+    await until('!document.querySelector(".git-notes-missing")', 'nothing is left to look at')
     await clickByText('.git-group[aria-label="Staged"] .git-entry', 'b.txt')
     await until('document.querySelectorAll(".git-diff-notes-unanchored summary").length === 3', 'three collapsed groups', 120_000)
     assert.equal(await ui('document.querySelectorAll(".git-diff-notes-unanchored details[open]").length'), 0)
