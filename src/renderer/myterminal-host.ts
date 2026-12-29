@@ -4,6 +4,7 @@ import type { TerminalSnapshot, TerminalViewHandoff } from '../main/tool-termina
 import { isMac, isWindows } from './platform.js'
 import { projectTerminal } from '../../vendor/myterminal/project-store.mjs'
 import { DETACHED_TAB_MESSAGE, TERMINAL_HANDOFF_LIMIT } from '../main/tool-tabs.js'
+import { installScrollAnchor } from './terminal-scroll-anchor.js'
 
 export type Snapshot = Omit<TerminalSnapshot, 'status'> & { status: TerminalSnapshot['status'] | 'disconnected'; reconnectCountdown?: number | null; reconnectExhausted?: boolean }
 type Listener = (id: string, value: string) => void
@@ -32,6 +33,14 @@ export function createMyTerminalHost(profileId: string, id: string, changed: (st
   const grids = new Map<string, { cols: number; rows: number }>()
   let terminal: Terminal | null = null
   const views = new Map<string, { terminal: Terminal; seedLines?: (lines: string[]) => void }>()
+  const scrollAnchors = new Map<string, { terminal: Terminal; dispose: () => void }>()
+  const keepScroll = (term: Terminal | null, channel: string): void => {
+    const installed = scrollAnchors.get(channel)
+    if (installed?.terminal === term) return
+    installed?.dispose()
+    scrollAnchors.delete(channel)
+    if (term?.element) scrollAnchors.set(channel, { terminal: term, dispose: installScrollAnchor(term).dispose })
+  }
   const handoffs = new Map<string, TerminalViewHandoff>()
   const restoring = new Set<string>()
   let captureWork: Promise<TerminalViewHandoff[]> | null = null
@@ -280,6 +289,7 @@ export function createMyTerminalHost(profileId: string, id: string, changed: (st
   return { api, store, openExternal: (url: string) => { void window.copilotDesktop.openExternalUrl(url).catch(report) }, backgroundLifecycle: true, cancelReconnect: () => send({ action: 'cancel-reconnect' }), broadcast: (text: string) => send({ action: 'broadcast', text }), reconnectAttempts, features: Boolean(project), backgroundLogging: Boolean(project), isActive: () => active, getTerminal: (channel = id) => views.get(channel)?.terminal ?? null, capture,
     onTerminal(term: Terminal | null, channel = id, seedLines?: (lines: string[]) => void) {
       if (channel === id) terminal = term
+      keepScroll(term, channel)
       if (term) { views.set(channel, { terminal: term, ...(seedLines ? { seedLines } : {}) }); wake() }
       else views.delete(channel)
     },
@@ -306,6 +316,6 @@ export function createMyTerminalHost(profileId: string, id: string, changed: (st
       if (settings || history) void Promise.all([settings, history]).then(() => { if (!stopped) void poll() })
       else void poll()
     },
-    stop() { stopped = true; unsubscribeOutput?.(); pendingOutput.clear(); if (timer) clearTimeout(timer); timer = undefined; if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', visibilityChanged) },
+    stop() { stopped = true; for (const channel of [...scrollAnchors.keys()]) keepScroll(null, channel); unsubscribeOutput?.(); pendingOutput.clear(); if (timer) clearTimeout(timer); timer = undefined; if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', visibilityChanged) },
   }
 }

@@ -10,6 +10,7 @@ import { SerializeAddon } from '@xterm/addon-serialize'
 import { OperationError } from './OperationError.js'
 import { errorMessage } from '../errors.js'
 import { TerminalReplay, historyLineEndings } from '../terminal-replay.js'
+import { installScrollAnchor } from '../terminal-scroll-anchor.js'
 import { VOICE_RETRY_DELAYS } from '../../main/codex-voice.js'
 import { CodexVoiceRetry } from '../codex-voice-retry.js'
 import { handleTerminalPaste, isNativePasteKey } from '../terminal-paste.js'
@@ -86,6 +87,7 @@ export function TerminalPane({ tabId, conversation, active, focused = active, se
   const terminalRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
   const clipboardRedrawRef = useRef<ClipboardRedrawRecovery | null>(null)
+  const scrollAnchorRef = useRef<ReturnType<typeof installScrollAnchor> | null>(null)
   // `pending`: the open it describes has not answered yet. Only an answered one leaves by itself.
   const [linkNotice, setLinkNotice] = useState<{ message: string; tone: 'error' | 'info'; pending?: true } | null>(null)
   const [linkPreview, setLinkPreview] = useState<string | null>(null)
@@ -198,6 +200,8 @@ export function TerminalPane({ tabId, conversation, active, focused = active, se
     terminal.loadAddon(serializeAddon)
     terminal.open(container)
     fitAddon.fit()
+    const scrollAnchor = installScrollAnchor(terminal)
+    scrollAnchorRef.current = scrollAnchor
     const voice = new CodexVoiceRetry(terminal, () => {
       const current = session.current
       return current.retryCodexVoice && current.active && current.focused && !current.stopped
@@ -629,6 +633,8 @@ export function TerminalPane({ tabId, conversation, active, focused = active, se
       cursorHomeDisposable.dispose()
       eraseLineDisposable.dispose()
       copyStatusElement.remove()
+      scrollAnchor.dispose()
+      scrollAnchorRef.current = null
       terminal.dispose()
     }
     // Intentionally only re-run when the bound tab changes: this effect owns
@@ -643,6 +649,8 @@ export function TerminalPane({ tabId, conversation, active, focused = active, se
     // TerminalPane. Re-arm its per-process first-copy workaround whenever the
     // process id changes (including the intermediate null starting state).
     clipboardRedrawRef.current?.rearm()
+    // The old process's reprint is not coming any more.
+    scrollAnchorRef.current?.reset()
   }, [sessionProcessId])
 
   useEffect(() => { closePull() }, [active, focused, sessionProcessId, tabId, workspaceId, wslDistro, stopped])
