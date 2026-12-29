@@ -18,7 +18,7 @@ async function fixture(t: TestContext) {
   const userData = await mkdtemp(join(tmpdir(), 'git-commit-notes-'))
   t.after(() => rm(userData, { recursive: true, force: true }))
   const state = {
-    working: [{ path: 'a.ts', text: HUNK }] as { path: string; text: string }[],
+    working: [{ path: 'a.ts', text: HUNK }] as { path: string; text: string }[], folder: '/work/demo',
     commits: new Map([[OID, { text: MOVED, committedAt: 4_000_000_000 as number | null, files: ['a.ts'], missingParent: null as string | null }],
       [OTHER, { text: HUNK, committedAt: 4_000_000_000 as number | null, files: ['a.ts'], missingParent: null as string | null }]]),
     log: [{ oid: OID, subject: 'Use capitals' }, { oid: OTHER, subject: 'First' }], detailReads: 0,
@@ -29,8 +29,8 @@ async function fixture(t: TestContext) {
     userData,
     resolveTab: () => ({ ownerId: 'owner-a', detached: false }), tabOwner: () => ({ ownerId: 'owner-a' }),
     canAccessSharedTab: () => true, sessionExists: () => true, sessionFolder: () => null,
-    openReads: async () => ({ repos: [repo] }) as unknown as GitProjectView, closeReads: () => undefined,
-    resolveRepoFolder: async (_profile, _sender, id) => id === 'repo-1' ? repo : null,
+    openReads: async () => ({ repos: [{ ...repo, folder: state.folder }] }) as unknown as GitProjectView, closeReads: () => undefined,
+    resolveRepoFolder: async (_profile, _sender, id) => id === 'repo-1' ? { ...repo, folder: state.folder } : null,
     readRepoStatus: async () => ({ repoId: 'repo-1', generation: 1, summary: repo, truncated: false, totalEntries: state.working.length, staged: [], untracked: [], conflicted: [],
       unstaged: state.working.map((file, index) => ({ id: 'e1-' + index, path: file.path, kind: 'changed' }) as GitEntryView) }) as unknown as GitRepoStatusView,
     readRepoDiff: async (_profile, _sender, _repo, entryId) => {
@@ -133,6 +133,50 @@ test('a note stays with the uncommitted changes when the commit is older, has ot
   commit.text = MOVED
   commit.committedAt = Math.floor(Date.now() / 1000) - 60
   assert.equal((await fx.start().committed()).length, 1, 'the clock of WSL can be behind')
+})
+
+test('a note stays with the uncommitted changes when a note of the commit covers the same lines', async t => {
+  const fx = await fixture(t)
+  const explainCommit = async () => {
+    const review = await fx.ask({ action: 'open', targetId: (await fx.target('commit')).targetId })
+    await fx.ask({ action: 'list', contextId: review.files[0].contextId })
+    await fx.ask({ action: 'add', contextId: review.files[0].contextId, notes: [{ side: 'new', startLine: 5, endLine: 6, title: 'Of the commit', body: 'b' }] })
+  }
+  fx.state.working = []
+  await explainCommit()
+  fx.state.working = [{ path: 'a.ts', text: HUNK }]
+  await fx.explainUncommitted()
+  fx.state.working = []
+  assert.deepEqual((await fx.committed()).map(note => note.title), ['Of the commit'])
+  assert.equal((await fx.working.filesWithNotes(PROFILE, '/work/demo')).length, 1)
+})
+
+test('worktrees share the notes of a commit, also when room has to be made', async t => {
+  const fx = await fixture(t)
+  const add = async (now: ReturnType<typeof fx.start>, line: number) => {
+    const review = await now.ask({ action: 'open', targetId: (await now.target('commit')).targetId })
+    await now.ask({ action: 'list', contextId: review.files[0].contextId })
+    return now.ask({ action: 'add', contextId: review.files[0].contextId, notes: [{ side: 'new', startLine: line, endLine: line, title: 'Line ' + line, body: 'b' }] })
+  }
+  fx.state.working = []
+  await add(fx, 5)
+  // Full, with the oldest note in the file that gets one more from another worktree.
+  const file = join(gitCommitNotesFolder(fx.userData, PROFILE), OID + '.json')
+  const stored = JSON.parse(await readFile(file, 'utf8')) as { buckets: Record<string, { repoFolder: string; path: string; staged: boolean; notes: Record<string, unknown>[] }> }
+  const [bucket] = Object.values(stored.buckets)
+  bucket!.notes[0]!.updatedAt = '2020-01-01T00:00:00.000Z'
+  for (let i = 0; i < 499; i++) {
+    const path = `other-${i % 5}.ts`
+    const other = Object.values(stored.buckets).find(entry => entry.path === path) ?? (stored.buckets['x' + path] = { ...bucket!, path, notes: [] })
+    other.notes.push({ ...bucket!.notes[0]!, id: 'n-' + i.toString(16).padStart(16, '0'), updatedAt: '2021-01-01T00:00:00.000Z', startLine: i + 1, endLine: i + 1 })
+  }
+  await writeFile(file, JSON.stringify(stored))
+  fx.state.folder = '/work/demo-worktree'
+  const now = fx.start()
+  await add(now, 6)
+  const notes = (await now.commits.at(PROFILE, OID).getFileNotes(PROFILE, 10, 'repo-1', 'a.ts', false)).notes
+  assert.deepEqual(notes.map(note => note.title), ['Line 5', 'Line 6'])
+  assert.ok(fx.changed.every(event => event.commit === OID), 'the panel recognises a change by its commit')
 })
 
 test('a failure while a note moves leaves it in at least one place, and the next look finishes the move', async t => {

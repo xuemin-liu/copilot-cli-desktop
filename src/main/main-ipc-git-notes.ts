@@ -279,11 +279,13 @@ export function registerGitNoteIpc(): void {
     gitCommitNotes().reportDiffContext(event.sender.id, asked, asked, oid)
   })
 
-  ipcMain.handle('desktop:git-notes-get', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, wholeFile?: unknown, threadDiffHash?: unknown, displayedHash?: unknown) => {
+  ipcMain.handle('desktop:git-notes-get', async (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, wholeFile?: unknown, threadDiffHash?: unknown, displayedHash?: unknown) => {
     const pid = assertGitNotesSender(event, profileId)
     if (typeof staged !== 'boolean') throw new Error('Invalid diff side')
-    const at = gitNotesAt(pid, repoId)
-    return at.notes.getFileNotes(pid, event.sender.id, at.repoId, validGitFilePath(path), staged, wholeFile === true,
+    const at = gitNotesAt(pid, repoId), file = validGitFilePath(path)
+    // The files of a large commit are only counted on request, so its overview may not have brought the earlier notes along.
+    if (at.oid && threadDiffHash === undefined) await gitCommitNotes().prepare(pid, event.sender.id, at.repoId, at.oid, file)
+    return at.notes.getFileNotes(pid, event.sender.id, at.repoId, file, staged, wholeFile === true,
       typeof threadDiffHash === 'string' && /^[0-9a-f]{64}$/.test(threadDiffHash) ? threadDiffHash : undefined,
       typeof displayedHash === 'string' ? displayedHash : undefined)
   })

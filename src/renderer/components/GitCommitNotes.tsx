@@ -79,7 +79,6 @@ export function useCommitNotes({ profileId, repoId, oid, path, diff, host }: {
   const enabled = !!host
   const active = !!host?.active
   const toolTabId = host?.toolTabId
-  const folder = host?.folder
   const readable = diff?.kind === 'text'
   useEffect(() => {
     if (!enabled || !diff || !readable) return
@@ -90,8 +89,9 @@ export function useCommitNotes({ profileId, repoId, oid, path, diff, host }: {
     return () => { stale = true }
   }, [enabled, profileId, repo, path, diff, readable, reload])
   useEffect(() => enabled ? window.copilotDesktop.onGitNotesChanged?.(event => {
-    if (event.profileId === profileId && event.repoFolder === folder && event.commit === oid && event.path === path) setReload({})
-  }) : undefined, [enabled, profileId, folder, oid, path])
+    // All worktrees share the notes of a commit. The event names the folder that saved them first.
+    if (event.profileId === profileId && event.commit === oid && event.path === path) setReload({})
+  }) : undefined, [enabled, profileId, oid, path])
   // A question is only accepted for the diff that its Git tab shows.
   useEffect(() => {
     if (!toolTabId || !active || !readable) return
