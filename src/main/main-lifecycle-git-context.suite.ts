@@ -521,6 +521,35 @@ for (const where of ['host', 'wsl'] as const) {
       }))
     }
 
+    for (const source of ['approval menu', 'prompt history']) {
+      test('WSL note Ask after Up and Esc in the ' + source, async () => fixture(async (h, directory) => {
+        const { id, spawn, question, draw, echo } = await notesPanel(h, directory)
+        const activity = async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.screenActivity
+        if (source === 'approval menu') {
+          spawn.emitData('\x1b[2J\x1b[HAllow this command?\r\n❯ 1. Yes\r\n2. No')
+          await waitFor(activity, value => value === 'approval-needed', 'approval menu')
+          assert.equal((await question()).result, 'refused')
+          assert.deepEqual(spawn.written, [])
+        }
+        const keys = ['\x1b[A', '\x1b']
+        for (const key of keys) await h.request('desktop:write-tab', id, key)
+        assert.deepEqual(spawn.written, keys)
+        draw([], '/ commands')
+        await waitFor(activity, value => value === 'idle', 'empty prompt after Esc')
+        await pause(2100)
+        const outcome = question()
+        if (source === 'prompt history') {
+          assert.equal((await outcome).result, 'refused', 'a recalled draft still blocks an empty-looking screen')
+          assert.deepEqual(spawn.written, keys)
+          return
+        }
+        await waitFor(() => spawn.written.length, count => count > keys.length, 'question paste after dismissing the approval')
+        echo()
+        assert.equal((await outcome).result, 'sent')
+        assert.deepEqual(spawn.written.slice(keys.length + 1), ['\r'])
+      }))
+    }
+
     test('WSL note Ask can follow an approval-like reply after slash completion only with the exact receipt', async () => fixture(async (h, directory) => {
       const { id, spawn, line, report, draw, read, question } = await notesPanel(h, directory)
       const noteId = await h.seedNote(id, report.profileId)

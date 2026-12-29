@@ -251,7 +251,7 @@ export function gitNotesReadiness(
       sameRecipient,
       composer,
       trustBlocked,
-      draftEmpty: draft?.empty === true && !(inline && draft.mayHaveRecalled),
+      draftEmpty: draft?.empty === true,
       draftQuiet: draft?.quiet() === true,
       beforeFirstEnter: draft?.beforeFirstEnter === true,
       approvalPending: draft?.approvalPending === true,
@@ -290,6 +290,7 @@ async function verifyWslQuestion(tabId: string, session: PtySession): Promise<(p
   if (!relay || !draft || output === undefined || relay.busy) return () => 'unavailable'
   const revision = draft.revision
   const started = Date.now()
+  // Arrows in a dismissed approval can leave a possible recall. Only the extra Linux check needs that guard.
   const current = (pasted: boolean) => sameWslQuestionRelay(tabId, session, relay)
     && wslPromptRelays.get(session)?.status?.idle !== false && promptDrafts.get(tabId) === draft
     && !draft.explicitResumePending && !draft.panelMayBeOpen && !draft.mayHaveRecalled
