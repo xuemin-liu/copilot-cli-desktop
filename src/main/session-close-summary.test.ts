@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
@@ -9,6 +10,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { summaryDevice } from './fixtures/summary-device.js'
 import { cleanCloseSummary, extractCloseSummaryContext, generateCloseSummary, generateSessionTitle } from './session-close-summary.js'
 import { SWITCH_CONTEXT_PREFIX, transferPrompt } from './session-transfer-format.js'
 import { readTransfer } from './session-transfer.js'
@@ -243,27 +246,32 @@ test('unsupported CLI modes and mismatched provider settings never launch a summ
     { type: 'user', sessionId: id, message: { role: 'user', content: 'Sensitive fixture text' } },
     { type: 'assistant', sessionId: id, message: { role: 'assistant', model: 'claude-model', content: 'Work completed' } },
   ))
-  const signal = AbortSignal.timeout(5000)
+  const device = await summaryDevice(home, id)
+  const close = (env: NodeJS.ProcessEnv, probe: 'skip' | 'absent') =>
+    device.close({ ...launch, env }, AbortSignal.timeout(5000), probe)
   const local = { source: 'local', text: 'Sensitive fixture text' }
-  assert.deepEqual(await generateCloseSummary('copilot', id, { ...launch, env: { COPILOT_HOME: copilot } }, signal), local)
+  assert.deepEqual(await close({ COPILOT_HOME: copilot }, 'skip'), local)
   const alternateProviders = join(copilot, 'custom-provider-registry.json')
   await rename(join(copilot, 'providers.json'), alternateProviders)
-  assert.deepEqual(await generateCloseSummary('copilot', id, { ...launch, env: { COPILOT_HOME: copilot, COPILOT_PROVIDERS_CONFIG: alternateProviders } }, signal), local)
-  assert.deepEqual(await generateCloseSummary('copilot', id, { ...launch, env: { COPILOT_HOME: copilot,
-    COPILOT_PROVIDER_BASE_URL: 'https://custom.invalid/v1', COPILOT_PROVIDER_TYPE: 'openai', COPILOT_PROVIDER_API_KEY_COMMAND: 'credential-helper' } }, signal), local)
+  assert.deepEqual(await close({ COPILOT_HOME: copilot, COPILOT_PROVIDERS_CONFIG: alternateProviders }, 'skip'), local)
+  assert.deepEqual(await close({ COPILOT_HOME: copilot,
+    COPILOT_PROVIDER_BASE_URL: 'https://custom.invalid/v1', COPILOT_PROVIDER_TYPE: 'openai', COPILOT_PROVIDER_API_KEY_COMMAND: 'credential-helper' }, 'skip'), local)
   await writeFile(join(copilot, 'config.json'), '{ invalid JSONC')
-  assert.deepEqual(await generateCloseSummary('copilot', id, { ...launch, env: { COPILOT_HOME: copilot } }, signal), local)
+  assert.deepEqual(await close({ COPILOT_HOME: copilot }, 'absent'), local)
   await writeFile(join(copilotSession, 'events.jsonl'), jsonl(
     { type: 'session.start', data: { sessionId: id, selectedModel: 'auto' } },
     { type: 'user.message', data: { content: 'Sensitive fixture text' } },
   ))
-  assert.deepEqual(await generateCloseSummary('copilot', id, { ...launch, env: { COPILOT_HOME: copilot } }, signal), local)
-  assert.equal(await generateCloseSummary('codex', id, { ...launch, env: { CODEX_HOME: codex } }, signal), null)
-  assert.equal(await generateCloseSummary('antigravity', id, { ...launch, env: { ANTIGRAVITY_GEMINI_DIR: home } }, signal), null)
-  assert.equal(await generateCloseSummary('claude', id, { ...launch, env: { CLAUDE_CONFIG_DIR: claude } }, signal), null)
-  assert.equal(await generateSessionTitle('claude', id, { ...launch, env: { CLAUDE_CONFIG_DIR: claude } }, signal), 'Sensitive fixture text')
-  assert.equal(await generateSessionTitle('codex', id, { ...launch, env: { CODEX_HOME: codex } }, signal), null)
+  assert.deepEqual(await close({ COPILOT_HOME: copilot }, 'skip'), local)
+  assert.equal(await generateCloseSummary('codex', id, { ...launch, env: { CODEX_HOME: codex } }, AbortSignal.timeout(5000)), null)
+  assert.equal(await generateCloseSummary('antigravity', id, { ...launch, env: { ANTIGRAVITY_GEMINI_DIR: home } }, AbortSignal.timeout(5000)), null)
+  assert.equal(await generateCloseSummary('claude', id, { ...launch, env: { CLAUDE_CONFIG_DIR: claude } }, AbortSignal.timeout(5000)), null)
+  assert.equal(await generateSessionTitle('claude', id, { ...launch, env: { CLAUDE_CONFIG_DIR: claude } }, AbortSignal.timeout(5000)), 'Sensitive fixture text')
+  assert.equal(await generateSessionTitle('codex', id, { ...launch, env: { CODEX_HOME: codex } }, AbortSignal.timeout(5000)), null)
   assert.equal(existsSync(called), false)
+  if (process.platform === 'win32') {
+    await t.test('the Windows device policy command returns a known status', () => device.verifyRegistryCommand())
+  }
 })
 
 test('Codex summarizes real user and final reply records in its configured store', async t => {
@@ -948,6 +956,11 @@ test('Antigravity ownership uses the presence lock of the session each process i
   }
 })
 
+function workerTrace(home: string) {
+  const path = join(home, randomUUID() + '.trace')
+  return { path, read: () => existsSync(path) ? readFileSync(path, 'utf8').trimEnd().split('\n') : [] }
+}
+
 test('Copilot sends conversation only to the worker with the verified account, policy, tools and model', async t => {
   const home = await mkdtemp(join(tmpdir(), 'summary-copilot-auth-test-'))
   t.after(() => rm(home, { recursive: true, force: true }))
@@ -963,6 +976,8 @@ test('Copilot sends conversation only to the worker with the verified account, p
   await writeFile(fakeCli, `
     const assert = require('node:assert/strict')
     const fs = require('node:fs')
+    const trace = stage => fs.appendFileSync(process.env.SUMMARY_FIXTURE_TRACE, stage + '\\n')
+    trace(process.pid)
     assert.equal(process.env.COPILOT_GH_HOST, 'github.com')
     assert.equal(process.env.GH_CONFIG_DIR, require('node:path').join(process.env.COPILOT_HOME, 'gh'))
     assert.ok(!process.argv.includes('gho_fixture_native'))
@@ -1014,21 +1029,48 @@ test('Copilot sends conversation only to the worker with the verified account, p
         } else {
           assert.doesNotMatch(JSON.stringify(request), /Summary input/)
         }
+        trace(request.method)
         if (request.method === 'ping' && mode === 'hang') return
         const body = JSON.stringify({ jsonrpc: '2.0', id: request.id, result: responses[request.method] })
         process.stdout.write('Content-Length: ' + Buffer.byteLength(body) + '\\r\\n\\r\\n' + body)
       }
     })
   `)
-  const launch = { command: process.execPath, prefixArgs: [fakeCli], version: '1.0.0', cwd: home,
-    env: { COPILOT_HOME: home, OTEL_EXPORTER_OTLP_ENDPOINT: 'https://collector.invalid/' } }
-  const signal = AbortSignal.timeout(15_000)
+  const device = await summaryDevice(home, id)
+  const rpc = ['ping', 'auth.getStatus', 'managedSettings.resolve', 'session.create', 'session.managedSettings.get',
+    'session.model.getCurrent', 'session.tools.initializeAndValidate', 'session.tools.getCurrentMetadata', 'session.sendAndWait']
+  const request = (env: NodeJS.ProcessEnv = {}) => {
+    const trace = workerTrace(home)
+    const launch = { command: process.execPath, prefixArgs: [fakeCli], version: '1.0.0', cwd: home,
+      env: { COPILOT_HOME: home, OTEL_EXPORTER_OTLP_ENDPOINT: 'https://collector.invalid/', ...env, SUMMARY_FIXTURE_TRACE: trace.path } }
+    // A failed launch or an earlier rejection can produce exactly the same local preview.
+    const reached = (last: string) => {
+      const [pid, ...methods] = trace.read()
+      assert.ok(Number(pid) > 1, `worker did not start for ${last}`)
+      assert.ok(rpc.includes(last))
+      assert.deepEqual(methods, rpc.slice(0, rpc.indexOf(last) + 1))
+      return Number(pid)
+    }
+    return { launch, trace, reached }
+  }
+  const close = async (last: string | null, env?: NodeJS.ProcessEnv, probe: 'absent' | 'present' | 'error' = 'absent') => {
+    const { launch, trace, reached } = request(env)
+    const result = await device.close(launch, AbortSignal.timeout(15_000), probe)
+    if (last) reached(last)
+    else assert.deepEqual(trace.read(), [])
+    return result
+  }
   const local = { source: 'local', text: 'Summary input' }
   const model = { source: 'model', text: 'Summary from pinned login.' }
-  assert.deepEqual(await generateCloseSummary('copilot', id, launch, signal), local)
+  assert.deepEqual(await close(null), local)
   await writeFile(join(home, 'config.json'), JSON.stringify({ lastLoggedInUser: native, loggedInUsers: [native],
     copilotTokens: { 'github.com:fixture-user': 'gho_fixture_native', 'github.com:other-user': 'gho_fixture_other' } }))
-  assert.deepEqual(await generateCloseSummary('copilot', id, launch, signal), model)
+  if (process.platform === 'win32') {
+    assert.deepEqual(await close(null, {}, 'present'), local)
+    assert.deepEqual(await close(null, {}, 'error'), local)
+    assert.equal(existsSync(called), false)
+  }
+  assert.deepEqual(await close('session.sendAndWait'), model)
   const events = join(path, 'events.jsonl')
   const original = await readFile(events, 'utf8')
   const other = { type: 'session.start', data: { sessionId: '32345678-1234-4234-8234-123456789012', selectedModel: 'fixture-model' } }
@@ -1037,33 +1079,81 @@ test('Copilot sends conversation only to the worker with the verified account, p
   const second = jsonl(other, { type: 'user.message', data: { content: 'Other chat' } })
   for (const invalid of [jsonl(nested), second, original + second, original + padding + second, original + second + padding]) {
     await writeFile(events, invalid)
-    await assert.rejects(generateSessionTitle('copilot', id, launch, signal), /Copilot session/)
+    const { launch, trace } = request()
+    await assert.rejects(device.title(launch, AbortSignal.timeout(15_000), 'skip'), /Copilot session/)
+    assert.deepEqual(trace.read(), [])
   }
   assert.equal(await readFile(called, 'utf8'), 'prompt\n')
   await writeFile(events, original + jsonl(nested))
-  assert.equal(await generateSessionTitle('copilot', id, launch, signal), 'Pinned Login')
+  const title = request()
+  assert.equal(await device.title(title.launch, AbortSignal.timeout(15_000)), 'Pinned Login')
+  title.reached('session.sendAndWait')
   await writeFile(events, original)
-  const codespaces = { ...launch, env: { ...launch.env, CODESPACES: 'true', GITHUB_TOKEN: 'github_pat_fixture', COPILOT_GH_HOST: 'github.com' } }
-  assert.deepEqual(await generateCloseSummary('copilot', id, codespaces, signal), model)
-  for (const policy of ['protocol', 'server', 'unverified', 'session', 'model', 'tool']) {
-    assert.deepEqual(await generateCloseSummary('copilot', id, { ...launch, env: { ...launch.env, SUMMARY_FIXTURE_POLICY: policy } }, signal), local)
+  const codespaces = { CODESPACES: 'true', GITHUB_TOKEN: 'github_pat_fixture', COPILOT_GH_HOST: 'github.com' }
+  assert.deepEqual(await close('session.sendAndWait', codespaces), model)
+  for (const [policy, last] of Object.entries({
+    protocol: 'ping', server: 'managedSettings.resolve', unverified: 'managedSettings.resolve',
+    session: 'session.managedSettings.get', model: 'session.model.getCurrent', tool: 'session.tools.getCurrentMetadata',
+  })) {
+    assert.deepEqual(await close(last, { SUMMARY_FIXTURE_POLICY: policy }), local, policy)
   }
-  const hang = { ...launch, env: { ...launch.env, SUMMARY_FIXTURE_POLICY: 'hang' } }
-  const realTimeout = AbortSignal.timeout.bind(AbortSignal)
-  const workerTimeout = t.mock.method(AbortSignal, 'timeout', (ms: number) => realTimeout(ms === 20_000 ? 500 : ms))
-  try {
-    assert.deepEqual(await generateCloseSummary('copilot', id, hang, signal), local)
-  } finally {
-    workerTimeout.mock.restore()
-  }
+
+  const hang = { SUMMARY_FIXTURE_POLICY: 'hang' }
+  const early = request(hang)
   const canceled = new AbortController()
-  const pending = generateCloseSummary('copilot', id, hang, canceled.signal)
+  const pending = device.close(early.launch, canceled.signal, 'skip')
   canceled.abort()
   await assert.rejects(pending, { name: 'AbortError' })
+  assert.deepEqual(early.trace.read(), [])
+
+  const alive = (pid: number) => {
+    try { process.kill(pid, 0); return true } catch (error) {
+      assert.equal((error as NodeJS.ErrnoException).code, 'ESRCH')
+      return false
+    }
+  }
+  for (const reason of ['timeout', 'cancel']) {
+    const { launch, trace, reached } = request(hang)
+    const caller = new AbortController()
+    const deadline = new AbortController()
+    const limit = AbortSignal.timeout(15_000)
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal)
+    const timer = reason === 'timeout' ? t.mock.method(AbortSignal, 'timeout', (ms: number) =>
+      ms === 20_000 ? deadline.signal : realTimeout(ms)) : undefined
+    let settled = false
+    const done = () => { settled = true }
+    const result = device.close(launch, AbortSignal.any([caller.signal, limit]))
+    void result.then(done, done)
+    try {
+      // The worker deadline normally starts before launch. Trigger it only once ping is actually pending.
+      while (!settled && trace.read().length < 2) {
+        limit.throwIfAborted()
+        await delay(20)
+      }
+      const pid = reached('ping')
+      assert.ok(!settled && alive(pid))
+      if (timer) {
+        assert.equal(timer.mock.calls.filter(call => call.arguments[0] === 20_000).length, 1)
+        deadline.abort(new DOMException('Worker timeout', 'TimeoutError'))
+        assert.deepEqual(await result, local)
+      } else {
+        caller.abort()
+        await assert.rejects(result, { name: 'AbortError' })
+      }
+      while (alive(pid)) {
+        limit.throwIfAborted()
+        await delay(20)
+      }
+      reached('ping')
+    } finally {
+      timer?.mock.restore()
+      caller.abort()
+      await result.catch(() => {})
+    }
+  }
   await writeFile(join(home, 'config.json'), JSON.stringify({ lastLoggedInUser: native, loggedInUsers: [native] }))
-  const keychain = (login: string) => ({ ...launch, env: { ...launch.env, SUMMARY_FIXTURE_ACCOUNT: login } })
-  assert.deepEqual(await generateCloseSummary('copilot', id, keychain('different-user'), signal), local)
-  assert.deepEqual(await generateCloseSummary('copilot', id, keychain(native.login), signal), model)
+  assert.deepEqual(await close('auth.getStatus', { SUMMARY_FIXTURE_ACCOUNT: 'different-user' }), local)
+  assert.deepEqual(await close('session.sendAndWait', { SUMMARY_FIXTURE_ACCOUNT: native.login }), model)
   assert.equal(await readFile(called, 'utf8'), 'prompt\nprompt\nprompt\nprompt\n')
 })
 
@@ -1098,7 +1188,9 @@ test('Claude sends a conversation only to the selected model after verifying its
     for (const key of ['CLAUDE_CODE_ENHANCED_TELEMETRY_BETA', 'OTEL_LOGS_EXPORTER', 'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT', 'BETA_TRACING_ENDPOINT']) {
       assert.equal(process.env[key], undefined)
     }
+    const trace = stage => fs.appendFileSync(process.env.SUMMARY_FIXTURE_TRACE, stage + '\\n')
     if (process.argv.includes('--help')) {
+      trace('help')
       console.log('--print --restricted --tools --strict-mcp-config --settings --no-session-persistence --disable-slash-commands --input-format --output-format --model')
     } else {
       let checked = false
@@ -1110,8 +1202,11 @@ test('Claude sends a conversation only to the selected model after verifying its
           const settings = { effective: { disableAllHooks: true }, sources: [{ source: 'flagSettings' }], served_settings_state: 'ineligible' }
           if (mode === 'managed') settings.sources.push({ source: 'policySettings' })
           if (mode === 'unknown') delete settings.served_settings_state
+          assert.ok(checked)
+          trace('get_settings:' + mode)
           console.log(JSON.stringify({ type: 'control_response', response: { request_id: packet.request_id, subtype: 'success', response: settings } }))
         } else if (packet.type === 'user') {
+          trace('user')
           assert.ok(checked && line.includes('Sensitive fixture text'))
           fs.appendFileSync(${JSON.stringify(called)}, process.env.SUMMARY_FIXTURE_POLICY + '\\n')
           const model = process.argv[process.argv.indexOf('--model') + 1]
@@ -1121,20 +1216,24 @@ test('Claude sends a conversation only to the selected model after verifying its
       })
     }
   `)
-  const launch = (mode: string) => ({ command: process.execPath, prefixArgs: [fakeCli], version: '1.0.0', cwd: home,
-    env: { CLAUDE_CONFIG_DIR: home, SUMMARY_FIXTURE_POLICY: mode, ANTHROPIC_BASE_URL: base,
+  const launch = (mode: string, trace = workerTrace(home)) => ({ command: process.execPath, prefixArgs: [fakeCli], version: '1.0.0', cwd: home,
+    env: { CLAUDE_CONFIG_DIR: home, SUMMARY_FIXTURE_TRACE: trace.path, SUMMARY_FIXTURE_POLICY: mode, ANTHROPIC_BASE_URL: base,
       CLAUDE_CODE_ENABLE_TELEMETRY: '1', CLAUDE_CODE_ENHANCED_TELEMETRY_BETA: '1', OTEL_LOGS_EXPORTER: 'otlp',
       OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: `${base}/v1/logs`, BETA_TRACING_ENDPOINT: `${base}/v1/traces` } })
-  const signal = AbortSignal.timeout(15_000)
-  assert.equal(await generateCloseSummary('claude', id, launch('managed'), signal), null)
-  assert.equal(await generateCloseSummary('claude', id, launch('unknown'), signal), null)
-  assert.deepEqual(await generateCloseSummary('claude', id, launch('clear'), signal), { source: 'model', text: 'A verified summary.' })
+  for (const mode of ['managed', 'unknown']) {
+    const trace = workerTrace(home)
+    assert.equal(await generateCloseSummary('claude', id, launch(mode, trace), AbortSignal.timeout(15_000)), null)
+    assert.deepEqual(trace.read(), ['help', 'get_settings:' + mode])
+    assert.equal(existsSync(called), false)
+    assert.equal(requests.length, 0)
+  }
+  assert.deepEqual(await generateCloseSummary('claude', id, launch('clear'), AbortSignal.timeout(15_000)), { source: 'model', text: 'A verified summary.' })
   assert.equal(await readFile(called, 'utf8'), 'clear\n')
   assert.deepEqual(requests.map(request => request.path), ['/model'])
   const request = JSON.parse(requests[0]!.body)
   assert.equal(request.model, 'claude-model')
   assert.match(request.message.content[0].text, /Sensitive fixture text/)
-  assert.equal(await generateSessionTitle('claude', id, launch('clear'), signal), 'A verified summary')
+  assert.equal(await generateSessionTitle('claude', id, launch('clear'), AbortSignal.timeout(15_000)), 'A verified summary')
   assert.equal(JSON.parse(requests[1]!.body).model, 'claude-model')
 
   const turn = (uuid: string, parentUuid: string | null, role: string, content: string) =>
@@ -1146,8 +1245,8 @@ test('Claude sends a conversation only to the selected model after verifying its
     turn('new', 'root', 'user', 'Sensitive fixture text'),
     turn('last', 'new', 'assistant', 'Active reply'),
   ))
-  assert.equal((await readTitleContext('claude', id, launch('clear').env, signal))?.local.request, 'Sensitive fixture text')
-  assert.equal(await generateSessionTitle('claude', id, launch('clear'), signal), 'A verified summary')
+  assert.equal((await readTitleContext('claude', id, launch('clear').env, AbortSignal.timeout(15_000)))?.local.request, 'Sensitive fixture text')
+  assert.equal(await generateSessionTitle('claude', id, launch('clear'), AbortSignal.timeout(15_000)), 'A verified summary')
   const sent = JSON.parse(requests[2]!.body).message.content[0].text
   assert.doesNotMatch(sent, /payroll/)
   assert.match(sent, /Active reply/)
@@ -1165,7 +1264,7 @@ test('Claude sends a conversation only to the selected model after verifying its
     { id: 2, score: 95, title: 'Transit card design' },
     { id: 3, score: 10, title: 'Check tests' },
   ])
-  assert.equal(await generateSessionTitle('claude', id, launch('clear'), signal), 'Transit card design')
+  assert.equal(await generateSessionTitle('claude', id, launch('clear'), AbortSignal.timeout(15_000)), 'Transit card design')
   assert.equal(requests.length, 4)
   const prompt = JSON.parse(requests[3]!.body).message.content[0].text
   assert.match(prompt, /Score each request/)
@@ -1179,13 +1278,15 @@ test('Claude sends a conversation only to the selected model after verifying its
   assert.ok(messages.some(m => m.role === 'assistant'))
   assert.ok(messages.length <= MAX_MESSAGES && messages.reduce((n, m) => n + m.text.length, 0) <= MAX_CONTEXT)
   responseText = '[{"id":1,"score":9'
-  assert.equal(await generateSessionTitle('claude', id, launch('clear'), signal), 'Design transit cards')
+  assert.equal(await generateSessionTitle('claude', id, launch('clear'), AbortSignal.timeout(15_000)), 'Design transit cards')
+  assert.equal(requests.length, 5)
   await writeFile(join(project, id + '.jsonl'), jsonl(
     turn('old', null, 'user', 'Discarded request'),
     turn('gap', 'old', 'assistant', ' '.repeat(2 * 1024 * 1024)),
     turn('last', 'missing', 'assistant', 'Unrelated reply'),
   ))
-  assert.equal(await generateSessionTitle('claude', id, launch('clear'), signal), null)
+  assert.equal(await generateSessionTitle('claude', id, launch('clear'), AbortSignal.timeout(15_000)), null)
+  assert.equal(requests.length, 5)
 })
 
 test('cancelling a close summary during the help check ends what the CLI started too', async t => {
