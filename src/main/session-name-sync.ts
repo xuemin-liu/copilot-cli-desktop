@@ -98,10 +98,10 @@ const MAX_UNRECORDED = 32
 /** A prompt's text as typed and as the session records it, compared whole: line endings and surrounding space aside. */
 const recordedText = (text: string): string => text.replace(/\r\n?/g, '\n').trim()
 
-// Built-in controls that can complete without a root user message. Keep skills,
-// agent prompts and commands that start a new conversation out of this set.
 /** Copilot commands that change the session and leave the prompt box in place. Anything else may open a panel. */
 const KEEPS_PROMPT = /^\/(?:new|clear|(?:cwd|cd)\s+\S.*)$/
+// Built-in controls that can complete without a root user message. Keep skills,
+// agent prompts and commands that start a new conversation out of this set.
 const PANEL_COMMANDS = new Set([
   '/add-dir', '/agent', '/allow-all', '/bug', '/cd', '/compact', '/config', '/context', '/copy', '/cwd',
   '/diff', '/env', '/experimental', '/export', '/feedback', '/find', '/help', '/ide', '/instructions',

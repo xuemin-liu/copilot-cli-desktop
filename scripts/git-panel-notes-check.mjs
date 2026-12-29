@@ -1,7 +1,7 @@
 // Exercise the real Git panel, preload, Git reads, persisted notes and CLI requests.
 // Only the terminal participant is simulated. Its response is deliberately deterministic.
 import assert from 'node:assert/strict'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { GitDiffNotesService, gitDiffNotesStorePath } from '../dist/src/main/git-diff-notes.js'
 
@@ -48,6 +48,15 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
     },
     onChanged: payload => window.webContents.send('desktop:git-notes-changed', payload),
   })
+  // A slow read of all changes, so a click that waits for the pause between reads would show.
+  const overview = { reads: 0, summary: { text: 'Names are in capitals.', savedAt: '', outdated: false }, reason: 'not-checked' }
+  ipcMain.handle('desktop:git-notes-overview', async () => {
+    overview.reads++
+    const { summary, reason } = overview
+    await new Promise(resolve => setTimeout(resolve, 3000))
+    return { repoFolder: '', files: reason ? [{ path: 'b.txt', staged: true, changes: 0, explained: 0, missing: [], reason }] : [], moreFiles: 0, summary }
+  })
+  ipcMain.handle('desktop:git-notes-clear-summary', () => { overview.summary = null })
   let seeded
   ipcMain.handle('desktop:git-diff-context', (event, ...args) => notes.reportDiffContext(event.sender.id, ...args))
   ipcMain.handle('desktop:git-notes-get', async (event, profile, repo, ...args) => {
@@ -57,6 +66,8 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
   })
   ipcMain.handle('desktop:git-notes-reattach', (event, ...args) => notes.reattachFromUi(event.sender.id, ...args))
   ipcMain.handle('desktop:git-notes-clear', (event, profile, ...args) => notes.clearFileNotesFromUi(profile, event.sender.id, ...args))
+  ipcMain.handle('desktop:git-notes-conversations', (_event, profile) => notes.listConversations(profile))
+  ipcMain.handle('desktop:git-notes-clear-conversations', (_event, ...args) => notes.clearConversations(...args))
   ipcMain.handle('desktop:git-notes-request', async (event, report, owner, refresh) => {
     const { scope } = await notes.prepareRefresh(event.sender.id, report, 'session', owner, refresh)
     const invoke = request => notes.handleCliRequest('session', profileId, owner, { ...request, contextId: scope.contextId })
@@ -71,6 +82,22 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
 
   return async ({ ui, until, click, clickByText, screenshot, replaceEditorText }) => {
     await until('!!document.querySelector(".git-group")', 'file list')
+    // A click acts at once, however long the reads take.
+    const within = async (expression, what) => {
+      const started = Date.now()
+      await until(expression, what)
+      assert.ok(Date.now() - started < 2500, `${what} took ${Date.now() - started} ms`)
+    }
+    const button = text => `[...document.querySelectorAll('.git-notes-overview button')].some(node => node.textContent === '${text}')`
+    await until(button('Remove summary') + ' && ' + button('Check again'), 'a summary, and files that were not looked at')
+    await clickByText('.git-notes-overview button', 'Remove summary')
+    await within('!document.querySelector(".git-notes-summary")', 'the summary goes')
+    const { reads } = overview
+    overview.reason = null
+    await clickByText('.git-notes-overview button', 'Check again')
+    await within(`!(${button('Check again')})`, 'a new read starts')
+    assert.equal(overview.reads, reads + 1)
+    await until('!document.querySelector(".git-notes-missing")', 'nothing is left to look at')
     await clickByText('.git-group[aria-label="Staged"] .git-entry', 'b.txt')
     await until('document.querySelectorAll(".git-diff-notes-unanchored summary").length === 3', 'three collapsed groups', 120_000)
     assert.equal(await ui('document.querySelectorAll(".git-diff-notes-unanchored details[open]").length'), 0)
@@ -158,11 +185,38 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
     await clickByText('.git-diff-notes-bar button', 'Clear notes and questions')
     await until('document.querySelector(".git-diff-notes-bar").innerText.includes("Clear 39 current threads")', 'count before clearing')
     await clickByText('.git-diff-notes-bar button', 'Cancel')
+    await until('document.querySelector(".git-diff-notes-bar").innerText.includes("Clear working tree notes (1)")', 'choices restored')
     await clickByText('.git-diff-notes-bar button', 'Clear working tree notes (1)')
     await clickByText('.git-diff-notes-bar button', 'Confirm clear')
     await until('!document.querySelector(".git-diff-notes-bar").innerText.includes("working tree")', 'cleared only leftovers')
     assert.equal(await messages(), 20)
     assert.equal(await ui('document.querySelectorAll(".git-diff-note").length'), 39)
+
+    // Five other files fill the workspace with conversations. Clearing one of them makes room, and the panel says so at once.
+    const store = gitDiffNotesStorePath(directory, profileId)
+    const saved = JSON.parse(await readFile(store, 'utf8'))
+    const { repoFolder } = Object.values(saved.buckets)[0]
+    const createdAt = new Date().toISOString()
+    for (let file = 1; file <= 5; file++) {
+      const path = 'other' + file + '.txt'
+      saved.buckets[repoFolder + '\0working\0' + path] = { repoFolder, path, staged: false, notes: Array.from({ length: 95 }, (_, i) => ({
+        id: 'n-' + file + String(i).padStart(7, '0'), side: 'new', startLine: i + 1, endLine: i + 1, quote: '+x', redacted: false, body: 'Explanation',
+        createdAt, updatedAt: createdAt, thread: [{ id: 'q-' + file + String(i).padStart(7, '0'), role: 'user', text: 'Why?', status: 'answered', createdAt }] })) }
+    }
+    await writeFile(store, JSON.stringify(saved))
+    notes.invalidateWorkspace(profileId)
+    window.webContents.send('desktop:git-notes-changed', { profileId, repoFolder, path: 'b.txt', staged: true })
+    await until('!!document.querySelector(".git-notes-limit")', 'the workspace is full')
+    await clickByText('.git-notes-limit button', 'Review conversations')
+    await until('document.querySelectorAll(".git-notes-limit details").length >= 5', 'conversations of the other files')
+    const limitButton = text => `[...document.querySelectorAll('.git-notes-limit details[open] button')].some(button => button.textContent === '${text}')`
+    await ui('[...document.querySelectorAll(".git-notes-limit details")].find(node => node.textContent.includes("other1.txt")).open = true')
+    await until(limitButton('Clear these conversations'), 'one file opened')
+    await clickByText('.git-notes-limit details[open] button', 'Clear these conversations')
+    await until(limitButton('Confirm clear'), 'confirmation')
+    await clickByText('.git-notes-limit details[open] button', 'Confirm clear')
+    await until('!document.querySelector(".git-notes-limit")', 'the message goes away once there is room')
+    assert.equal(await messages(), 20, 'the open file keeps its conversation')
     return sizes
   }
 }
