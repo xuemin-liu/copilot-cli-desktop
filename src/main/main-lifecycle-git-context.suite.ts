@@ -895,7 +895,8 @@ for (const cli of ['claude', 'codex', 'antigravity'] as const) test(
   for (const rows of [6, 24]) {
     draw([])
     await reach('idle')
-    await pause(400)
+    // Desktop waits for a settled screen, and for two seconds after the last Enter.
+    await pause(2_100)
     spawn.written.length = 0
     const outcome = h.request<GitNotesRequestOutcome>('desktop:git-notes-request', report, id)
     const text = await Promise.race([outcome.then(early => assert.fail(JSON.stringify(early))),
