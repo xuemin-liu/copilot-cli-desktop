@@ -539,7 +539,7 @@ export function composeNoteQuestionPrompt(input: NoteQuestionPromptInput): strin
     `2. Otherwise fix it in the working tree with the smallest change that solves it, and run the tests that cover it. Do not commit, stage or change anything else.${input.commit ? ' The note is about a commit. Leave that commit as it is.' : ''}`,
     `3. Reply in the Git diff panel. A terminal reply alone will not appear there. ${GIT_REPLY_WRITING} ${GIT_NOTE_STYLE}`,
     ...(input.commit ? [`   Pipe your answer to \`${helper} reply ${input.noteId} ${input.questionId}\` and check that it succeeds.`] : [
-      `   Save this as a UTF-8 JSON file outside the repository, run \`${helper} reply JSON_FILE\` and check that it succeeds:`,
+      `   Pipe JSON like this to \`${helper} reply\` and check that it succeeds. If the shell cannot pipe it, pass a UTF-8 JSON file instead.`,
       `   ${inputJson}`,
       '   fixed moves the note to the code after the fix. Use the line numbers of the changed file, and explain the new behavior in body. Leave fixed out if you changed nothing or the lines are gone.',
     ]),

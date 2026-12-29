@@ -364,7 +364,7 @@ if (!process.versions.electron) {
       if (isPicker) picker.inject?.(actual.args, index)
       const home = args[1] === 'worker' && !isPicker ? [${JSON.stringify('HOME=' + temporary)}] : []
       actual.args.splice(index + 1, 0, '/usr/bin/env', ...home, 'COPILOT_DISABLE_KEYTAR=1', ${JSON.stringify('COPILOT_HOME=' + temporary + '/copilot-home')}, ...${JSON.stringify(provider)})
-      if (${Boolean(port) && !restricted && (!gitPrompts || gitQuestions)} && args[2]?.some(a => /^--(session-id|resume)=/.test(a))) actual.args.push('--allow-tool=shell')
+      if (${Boolean(port) && !restricted && (!gitPrompts || gitQuestions)} && args[2]?.some(a => /^--(session-id|resume)=/.test(a))) actual.args.push('--allow-tool=shell', '--allow-tool=write')
       return actual
     }`
   const isolatedUrl = 'data:text/javascript,' + encodeURIComponent(isolated)
