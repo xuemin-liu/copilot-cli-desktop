@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import { wslLaunch } from '../dist/src/main/wsl-process.js'
 
@@ -46,6 +47,16 @@ function linuxServer() {
     reply({ number, state: 'open', user, head: { ref: number === 13 ? 'feat/task' : 'feat/review', sha, repo },
       base: { ref: 'main', sha: base, repo } })
   })
+  // Watch the host's finish markers here. Synchronously launching wsl.exe
+  // on every poll stalls Electron while it is processing reviewer requests.
+  for (const marker of ['pr-reviewed', 'delivered']) {
+    const path = root + '/' + marker
+    fs.watchFile(path, { persistent: false, interval: 150 }, stat => {
+      if (!stat.isFile()) return
+      fs.unwatchFile(path)
+      console.log(marker)
+    })
+  }
   server.listen(0, '127.0.0.1', () => console.log('http://127.0.0.1:' + server.address().port))
   process.stdin.on('end', () => server.close()).resume()
 }
@@ -53,8 +64,11 @@ function linuxServer() {
 export async function startReviewForge(distro, linux, temporary, root) {
   const cmd = wslLaunch({ ...distro, root: '/' }, 'node', ['-e', '(' + linuxServer.toString() + ')()', root])
   const child = spawn(cmd.file, cmd.args, { cwd: cmd.cwd, env: cmd.env, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] })
-  const origin = String((await Promise.race([once(child.stdout, 'data'), once(child, 'exit')]))[0]).trim()
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
+  const origin = String((await Promise.race([once(lines, 'line'), once(child, 'exit')]))[0]).trim()
   assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/)
+  const completed = new Set()
+  lines.on('line', line => completed.add(line))
   child.unref()
   child.stdin.unref()
   child.stdout.unref()
@@ -69,9 +83,9 @@ export async function startReviewForge(distro, linux, temporary, root) {
         await ipc('writeTab', tab.id, '\r')
       }
       await submit('/review-and-fix-pr', origin + '/org/repo/pulls/12')
-      await until(() => linux('pr-reviewed', temporary) === 'true', 'approval after Linux re-review', 120_000)
+      await until(() => completed.has('pr-reviewed'), 'approval after Linux re-review', 120_000)
       await submit('/deliver-pr', 'wsl-deliver-check')
-      await until(() => linux('delivered', temporary) === 'true', 'Linux delivery vote and PR review', 120_000)
+      await until(() => completed.has('delivered'), 'Linux delivery vote and PR review', 120_000)
       const notes = JSON.parse(linux('notes', temporary))
       assert.deepEqual(notes.map(note => note.number), [12, 12, 13])
       assert.match(notes[0].body, /Blocking:/)

@@ -242,7 +242,6 @@ function fixture() {
     return
   }
   if (action === 'notes') return process.stdout.write(fs.readFileSync(base + '/notes'))
-  if (['found', 'pr-reviewed', 'delivered'].includes(action)) return process.stdout.write(String(fs.existsSync(root + '/' + action)))
   if (action === 'hook') return process.stdout.write(String(fs.existsSync(root + '/.git/ran-hook')))
   if (action === 'voted') return process.stdout.write(String(fs.existsSync(root + '/vote')))
   if (action === 'review-result' && /^(-(?:code|mismatch|required|patch|repeat|denied|auto))?$/.test(process.argv[4] ?? '')) {

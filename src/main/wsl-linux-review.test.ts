@@ -102,7 +102,7 @@ test('Copilot takes its only prompt from stdin and reports JSON events without s
   const args = reviewArgs({ id: 'review', cli: 'copilot', model: 'example', reasoningEffort: 'high' })
   assert.deepEqual(args, [
     '--no-auto-update', '--no-custom-instructions', '--disable-builtin-mcps', '--available-tools=view,glob,grep',
-    '--sync-session=off', '--output-format', 'json', '--model', 'example', '--reasoning-effort', 'high',
+    '--sync-session=off', '--stream=off', '--output-format', 'json', '--model', 'example', '--reasoning-effort', 'high',
   ])
 })
 
@@ -127,6 +127,28 @@ test('Copilot reads the complete UTF-8 patch and only its final answer reaches t
   const pr = { ...turn, mode: 'pr', changes: '', snapshot: '', verification: 'deep' } as const
   const verdict = '{"verdict":"approved"}'
   assert.equal(await runLinuxReview(copilotFixture("return '" + verdict + "'"), '/tmp', pr, signal), verdict)
+})
+
+test('Copilot can read many files without spending the reply budget on tool results', linux, async () => {
+  const turn = { kind: 'post', round: 1, post: 'Check', replies: '', changes: '', snapshot: 'a'.repeat(64) } as const
+  const run = (files: number, noise = 0) => runLinuxReview(fixture(String.raw`
+    const input = require('fs').readFileSync(0, 'utf8')
+    const receipt = input.split('\nReceipt: ').at(-1)
+    const content = '界'.repeat(6144) + '\n' + receipt
+    const emit = (type, data) => console.log(JSON.stringify({ type, data }))
+    emit('user.message', { content: input })
+    emit('assistant.message', { content: 'Checking files', toolRequests: [{ name: 'view' }] })
+    for (let i = 0; i < ${files}; i++) {
+      emit('tool.execution_complete', { result: { content, detailedContent: content } })
+    }
+    if (${noise}) emit('session.info', { message: 'x'.repeat(${noise}) })
+    emit('assistant.message', { content: 'Verified\n' + receipt })
+    console.log(JSON.stringify({ type: 'result', exitCode: 0 }))
+  `), '/tmp', turn, new AbortController().signal)
+  // Sixty 18 KiB views already produce more than 2 MiB of JSONL on both tested CLIs.
+  assert.equal(await run(60), 'Verified')
+  await assert.rejects(run(60, 2 * 1024 * 1024), /output exceeded the size limit/)
+  await assert.rejects(run(460), /output exceeded the size limit/)
 })
 
 test('Copilot rejects incomplete input, stale receipts and unsuccessful or malformed event streams', linux, async () => {
