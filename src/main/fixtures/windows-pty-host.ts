@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import childProcess from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { existsSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -35,7 +36,13 @@ async function waitFor(check: () => boolean, message: string): Promise<void> {
 
 const exits: number[] = []
 let output = ''
-terminal.onData(chunk => { output += chunk })
+const startedAt = performance.now()
+const elapsed = () => Math.round(performance.now() - startedAt)
+let firstDataMs: number | undefined
+terminal.onData(chunk => {
+  if (chunk) firstDataMs ??= elapsed()
+  output += chunk
+})
 terminal.onExit(event => {
   exits.push(event.exitCode)
   // Both PtySession and tool terminals dispose on natural exit.
@@ -60,6 +67,38 @@ try {
     pty.resume()
   } else if (!natural) {
     if (mode === 'kill' || mode === 'dispose' || mode === 'drain') {
+      // ConPTY can send setup bytes before cmd processes its first command.
+      // Give the shell and the GUI separate waits within the host's 45 s limit.
+      let shellReadyMs: number | undefined
+      let launchMs: number | undefined
+      const checkStartup = (timedOut = false) => {
+        const shellAlive = alive(shell)
+        const ptyExitReceived = exits.length > 0
+        if (shellAlive && !ptyExitReceived && !timedOut) return
+        const reason = !shellAlive || ptyExitReceived ? 'Shell exited during startup'
+          : firstDataMs === undefined ? 'No PTY output'
+          : launchMs === undefined ? 'Shell did not respond' : 'GUI child did not start'
+        const now = elapsed()
+        assert.fail(`${reason} (elapsedMs=${now}, firstDataMs=${firstDataMs ?? 'none'}, ` +
+          `shellReadyMs=${shellReadyMs ?? 'none'}, launchMs=${launchMs ?? 'none'}, ` +
+          `guiWaitMs=${launchMs === undefined ? 'none' : now - launchMs}, ` +
+          `shellAlive=${shellAlive}, ptyExitReceived=${ptyExitReceived})`)
+      }
+      const waitForStartup = async (ready: () => boolean) => {
+        const until = performance.now() + 12_000
+        while (!ready()) {
+          checkStartup(performance.now() >= until)
+          await delay(20)
+        }
+        checkStartup()
+      }
+
+      // Only cmd removes the caret. Input echo alone cannot match this reply.
+      const token = randomUUID().slice(0, 8)
+      terminal.write(`echo pty-^responsive-${token}\r`)
+      await waitForStartup(() => output.includes(`pty-responsive-${token}`))
+      shellReadyMs = elapsed()
+
       // A GUI app launched from the shell shares its watchdog job, but isn't
       // attached to the console. Ask it to acknowledge a file after close.
       gui = mkdtempSync(join(tmpdir(), 'pty-gui-'))
@@ -68,12 +107,16 @@ try {
         var fs = new ActiveXObject('Scripting.FileSystemObject');
         var dir = fs.GetParentFolderName(WScript.ScriptFullName);
         fs.CreateTextFile(fs.BuildPath(dir, 'started')).Close();
-        while (!fs.FileExists(fs.BuildPath(dir, 'check'))) WScript.Sleep(50);
+        var check = fs.BuildPath(dir, 'check');
+        while (fs.FolderExists(dir) && !fs.FileExists(check)) WScript.Sleep(50);
+        if (!fs.FileExists(check)) WScript.Quit(0);
         fs.CreateTextFile(fs.BuildPath(dir, 'done')).Close();
         fs.MoveFile(fs.BuildPath(dir, 'done'), fs.BuildPath(dir, 'survived'));
       `)
+      checkStartup()
+      launchMs = elapsed()
       terminal.write(`start "" "${windowsSystemExecutable('wscript.exe')}" //B //T:35 "${script}"\r`)
-      await waitFor(() => existsSync(join(gui!, 'started')), 'GUI child did not start')
+      await waitForStartup(() => existsSync(join(gui!, 'started')))
     }
     // start /b leaves a separate console client behind when cmd exits.
     terminal.write(`start "" /b "${process.execPath}" -e "console.log('ready-'+process.pid+'!');setTimeout(()=>{},35000)"\r`)
