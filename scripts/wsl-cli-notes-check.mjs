@@ -296,12 +296,12 @@ if (!process.versions.electron) {
       && Date.now() - sessionLastOutputAt.get(tabId) > 2000, 'an idle, empty prompt box ' + label, 40_000)
     await until(async () => (await tab()).gitNotesReady, 'notes for this session')
     // Claude Code can first ask whether auto mode should be the default, also after it showed its prompt box. Escape declines.
-    let declined = cli !== 'claude'
+    // One pressed before the question takes keys is lost, so press again while it stands.
     await until(async () => {
-      if (!declined && session.composer?.state !== 'empty' && /esc\s*to\s*decline/.test(await screen())) {
-        declined = true
+      if (cli === 'claude' && session.composer?.state !== 'empty' && /esc\s*to\s*decline/.test(await screen())) {
         await delay(1000)
-        await ipc('writeTab', tabId, '\x1b')
+        if (session.composer?.state !== 'empty') await ipc('writeTab', tabId, '\x1b')
+        await delay(1000)
       }
       return Date.now() - sessionLastOutputAt.get(tabId) > 3000 && session.composer?.state === 'empty'
     }, 'the first prompt box')
