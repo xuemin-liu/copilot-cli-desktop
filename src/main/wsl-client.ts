@@ -49,7 +49,7 @@ export class WslReadTimeout extends Error {}
 export class WslReviewerCleanupError extends Error {}
 
 const READ_OPS: ReadonlySet<WslRequest['op']> = new Set([
-  'desktop-current', 'prompt-status', 'packs', 'plugins', 'browse', 'profile-check',
+  'desktop-current', 'prompt-status', 'git-question-readiness', 'packs', 'plugins', 'browse', 'profile-check',
   'list', 'open', 'read', 'file-proof', 'file-worktree', 'file-asset', 'quote-source', 'reveal-size',
   'clis', 'session-title', 'session-folder', 'connect', 'session-export', 'transfer-ready', 'session-name', 'conversation-view',
   'switch-read', 'fan-out-base', 'fan-out-inspect',
@@ -597,7 +597,8 @@ export class WslClient {
       this.close(new Error(request.op === 'browse' ? message : 'WSL timed out. Check the Linux workspace and reopen the tab.'))
       // A checkout gets the time the person allows worktrees, and a minute more so Linux Git reports its own timeout first.
     }, budget ? budget.hostMs : request.op === 'checkpoints' ? 660_000 : request.op === 'cli-version' ? 25_000
-      : request.op === 'prompt-status' || request.op === 'desktop-current' ? 3000 : request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000
+      : request.op === 'prompt-status' || request.op === 'desktop-current' || request.op === 'git-question-readiness' ? 3000
+      : request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000
       : request.op === 'tier-run' || request.op === 'tier-prepare' || request.op === 'reviewer-turn' || request.op === 'reviewer-open' ? 660_000
       : request.op === 'usage' || request.op === 'session-name' || request.op === 'conversation-view' ? 3000 : request.op === 'quota' ? 25_000
       : request.op === 'change-plugin' ? 240_000
