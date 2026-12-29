@@ -27,7 +27,7 @@ import type { GitSyncKind } from './GitSyncBar.js'
 import { CommentRecovery, GitDiffView, createCommentDraft, createNoteDrafts, diffChangeSignature } from './GitDiffView.js'
 import { CacheRecoveryResult, GitWorktreeList } from './GitWorktreeList.js'
 import type { WorktreeSession } from './GitWorktreeList.js'
-import type { DiffCommentAnchor, DiffCursor } from './GitDiffView.js'
+import type { DiffCommentAnchor, DiffCursor, DiffScroll } from './GitDiffView.js'
 import { anchorMovedComments, bucketKey, moveCommentBucket, orderedComments, pruneCommentBuckets, removeCommentBucket, updateCommentBucket } from '../diff-comments.js'
 import type { DiffCommentBuckets } from '../diff-comments.js'
 import { GIT_HANDOFF_LIMITS } from '../../main/tool-tabs.js'
@@ -1053,6 +1053,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   // These outlive the diff view (including WSL resubscription). A draft belongs to its original file and side.
   const commentDraft = useMemo(createCommentDraft, [profileId, selectionKey, folder])
   const commentScope = JSON.stringify([picked?.repoId, picked?.path, picked?.staged, wholeFile])
+  // The picked path and side survive a released WSL subscription. Live repo and entry IDs do not.
+  const diffScroll = useMemo<DiffScroll>(() => ({ position: null }), [profileId, selectionKey, folder, commentScope, tab, overviewOpen])
   // Every note has its own ID, so a draft waits while the person looks at another file.
   const noteDrafts = useMemo(createNoteDrafts, [profileId, selectionKey, folder])
   const amending = amend !== null && amend.repoId === stateKey
@@ -1186,12 +1188,14 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const [aiNotes, setAiNotes] = useState<{
     key: string; items: GitDiffNote[]; diffKey: string; display: string; withheldReason: GitNotesWithheldReason | null; full?: 'file' | 'workspace' | undefined
   } | null>(null)
-  const [notesFailure, setNotesFailure] = useState<{ key: string; message: string } | null>(null)
+  const [notesFailure, setNotesFailure] = useState<{ key: string; diffKey: string; display: string; message: string } | null>(null)
   const [notesReload, setNotesReload] = useState<{ event?: GitDiffNotesChangedEvent }>({})
   const [askedDiffs] = useState(() => new WeakMap<GitDiff, string>())
   const display = useMemo(() => diff ? diffFingerprintText(diff.value) : '', [diff])
   const sameDisplay = aiNotes?.key === notesKey && aiNotes.diffKey === diff?.key && aiNotes.display === display
   const currentAiNotes = sameDisplay ? aiNotes.items : []
+  // A failed read settles this layout without making the notes ready for actions.
+  const failedDisplay = notesFailure?.key === notesKey && notesFailure.diffKey === diff?.key && notesFailure.display === display
   // Report the currently visible diff selection to main so the CLI's `git-notes current` knows which file is open.
   useEffect(() => {
     if (!toolTabId || !window.copilotDesktop.gitDiffContext) return
@@ -1220,7 +1224,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   }, [profileId, selection?.path])
   useEffect(() => {
     if (!repo || !selection || !notesKey || !diffKey || !diffReady || !window.copilotDesktop.gitNotesGet) {
-      if (!notesKey) setAiNotes(null)
+      if (!notesKey) {
+        setAiNotes(null)
+        setNotesFailure(null)
+      }
       return
     }
     let stale = false
@@ -1243,7 +1250,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     void load()
       .catch((cause: unknown) => {
         if (!stale) {
-          setNotesFailure({ key, message: errorMessage(cause) })
+          setNotesFailure({ key, diffKey, display, message: errorMessage(cause) })
           setAiNotes(current => current?.key === key ? null : current)
           setNoteJump(null)
         }
@@ -2258,6 +2265,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                       {!diffError && selectedEntry === null && currentStatus?.truncated && <p className="git-message" role="status">This file is outside the displayed changes.</p>}
                       {diff && diff.scope === diffScope && (
                         <GitDiffView key={diff.scope} diff={diff.value} cursor={activeCursor}
+                          {...(wsl && !noteJump ? { scroll: {
+                            memory: diffScroll, display, active,
+                            noteLayout: sameDisplay ? 'ready' : failedDisplay || !window.copilotDesktop.gitNotesGet ? 'unavailable' : 'pending',
+                          } } : {})}
                           {...(wholeFile ? { navigation: { toolbar: changeToolbar, ready: diffReady } } : {})}
                           {...(detached || !diffReady ? {} : { onCursor: (anchor: DiffCursor) => setCursor({ scope: cursorScope, diffText: diff.value.text, anchor, id: ++cursorSequence.current, declined: false }) })}
                           comments={{ refreshing: !diffReady, draft: commentDraft, scope: commentScope, askUnavailable,
