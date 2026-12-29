@@ -1188,14 +1188,16 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const diffReady = !!diff && diff.key === diffKey && !waitingForStatus && !diffError && !currentStatusError
   const notesKey = repo && selection ? JSON.stringify([profileId, repo.id, selection.path, selection.staged]) : null
   const [aiNotes, setAiNotes] = useState<{
-    key: string; items: GitDiffNote[]; diffKey: string; display: string; withheldReason: GitNotesWithheldReason | null; full?: 'file' | 'workspace' | undefined
+    key: string; items: GitDiffNote[]; diff: GitDiff; diffKey: string; display: string; withheldReason: GitNotesWithheldReason | null; full?: 'file' | 'workspace' | undefined
   } | null>(null)
   const [notesFailure, setNotesFailure] = useState<{ key: string; diffKey: string; display: string; message: string } | null>(null)
   const [notesReload, setNotesReload] = useState<{ event?: GitDiffNotesChangedEvent }>({})
   const [askedDiffs] = useState(() => new WeakMap<GitDiff, string>())
   const display = useMemo(() => diff ? diffFingerprintText(diff.value) : '', [diff])
   const sameDisplay = aiNotes?.key === notesKey && aiNotes.diffKey === diff?.key && aiNotes.display === display
-  const currentAiNotes = sameDisplay ? aiNotes.items : []
+  // Without the code, the notes are all there is to read. Keep them with their own diff until the next ones are here.
+  const heldNotes = notesOnly && !sameDisplay && aiNotes?.key === notesKey ? aiNotes : null
+  const currentAiNotes = sameDisplay ? aiNotes.items : heldNotes?.items ?? []
   // A failed read settles this layout without making the notes ready for actions.
   const failedDisplay = notesFailure?.key === notesKey && notesFailure.diffKey === diff?.key && notesFailure.display === display
   // Report the currently visible diff selection to main so the CLI's `git-notes current` knows which file is open.
@@ -1248,7 +1250,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       if (!stale) setNotesFailure(null)
       if (!stale) setAiNotes(current => result.threadOnly && current?.key === key && current.diffKey === diffKey && current.display === display
         ? { ...current, items: mergeNoteThreads(current.items, result.notes), full: result.full }
-        : { key, items: result.notes, diffKey, display, withheldReason: result.withheldReason, full: result.full })
+        : { key, items: result.notes, diff: diff.value, diffKey, display, withheldReason: result.withheldReason, full: result.full })
     }
     void load()
       .catch((cause: unknown) => {
@@ -2309,9 +2311,9 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                       {diffError && <p className="git-message git-message-error" role="alert">{diffError}</p>}
                       {!diffError && selectedEntry === null && currentStatus?.truncated && <p className="git-message" role="status">This file is outside the displayed changes.</p>}
                       {diff && diff.scope === diffScope && (
-                        <GitDiffView key={diff.scope} diff={diff.value} cursor={activeCursor} notesOnly={notesOnly}
-                          {...(wsl && !noteJump && !notesOnly ? { scroll: {
-                            memory: diffScroll, display, active,
+                        <GitDiffView key={diff.scope} diff={heldNotes?.diff ?? diff.value} cursor={activeCursor} notesOnly={notesOnly}
+                          {...(wsl && !noteJump ? { scroll: {
+                            memory: diffScroll, display: notesOnly ? 'notes:' + display : display, active,
                             noteLayout: sameDisplay ? 'ready' : failedDisplay || !window.copilotDesktop.gitNotesGet ? 'unavailable' : 'pending',
                           } } : {})}
                           {...(wholeFile ? { navigation: { toolbar: changeToolbar, ready: diffReady } } : {})}
@@ -2323,7 +2325,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                               ? { onSend: (anchor, text) => keepSubscribed(sendLine(anchor, text)) } : {}),
                             ...(canInsert ? { onAddToPrompt: addLineToPrompt } : { promptUnavailable: noPromptTarget }) }}
                           notes={{
-                            drafts: noteDrafts, items: currentAiNotes, refreshing: !notesReady, busy: notesBusy,
+                            drafts: noteDrafts, items: currentAiNotes, refreshing: !notesReady, held: !!heldNotes, busy: notesBusy,
                             verifyUnavailable, refreshUnavailable,
                             ...(!wholeFile && notesKey ? { onReveal: (note: GitDiffNote) => {
                               setNoteJump({ key: notesKey, note })
