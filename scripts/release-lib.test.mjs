@@ -585,6 +585,88 @@ test('wait for the exact dispatch to appear and succeed before publishing the ve
   assert.equal(writes.length, 1)
 })
 
+// Each list poll observes a synthetic minute. The final pre-publication check lists again without sleeping.
+function pollingUnix(listing) {
+  const fixture = publication()
+  const { api, child, writes } = fixture
+  const list = api.listRuns
+  api.listRuns = async (...args) => {
+    const runs = await list(...args)
+    if (args[1] !== 'release-unix.yml') return runs
+    const minute = api.now() / 60_000
+    assert.ok(minute <= 180, 'exceeded the overall deadline')
+    assert.equal(writes.length, 0)
+    const run = listing(minute, { ...child, status: 'in_progress', conclusion: null }, child)
+    return run ? [run] : []
+  }
+  return fixture
+}
+
+test('an observed Unix dispatch can return after a listing gap and publish exactly once', async (t) => {
+  const log = t.mock.method(console, 'log', () => {})
+  for (const [firstSeen, lastSeen, returns, completes] of [[0, 10, 12, 12], [9, 9, 19, 20]]) {
+    const f = pollingUnix((minute, active, complete) => {
+      if (minute < firstSeen || (minute > lastSeen && minute < returns)) return null
+      return { ...(minute < completes ? active : complete), url: 'https://example.org/runs/202' }
+    })
+    log.mock.resetCalls()
+    await f.run()
+    assert.equal(f.api.now(), completes * 60_000)
+    assert.equal(f.writes.length, 1)
+    assert.equal(f.writes[0].attempts, 1)
+    assert.ok(f.writes[0].args.includes('repos/owner/name/releases/77'))
+    const messages = log.mock.calls.map(call => call.arguments[0])
+    assert.equal(messages.filter(m => /missing from/.test(m) && m.includes('/runs/202')).length, 1)
+    assert.equal(messages.filter(m => /reappeared/.test(m) && m.includes('/runs/202')).length, 1)
+  }
+})
+
+async function rejectsAt(f, minute, message) {
+  await assert.rejects(f.run(), message)
+  assert.equal(f.api.now(), minute * 60_000)
+  assert.equal(f.writes.length, 0)
+}
+
+test('Unix polling bounds discovery, loss of the exact run and repeated gaps separately', async () => {
+  await rejectsAt(pollingUnix(() => null), 10, /appeared/)
+  const replaced = pollingUnix((minute, active, complete) =>
+    minute <= 11 ? active : { ...complete, databaseId: 303 })
+  await rejectsAt(replaced, 21, /run 202.*disappeared.*in_progress/)
+  const gaps = pollingUnix((minute, active) =>
+    minute <= 165 || minute === 170 || minute === 175 ? { ...active, url: 'https://example.org/runs/202' } : null)
+  await rejectsAt(gaps, 180, /still missing.*in_progress.*\/runs\/202/)
+})
+
+test('manual publication keeps its single discovery window even after seeing a Unix run', async () => {
+  const f = pollingUnix((minute, active) => minute < 10 ? active : null)
+  delete f.context.workflow
+  Object.assign(f.push, { status: 'completed', conclusion: 'success' })
+  await rejectsAt(f, 10, /appeared/)
+})
+
+test('a returning Unix run must still match, succeed and survive the final check', async () => {
+  for (const [change, error] of [
+    [{ event: 'push' }, /Wrong event or commit/],
+    [{ headSha: 'wrong' }, /Wrong event or commit/],
+    [{ status: 'unknown' }, /Unexpected status/],
+    [{ conclusion: 'failure' }, /ended failure/],
+  ]) {
+    const f = pollingUnix((minute, active, complete) => {
+      if (minute <= 10) return active
+      return minute === 11 ? null : { ...complete, ...change }
+    })
+    await rejectsAt(f, 12, error)
+  }
+  let verified = false
+  const missingAtRecheck = pollingUnix((minute, active, complete) => {
+    if (minute <= 10) return active
+    if (minute === 11 || verified) return null
+    verified = true
+    return complete
+  })
+  await rejectsAt(missingAtRecheck, 12, /verified release-unix.yml run .* changed/)
+})
+
 test('an unexpected publication response fails without a second write or changing Latest', async () => {
   const { api, run, writes } = publication()
   const perform = api.gh
