@@ -314,8 +314,9 @@ In WSL, the docked Git panel uses the active session in the same workspace and d
 an idle Linux Copilot prompt on screen before attaching a line. During a turn, or if the prompt is uncertain after a
 command, Enter goes through unchanged. Use **Add to prompt** beside the selected line to paste the excerpt manually
 when the CLI is ready. Other WSL CLIs always use that manual action. All eligible WSL sessions can paste diffs,
-comments and commit-message requests for review. Unattended automatic tasks remain unavailable in WSL. **Ask**,
-**Confirm & Send** and **Add notes** can send directly to an idle, empty Copilot prompt in a docked WSL session.
+comments and commit-message requests for review. Unattended automatic tasks remain unavailable in WSL. **Ask** and
+**Confirm & Send** can send directly to an idle, empty Copilot prompt in a docked WSL session. **Add notes** and
+**Explain all changes** do so for every CLI.
 
 - **Add to prompt** puts the selected diff in the prompt box of the active session. Nothing is sent: review it and press
   Enter. The text is kept under 11,000 characters and says how many lines were left out. With **Whole file** on, it still
@@ -640,6 +641,8 @@ error and is never opened. This is checked again before every command, not only 
   and the real reply helper for added, deleted and context lines and a follow-up. Replace `Rocky10` with your distribution.
   The WSL check also resumes a conversation and asks again after a slash command. Use a CLI without background
   workflow polling, such as Copilot CLI 1.0.129, for that regression check.
+- On Windows, `node scripts/wsl-cli-notes-check.mjs Rocky10 claude` checks **Add notes** and **Explain all changes** with
+  the installed Linux Claude Code, and `… codex on-request` or `… codex never` with Codex. Only the model is a stand-in.
 - On Windows, `node scripts/wsl-workspace-check.mjs Rocky10 --git-prompts` checks cursor context and **Add to prompt**
   with Linux Copilot and a local model fixture.
 - `pnpm git-panel-app:check` starts the whole app with a real Copilot CLI session and checks the header button,
