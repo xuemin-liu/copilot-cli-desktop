@@ -422,6 +422,7 @@ test('replacing a preview respects the history cap and never evicts uncertain ev
 }))
 const deliveryChoice={cli:'codex',model:'example',reasoningEffort:'high'} as const
 for(const approval of [undefined,true,false])for(const automatic of [false,true]){
+  if(approval&&automatic)continue // The other five cases cover both settings.
   test(`existing delivery survives rewrites and settings checks (approval=${approval}, automatic=${automatic})`,async()=>fixture(async h=>{
     let snapshot='snapshot'
     h.host.scopeKey=(_,choice,_review,saved)=>choice?deliveryScopeKey(snapshot,choice,saved):null

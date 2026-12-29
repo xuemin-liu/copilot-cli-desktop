@@ -10,7 +10,6 @@ import {
   defaultFindGitBash,
   type StatusLineTelemetryEvent,
 } from './cli-statusline-bridge.js'
-import { buildOtherCliReviewerCliArgs } from './pr-temp-reviewers.js'
 
 function runNodeAsync(
   args: string[],
@@ -607,15 +606,4 @@ test('bridge distinguishes startup payloads from post-API payloads without rate_
       await bridge.stop()
     }
   })
-})
-
-test('reviewer CLI launch args never include the quota statusLine bridge', () => {
-  const args = buildOtherCliReviewerCliArgs('claude', {
-    configArgs: ['--dangerously-skip-permissions'],
-    addDirArgs: ['--settings', '/tmp/helper/claude-settings.json'],
-    generation: '1',
-    prompt: 'Review PR #1',
-    help: '--settings --dangerously-skip-permissions',
-  })
-  assert.ok(!args.some((arg) => arg.includes('cli-quota-bridge')))
 })

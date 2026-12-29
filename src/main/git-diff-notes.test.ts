@@ -1643,7 +1643,6 @@ test('a removed blank line or short complete quote does not veto unrelated addit
 })
 
 for (const [label, code] of [
-  ['type annotation', '  token: string'],
   ['masked value', 'example ghp_' + 'x'.repeat(36)],
   ['control character', 'value\x1b[0m'],
 ] as const) {
@@ -1793,7 +1792,8 @@ test('uncovered refresh skips a shifted multi-line masked quote but accepts an u
 
 test('uncovered refresh recognizes shifted notes when the quote ends inside a mask', async t => {
   const mask = '[REDACTED]'
-  for (let cut = 1; cut < mask.length; cut++) {
+  // A lone bracket, one character short of what marks a mask, and all of it.
+  for (const cut of [1, 8, 9]) {
     const fx = await notebook(t)
     const padding = 'x'.repeat(MAX_NOTE_QUOTE_CHARS - '+\n+  token: '.length - cut)
     const block = [padding, '  token: string', '}']

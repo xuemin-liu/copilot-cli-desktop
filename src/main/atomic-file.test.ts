@@ -27,19 +27,7 @@ test('quarantineCorruptFile returns the new path, or null for a missing file', a
     const moved = await quarantineCorruptFile(filename)
     assert.match(moved ?? '', /state\.json\.corrupt-\d+$/)
     assert.equal(await readFile(moved!, 'utf8'), 'bad')
-  } finally {
-    await rm(directory, { recursive: true, force: true })
-  }
-})
-
-test('quarantineCorruptFile moves a corrupt file aside and tolerates a missing file', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'copilot-quarantine-'))
-  try {
-    const filename = join(directory, 'state.json')
-    await writeFile(filename, 'bad')
-    await quarantineCorruptFile(filename)
-    assert.match((await readdir(directory))[0] ?? '', /^state\.json\.corrupt-/)
-    await quarantineCorruptFile(filename)
+    assert.equal((await readdir(directory)).length, 1, 'moved, not copied')
   } finally {
     await rm(directory, { recursive: true, force: true })
   }

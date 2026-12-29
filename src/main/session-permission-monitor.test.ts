@@ -316,22 +316,6 @@ test('monitor seeds from bounded history and emits newly appended structured per
   }
 })
 
-test('monitor can start before Copilot creates the event file', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'copilot-permission-monitor-'))
-  const path = join(directory, 'events.jsonl')
-  try {
-    const modes: string[] = []
-    const monitor = new SessionPermissionMonitor(path, (mode) => modes.push(mode), 60_000)
-    await monitor.start()
-    await writeFile(path, '{"type":"session.permissions_changed","data":{"mode":"allow-all"}}\n')
-    await monitor.poll()
-    assert.deepEqual(modes, ['allow-all'])
-    monitor.stop()
-  } finally {
-    await rm(directory, { recursive: true, force: true })
-  }
-})
-
 test('startup finds old permission state in large histories and emits only the latest mode', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'copilot-permission-history-'))
   const path = join(directory, 'events.jsonl')

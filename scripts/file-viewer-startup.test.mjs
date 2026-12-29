@@ -88,20 +88,18 @@ test('clipboard waits for the workspace and matching profile without a session',
   assert.deepEqual(app.eventNames(), [])
 })
 
-for (const pass of ['1', '2', 'quote']) {
-  test(`pass ${pass} still requires a session pane in the right workspace`, async t => {
-    const { selectors, state, start, advance } = fixture(t)
-    const ready = start({ pass }).then(({ activeTabId }) => ({ activeTabId, time: Date.now() }))
-    await advance(0)
-    selectors.add('.session-pane')
-    state.activeProfileId = 'other'
-    state.activeTabId = 'tab'
-    await advance(30)
-    state.activeProfileId = 'fixture'
-    await advance(30)
-    assert.deepEqual(await ready, { activeTabId: 'tab', time: 60 })
-  })
-}
+test('a pass other than clipboard requires a session pane in the right workspace', async t => {
+  const { selectors, state, start, advance } = fixture(t)
+  const ready = start({ pass: '1' }).then(({ activeTabId }) => ({ activeTabId, time: Date.now() }))
+  await advance(0)
+  selectors.add('.session-pane')
+  state.activeProfileId = 'other'
+  state.activeTabId = 'tab'
+  await advance(30)
+  state.activeProfileId = 'fixture'
+  await advance(30)
+  assert.deepEqual(await ready, { activeTabId: 'tab', time: 60 })
+})
 
 test('a missing window and a missing preload time out at distinct startup stages', async t => {
   const { window, start, advance, app, contents } = fixture(t)

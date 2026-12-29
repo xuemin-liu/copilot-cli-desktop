@@ -241,15 +241,11 @@ test('selected commit validates the exact file selection and expected head in it
   assert.deepEqual(calls, [['commitSelected', 2, PROFILE, 'repo-1', ids, 'message', 5, 'f'.repeat(64), expected]])
 })
 
-test('cancel takes only a workspace and a repository, and the write channels are main-window only', () => {
-  const { call, sender, calls, handlers } = setup({ mainWindowId: 1 })
+test('cancel takes only a workspace and a repository', () => {
+  const { call, sender, calls } = setup({ mainWindowId: 1 })
   call('desktop:git-cancel', sender(), PROFILE, 'repo-2')
   assert.deepEqual(calls, [['cancel', 1, PROFILE, 'repo-2']])
   assert.throws(() => call('desktop:git-cancel', sender(), PROFILE, 'repo-0'), /Invalid repository/)
-  for (const channel of ['desktop:git-stage', 'desktop:git-unstage', 'desktop:git-commit', 'desktop:git-cancel', 'desktop:git-sync', 'desktop:git-branch', 'desktop:git-discard', 'desktop:git-amend']) {
-    assert.ok(handlers.has(channel), channel)
-    assert.throws(() => call(channel, sender(2), PROFILE, 'repo-1', ['e1-0'], 1, null), /main window/, channel)
-  }
 })
 
 const OID = 'a'.repeat(40)

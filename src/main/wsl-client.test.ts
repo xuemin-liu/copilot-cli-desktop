@@ -630,39 +630,6 @@ test('a late Git readiness check cannot interrupt the tools connection or author
   assert.equal(client.closed, false)
 })
 
-test('a late WSL file proof is discarded without interrupting the workspace', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  const { client, answer, flush } = await connected(t)
-  const proof = client.call({ op: 'file-proof', path: 'file.txt', revision: '0'.repeat(64) })
-  await flush()
-  t.mock.timers.tick(90_000)
-  await assert.rejects(proof, WslReadTimeout)
-  const next = client.call({ op: 'clis' })
-  await flush()
-  answer(2, { size: 0, sha256: '0'.repeat(64) })
-  answer(3, [])
-  assert.deepEqual(await next, [])
-  assert.equal(client.closed, false)
-})
-
-test('listing existing worktrees is a read: it times out alone and another request still goes through', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  const { client, answer, flush } = await connected(t)
-  const listed = client.call({ op: 'worktrees' })
-  const chosen = client.call({ op: 'worktrees', path: '/home/u/repo.worktrees/a' })
-  await flush()
-  t.mock.timers.tick(90_000)
-  for (const read of [listed, chosen]) {
-    await assert.rejects(read, (error: Error) => error instanceof WslReadTimeout && /did not answer in time\. Try again/.test(error.message))
-  }
-  assert.equal(client.closed, false)
-  const again = client.call({ op: 'worktrees' })
-  await flush()
-  answer(4, [{ path: '/home/u/repo.worktrees/a', name: 'a', branch: null }])
-  assert.deepEqual(await again, [{ path: '/home/u/repo.worktrees/a', name: 'a', branch: null }])
-  assert.equal(client.closed, false)
-})
-
 test('an answer nobody asked for closes the channel', async t => {
   const { client, answer, flush } = await connected(t)
   answer(99, null)
@@ -832,7 +799,7 @@ test('creating a worktree waits as long as worktrees are allowed, and an unknown
   void answer
 })
 
-test('worktree and file preview timeouts leave the shared WSL channel open', async t => {
+test('worktree and file read timeouts leave the shared WSL channel open', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { client, flush } = await connected(t)
   const name = 'desktop-clean-abcdef'
@@ -843,6 +810,7 @@ test('worktree and file preview timeouts leave the shared WSL channel open', asy
     { op: 'fan-out-inspect', name },
     { op: 'worktree-prepare', name }, { op: 'worktree-evidence', attempt }, { op: 'worktree-preview', attempt },
     { op: 'git', channel: 'worktrees', sender: 1, args: [client.profileId, 'repo'] },
+    { op: 'worktrees' }, { op: 'worktrees', path: plan.path }, { op: 'file-proof', path: 'file.txt', revision: '0'.repeat(64) },
     { op: 'file-worktree', workspace: plan.main }, { op: 'file-asset', path: 'notes.md', href: 'logo.png' },
     { op: 'quote-source', path: 'notes.md', revision: 'r1' }, { op: 'reveal-size', path: 'notes.md', revision: 'r1' },
   ]

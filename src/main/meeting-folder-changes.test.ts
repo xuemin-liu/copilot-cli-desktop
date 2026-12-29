@@ -9,7 +9,7 @@ import { GitTrustStore, scanRepoConfig } from './git-trust.js'
 import { folderChanges } from './meeting-folder-changes.js'
 import { repository } from './test/meeting-repository.js'
 
-test('a folder\'s changes: tracked edits and new files as one patch, no changes said so, and no repository refused', async () => {
+test('a folder\'s changes: tracked edits and new files as one patch, no changes said so, and no repository or too much refused', async () => {
   const repo = await repository()
   try {
     const outside = await mkdtemp(join(tmpdir(), 'meeting-folder-none-'))
@@ -23,6 +23,9 @@ test('a folder\'s changes: tracked edits and new files as one patch, no changes 
     assert.match(patch, /^\+retry = 3$/m)
     assert.match(patch, /^\+\+\+ b\/plan\.md$/m, 'a new file is included as added')
     assert.match(patch, /^\+# Plan$/m)
+    // A Git command that fails is an error that says why, never an empty patch.
+    await writeFile(join(repo.folder, 'login.cfg'), 'retry = 3\n'.repeat(200))
+    await assert.rejects(folderChanges(repo.folder, { ...repo, maxOutputBytes: 512 }), /The tracked changes are larger than <1 MB, too large to attach\./)
   } finally {
     await repo.cleanup()
   }
@@ -43,6 +46,14 @@ test('a repository whose own config names a program is refused, and nothing runs
     await repo.trust.trust(root, (await scanRepoConfig(repo.runner, root)).hash)
     assert.match(await folderChanges(repo.folder, repo), /^\+retry = 3$/m)
     await access(join(repo.folder, 'FILTER_RAN')) // The setup is real: once accepted, the filter runs, as the person allowed.
+    // The approval was made under the canonical path, and counts for an alias of the folder (a junction or symlink) too.
+    const alias = `${repo.folder}-alias`
+    await symlink(repo.folder, alias, process.platform === 'win32' ? 'junction' : 'dir')
+    try {
+      assert.match(await folderChanges(alias, repo), /^\+retry = 3$/m, 'the same repository, by another name')
+    } finally {
+      await rm(alias, { force: true, recursive: false }).catch(() => undefined)
+    }
   } finally {
     await repo.cleanup()
   }
@@ -135,33 +146,6 @@ test('a picked subfolder attaches only the changes inside it, tracked and new, f
     assert.match(patch, /^\+\+\+ b\/docs\/plan\.md$/m)
     assert.ok(!patch.includes('retry = 3') && !patch.includes('outside.txt'), 'nothing from outside the picked folder')
     assert.match(await folderChanges(repo.folder, repo), /outside\.txt/, 'the repository root attaches it all')
-  } finally {
-    await repo.cleanup()
-  }
-})
-
-test('an approval made under the canonical path counts for an alias of the folder (a junction or symlink)', async () => {
-  const repo = await repository()
-  const alias = `${repo.folder}-alias`
-  try {
-    repo.git('config', 'filter.probe.clean', 'cat')
-    await writeFile(join(repo.folder, '.gitattributes'), '* filter=probe\n')
-    await writeFile(join(repo.folder, 'login.cfg'), 'retry = 3\n')
-    const root = resolve(repo.git('rev-parse', '--show-toplevel').trim())
-    await repo.trust.trust(root, (await scanRepoConfig(repo.runner, root)).hash)
-    await symlink(repo.folder, alias, process.platform === 'win32' ? 'junction' : 'dir')
-    assert.match(await folderChanges(alias, repo), /^\+retry = 3$/m, 'the same repository, by another name')
-  } finally {
-    await rm(alias, { force: true, recursive: false }).catch(() => undefined)
-    await repo.cleanup()
-  }
-})
-
-test('a Git command that fails is an error that says why, never an empty patch', async () => {
-  const repo = await repository()
-  try {
-    await writeFile(join(repo.folder, 'login.cfg'), `${'retry = 3\n'.repeat(200)}`)
-    await assert.rejects(folderChanges(repo.folder, { ...repo, maxOutputBytes: 512 }), /The tracked changes are larger than <1 MB, too large to attach\./)
   } finally {
     await repo.cleanup()
   }

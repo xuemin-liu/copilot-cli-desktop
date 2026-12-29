@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { basename, dirname, join } from 'node:path'
-import { existsSync, realpathSync, writeFileSync } from 'node:fs'
+import { existsSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createReviewerArea, planReviewerArea, prepareMeetingReviewWorktree, privateMeetingProject, projectCredentialSettings, removeReviewerAreaDetailed } from './pr-review-launch.js'
 import { ReviewReservations } from './pr-review-reservations.js'
 import { createGitFixture } from './fixtures/git-fixture.js'
@@ -242,27 +242,28 @@ test('private meeting worktrees preserve exact non-tip history, isolate metadata
   }
   const interrupted = await reserve(planReviewerArea(f.root))
   assert.deepEqual(await removeReviewerAreaDetailed(interrupted, f.runner), { outcome: 'removed' })
-  for (const dirty of [false, true]) {
-    const area = await createReviewerArea(f.root)
-    const saved = await reserve(area)
-    await prepareMeetingReviewWorktree(f.runner, project, area, commit, { privateHistory: true })
-    assert.equal(area.project, saved.project)
-    // Git expands Windows 8.3 names in TEMP. Resolve both sides through the OS, as cleanup does.
-    const common = realpathSync.native(area.commonDir)
-    assert.equal(common, realpathSync.native(join(area.project, '.git')))
-    assert.equal(dirname(realpathSync.native(area.gitdir)), join(common, 'worktrees'))
-    const read = (...args: string[]): string => f.plain(area.checkout, ...args).trim()
-    assert.equal(read('rev-parse', 'HEAD'), commit)
-    assert.equal(read('rev-list', '--count', 'HEAD'), '7')
-    assert.equal(read('branch', '--show-current'), '')
-    assert.equal(read('remote'), '')
-    assert.doesNotMatch(read('config', '--local', '--list'), /bitbucket|review.name_1/)
-    assert.equal(existsSync(join(area.commonDir, 'objects', 'info', 'alternates')), false)
-    assert.equal(existsSync(join(area.commonDir, 'FETCH_HEAD')), false)
-    assert.equal(git('show-ref'), refs)
-    if (dirty) writeFileSync(join(area.checkout, 'kept.txt'), 'personal edits')
-    assert.deepEqual(await removeReviewerAreaDetailed(saved, f.runner), dirty ? { outcome: 'kept', reason: 'dirty' } : { outcome: 'removed' })
-    assert.equal(existsSync(area.root), dirty)
-    assert.equal(git('remote', 'get-url', 'origin'), username)
-  }
+  const area = await createReviewerArea(f.root)
+  const saved = await reserve(area)
+  await prepareMeetingReviewWorktree(f.runner, project, area, commit, { privateHistory: true })
+  assert.equal(area.project, saved.project)
+  // Git expands Windows 8.3 names in TEMP. Resolve both sides through the OS, as cleanup does.
+  const common = realpathSync.native(area.commonDir)
+  assert.equal(common, realpathSync.native(join(area.project, '.git')))
+  assert.equal(dirname(realpathSync.native(area.gitdir)), join(common, 'worktrees'))
+  const read = (...args: string[]): string => f.plain(area.checkout, ...args).trim()
+  assert.equal(read('rev-parse', 'HEAD'), commit)
+  assert.equal(read('rev-list', '--count', 'HEAD'), '7')
+  assert.equal(read('branch', '--show-current'), '')
+  assert.equal(read('remote'), '')
+  assert.doesNotMatch(read('config', '--local', '--list'), /bitbucket|review.name_1/)
+  assert.equal(existsSync(join(area.commonDir, 'objects', 'info', 'alternates')), false)
+  assert.equal(existsSync(join(area.commonDir, 'FETCH_HEAD')), false)
+  assert.equal(git('show-ref'), refs)
+  writeFileSync(join(area.checkout, 'kept.txt'), 'personal edits')
+  assert.deepEqual(await removeReviewerAreaDetailed(saved, f.runner), { outcome: 'kept', reason: 'dirty' })
+  assert.equal(existsSync(area.root), true)
+  rmSync(join(area.checkout, 'kept.txt'))
+  assert.deepEqual(await removeReviewerAreaDetailed(saved, f.runner), { outcome: 'removed' })
+  assert.equal(existsSync(area.root), false)
+  assert.equal(git('remote', 'get-url', 'origin'), username)
 })

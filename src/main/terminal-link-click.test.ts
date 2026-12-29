@@ -34,7 +34,8 @@ test('a drag that began on a link is the CLI\'s alone: it does not also open the
   gate.press(0, false)
   assert.equal(gate.opens(), true)
   assert.deepEqual(gate.filter(press), [])
-  assert.deepEqual(gate.filter('\u001b[<32;13;53M'), [press, '\u001b[<32;13;53M'])
+  assert.deepEqual(gate.filter(drag), [press, drag], 'the press is sent after all, before the drag')
+  assert.deepEqual(gate.filter(drag), [drag])
   assert.equal(gate.opens(), false, 'the release on the same link must not open it')
   assert.deepEqual(gate.filter(release), [release])
   // The next plain click on the link opens it again.
@@ -56,14 +57,6 @@ test('a press whose release never came is forgotten by a reset or by the next pr
   gate.hover(false)
   gate.press(0, false)
   assert.deepEqual(gate.filter(press), [press], 'a new press away from the link is sent, alone')
-})
-
-test('a drag that starts on a link is the CLI\'s text selection: the press is sent after all, in order', () => {
-  const gate = clicked()
-  assert.deepEqual(gate.filter(press), [])
-  assert.deepEqual(gate.filter(drag), [press, drag])
-  assert.deepEqual(gate.filter(drag), [drag])
-  assert.deepEqual(gate.filter(release), [release])
 })
 
 test('nothing is held back away from a link, for another button, with Shift, or for the wheel', () => {

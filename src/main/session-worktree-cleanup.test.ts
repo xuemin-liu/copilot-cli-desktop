@@ -292,9 +292,11 @@ test('branch and config cleanup stop if Git state changes between actions', asyn
   }
 })
 
-test('a fresh worktree is removed with its branch, whatever the main checkout has', async t => {
+test('a fresh worktree is removed with its branch, whatever the main checkout has and with its ignored build output', async t => {
   await withWorktree(t, async (fixture, repo, worktree) => {
     writeFileSync(join(repo, 'unrelated.txt'), 'main checkout changes do not count\n')
+    mkdirSync(join(worktree, 'build'))
+    writeFileSync(join(worktree, 'build', 'out.js'), 'ignored files do not count either\n')
     const run = (request: Parameters<GitFixture['runner']['run']>[0]) => fixture.runner.run(request)
     const inspected = await inspectDesktopWorktree(worktree, run)
     assert.ok(inspected)
@@ -329,15 +331,6 @@ test('a sibling worktree with a multiline lock reason does not block idle cleanu
   })
 })
 
-test('ignored build output does not count as a change', async t => {
-  await withWorktree(t, async (fixture, _repo, worktree) => {
-    mkdirSync(join(worktree, 'build'))
-    writeFileSync(join(worktree, 'build', 'out.js'), 'built\n')
-    const inspected = await inspectDesktopWorktree(worktree, request => fixture.runner.run(request))
-    assert.equal(inspected?.changes, 0)
-  })
-})
-
 test('a branch with commits of its own is kept when its worktree is removed; a merged one is deleted', async t => {
   await withWorktree(t, async (fixture, repo, worktree) => {
     const run = (request: Parameters<GitFixture['runner']['run']>[0]) => fixture.runner.run(request)
@@ -358,25 +351,7 @@ test('a branch with commits of its own is kept when its worktree is removed; a m
   })
 })
 
-test('uncommitted changes need a confirmation, and then go to the trash', async t => {
-  await withWorktree(t, async (fixture, repo, worktree) => {
-    const run = (request: Parameters<GitFixture['runner']['run']>[0]) => fixture.runner.run(request)
-    writeFileSync(join(worktree, 'a.txt'), 'changed\n')
-    writeFileSync(join(worktree, 'new.txt'), 'new\n')
-    const inspected = await inspectDesktopWorktree(worktree, run)
-    assert.ok(inspected)
-    assert.equal(inspected.changes, 2)
-    assert.equal(worktreeCleanupDecision('safe', inspected), 'ask')
-    const trashed: string[] = []
-    // Git names the folder by its real path (macOS: /private/var for /var).
-    const real = realpathSync.native(worktree)
-    await removeDesktopWorktree(inspected, run, { trash: async path => { trashed.push(path); await trashByDeleting(path) } })
-    assert.deepEqual(trashed.map(path => path.toLowerCase()), [real.toLowerCase()])
-    assert.equal(fixture.plain(repo, 'worktree', 'list', '--porcelain').includes(name), false, 'git forgot the worktree')
-  })
-})
-
-test('trashing a changed session preserves an offline worktree, its detached HEAD and its index', async t => {
+test('uncommitted changes need a confirmation and go to the trash; an offline worktree keeps its detached HEAD and its index', async t => {
   await withWorktree(t, async (fixture, repo, worktree) => {
     const sibling = join(fixture.root, 'other checkout')
     const offline = join(fixture.root, 'offline')
@@ -389,9 +364,17 @@ test('trashing a changed session preserves an offline worktree, its detached HEA
     renameSync(sibling, offline)
 
     writeFileSync(join(worktree, 'a.txt'), 'changed\n')
+    writeFileSync(join(worktree, 'new.txt'), 'new\n')
     const inspected = await inspectDesktopWorktree(worktree, request => fixture.runner.run(request))
     assert.ok(inspected)
-    const removed = await removeDesktopWorktree(inspected, request => fixture.runner.run(request), { trash: trashByDeleting })
+    assert.equal(inspected.changes, 2)
+    assert.equal(worktreeCleanupDecision('safe', inspected), 'ask')
+    const trashed: string[] = []
+    // Git names the folder by its real path (macOS: /private/var for /var).
+    const real = realpathSync.native(worktree)
+    const removed = await removeDesktopWorktree(inspected, request => fixture.runner.run(request),
+      { trash: async path => { trashed.push(path); await trashByDeleting(path) } })
+    assert.deepEqual(trashed.map(path => path.toLowerCase()), [real.toLowerCase()])
     assert.equal(removed.branchDeleted, true)
     const list = fixture.plain(repo, 'worktree', 'list', '--porcelain')
     assert.equal(list.includes(name), false)

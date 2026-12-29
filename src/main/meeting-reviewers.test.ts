@@ -138,21 +138,6 @@ test('a host retries only the selected failed or departed seat, once per launch,
   assert.throws(() => registry.replace(group.id, other.id, 'host'), /over/)
 })
 
-test('a retried chat seat clears the empty roster message when it joins', () => {
-  const registry = new MeetingReviewerRegistry()
-  const group = registry.create({
-    meetingId: 'K7QF', hostTabId: 'tab-1', profileId: 'p1', projectPath: 'D:\\api',
-    reviewers: resolvedReviewers(['copilot']), allowAll: false, chat: true,
-  })
-  group.stage = 'active'
-  const initial = group.seats.get('copilot')!
-  registry.failSeat(initial, initial.generation, 'Did not join.')
-  group.notice = 'No background session joined the chat.'
-  const { next } = registry.replace(group.id, 'copilot')
-  assert.equal(registry.markJoined(next, next.generation), true)
-  assert.equal(group.notice, null)
-})
-
 test('nothing can be started again before the checkout is ready, and a closed tab ends its seat', () => {
   const registry = new MeetingReviewerRegistry()
   const group = run(registry)

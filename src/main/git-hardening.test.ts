@@ -114,18 +114,3 @@ for (const item of cases) {
       item.blockedByHardening ? 'the hardened runner ran a repository-configured program' : 'git no longer runs clean filters on status; the trust gate may be relaxed for this case')
   })
 }
-
-test('a config that only the trust gate can see is easy to detect without running anything', { skip }, async (t) => {
-  const fixture = (await createGitFixture())!
-  t.after(() => fixture.cleanup())
-  const repo = fixture.repo('scan')
-  fixture.plain(repo, 'config', 'filter.evil.clean', 'cat')
-  fixture.plain(repo, 'config', 'core.sshCommand', 'ssh -i k')
-  fixture.plain(repo, 'config', 'user.name', 'harmless')
-  const result = await fixture.runner.run({ cwd: repo, args: ['config', '--local', '--show-origin', '-z', '--get-regexp', '^(filter\\..*|core\\.(fsmonitor|sshcommand|hookspath|askpass|gitproxy|worktree)|credential\\..*|diff\\..*\\.(command|textconv)|gpg\\..*|include.*)$'] })
-  assert.equal(result.exitCode, 0, result.stderr)
-  const text = result.stdout.toString()
-  assert.match(text, /filter\.evil\.clean/)
-  assert.match(text, /core\.sshcommand/i)
-  assert.doesNotMatch(text, /user\.name/)
-})

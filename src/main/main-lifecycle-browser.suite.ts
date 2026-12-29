@@ -106,19 +106,6 @@ test('browser profile identity persists with restored tabs, CLI restarts, and le
   assert.deepEqual(saved.profiles[0]!.tabs.map(tab => tab.browserProfileId), opened.tabs.map(tab => tab.browserProfileId))
 }))
 
-test('unloading a CLI releases its browser and restores its tab on resume', async()=>fixture(async(harness,directory)=>{
-  const {profile}=configure(harness,directory);profile.defaultResumeMode='new';harness.createTestWindow();
-  const id=(await harness.createMain()).activeTabId!;
-  const tools=await harness.request<any>('desktop:tools-action',profile.id,{type:'add',kind:'browser'});
-  const resource=tools.projects[0].tabs[0].resource;
-  await harness.request('desktop:unload-tab',id);
-  assert.equal((await harness.request<any>('desktop:tools-state')).connections.length,0);
-  assert.equal((await harness.request<any>('desktop:tools-state')).projects[0].tabs[0].pageId,undefined);
-  await harness.request('desktop:restart-tab',id);
-  await harness.request('desktop:browser-state',resource);
-  assert.equal(harness.browserConfigs.length,2);
-}))
-
 test('browser control follows its owner and reconnects after Resume', async()=>fixture(async(harness,directory)=>{
   const {profile}=configure(harness,directory);harness.createTestWindow();
   const first=(await harness.createMain()).activeTabId!;
@@ -134,11 +121,14 @@ test('browser control follows its owner and reconnects after Resume', async()=>f
   tools=await harness.request<any>('desktop:tools-state');
   assert.deepEqual(tools.connections.map((entry:any)=>entry.sessionId).sort(),[first,second].sort());
   await harness.request('desktop:unload-tab',first);
-  assert.deepEqual((await harness.request<any>('desktop:tools-state')).connections.map((entry:any)=>entry.sessionId),[second]);
+  tools=await harness.request<any>('desktop:tools-state');
+  assert.deepEqual(tools.connections.map((entry:any)=>entry.sessionId),[second]);
+  assert.equal(tools.projects[0].tabs[0].pageId,undefined,'its page is released');
   await harness.request('desktop:restart-tab',first);
   tools=await harness.request<any>('desktop:tools-state');
   assert.deepEqual(tools.connections.map((entry:any)=>entry.sessionId).sort(),[first,second].sort());
   assert.equal(tools.projects[0].tabs[0].resource,page.resource);
+  await harness.request('desktop:browser-state',page.resource);
   assert.equal(harness.browserConfigs.length,2,'resume restores the released group');
 }))
 
