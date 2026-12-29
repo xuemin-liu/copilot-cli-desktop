@@ -23,6 +23,34 @@ export function stageNotesFixture(root: string, git: (cwd: string, ...args: stri
   write('unstaged')
 }
 
+/** Every kind of new and changed file, written the same way in each project. */
+export function writeStagingFiles(root: string): void {
+  const files: Record<string, string | Buffer> = {
+    'changed.txt': 'one\nTWO\n', 'empty.py': '', 'one-line.txt': 'hello\n', 'no-newline.txt': 'one\ntwo', 'crlf.txt': 'one\r\ntwo\r\n', 'headers.txt': '--- a\n+++ b\n@@ -1 +1 @@\n',
+    'many-lines.txt': 'short line\n'.repeat(5000), 'at-the-line-limit.txt': 'short line\n'.repeat(3996),
+    'cut-long-lines.txt': ('x'.repeat(5000) + '\n').repeat(120), 'cut-short-lines.txt': 'short line\n'.repeat(60_000), 'too-large.txt': 'short line\n'.repeat(400_000),
+    'image.bin': Buffer.from([0, 1, 2, 3]),
+  }
+  for (const [name, content] of Object.entries(files)) writeFileSync(join(root, name), content)
+}
+
+/** Whether the summary of all changes counts as outdated, read as the panel does. */
+export async function summaryAfter(
+  userData: string, profileId: string, repo: { id: string; folder: string },
+  reads: Pick<GitDiffNotesDeps, 'readRepoStatus' | 'readRepoDiff' | 'openReads' | 'closeReads'>,
+): Promise<{ outdated(): Promise<boolean | null | undefined>; end(): void }> {
+  const service = new GitDiffNotesService({
+    userData, ...reads,
+    resolveTab: () => null, tabOwner: () => null, canAccessSharedTab: () => true, sessionExists: () => true, sessionFolder: () => null,
+    resolveRepoFolder: async () => ({ folder: repo.folder, name: 'project' }),
+  })
+  const request = (value: unknown) => service.handleCliRequest('session', profileId, 'owner', value)
+  const { targets } = await request({ action: 'targets' }) as { targets: { targetId: string }[] }
+  const { reviewId } = await request({ action: 'open', targetId: targets[0]!.targetId }) as { reviewId: string }
+  await request({ action: 'summary', contextId: reviewId, text: 'What changed' })
+  return { outdated: async () => (await service.overview(profileId, 7, repo.id)).summary?.outdated, end: () => service.endSession('session') }
+}
+
 export async function checkStagedNotes(
   userData: string, profileId: string, repoId: string, folder: string,
   reads: Pick<GitDiffNotesDeps, 'readRepoStatus' | 'readRepoDiff' | 'openReads' | 'closeReads'>,
