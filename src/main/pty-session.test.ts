@@ -916,45 +916,65 @@ test('write() and resize() safely ignore a session that has already exited', asy
   assert.deepEqual(pty.written, [])
 })
 
-test('a session without an id adopts the new store directory, announces it, and starts monitoring it', async () => {
-  const { mkdir, mkdtemp, rm, writeFile } = await import('node:fs/promises')
-  const { tmpdir } = await import('node:os')
-  const { join } = await import('node:path')
+test('a session without an id adopts the new store directory, announces it, and starts monitoring it', async t => {
   const home = await mkdtemp(join(tmpdir(), 'pty-store-discovery-'))
+  let session: PtySession | undefined
+  const waiting = new AbortController()
+  const deadline = setTimeout(() => waiting.abort(), 10_000)
+  t.after(async () => {
+    clearTimeout(deadline)
+    waiting.abort()
+    try {
+      await session?.stop()
+    } finally {
+      session?.removeAllListeners()
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
   const root = join(home, 'session-state')
   await mkdir(root, { recursive: true })
   const launchCwd = join(root, 'project')
-  try {
-    const pty = new FakePty()
-    const session = new PtySession({
-      file: 'copilot', args: ['--worktree', '--name=t'], cwd: launchCwd, spawnPty: fakeSpawnPty(pty), env: { COPILOT_HOME: home },
-      discoverSessionIdFromStore: { root, since: Date.now(), launchCwd, worktreeName: 'desktop-t-aaaaaa', pollMs: 20, timeoutMs: 5_000 },
-      monitorSessionPermissions: true,
-    })
-    const reader = new MeetingTurnReader()
-    session.on('session-record-reset', reason => reader.reset(reason))
-    session.on('session-record', (line, live) => reader.consume(line, live))
-    session.on('activity', activity => { if (activity === 'idle') reader.finish() })
-    const announced = once(session, 'session-id')
-    await session.start()
-    assert.equal(session.lastSessionId, null)
-    const id = '55555555-5555-4555-8555-555555555555'
-    await mkdir(join(root, id), { recursive: true })
-    await writeFile(join(root, id, 'events.jsonl'),
-      JSON.stringify({ type: 'session.start', data: { startTime: new Date().toISOString(), context: { cwd: join(root, 'project.worktrees', 'desktop-t-aaaaaa') } } }) + '\n'
-      + JSON.stringify({ type: 'session.permissions_changed', data: { allowAllPermissionMode: 'auto', allowAllPermissions: false } }) + '\n'
-      + JSON.stringify({ type: 'user.message', data: { content: 'propose a fix and start a meeting to discuss it', interactionId: 'first-request' } }) + '\n'
-      + JSON.stringify({ type: 'assistant.turn_start', data: { turnId: 'first' } }) + '\n')
-    assert.deepEqual(await announced, [id])
-    assert.equal(session.lastSessionId, id)
-    const mode = await once(session, 'permission-mode')
-    assert.equal(mode[0], 'assisted', 'the monitor was attached to the discovered session')
-    await session.refreshSessionRecords()
-    assert.equal(reader.answeringPerson, true, 'the first request in this newly owned log is live, not historical')
-    assert.equal(session.activity, 'working', 'initial live records are not cleared as historical activity')
-    assert.deepEqual(session.monitorDiagnostic, { sessionId: id, logPath: join(root, id, 'events.jsonl'), replayHistory: false })
-    await session.stop()
-  } finally { await rm(home, { recursive: true, force: true }) }
+  const pty = new FakePty()
+  session = new PtySession({
+    file: 'copilot', args: ['--worktree', '--name=t'], cwd: launchCwd, spawnPty: fakeSpawnPty(pty), env: { COPILOT_HOME: home },
+    discoverSessionIdFromStore: { root, since: Date.now(), launchCwd, worktreeName: 'desktop-t-aaaaaa', pollMs: 20, timeoutMs: 5_000 },
+    monitorSessionPermissions: true,
+  })
+  const reader = new MeetingTurnReader()
+  session.on('session-record-reset', reason => reader.reset(reason))
+  session.on('session-record', (line, live) => reader.consume(line, live))
+  session.on('activity', activity => { if (activity === 'idle') reader.finish() })
+
+  // Discovery can deliver both events before writeFile returns. Handle both rejections
+  // immediately, even if startup or writing the fixture fails before we await them.
+  const { signal } = waiting
+  const announced = once(session, 'session-id', { signal })
+  const permission = once(session, 'permission-mode', { signal })
+  const order: string[] = []
+  const delivered = Promise.allSettled([
+    announced.then(() => order.push('session-id')),
+    permission.then(() => order.push('permission-mode')),
+  ])
+  await session.start()
+  assert.equal(session.lastSessionId, null)
+  const id = '55555555-5555-4555-8555-555555555555'
+  await mkdir(join(root, id), { recursive: true })
+  await writeFile(join(root, id, 'events.jsonl'),
+    JSON.stringify({ type: 'session.start', data: { startTime: new Date().toISOString(), context: { cwd: join(root, 'project.worktrees', 'desktop-t-aaaaaa') } } }) + '\n'
+    + JSON.stringify({ type: 'session.permissions_changed', data: { allowAllPermissionMode: 'auto', allowAllPermissions: false } }) + '\n'
+    + JSON.stringify({ type: 'user.message', data: { content: 'propose a fix and start a meeting to discuss it', interactionId: 'first-request' } }) + '\n'
+    + JSON.stringify({ type: 'assistant.turn_start', data: { turnId: 'first' } }) + '\n')
+  await delivered
+  assert.deepEqual(order, ['session-id', 'permission-mode'])
+  assert.deepEqual(await announced, [id])
+  assert.equal(session.lastSessionId, id)
+  const mode = await permission
+  assert.equal(mode[0], 'assisted', 'the monitor was attached to the discovered session')
+  await session.refreshSessionRecords()
+  assert.equal(reader.answeringPerson, true, 'the first request in this newly owned log is live, not historical')
+  assert.equal(session.activity, 'working', 'initial live records are not cleared as historical activity')
+  assert.deepEqual(session.monitorDiagnostic, { sessionId: id, logPath: join(root, id, 'events.jsonl'), replayHistory: false })
 })
 
 test('close summary refresh discovers a delayed Codex session before the next poll', async t => {
