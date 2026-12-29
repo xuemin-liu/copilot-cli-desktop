@@ -50,7 +50,10 @@ import {
   validateDeliveryModel,
 } from './automation-delivery.js'
 import type { RuleSession } from './automation-session-close.js'
-import { autoChoiceText } from './auto-cli.js'
+import {
+  autoChoiceText,
+  autoRefusals,
+} from './auto-cli.js'
 import {
   isRuleProblem,
   prepareRuleBase,
@@ -91,7 +94,6 @@ import {
   AUTO_CLI,
   SESSION_CLIS,
   type SessionCli,
-  sessionCliLabel,
 } from './session-cli.js'
 import { helpListsFlag } from './agent-cli-settings.js'
 import { isForkSessionId } from './copilot-rpc.js'
@@ -455,8 +457,8 @@ export async function checkRuleCli(choice:IssueDelivery, check:(run:CliRun)=>Pro
   if (cli !== AUTO_CLI) return void await check({ ...choice, cli })
   const results = await Promise.allSettled(SESSION_CLIS.map(one => check({ ...choice, cli: one })))
   if (results.some(result => result.status === 'fulfilled')) return
-  throw new Error('Auto found no CLI that can start here. ' + results.map((result, i) => sessionCliLabel(SESSION_CLIS[i]!) + ': '
-    + (result.status === 'rejected' && result.reason instanceof Error ? result.reason.message : 'Unavailable')).join('. '))
+  throw new Error('Auto found no CLI that can start here. ' + autoRefusals(results.map((result, i) => ({ cli: SESSION_CLIS[i]!,
+    why: result.status === 'rejected' && result.reason instanceof Error ? result.reason.message : 'Unavailable' }))))
 }
 
 export async function checkIssueDelivery(projectId:string, delivery:CliRun) {
@@ -743,12 +745,12 @@ async function launchRuleCli<T extends object>(rule:AutomationRule, choice:Issue
       return { ...await launch({ ...choice, cli: rank.cli }), autoChoice: autoChoiceText(rank, reason(rank)) }
     } catch (error) {
       if (!(error instanceof AutomationLaunchRefused) || !error.cliOnly) throw error
-      refused.push(sessionCliLabel(rank.cli) + ': ' + error.message)
+      refused.push({ cli: rank.cli, why: error.message })
       needs.push(error.needsPerson)
     }
   }
   // One that is only busy for now can start later by itself. A saved rule helps only when no CLI is left to fix elsewhere.
-  throw new AutomationLaunchRefused('Auto found no CLI that can start here. ' + refused.join('. '),
+  throw new AutomationLaunchRefused('Auto found no CLI that can start here. ' + autoRefusals(refused),
     needs.includes(undefined) ? undefined : needs.every(need => need === 'rule') ? 'rule' : 'start')
 }
 

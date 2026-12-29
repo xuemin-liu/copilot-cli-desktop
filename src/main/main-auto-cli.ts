@@ -14,6 +14,8 @@ import {
   type AutoCliAnswer,
   autoReason,
   type AutoRank,
+  type AutoRefusal,
+  autoRefusals,
   profileCliModel,
   rankAutoClis,
   worthAsking,
@@ -22,7 +24,6 @@ import {
   OTHER_CLIS,
   type SessionCli,
   type SessionCliChoice,
-  sessionCliLabel,
 } from './session-cli.js'
 import type { WorkspaceProfile } from './types.js'
 import { WslLimits } from './wsl-limits.js'
@@ -60,8 +61,8 @@ async function rank(profile: WorkspaceProfile, clis: readonly SessionCli[], wait
   return { ranks: rankAutoClis(candidates(), lastUsedCli(profile.id), Date.now()), settled: wait || !old.length }
 }
 
-const unavailable = (choices: readonly SessionCliChoice[]): string[] => choices.filter(choice => choice.error)
-  .map(choice => sessionCliLabel(choice.cli) + ': ' + choice.error!.split('\n', 1)[0])
+const unavailable = (choices: readonly SessionCliChoice[]): AutoRefusal[] => choices.filter(choice => choice.error)
+  .map(({ cli, error }) => ({ cli, why: error!.split('\n', 1)[0]! }))
 
 /** For the new-session dialog. Without `wait`, what is known already. */
 export async function answerAutoCli(profile: WorkspaceProfile, wait: boolean): Promise<AutoCliAnswer> {
@@ -69,7 +70,7 @@ export async function answerAutoCli(profile: WorkspaceProfile, wait: boolean): P
   const { ranks, settled } = await rank(profile, choices.filter(choice => !choice.error).map(choice => choice.cli), wait)
   const best = ranks[0]
   return best ? { cli: best.cli, reason: autoReason(best, ranks, desktopConfig.showCliUsage), settled }
-    : { cli: null, reason: 'No CLI can start here. ' + unavailable(choices).join('. '), settled: true }
+    : { cli: null, reason: 'No CLI can start here. ' + autoRefusals(unavailable(choices)), settled: true }
 }
 
 /**

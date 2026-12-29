@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { AgentCliResolution } from './agent-cli.js'
+import { rankAutoClis } from './auto-cli.js'
 import { CliQuotaService, readLatestCodexRolloutSeed } from './cli-quota-service.js'
 import { emptyCliQuotaSnapshot, evaluateCliQuotaSeverity, type CliQuotaSnapshot, type CliQuotasState } from './cli-quota-types.js'
 import { CliStatuslineBridge } from './cli-statusline-bridge.js'
@@ -1430,6 +1431,61 @@ test('startup persisted cache load does not overwrite a live quota refresh that 
   })
 })
 
+// The errors and states that Codex 0.180.0 and Copilot gave without a sign-in. `other` is a provider that needs none.
+const SIGN_IN_FIXTURE = `
+  const { signedIn, other } = JSON.parse(process.argv[2]), codex = process.argv.includes('app-server')
+  const answers = {
+    initialize: {}, 'account/read': { account: signedIn ? { type: 'apiKey' } : null, requiresOpenaiAuth: !other },
+    'auth.getStatus': { isAuthenticated: signedIn },
+  }
+  const reply = ({ id, method }) => {
+    if (id === undefined) return
+    const result = answers[method]
+    const body = JSON.stringify({ jsonrpc: '2.0', id, ...(result ? { result } : { error: { code: codex ? -32600 : -32603, message: 'authentication required' } }) })
+    process.stdout.write(codex ? body + '\\n' : 'Content-Length: ' + Buffer.byteLength(body) + '\\r\\n\\r\\n' + body)
+  }
+  let input = ''
+  process.stdin.on('data', chunk => {
+    input += chunk
+    for (;;) {
+      const end = codex ? input.indexOf('\\n') : input.indexOf('\\r\\n\\r\\n')
+      if (end < 0) return
+      const size = codex ? 0 : Number(/\\d+/.exec(input)[0]), from = codex ? 0 : end + 4, to = codex ? end : from + size
+      if (input.length < to) return
+      const message = JSON.parse(input.slice(from, to))
+      input = input.slice(codex ? end + 1 : to)
+      reply(message)
+    }
+  })`
+
+test('Auto puts Codex and Copilot last when they say that nobody is signed in, and no other failure does that', async () => {
+  await withTempDir(async (dir) => {
+    const script = join(dir, 'cli.cjs')
+    await writeFile(script, SIGN_IN_FIXTURE)
+    const read = async (state: { signedIn: boolean; other?: boolean }) => {
+      const program = { command: process.execPath, prefixArgs: [script, JSON.stringify(state)], resolvedPath: script, version: '1.0.0', error: null }
+      const svc = new CliQuotaService({
+        userDataDir: dir, initialEnabled: true, skipStartupDeferredRefresh: true,
+        getCopilotResolution: () => ({ kind: 'direct', ...program }),
+        getCopilotEnv: async () => ({ env: process.env, providerType: 'github', offline: false }),
+        getOtherCliResolution: async (cli) => ({ cli, ...program }),
+        hasOpenRegularTab: () => false,
+        onChange: () => {},
+        readCodexRolloutSeed: async () => null,
+      })
+      await svc.start()
+      try {
+        await Promise.all([svc.readLimits('codex'), svc.readLimits('copilot')])
+        return rankAutoClis((['codex', 'copilot'] as const).map((cli) => ({ cli, snapshot: svc.reading(cli) })), 'codex', Date.now())
+          .map(({ cli, standing }) => cli + ':' + standing)
+      } finally { await svc.stop() }
+    }
+    assert.deepEqual(await read({ signedIn: false }), ['codex:signed-out', 'copilot:signed-out'])
+    assert.deepEqual(await read({ signedIn: true }), ['codex:unknown', 'copilot:unknown'])
+    assert.deepEqual(await read({ signedIn: false, other: true }), ['codex:unknown', 'copilot:signed-out'])
+  })
+})
+
 test('Auto and a manual refresh ask the CLI itself, a timed refresh does not, and usage that is off asks nothing', async () => {
   await withTempDir(async (dir) => {
     let now = Date.parse('2026-12-29T12:00:00Z')
@@ -1469,9 +1525,13 @@ test('Auto and a manual refresh ask the CLI itself, a timed refresh does not, an
       await svc.refresh('claude', { manual: true })
       assert.equal(checks.length, 4)
       assert.equal(svc.reading('claude').staleReason, 'signed-out')
+      // Signed in again, now with an account that has no limits.
+      result = async () => answer({ staleReason: 'unsupported' })
+      await svc.readLimits('claude')
+      assert.equal(svc.reading('claude').staleReason, 'unsupported')
       await svc.setEnabled(false)
       await svc.readLimits('claude')
-      assert.equal(checks.length, 4)
+      assert.equal(checks.length, 5)
       assert.equal(svc.asked('claude'), undefined)
     } finally { await svc.stop() }
   })

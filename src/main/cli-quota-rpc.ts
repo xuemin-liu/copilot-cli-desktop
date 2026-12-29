@@ -10,6 +10,9 @@ import type { CopilotResolution } from './types.js'
 const RPC_TIMEOUT_MS = 15_000
 const MAX_RPC_STDOUT_BYTES = 4 * 1024 * 1024
 
+/** The CLI said that nobody is signed in to it. Any other failure says nothing about that. */
+export class CliSignedOutError extends Error {}
+
 async function inQuotaTempDir<T>(run: (cwd: string) => Promise<T>): Promise<T> {
   const cwd = await mkdtemp(join(tmpdir(), 'copilot-desktop-quota-'))
   try {
@@ -34,6 +37,12 @@ export async function defaultFetchCopilotQuota(
     signal.addEventListener('abort', onAbort, { once: true })
     try {
       return await rpc.request('account.getQuota', {}, RPC_TIMEOUT_MS)
+    } catch (error) {
+      if (error instanceof CopilotRpcError && error.code !== undefined && error.code !== -32601) {
+        const status = await rpc.request('auth.getStatus', {}, 5_000).catch(() => null) as { isAuthenticated?: unknown } | null
+        if (status?.isAuthenticated === false) throw new CliSignedOutError('Copilot CLI is signed out')
+      }
+      throw error
     } finally {
       signal.removeEventListener('abort', onAbort)
       await rpc.stop()
@@ -94,7 +103,16 @@ export async function defaultFetchCodexRateLimits(
       }
       await request('initialize', { clientInfo: { name: 'copilot_cli_desktop', title: 'Copilot CLI Desktop', version: '1.0.0' } })
       send({ method: 'initialized' })
-      return await request('account/rateLimits/read', {})
+      try {
+        return await request('account/rateLimits/read', {})
+      } catch (error) {
+        if (error instanceof CopilotRpcError && error.code !== -32601) {
+          const status = await request('account/read', { refreshToken: false }).catch(() => null)
+          // A provider of the person's own needs no account.
+          if (status?.account === null && status.requiresOpenaiAuth === true) throw new CliSignedOutError('Codex CLI is signed out')
+        }
+        throw error
+      }
     } finally {
       finished = true
       clearTimeout(timer)

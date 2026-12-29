@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { AUTO_READING_MS, autoChoiceText, autoReason, type AutoCandidate, limitLeft, rankAutoClis, readingIsFresh, worthAsking } from './auto-cli.js'
+import { AUTO_READING_MS, autoChoiceText, autoReason, autoRefusals, type AutoCandidate, limitLeft, rankAutoClis, readingIsFresh, worthAsking } from './auto-cli.js'
 import { emptyCliQuotaSnapshot, type CliQuotaSnapshot, type CliQuotaWindow } from './cli-quota-types.js'
 import type { SessionCli } from './session-cli.js'
 import { autoCliText, followAutoCli } from '../renderer/auto-cli-choice.js'
@@ -80,6 +80,12 @@ test('the reason says what decided, how old it is, and when limits could not be 
   assert.match(reason([none('codex')], false), /turn on CLI usage/)
   assert.match(reason([none('codex'), reading('claude', [window('five_hour', 0)])]), /others have none left/)
   assert.equal(reason([reading('claude', [window('five_hour', 0)])]), 'no CLI has limit left')
+  // Taken after a better one could not start.
+  const second = (candidates: AutoCandidate[]) => { const ranks = rankAutoClis(candidates, null, NOW); return autoReason(ranks[1]!, ranks, true) }
+  assert.match(second([reading('claude', [window('five_hour', 90)]), reading('codex', [window('codex:primary', 0)])]), /used up, but the CLIs before it/)
+  assert.match(second([reading('claude', [window('five_hour', 90)]), none('codex')]), /unknown, and no CLI with limit left/)
+  assert.equal(autoRefusals([{ cli: 'copilot', why: 'Busy' }, { cli: 'claude', why: 'Trust it' }, { cli: 'codex', why: 'Busy' }]),
+    'Copilot CLI, Codex CLI: Busy. Claude Code: Trust it')
   const [rank] = rankAutoClis([reading('codex', [window('codex:primary', 85)])], null, NOW)
   assert.equal(autoChoiceText(rank!, '85% left'), 'Auto chose Codex CLI (85% left)')
 })

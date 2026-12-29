@@ -17,8 +17,8 @@ import { withCopilotPathAdditions } from './resolve-copilot.js'
  * only on a build known to have it.
  */
 export type CheckedCli = 'claude' | 'antigravity'
-/** `help`: with what it writes to stderr, where Antigravity puts its help. */
-export type RunCheck = (args: readonly string[], help?: boolean) => Promise<string>
+/** `stderr`: with what it writes there, where Antigravity puts its help and its errors. */
+export type RunCheck = (args: readonly string[], stderr?: boolean) => Promise<string>
 type Program = Pick<AgentCliResolution, 'command' | 'prefixArgs' | 'pathAdditions' | 'version'>
 
 const MAX_OUTPUT = 1024 * 1024
@@ -96,7 +96,10 @@ async function readAntigravity(run: RunCheck, now: () => string): Promise<CliQuo
   if (!antigravityListsUsage(await run(['--help'], true)) || !/(?:^|\s)--json(?![\w-])/m.test(await run(['usage', '--help'], true)))
     return unavailable('antigravity', 'unsupported', now())
   const answer = jsonLine(await run(['usage', '--json']))
-  if (!answer) throw new Error('Antigravity CLI did not report its limits')
+  if (!answer) {
+    if (/\bsign in\b/i.test(await run(['usage', '--json'], true))) return unavailable('antigravity', 'signed-out', now())
+    throw new Error('Antigravity CLI did not report its limits')
+  }
   return parseAntigravityUsage(answer, now()) ?? unavailable('antigravity', 'unsupported', now())
 }
 
@@ -113,8 +116,8 @@ export async function checkCliLimits(cli: CheckedCli, program: Program, env: Nod
   const quiet = withNativeCliUpdatePreference(cli, { allowClaudeAutoUpdate: false, allowAntigravityAutoUpdate: false, autoUpdateCodex: false },
     withCopilotPathAdditions(env, program.pathAdditions))
   try {
-    return await readCliLimits(cli, program.version, env, (args, help) => printed({
-      file: program.command, args: [...program.prefixArgs, ...args], cwd, env: quiet, ...(help ? { printsOnly: true } : { noInput: true }),
+    return await readCliLimits(cli, program.version, env, (args, stderr) => printed({
+      file: program.command, args: [...program.prefixArgs, ...args], cwd, env: quiet, ...(stderr ? { printsOnly: true } : { noInput: true }),
     }, signal))
   } finally {
     await rm(cwd, { recursive: true, force: true }).catch(() => {})

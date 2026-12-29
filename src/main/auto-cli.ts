@@ -114,17 +114,27 @@ export function rankAutoClis(candidates: readonly AutoCandidate[], preferred: Se
     || (b.left ?? 0) - (a.left ?? 0) || place(a.cli) - place(b.cli))
 }
 
-/** Why Auto took this CLI, for example "85% left". */
+/** Why Auto took this CLI, for example "85% left". Those that rank before it could not start. */
 export function autoReason(rank: AutoRank, ranks: readonly AutoRank[], usageShown: boolean): string {
+  const some = (standing: AutoStanding): boolean => ranks.some((other) => other.standing === standing)
   switch (rank.standing) {
     case 'left': return `${Math.round(rank.left!) || '<1'}% left${rank.age && rank.age !== 'just now' ? ` as of ${rank.age}` : ''}`
-    case 'exhausted': return 'no CLI has limit left'
+    case 'exhausted': return some('left') || some('unknown') ? 'its limit is used up, but the CLIs before it could not start' : 'no CLI has limit left'
     case 'signed-out': return 'sign in to it first'
     case 'unknown':
       if (!usageShown) return 'turn on CLI usage in Settings to compare limits'
-      return ranks.some((other) => other.standing === 'exhausted') ? 'its limit is unknown and the others have none left'
-        : 'no CLI reported a limit'
+      return some('left') ? 'its limit is unknown, and no CLI with limit left could start'
+        : some('exhausted') ? 'its limit is unknown and the others have none left' : 'no CLI reported a limit'
   }
+}
+
+export interface AutoRefusal { cli: SessionCli; why: string }
+
+/** Equal reasons are told once: what a rule keeps of this text is short. */
+export function autoRefusals(refused: readonly AutoRefusal[]): string {
+  const clis = new Map<string, string[]>()
+  for (const { cli, why } of refused) clis.set(why, [...clis.get(why) ?? [], sessionCliLabel(cli)])
+  return [...clis].map(([why, labels]) => labels.join(', ') + ': ' + why).join('. ')
 }
 
 export function autoChoiceText(rank: AutoRank, reason: string): string {

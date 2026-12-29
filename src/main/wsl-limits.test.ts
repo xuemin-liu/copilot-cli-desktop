@@ -1,11 +1,19 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { emptyCliQuotaSnapshot, type CliQuotaSnapshot } from './cli-quota-types.js'
+import { CliSignedOutError } from './cli-quota-rpc.js'
 import type { SessionCli } from './session-cli.js'
 import { WslLimits } from './wsl-limits.js'
+import { linuxLimits } from './wsl-linux-quota.js'
 
 const ubuntu = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555' }
 const debian = { name: 'Debian', guid: '22222222-2222-3333-4444-555555555555' }
+
+test('a signed-out Linux CLI is reported as such, and any other failure is not', async () => {
+  const answer = await linuxLimits('codex', async () => { throw new CliSignedOutError('signed out') })
+  assert.deepEqual([answer?.cli, answer?.staleReason, answer?.windows], ['codex', 'signed-out', []])
+  await assert.rejects(linuxLimits('codex', async () => { throw new Error('offline') }), /offline/)
+})
 
 test('Linux limits belong to one distribution and tool selection, and are asked once at a time', async () => {
   let tools: string[] = [], calls = 0

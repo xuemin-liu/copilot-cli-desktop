@@ -43,9 +43,11 @@ import {
   cliChoiceLabel,
   SESSION_CLIS,
   type SessionCli,
-  sessionCliLabel,
 } from './session-cli.js'
-import { autoChoiceText } from './auto-cli.js'
+import {
+  autoChoiceText,
+  autoRefusals,
+} from './auto-cli.js'
 import { isValidSessionId } from './session-id.js'
 import type { PromptDraft } from './session-name-sync.js'
 import type {
@@ -141,13 +143,13 @@ async function scheduledCli(project: WorkspaceProfile, chose: (choice: string) =
       if (!project.wsl) await checkUnattendedCli(scheduledProfile(project, rank.cli), rank.cli, false)
       if (!project.wsl && rank.cli === 'copilot' && copilotBeingReplaced) throw new Error(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
     } catch (error) {
-      refused.push(sessionCliLabel(rank.cli) + ': ' + (error instanceof Error ? error.message : 'Unavailable'))
+      refused.push({ cli: rank.cli, why: error instanceof Error ? error.message : 'Unavailable' })
       continue
     }
     chose(autoChoiceText(rank, reason(rank)))
     return rank.cli
   }
-  throw new LaunchBlocked('Auto found no CLI that can start here. ' + refused.join('. '))
+  throw new LaunchBlocked('Auto found no CLI that can start here. ' + autoRefusals(refused))
 }
 
 function scheduleTitle(row: ProjectSchedule): string {

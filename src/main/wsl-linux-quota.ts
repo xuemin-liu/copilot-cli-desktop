@@ -1,11 +1,11 @@
 import { stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { codexSessionsRoot } from './agent-cli.js'
-import { defaultFetchCodexRateLimits, defaultFetchCopilotQuota } from './cli-quota-rpc.js'
+import { CliSignedOutError, defaultFetchCodexRateLimits, defaultFetchCopilotQuota } from './cli-quota-rpc.js'
 import { LIMIT_CHECK_MS } from './auto-cli.js'
 import { checkCliLimits } from './cli-limit-check.js'
 import { parseCodexRateLimitsResult, parseCopilotQuotaResult } from './cli-quota-parse.js'
-import type { CliQuotaSnapshot } from './cli-quota-types.js'
+import { emptyCliQuotaSnapshot, type CliQuotaSnapshot } from './cli-quota-types.js'
 import type { SessionCli } from './session-cli.js'
 import { copilotSessionRoot } from './session-fork.js'
 import { hash } from './usage-request.js'
@@ -52,6 +52,9 @@ const sendable = (snapshot: CliQuotaSnapshot): boolean => snapshot.windows.lengt
 
 /** For Auto, which asks without a live session. */
 export async function linuxLimits(cli: SessionCli, fetch = probe): Promise<CliQuotaSnapshot | null> {
-  const snapshot = await fetch(cli, LIMIT_CHECK_MS)
+  const snapshot = await fetch(cli, LIMIT_CHECK_MS).catch((error): CliQuotaSnapshot => {
+    if (!(error instanceof CliSignedOutError)) throw error
+    return { ...emptyCliQuotaSnapshot(cli, true), source: 'rpc', updatedAt: new Date().toISOString(), staleReason: 'signed-out' }
+  })
   return sendable(snapshot) ? snapshot : null
 }

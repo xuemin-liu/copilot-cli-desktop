@@ -87,6 +87,14 @@ test('Antigravity is asked for JSON only after its help offers it', async t => {
   assert.deepEqual(snapshot.windows.map(w => [w.id, w.remainingPercent]), [['gemini-5h', 50]])
 })
 
+test('Antigravity is signed out only when it asks to sign in', async t => {
+  const env = await home(t)
+  const ask = (error: string) => readCliLimits('antigravity', '1.6.5', env, async (args, stderr) => (
+    args.includes('--help') ? HELP + '  --json  Shorthand\n' : stderr ? error : ''), () => NOW)
+  assert.equal((await ask('Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n')).staleReason, 'signed-out')
+  await assert.rejects(ask('Error: network unreachable\n'), /did not report/)
+})
+
 test('a check reads help from stderr, keeps errors out of the answer, stops on time and leaves no folder', async () => {
   const left = async () => (await readdir(tmpdir())).filter(name => name.startsWith('copilot-desktop-limits-'))
   const before = await left()

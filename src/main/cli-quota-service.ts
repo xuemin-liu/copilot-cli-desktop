@@ -1,6 +1,6 @@
 import { open, readdir, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { defaultFetchCopilotQuota, defaultFetchCodexRateLimits } from './cli-quota-rpc.js'
+import { CliSignedOutError, defaultFetchCopilotQuota, defaultFetchCodexRateLimits } from './cli-quota-rpc.js'
 export { defaultFetchCopilotQuota, defaultFetchCodexRateLimits } from './cli-quota-rpc.js'
 import { writeFileAtomic } from './atomic-file.js'
 import type { Asked } from './auto-cli.js'
@@ -835,6 +835,13 @@ export class CliQuotaService {
     this.askedAt.set(cli, { at: this.now(), answered })
   }
 
+  private noteSignedOut(cli: 'copilot' | 'codex'): void {
+    this.noteAsked(cli, true)
+    this.snapshotVersions[cli]++
+    this.snapshots[cli] = { ...emptyCliQuotaSnapshot(cli, true), source: 'rpc', updatedAt: new Date(this.now()).toISOString(), staleReason: 'signed-out' }
+    this.queuePersist()
+  }
+
   private async refreshChecked(cli: StatusLineCli, check: NonNullable<CliQuotaServiceDeps['checkLimits']>, gen: number, ctxGen: number): Promise<void> {
     const isStale = (): boolean => this.closed || !this.enabled || gen !== this.generation || ctxGen !== this.contextGenerations[cli]
     await this.syncInstallState(cli)
@@ -851,8 +858,8 @@ export class CliQuotaService {
       this.noteAsked(cli, true)
       // A session reported in the meantime, which is as new.
       if (version !== this.snapshotVersions[cli]) return
-      // Without limits to report, what a session's status line said before still stands.
-      if (!snapshot.windows.length && snapshot.staleReason !== 'signed-out') return
+      // Without limits to report, what a session's status line said before still stands, but not that it was signed out.
+      if (!snapshot.windows.length && snapshot.staleReason !== 'signed-out' && this.snapshots[cli].staleReason !== 'signed-out') return
       this.contextHashes[cli] = this.computeContextHashForOtherCli(cli, env)
       this.snapshotVersions[cli]++
       this.snapshots[cli] = snapshot
@@ -909,6 +916,7 @@ export class CliQuotaService {
       this.queuePersist()
     } catch (error) {
       if (isStale()) return
+      if (error instanceof CliSignedOutError) return this.noteSignedOut('copilot')
       const unsupported = error instanceof CopilotRpcError && error.code === -32601
       const staleReason: CliQuotaStaleReason = unsupported ? 'unsupported' : 'error'
       this.noteAsked('copilot', unsupported)
@@ -960,6 +968,7 @@ export class CliQuotaService {
       this.queuePersist()
     } catch (error) {
       if (isStale()) return
+      if (error instanceof CliSignedOutError) return this.noteSignedOut('codex')
       const unsupported = error instanceof CopilotRpcError && error.code === -32601
       this.noteAsked('codex', unsupported)
       this.snapshotVersions.codex++
