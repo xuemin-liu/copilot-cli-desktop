@@ -11,7 +11,7 @@ import { promisify } from 'node:util'
 import vm from 'node:vm'
 import { MAX_NOTE_TITLE_CHARS, parseGitNotesRequest } from './git-diff-notes.js'
 import { composeAddDiffNotesPrompt, composeLineQuestionPrompt, composeNoteQuestionPrompt, PROMPT_BUDGET } from './git-prompt.js'
-import { GIT_NOTES_HELPER_PS, GIT_NOTES_HELPER_SH, gitNotesInstructions, handleGitNotesHttpRequest, readBoundedStdin, WSL_GIT_NOTES_GUIDE, type BoundedStdinStream } from './git-notes-helper.js'
+import { GIT_NOTES_HELPER_PS, GIT_NOTES_HELPER_SH, gitNotesInstructions, gitNotesReplyRequest, handleGitNotesHttpRequest, readBoundedStdin, WSL_GIT_NOTES_GUIDE, type BoundedStdinStream } from './git-notes-helper.js'
 import { sessionBrowserAllowed, wslSessionToolsAllowed } from './session-tools-policy.js'
 import { sessionTaskDecision, type SessionTaskState } from './session-task.js'
 import { parseSessionCommand } from './wsl-session-command.js'
@@ -386,6 +386,16 @@ test('composeAddDiffNotesPrompt works without a Node process global (sandboxed r
   }
   assert.match(hostGuide, /up to 50 notes/i)
   assert.match(WSL_GIT_NOTES_GUIDE, /up to 50 notes/i)
+})
+
+test('reply in WSL takes text for the IDs, and JSON from stdin or a file', async () => {
+  const reply = (args: string[], stdin: string, file = '') => gitNotesReplyRequest(args, async path => { assert.equal(path, '/tmp/r.json'); return file }, async () => stdin)
+  assert.deepEqual(await reply(['n-12345678', 'q-12345678'], '{"text":"not JSON for the helper"}'), { action: 'reply', noteId: 'n-12345678', questionId: 'q-12345678', text: '{"text":"not JSON for the helper"}' })
+  assert.deepEqual(await reply(['n-12345678'], 'No'), { action: 'reply', noteId: 'n-12345678', text: 'No' })
+  assert.deepEqual(await reply([], '\uFEFF' + JSON.stringify(FIX_REPLY)), FIX_REPLY)
+  assert.deepEqual(await reply(['/tmp/r.json'], '', JSON.stringify(FIX_REPLY)), FIX_REPLY)
+  assert.deepEqual(parseGitNotesRequest(await reply([], JSON.stringify(FIX_REPLY))), FIX_REPLY)
+  await assert.rejects(reply([], '[1]'), /needs a JSON object/)
 })
 
 test('GIT_NOTES_HELPER_PS accepts add payloads without action and preserves UTF-8 responses', { skip: process.platform !== 'win32' }, async () => {

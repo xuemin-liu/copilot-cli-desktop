@@ -9,7 +9,7 @@ import { BrowserTestRejectedError, executeBrowserTest, parseBrowserTest, testBas
 import { MAX_BASELINE_BYTES, MAX_TEST_BYTES } from './browser-test-plan.js'
 import { MAX_TOOL_REPLY, WSL_RELAY_BUSY } from './wsl-protocol.js'
 import { terminalLineRequest } from './wsl-terminal-line.js'
-import { MAX_GIT_NOTES_STDIN, readBoundedStdin } from './git-notes-helper.js'
+import { gitNotesReplyRequest, MAX_GIT_NOTES_STDIN, readBoundedStdin } from './git-notes-helper.js'
 import { serveCodexMcp } from './wsl-codex-mcp.js'
 
 // Codex's loader runs the bytes it has checked. Those have no file of their own, so it names the folder.
@@ -171,15 +171,8 @@ async function run(kind: string, command: string, args: string[]) {
         throw new Error('add requires a JSON object with contextId and notes.')
       }
       request = { ...(parsed as Record<string, unknown>), action: 'add' }
-    } else if (command === 'reply' && (args.length === 1 || args.length === 2)) {
-      if (args.length === 1 && args[0]!.startsWith('/') && args[0]!.toLowerCase().endsWith('.json')) {
-        const parsed = JSON.parse((await input(args[0]!, '.json', 64 * 1024)).toString('utf8').replace(/^\uFEFF/, '')) as unknown
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('reply JSON file must contain an object.')
-        request = { ...(parsed as Record<string, unknown>), action: 'reply' }
-      } else {
-        const text = await readBoundedStdin(process.stdin, 64 * 1024)
-        request = { action: 'reply', noteId: args[0], ...(args.length === 2 ? { questionId: args[1] } : {}), text }
-      }
+    } else if (command === 'reply' && args.length <= 2) {
+      request = await gitNotesReplyRequest(args, async path => (await input(path, '.json', 64 * 1024)).toString('utf8'), () => readBoundedStdin(process.stdin, 64 * 1024))
     } else if (command === 'delete' && (args.length === 1 || args.length === 2)) {
       request = { action: 'delete', noteId: args[0], ...(args.length === 2 ? { contextId: args[1] } : {}) }
     } else if (command === 'targets' && args.length === 0) {
@@ -190,7 +183,7 @@ async function run(kind: string, command: string, args: string[]) {
       const text = args.length === 2 ? (await input(args[1]!, '', 64 * 1024)).toString('utf8') : await readBoundedStdin(process.stdin, 64 * 1024)
       request = { action: 'summary', contextId: args[0], text: text.replace(/^\uFEFF/, '') }
     } else {
-      throw new Error('Use current, list [CONTEXT_ID [PAGE]], add [/tmp/notes.json], reply NOTE_ID [QUESTION_ID] (text on stdin), delete NOTE_ID [CONTEXT_ID], targets, open TARGET_ID or summary REVIEW_ID [/tmp/summary.txt].')
+      throw new Error('Use current, list [CONTEXT_ID [PAGE]], add [/tmp/notes.json], reply NOTE_ID [QUESTION_ID] (text on stdin), reply [/tmp/reply.json], delete NOTE_ID [CONTEXT_ID], targets, open TARGET_ID or summary REVIEW_ID [/tmp/summary.txt].')
     }
     return send({ kind, request })
   }

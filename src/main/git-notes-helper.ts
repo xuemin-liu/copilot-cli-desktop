@@ -54,6 +54,16 @@ export interface BoundedStdinStream {
   resume(): unknown
 }
 
+/** `reply` in WSL: text for the given IDs, or the whole JSON from stdin or a file, as the other helpers take it. */
+export async function gitNotesReplyRequest(args: readonly string[], readFile: (path: string) => Promise<string>, readStdin: () => Promise<string>): Promise<Record<string, unknown>> {
+  const [first, questionId] = args
+  const file = args.length === 1 && first!.startsWith('/') && first!.toLowerCase().endsWith('.json')
+  if (first !== undefined && !file) return { action: 'reply', noteId: first, ...(questionId !== undefined && { questionId }), text: await readStdin() }
+  const parsed = JSON.parse((file ? await readFile(first!) : await readStdin()).replace(/^\uFEFF/, '')) as unknown
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('reply needs a JSON object, or NOTE_ID [QUESTION_ID] with text on stdin.')
+  return { ...parsed, action: 'reply' }
+}
+
 export async function readBoundedStdin(
   stream: BoundedStdinStream,
   maxBytes = MAX_GIT_NOTES_STDIN,
