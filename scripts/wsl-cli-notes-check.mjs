@@ -1,4 +1,4 @@
-// Optional: node scripts/wsl-cli-notes-check.mjs <distribution> <claude|codex> [approval mode], after a build. Set WSL_CHECK_CLI to
+// Optional: node scripts/wsl-cli-notes-check.mjs <distribution|Windows> <claude|codex> [approval mode], after a build. Set WSL_CHECK_CLI to
 // the absolute path of a native Linux Claude Code or Codex, or leave it out to use the installed one.
 // Real Desktop, terminal, CLI, sandbox and notes helper. Only the model is a stand-in on the Linux loopback, so this proves that
 // notes arrive, not how well a model writes them. The CLI runs in a private home without the person's settings or sign-in.
@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdir, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
@@ -14,18 +15,21 @@ import { listWslDistributions, wslLaunch } from '../dist/src/main/wsl-process.js
 const [name, cli, approval = '', workdir, temporary, port] = process.argv.slice(2)
 assert.equal(process.platform, 'win32', 'This check needs Windows and a local WSL distribution.')
 assert.ok(['claude', 'codex'].includes(cli), 'Pass a distribution and claude or codex.')
-const distro = (await listWslDistributions()).find(d => d.name === name)
-assert.ok(distro, 'Choose an installed WSL distribution.')
+const host = name === 'Windows'
+const distro = host ? null : (await listWslDistributions()).find(d => d.name === name)
+assert.ok(host || distro, 'Choose an installed WSL distribution, or Windows.')
 const KEY = 'local-check-only-0123456789abcdef'
 
-// Runs in Linux Node. All writes stay in the private folder.
+// Runs in Linux Node, or here for Windows. All writes stay in the private folder.
 function fixture() {
   const fs = require('node:fs')
   const { execFileSync } = require('node:child_process')
   const [, action, cli, base, program, port, key] = process.argv
-  if (action === 'create') return process.stdout.write(fs.mkdtempSync('/tmp/desktop-cli-notes-'))
-  if (!/^\/tmp\/desktop-cli-notes-[a-zA-Z0-9]{6}$/.test(base) || fs.realpathSync(base) !== base) throw Error('Invalid test directory.')
-  if (action === 'cleanup') return fs.rmSync(base, { recursive: true })
+  const windows = process.platform === 'win32'
+  const parent = windows ? fs.realpathSync.native(require('node:os').tmpdir()).replaceAll('\\', '/') : '/tmp'
+  if (action === 'create') return process.stdout.write(fs.mkdtempSync(parent + '/desktop-cli-notes-').replaceAll('\\', '/'))
+  if (base.slice(0, base.lastIndexOf('/')) !== parent || !/\/desktop-cli-notes-[a-zA-Z0-9]{6}$/.test(base) || fs.lstatSync(base).isSymbolicLink()) throw Error('Invalid test directory.')
+  if (action === 'cleanup') return fs.rmSync(base, { recursive: true, maxRetries: 10, retryDelay: 300 })
   const root = base + '/project'
   const write = (path, text) => { fs.mkdirSync(path.replace(/\/[^/]*$/, ''), { recursive: true }); fs.writeFileSync(path, text) }
   const git = (...args) => execFileSync('git', args, { cwd: root, env: { PATH: process.env.PATH, HOME: base, GIT_CONFIG_NOSYSTEM: '1' } })
@@ -39,13 +43,15 @@ function fixture() {
   write(root + '/a.txt', 'One\nreturn counter + 42\n')
   write(root + '/b.txt', 'Two changed\n')
   const bin = base + '/.local/bin'
-  fs.mkdirSync(bin, { recursive: true })
-  fs.symlinkSync(process.execPath, bin + '/node')
-  const path = program || execFileSync('sh', ['-c', 'command -v ' + cli], { encoding: 'utf8' }).trim()
-  if (!path.startsWith('/') || path.startsWith('/mnt/')) throw Error('Install a native Linux ' + cli + ' or set WSL_CHECK_CLI.')
-  fs.symlinkSync(path, bin + '/' + cli)
+  const path = windows ? '' : program || execFileSync('sh', ['-c', 'command -v ' + cli], { encoding: 'utf8' }).trim()
+  if (!windows) {
+    if (!path.startsWith('/') || path.startsWith('/mnt/')) throw Error('Install a native Linux ' + cli + ' or set WSL_CHECK_CLI.')
+    fs.mkdirSync(bin, { recursive: true })
+    fs.symlinkSync(process.execPath, bin + '/node')
+    fs.symlinkSync(path, bin + '/' + cli)
+  }
   if (cli === 'claude') {
-    write(base + '/.claude.json', JSON.stringify({ hasCompletedOnboarding: true, theme: 'dark', autoUpdates: false,
+    write(base + (windows ? '/.claude' : '') + '/.claude.json', JSON.stringify({ hasCompletedOnboarding: true, theme: 'dark', autoUpdates: false,
       customApiKeyResponses: { approved: [key.slice(-20)], rejected: [] },
       projects: { [root]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } } }))
     // Auto mode asks a real server whether each command is safe.
@@ -53,7 +59,8 @@ function fixture() {
   } else {
     write(base + '/.codex/config.toml', `model = "gpt-5-codex"\nmodel_provider = "check"\ncheck_for_update_on_startup = false\n`
       + `[model_providers.check]\nname = "Check"\nbase_url = "http://127.0.0.1:${port}/v1"\nenv_key = "OPENAI_API_KEY"\nwire_api = "responses"\n`
-      + `[projects."${root}"]\ntrust_level = "trusted"\n`)
+      + [root, root.replaceAll('/', '\\'), root.replaceAll('/', '\\').toLowerCase()].filter((path, at) => windows || !at)
+        .map(path => `[projects.'${path}']\ntrust_level = "trusted"\n`).join(''))
   }
 }
 
@@ -63,6 +70,7 @@ function serveModel() {
   const { appendFileSync } = require('node:fs')
   const cli = process.argv[1]
   const log = process.argv[2]
+  const windows = process.platform === 'win32'
   // Like a real answer: list, read each file, add its notes, then save the summary.
   const next = (prompt, results) => {
     const flat = results.map(text => text.replaceAll('\\', '').replace(/\s/g, ''))
@@ -70,7 +78,8 @@ function serveModel() {
     if (questionId) {
       const reply = { action: 'reply', noteId: prompt.match(/in thread `([^`]+)`/)[1], questionId }
       const fix = prompt.includes('What the person says is wrong')
-      if (fix && !flat.length) return { shell: "sed -i 's/+ 42/+ 43/' a.txt && grep -c 'counter + 43' a.txt" }
+      if (fix && !flat.length) return { shell: windows && cli === 'codex' ? "(Get-Content a.txt) -replace '\\+ 42', '+ 43' | Set-Content a.txt"
+        : "sed -i 's/+ 42/+ 43/' a.txt && grep -c 'counter + 43' a.txt" }
       if (flat.length === (fix ? 1 : 0)) return { request: fix ? { ...reply, text: 'Fixed as asked. Not tested.',
         fixed: { startLine: 2, endLine: 2, title: 'Fixed by the check', body: 'The answer is 43 higher.' } } : { ...reply, text: 'Answered by the check.' } }
       return { text: 'CHECK-DONE question' }
@@ -97,7 +106,12 @@ function serveModel() {
   }
   // Claude Code gets the shell command that Copilot uses.
   const command = request => {
-    const helper = 'sh "$COPILOT_DESKTOP_GIT_NOTES_HELPER" '
+    if (windows && cli === 'codex') {
+      const helper = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_GIT_NOTES_HELPER" '
+      return request.action === 'list' ? helper + 'list ' + request.contextId
+        : request.action === 'summary' ? `'${request.text}' | ${helper}summary ${request.contextId}` : `'${JSON.stringify(request)}' | ${helper}${request.action}`
+    }
+    const helper = (windows ? 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File' : 'sh') + ' "$COPILOT_DESKTOP_GIT_NOTES_HELPER" '
     if (request.action === 'list') return helper + 'list ' + request.contextId
     if (request.action === 'summary') return `echo '${request.text}' | ${helper}summary ${request.contextId}`
     return `echo '${JSON.stringify(request)}' | ${helper}${request.action}`
@@ -117,7 +131,9 @@ function serveModel() {
     const items = body.input ?? []
     const at = items.findLastIndex(item => item.role === 'user' && asks.test(textOf(item.content)))
     if (at < 0) return { text: 'Ready.' }
-    const answer = next(textOf(items[at].content), items.slice(at).filter(item => item.type === 'function_call_output').map(item => textOf(item.output?.content ?? item.output)))
+    let answer = next(textOf(items[at].content), items.slice(at).filter(item => item.type === 'function_call_output').map(item => textOf(item.output?.content ?? item.output)))
+    // Codex on Windows runs the helper in its shell. In WSL it has tools for the notes.
+    if (windows && answer.request) answer = { shell: command(answer.request) }
     if (answer.shell) {
       const tool = (body.tools ?? []).find(entry => ['exec_command', 'shell_command'].includes(entry.name))
       return tool ? { tool: { name: tool.name, arguments: JSON.stringify({ [tool.name === 'exec_command' ? 'cmd' : 'command']: answer.shell }) } }
@@ -177,7 +193,7 @@ function serveModel() {
   process.stdin.on('end', () => process.exit(0))
 }
 
-const node = (code, ...args) => wslLaunch({ ...distro, root: '/' }, 'node', ['-e', '(' + code.toString() + ')()', ...args])
+const node = (code, ...args) => host ? { file: process.execPath, args: ['-e', '(' + code.toString() + ')()', ...args], cwd: tmpdir(), env: process.env } : wslLaunch({ ...distro, root: '/' }, 'node', ['-e', '(' + code.toString() + ')()', ...args])
 const linux = (...args) => {
   const launch = node(fixture, ...args)
   return execFileSync(launch.file, launch.args, { cwd: launch.cwd, env: launch.env, encoding: 'utf8', timeout: 20_000, windowsHide: true })
@@ -208,11 +224,14 @@ if (!process.versions.electron) {
 } else {
   const { app, BrowserWindow, dialog } = await import('electron')
   app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
-  assert.match(temporary, /^\/tmp\/desktop-cli-notes-\w{6}$/)
+  assert.match(temporary, /\/desktop-cli-notes-\w{6}$/)
   const root = temporary + '/project'
-  const variables = ['HOME=' + temporary, ...(cli === 'claude'
+  const variables = [...(host ? ['CLAUDE_CONFIG_DIR=' + temporary + '/.claude', 'CODEX_HOME=' + temporary + '/.codex'] : ['HOME=' + temporary]), ...(cli === 'claude'
     ? ['ANTHROPIC_BASE_URL=http://127.0.0.1:' + port, 'ANTHROPIC_API_KEY=' + KEY, 'DISABLE_AUTOUPDATER=1', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1']
     : ['OPENAI_API_KEY=' + KEY])]
+  // The computer's own sign-in must not reach the stand-in.
+  if (host) for (const key of Object.keys(process.env)) if (/^(?:ANTHROPIC|CLAUDE|OPENAI|CODEX)/i.test(key)) delete process.env[key]
+  if (host) for (const variable of variables) process.env[variable.slice(0, variable.indexOf('='))] = variable.slice(variable.indexOf('=') + 1)
   // Only the environment differs from the product's launch.
   const moduleUrl = new URL('../dist/src/main/wsl-process.js', import.meta.url).href
   const isolated = 'data:text/javascript,' + encodeURIComponent(`
@@ -235,12 +254,12 @@ if (!process.versions.electron) {
   process.env.COPILOT_HOME = join(workdir, 'copilot-home')
   process.env.COPILOT_DISABLE_KEYTAR = '1'
   process.env.COPILOT_DESKTOP_MEETING_MCP_PORT = '0'
-  process.env.PATH = join(process.env.SystemRoot, 'System32')
+  if (!host) process.env.PATH = join(process.env.SystemRoot, 'System32')
   await mkdir(process.env.COPILOT_HOME, { recursive: true })
   const { DEFAULT_DESKTOP_CONFIG, writeDesktopConfig, createWorkspaceProfile } = await import('../dist/src/main/desktop-config.js')
   const settings = approval ? { otherCli: { [cli]: { approval, ...(cli === 'codex' ? { sandbox: 'workspace-write' } : {}) } } } : {}
   await writeDesktopConfig(join(data, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG,
-    profiles: [{ ...createWorkspaceProfile({ ...distro, root }), manualSessionStart: true, ...settings }],
+    profiles: [{ ...createWorkspaceProfile(host ? root : { ...distro, root }), manualSessionStart: true, ...settings }],
     closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
   dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
 
@@ -269,7 +288,7 @@ if (!process.versions.electron) {
     win.webContents.setBackgroundThrottling(false)
     win.setContentSize(1360, 900)
     await until(() => ui('!!document.querySelector(".workspace-new-session:enabled")'), 'the workspace')
-    const profile = (await ipc('getState')).profiles.find(entry => entry.wsl?.root === root)
+    const profile = (await ipc('getState')).profiles.find(entry => host ? entry.path && resolve(entry.path) === resolve(root) : entry.wsl?.root === root)
     await ipc('createTab', null, profile.id, null, { cli, worktree: false })
     tabId = (await until(async () => (await ipc('getState')).tabs.find(entry => entry.workspaceProfileId === profile.id && entry.status === 'running'), cli + ' tab', 90_000)).id
     const { managedTabs } = await import('../dist/src/main/main-state.js')

@@ -893,8 +893,8 @@ async function otherCliPanel(h: Harness, directory: string, where: 'host' | 'wsl
   const reach = (wanted: string) => waitFor(async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.screenActivity,
     value => value === wanted, cli + ' ' + wanted)
   const working = async () => { draw([], screen.working[1]!, screen.working[0]!); await reach('working') }
-  /** `above` is what the conversation shows. Desktop only trusts a screen that has settled. */
-  const idle = async (above = '') => { draw([], undefined, above); await reach('idle'); await pause(700); spawn.written.length = 0 }
+  /** `above` is what the conversation shows. Desktop waits for a settled screen, and for two seconds after the last Enter. */
+  const idle = async (above = '') => { draw([], undefined, above); await reach('idle'); await pause(2_100); spawn.written.length = 0 }
   const paste = () => /\x1b\[200~([\s\S]*)\x1b\[201~/.exec(spawn.written.join(''))?.[1]
   const echo = (rows = 6) => draw(paste()!.replace(/\s+/g, ' ').match(/.{1,70}/g)!.slice(-rows))
   /** What Desktop typed for `outcome`, or a failure with the refusal. */
@@ -960,7 +960,6 @@ for (const where of ['host', 'wsl'] as const) for (const cli of OTHER_CLIS) {
     for (const [label, before] of steps) {
       await before()
       await idle('Do you want to continue with the old name?')
-      await pause(2_100)
       const next = ask({ kind: 'note', noteId: note!.id }, 'And ' + label + '?')
       await typed(next).catch(error => { throw Error(label + ': ' + error.message) })
       echo()
@@ -972,7 +971,6 @@ for (const where of ['host', 'wsl'] as const) for (const cli of OTHER_CLIS) {
     await write('/resume')
     await write('\r')
     await idle()
-    await pause(2_100)
     const refused = await ask({ kind: 'note', noteId: note!.id }, 'Which conversation is this?')
     assert.ok(refused.result === 'refused' && refused.message.includes({ claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' }[cli]), JSON.stringify(refused))
     assert.deepEqual(spawn.written, [])
@@ -991,7 +989,6 @@ for (const where of ['host', 'wsl'] as const) for (const cli of OTHER_CLIS) {
     // The person clears what was left in the box.
     await write('\x03')
     await idle()
-    await pause(2_100)
     h.updateSessionId(id, FORK)
     await assert.rejects(retry(), /original diff and session/)
     h.updateSessionId(id, SOURCE)
