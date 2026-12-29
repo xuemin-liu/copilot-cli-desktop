@@ -1077,7 +1077,23 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
       if (seat.closed !== null) return { ok: true, message: mailbox.closing(seat) }
       // Nobody is listening: leave the next message for the call that is.
       if (signal?.aborted) return { ok: true, message: nothingYet() }
-      return { ok: true, message: mailbox.read(seat.id) ?? nothingYet() }
+      const message = mailbox.read(seat.id) ?? nothingYet()
+      // A departure shortens the waiting list without adding a reply. The
+      // digest counts current participants, not the configured reviewer list.
+      if (seat.kind === 'host') {
+        const group = deps.reviewRound?.(seat.meetingId)?.group
+        const missing = group?.configuredSeatIds.flatMap(id => {
+          const reviewer = group.seats.get(id)
+          if (!reviewer) return ['dismissed reviewer']
+          return reviewer.lifecycle === 'left' || reviewer.lifecycle === 'failed'
+            ? [`${reviewer.label} (${reviewer.lifecycle})`] : []
+        })
+        if (missing?.length) {
+          const status = via === 'mcp' ? 'meeting_status' : 'status'
+          return { ok: true, message: `${message}\nUnavailable reviewers: ${missing.join(', ')}. Check ${status} for details before counting coverage.` }
+        }
+      }
+      return { ok: true, message }
     }
     case 'reply': {
       const text = typeof fields.text === 'string' ? fields.text : ''

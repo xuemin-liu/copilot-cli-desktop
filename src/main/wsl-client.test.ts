@@ -959,6 +959,34 @@ test('a private Linux reviewer stays connected between review rounds until expli
   exit(0)
 })
 
+test('meeting transport outlasts a 20 minute round, ignores READ renewals and allows cleanup after timeout', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { child, client, result, exit } = await start('reviewer')
+  t.after(() => { client.close(); exit(0) })
+  child.stdout.write(Buffer.concat([compatible, ready]))
+  await Promise.resolve()
+  child.stdout.write(encodeFrame({ id: 1, result: [] }))
+  await result
+  const turn = { kind: 'post', round: 1, post: '', replies: '', changes: '', snapshot: '' } as const
+  const first = client.call({ op: 'reviewer-turn', roundTimeoutMinutes: 20, turn })
+  await new Promise(resolve => setImmediate(resolve))
+  t.mock.timers.tick(20 * 60_000)
+  child.stdout.write(encodeFrame({ id: 2, result: 'local reply' }))
+  assert.equal(await first, 'local reply')
+  const second = client.call({ op: 'reviewer-turn', roundTimeoutMinutes: 30, turn: { ...turn, mode: 'meeting' } })
+  await new Promise(resolve => setImmediate(resolve))
+  t.mock.timers.tick(31 * 60_000)
+  child.stdout.write(encodeFrame({ event: 'review-step', id: 3, step: 1 }))
+  t.mock.timers.tick(60_000)
+  await assert.rejects(second, /WSL timed out waiting 32 minutes/)
+  assert.equal(client.closed, false)
+  const closed = client.call({ op: 'reviewer-close' })
+  await new Promise(resolve => setImmediate(resolve))
+  child.stdout.write(encodeFrame({ id: 3, result: 'stale' }))
+  child.stdout.write(encodeFrame({ id: 4, result: null }))
+  await closed
+})
+
 test('a Linux source read renews the invocation timer once and replayed progress cannot keep it alive', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { child, client, result } = await start('reviewer')

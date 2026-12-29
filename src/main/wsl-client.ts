@@ -11,7 +11,7 @@ import { checkoutBudget } from './wsl-checkout.js'
 import { normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
 import { linuxFoldersOverlap } from './wsl-worktree-workspace.js'
 import { validLinuxRoot, WSL_RECOVERY, type WslLocation } from './wsl-location.js'
-import { MAX_LINUX_REVIEW_STEPS, MAX_TOOL_REPLY, MAX_WSL_SESSION_WORKTREES, WSL_WORKTREE_PARTIAL, encodeFrame, FrameReader, trustActions, validSessionWorktrees, wslGitCommands, wslGitWrites, wslTurnReads, type TrustAction, type WslRelayResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
+import { MAX_LINUX_REVIEW_STEPS, MAX_TOOL_REPLY, MAX_WSL_SESSION_WORKTREES, WSL_WORKTREE_PARTIAL, encodeFrame, FrameReader, linuxMeetingBudget, trustActions, validSessionWorktrees, wslGitCommands, wslGitWrites, wslTurnReads, type TrustAction, type WslRelayResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
 
 // Report the actual runtime before the host writes the bundle. In particular, let stdout drain
 // normally on old Node versions. Only the installed app's bytes may reach the module loader.
@@ -396,7 +396,7 @@ export class WslClient {
       const turn = this.pending.get(id)
       const step = (turn?.reviewStep ?? 0) + 1
       if (this.profileId === 'reviewer' && turn?.request.op === 'reviewer-turn' && turn.request.turn.mode
-        && message.step === step && step < MAX_LINUX_REVIEW_STEPS) {
+        && !linuxMeetingBudget(turn.request) && message.step === step && step < MAX_LINUX_REVIEW_STEPS) {
         turn.reviewStep = step
         clearTimeout(turn.timer)
         turn.timer = this.requestTimer(id, turn.request)
@@ -560,7 +560,7 @@ export class WslClient {
   }
 
   /** A late answer consumes exactly one ID. Keep any uncertain write and the shared channel intact. */
-  private expireCheckout(id: number, error: CheckoutFailure): void {
+  private expireRequest(id: number, error: Error): void {
     const pending = this.pending.get(id)
     if (!pending) return
     clearTimeout(pending.timer)
@@ -571,6 +571,7 @@ export class WslClient {
 
   private requestTimer(id: number, request: WslRequest): NodeJS.Timeout {
     const budget = checkoutBudget(request)
+    const meeting = request.op === 'reviewer-turn' ? linuxMeetingBudget(request) : null
     const started = performance.now()
     const writing = request.op === 'worktree-cleanup' || request.op === 'pull-publish' || (request.op === 'git' && wslGitWrites.has(request.channel))
     const message = request.op === 'browse' ? `Timed out reading folders in ${this.target.name}. Try again.` : 'WSL did not answer in time. Try again.'
@@ -578,8 +579,13 @@ export class WslClient {
       const pending = this.pending.get(id)
       if (!pending) return
       if (budget) {
-        this.expireCheckout(id, checkoutFailure(budget.operation, 'timeout', budget.hostMs, performance.now() - started))
+        this.expireRequest(id, checkoutFailure(budget.operation, 'timeout', budget.hostMs, performance.now() - started))
         this.child?.stdin.write(encodeFrame({ id, cancelCheckout: true }))
+        return
+      }
+      if (meeting) {
+        // Leave the channel open for reviewer-close to stop the seat and confirm cleanup.
+        this.expireRequest(id, new Error(`WSL timed out waiting ${meeting.hostMs / 60_000} minutes for the Linux reviewer. Retry the seat.`))
         return
       }
       // A read changed nothing, so it can fail alone while the rest of the channel carries on.
@@ -596,7 +602,7 @@ export class WslClient {
       }
       this.close(new Error(request.op === 'browse' ? message : 'WSL timed out. Check the Linux workspace and reopen the tab.'))
       // A checkout gets the time the person allows worktrees, and a minute more so Linux Git reports its own timeout first.
-    }, budget ? budget.hostMs : request.op === 'checkpoints' ? 660_000 : request.op === 'cli-version' ? 25_000
+    }, meeting ? meeting.hostMs : budget ? budget.hostMs : request.op === 'checkpoints' ? 660_000 : request.op === 'cli-version' ? 25_000
       : request.op === 'prompt-status' || request.op === 'desktop-current' || request.op === 'git-question-readiness' ? 3000
       : request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000
       : request.op === 'tier-run' || request.op === 'tier-prepare' || request.op === 'reviewer-turn' || request.op === 'reviewer-open' ? 660_000
@@ -671,7 +677,7 @@ export class WslClient {
             // Allow Git's six-second process cleanup grace plus time to return the command.
             // A stalled worker must not hold a cancelled launch for the full worktree allowance.
             clearTimeout(pending.timer)
-            pending.timer = setTimeout(() => this.expireCheckout(id,
+            pending.timer = setTimeout(() => this.expireRequest(id,
               checkoutFailure(budget.operation, 'cancelled', budget.hostMs, performance.now() - started)),
               Math.max(0, Math.min(8_000, budget.hostMs - (performance.now() - started))))
             this.child?.stdin.write(encodeFrame({ id, cancelCheckout: true }))

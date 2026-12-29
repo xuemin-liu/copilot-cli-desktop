@@ -1,4 +1,5 @@
 import type { MeetingView } from './meeting.js'
+import type { MeetingReviewerGroup } from './meeting-reviewers.js'
 
 /**
  * Whether an outside agent still takes part. It gets its messages by asking, so an agent that ended its turn looks like one
@@ -88,10 +89,13 @@ export function meetingResumeGuidance(meeting: Pick<MeetingView, 'id' | 'stage' 
 }
 
 /** Whom the meeting waits for, in the words of the party asking. From its state only: the desktop cannot know what anyone is doing. */
-export function meetingWaitingOn(meeting: MeetingView, partyId: string): string {
+export function meetingWaitingOn(meeting: MeetingView, partyId: string, reviewers?: Pick<MeetingReviewerGroup, 'stage'> | null): string {
   const host = partyId === meeting.hostTabId ? 'your answer' : `the host, ${meeting.hostTitle}`
   switch (meeting.stage) {
-    case 'waiting': return meeting.participants.length ? `Waiting for ${host}.` : 'Nobody has joined yet.'
+    case 'waiting':
+      if (reviewers?.stage === 'starting' || reviewers?.stage === 'preparing') return 'Waiting for hidden reviewers to start.'
+      if (reviewers && !meeting.participants.length) return 'No reviewers are currently in the meeting. Check reviewer status before continuing.'
+      return meeting.participants.length ? `Waiting for ${host}.` : 'Nobody has joined yet.'
     case 'host': return `Waiting for ${host}.`
     case 'paused': {
       if (partyId !== meeting.hostTabId) return 'The meeting is paused; the person decides whether it goes on.'
@@ -101,7 +105,9 @@ export function meetingWaitingOn(meeting: MeetingView, partyId: string): string 
     case 'reviewing': {
       const others = meeting.waitingFor.filter((id) => id !== partyId)
         .map((id) => meeting.participants.find((participant) => participant.tabId === id)?.title ?? id)
-      return others.length ? `Waiting for ${others.join(', ')}.` : 'Waiting for the round to finish.'
+      const count = reviewers && partyId === meeting.hostTabId
+        ? `${meeting.discussing ? 'Discussion replies' : 'Replies'} recorded so far: ${meeting.participants.filter(p => p.replied).length}. ` : ''
+      return count + (others.length ? `Waiting for ${others.join(', ')}.` : 'Waiting for the round to finish.')
     }
   }
 }

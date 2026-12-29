@@ -1923,7 +1923,7 @@ export const guestDeps: GuestDeps = {
   retryReviewer: (seat, seatId) => retryHostedReviewer(seat.id, seatId),
   waitingOn: (seat) => {
     const view = meetingHub.views().find((meeting) => meeting.id === seat.meetingId)
-    return view ? meetingWaitingOn(view, seat.id) : null
+    return view ? meetingWaitingOn(view, seat.id, meetingReviewers.forMeeting(view.id)) : null
   },
   reviewRound: (id) => {
     const group = meetingReviewers.forMeeting(id)

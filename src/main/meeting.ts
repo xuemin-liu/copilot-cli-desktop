@@ -125,6 +125,8 @@ export interface MeetingView {
 export interface MeetingDelivery { meetingId: string; round: number; kind: MeetingDeliveryKind; text: string; id?:string; recovered?:true
   /** Trusted meeting policy, independent of the host's post. */
   deferral?: true
+  /** Captured when Desktop queues a managed Linux review, before the worker reads the material. */
+  roundTimeoutMinutes?: number
   /** It goes in again after a turn that gave no answer; `superseded` tells if that is still wanted when it is typed. */
   again?:true }
 
@@ -1467,7 +1469,9 @@ export class MeetingHub {
     meeting.remindedHost = false
     meeting.hostRetries = 0
     meeting.hostBlock = null
-    this.send(meeting, meeting.host.tabId, 'digest', digestMessage({ id: meeting.id, round: meeting.round, vote: meeting.vote, folder: meeting.folder, replies, late, discussion, deferral: this.deferralActive(meeting), coWork: meeting.coWork, workspace: meeting.host.folder }))
+    this.send(meeting, meeting.host.tabId, 'digest', digestMessage({ id: meeting.id, round: meeting.round, vote: meeting.vote,
+      folder: meeting.folder, replies, late, discussion, replacements: meeting.skipping.size,
+      deferral: this.deferralActive(meeting), coWork: meeting.coWork, workspace: meeting.host.folder }))
     if (meeting.coWork) this.watchCoWorkHost(meeting)
     this.changed(meeting)
   }

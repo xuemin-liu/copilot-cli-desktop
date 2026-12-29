@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import { repository } from './test/meeting-repository.js'
-import { copilotFixture } from './test/linux-copilot.js'
 import { folderChanges } from './meeting-folder-changes.js'
 import { MeetingReviewerRegistry } from './meeting-reviewers.js'
 import { createHash } from 'node:crypto'
@@ -25,7 +24,7 @@ import { promisify } from 'node:util'
 import { WslMeeting } from './wsl-meeting.js'
 import { WslInvitation } from './wsl-meeting-invitation.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
-import { runLinuxReview } from './wsl-review-command.js'
+import { linuxReviewPrompt } from './wsl-review-command.js'
 
 const MEETINGS = join('C:', 'meetings')
 const GUESTS = join('C:', 'guests')
@@ -86,6 +85,24 @@ test('Linux follow-up posts include peer replies without discussion, even for a 
   }
 })
 
+test('Linux reviewers get the time for each delivery outside the review material', async () => {
+  const mailbox = new GuestMailbox(clock())
+  const { seat } = mailbox.invite('K7QF', 'Linux', null, { managed: true, granted: true, wsl: true })
+  mailbox.enqueue(seat.id, { ...delivery(1), roundTimeoutMinutes: 20 })
+  mailbox.enqueue(seat.id, { ...delivery(1, 'Discuss', 'discussion'), roundTimeoutMinutes: 30 })
+  mailbox.enqueue(seat.id, { ...delivery(2, 'Close', 'vote'), roundTimeoutMinutes: 5 })
+  const controller = new AbortController()
+  const minutes: (number | undefined)[] = []
+  const deps: GuestDeps = { ...meeting().deps, material: async () => 'post',
+    turnCompleted: (_seat, item) => { if (item.kind === 'vote') controller.abort() } }
+  await driveLinuxReviewer(mailbox, deps, seat, { code: null, validate: async () => {} }, controller.signal, () => true, async (turn, budget) => {
+    minutes.push(budget)
+    assert.ok(!('roundTimeoutMinutes' in turn))
+    return 'OK'
+  })
+  assert.deepEqual(minutes, [20, 30, 5])
+})
+
 test('Linux chat uses recent questions and answers, discusses peer replies, and never reads patch material', async () => {
   const mailbox = new GuestMailbox(clock())
   const { seat } = mailbox.invite('K7QF', 'Linux', null, { managed: true, wsl: true, granted: false })
@@ -124,11 +141,10 @@ test('Linux chat uses recent questions and answers, discusses peer replies, and 
   assert.deepEqual(kinds, ['post', 'discussion'])
 })
 
-test('Linux discussion prompts identify the individual review in shared replies', { skip: process.platform !== 'linux' }, async () => {
+test('Linux discussion prompts identify the individual review in shared replies', async () => {
   const mailbox = new GuestMailbox(clock())
   const answers = ['B violates the minimum', 'B is valid']
   const shared = answers.join('\n')
-  const echo = copilotFixture("return input.split('\\nReceipt: ')[0]")
   const prompts = await Promise.all(answers.map(async (answer, index) => {
     const { seat } = mailbox.invite('K7QF', 'Linux ' + index, null, { managed: true, granted: true, wsl: true })
     mailbox.enqueue(seat.id, delivery(1))
@@ -141,10 +157,10 @@ test('Linux discussion prompts identify the individual review in shared replies'
       turnCompleted: (_seat, item) => { if (item.kind === 'discussion') controller.abort() },
     }, seat, { code: null, validate: async () => {} }, controller.signal, () => true, async turn => {
       if (turn.kind === 'post') return answer
-      prompt = await runLinuxReview(echo, '/', turn, controller.signal)
+      prompt = linuxReviewPrompt(turn, 'END-test')
       return 'Discussed'
     })
-    return JSON.parse(prompt.split('\n').at(-1)!)
+    return JSON.parse(prompt.split('\n').at(-2)!)
   }))
   assert.deepEqual(prompts.map(turn => turn.ownReview), answers)
   assert.deepEqual(prompts.map(turn => turn.replies), [shared, shared])
@@ -393,6 +409,24 @@ function meeting(maxRounds = 6): {
     },
   }
 }
+
+test('the host sees a missing reviewer on both an empty poll and a partial digest', async () => {
+  const { mailbox, deps, hub, call } = meeting()
+  const { seat: host } = mailbox.invite('K7QF', 'Host', null, { kind: 'host', wsl: true })
+  hub.start({ tabId: host.id, title: host.name, folder: null }, { topic: 'Review', post: 'Review', changes: null })
+  mailbox.started(host, 'K7QF')
+  const registry = new MeetingReviewerRegistry()
+  const group = registry.create({ meetingId: 'K7QF', hostTabId: 'wsl', projectPath: '/', profileId: 'linux', allowAll: false,
+    reviewers: [{ cli: 'codex', id: 'one', label: 'Missing', name: 'Missing', config: {} }] })
+  const missing = group.seats.get('one')!
+  registry.failSeat(missing, missing.generation, 'Linux reviewer timed out')
+  deps.reviewRound = () => ({ view: hub.views()[0]!, group })
+  const { seat } = mailbox.invite('K7QF', 'Remaining', null)
+  await call(seat, 'next')
+  assert.match(await call(host, 'next', { wait: 1 }), /Nothing yet.*\nUnavailable reviewers: Missing \(failed\).*status/)
+  await call(seat, 'reply', { text: 'Checked' })
+  assert.match(await call(host, 'next'), /1 of 1 reviewers replied[\s\S]*Unavailable reviewers: Missing \(failed\)/)
+})
 
 test('verified WSL host and managed MCP reviewer need the full staged and unstaged snapshot each round', async t => {
   const repo = await repository()

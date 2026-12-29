@@ -694,6 +694,11 @@ A meeting lets several sessions review one session's plan or local changes witho
     typed or its receipt cannot be confirmed in time, the reviewer leaves the meeting. Its tab stays available for **Peek**.
   - Changes apply to new join attempts (including retries) and the next delivery stall. Active waits keep their deadlines.
     WSL Linux workers join directly and use neither timer. Meeting round and PR reviewer timeouts have separate settings.
+  - For **WSL review meetings and local reviews**, the host waits for the configured round time.
+    Each Linux reviewer gets one limit across all its source reads for that post, discussion or vote.
+    To allow late answers, the worker stops after the greater of 10 minutes or the round time, plus one minute.
+    Windows allows another minute for the worker to return its result. With a 20-minute round, those limits
+    are 21 and 22 minutes. WSL Session Chat and PR reviewers retain their separate 10-minute CLI limit per invocation.
   - `COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS` and `COPILOT_DESKTOP_MEETING_SEAT_DELIVERY_MS` override the respective
     saved values when set to 1,000–3,600,000 milliseconds. Settings shows the effective limit and flags ignored values
     outside that range or invalid numbers. You can edit or reset the saved value while an override is active.
@@ -1271,6 +1276,14 @@ and PR workflows with Linux Copilot, a mock model, a private Linux reviewer fixt
 For the hosted meeting, PR and delivery checks alone, use `--review-meetings`.
 Use `--local-review` to run two real Linux Copilot reviewers against a large synthetic patch in a
 repository with no remote. A loopback model verifies the snapshot before replying and voting.
+For a **live, billable check** after building on Windows, run
+`node scripts/wsl-live-review-check.mjs Rocky10` with your distribution name.
+This uses the distribution's signed-in Copilot CLI with `claude-opus-5.5` and `gemini-4-neon`
+at high effort. It sends a generated boundary-condition change from a temporary repository,
+checks the host digest and both snapshot receipts, then removes the test checkouts.
+Add `--past-eleven` to delay the single Gemini invocation by 675 seconds before launching Copilot.
+That exercises both historical timeouts under a 20-minute setting. The delay is part of the reported elapsed time.
+The check runs the Windows meeting and WSL worker code without opening the Electron UI.
 Use `--meeting-chat` for two private Chat rounds and a direct invitation from a Windows host.
 Set `WSL_CHECK_COPILOT` to the absolute Linux path of the Copilot version listed in the WSL toolbar
 if your distribution defaults to a different version.

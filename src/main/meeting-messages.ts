@@ -279,6 +279,8 @@ export interface DigestMessage {
   vote: boolean
   folder: string
   replies: readonly MeetingReplyView[]
+  /** Mid-round replacements receive their first post next round. */
+  replacements?: number
   late: readonly MeetingReplyView[]
   coWork?: boolean
   /** The host's own workspace folder, when known in a co-work meeting. */
@@ -300,10 +302,15 @@ export function digestMessage(message: DigestMessage): string {
     `${MEETING_MARKER_PREFIX}${message.id} · round ${message.round} · replies · from the desktop]`,
     message.vote
       ? `Not everyone agreed to close meeting ${message.id}: ${objections.length} of ${message.replies.length} ${participants} objected or did not answer.`
+      : !message.coWork && !message.replies.length
+      ? `Round ${message.round} of meeting ${message.id} is over. No reviewers remained to answer this round. Check reviewer status and send a new round for any replacements.`
       : `Round ${message.round} of meeting ${message.id} is over: ${answered.length} of ${message.replies.length} ${participants} replied.`,
     ...workspaceLine(message.workspace, message.coWork),
   ]
   if (silent.length) lines.push(`No reply in time from: ${silent.map(partyLabel).join(', ')}.`)
+  if (!message.vote && !message.coWork && message.replacements && message.replies.length) {
+    lines.push(`The reply count excludes ${message.replacements} replacement ${message.replacements === 1 ? 'reviewer' : 'reviewers'} waiting for the next round.`)
+  }
   if (message.discussion) lines.push(`The ${participants} then read each other's replies and answered them; that discussion follows their replies.`)
   const silentDiscussion = message.coWork ? message.discussion?.filter((reply) => reply.text === null) : null
   if (silentDiscussion?.length) lines.push(`No discussion reply in time from: ${silentDiscussion.map(partyLabel).join(', ')}.`)
