@@ -10,6 +10,7 @@
  */
 import { createHash } from 'node:crypto'
 import { basename } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import {
   app,
   type IpcMainInvokeEvent,
@@ -325,6 +326,20 @@ export function gitNotesReadiness(
   }
 }
 
+const REDRAW_WAIT_MS = 1_000
+
+/**
+ * A click in the panel takes the focus from the terminal, and a CLI then draws its screen again. For some 60 ms, longer on a busy
+ * computer, no prompt box can be read. Wait for it when nothing else speaks against sending. The caller checks everything after.
+ */
+export async function promptRedrawn(read: ReturnType<typeof gitNotesReadiness>): Promise<void> {
+  const end = performance.now() + REDRAW_WAIT_MS
+  for (let state = read(); state.composer === null && performance.now() < end; state = read()) {
+    if (notesRequestChecks(state).failed.some(name => name !== 'composer' && name !== 'awaitingConversation')) return
+    await delay(50)
+  }
+}
+
 type AskChecks = ReturnType<typeof notesRequestChecks>
 type AskProof = NonNullable<NotesRequestState['wslProof']>
 type AskChange = 'gitTab' | 'session' | 'bridge' | 'owner' | 'question' | 'revalidation'
@@ -485,6 +500,9 @@ export async function submitGitNotesRequest(
   diff: () => 'same' | 'different', wslQuestion = false,
   ask?: ReturnType<typeof wslNoteAskReadiness>,
 ): Promise<Awaited<ReturnType<typeof runNotesRequestSubmit>>> {
+  await promptRedrawn(read)
+  // The request can have ended meanwhile. Nothing was typed yet.
+  if (diff() === 'different') return { result: 'changed' }
   const type = (data: string): void => {
     quoteTrust.get(session)?.noteInput(data)
     notePromptInput(tabId, data)

@@ -919,7 +919,9 @@ async function otherCliPanel(h: Harness, directory: string, where: 'host' | 'wsl
   cols = 80
   await h.request('desktop:resize-tab', id, cols, 40)
   await idle()
-  return { id, spawn, report, folder, draw, idle, working, reach, echo, typed,
+  /** A click in the panel takes the focus from the terminal, and the CLI draws its screen again. */
+  const redraw = () => { spawn.emitData('\x1b[?2026h\x1b[2J'); setTimeout(() => { draw([]); spawn.emitData('\x1b[?2026l') }, 150) }
+  return { id, spawn, report, folder, draw, idle, redraw, working, reach, echo, typed,
     write: (data: string) => h.request('desktop:write-tab', id, data),
     approval: async () => { spawn.emitData('\x1b[2J\x1b[HAllow this command?\r\n❯ 1. Yes\r\n2. No'); await reach('approval-needed') },
     ask: (target: unknown, question: string, fix?: true) => h.request<GitNoteAskOutcome>('desktop:git-notes-ask', { ...report, tabId: id, target, question,
@@ -932,6 +934,7 @@ for (const cli of OTHER_CLIS) test('WSL ' + cli + ' gets Add notes sent, also af
   const panel = await otherCliPanel(h, directory, 'wsl', cli)
   for (const rows of [6, 24]) {
     await panel.idle()
+    if (rows === 6) panel.redraw()
     const outcome = h.request<GitNotesRequestOutcome>('desktop:git-notes-request', panel.report, panel.id)
     const text = await panel.typed(outcome)
     assert.ok(text.includes(panel.folder) && text.includes('src/a.ts'))
@@ -947,7 +950,7 @@ for (const cli of OTHER_CLIS) test('WSL ' + cli + ' gets Add notes sent, also af
 const newLine = { kind: 'line', side: 'new', line: 1, text: '+new' }
 for (const where of ['host', 'wsl'] as const) for (const cli of OTHER_CLIS) {
   test(`${where} ${cli} answers questions about lines and notes, first thing in a new session`, async () => fixture(async (h, directory) => {
-    const { id, spawn, report, idle, working, echo, typed, ask, notes, write, approval } = await otherCliPanel(h, directory, where, cli)
+    const { id, spawn, report, idle, redraw, working, echo, typed, ask, notes, write, approval } = await otherCliPanel(h, directory, where, cli)
     h.updateSessionId(id, null)
     // The conversation gets its first ID while the question is still being typed. Its wording looks like an approval.
     const first = ask(newLine, 'Do you want to continue with the old name?')
@@ -973,6 +976,7 @@ for (const where of ['host', 'wsl'] as const) for (const cli of OTHER_CLIS) {
     for (const [label, before] of steps) {
       await before()
       await idle('Do you want to continue with the old name?')
+      if (label === 'after an answer') redraw()
       const next = ask({ kind: 'note', noteId: note!.id }, 'And ' + label + '?')
       await typed(next).catch(error => { throw Error(label + ': ' + error.message) })
       echo()
