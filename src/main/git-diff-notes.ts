@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { mkdir, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { writeFileAtomic } from './atomic-file.js'
-import { diffFingerprintText, MAX_RENDERED_LINES, numberDiffLines, type NumberedDiffLine } from './git-diff-lines.js'
+import { diffChangeSignature, diffFingerprintText, MAX_RENDERED_LINES, numberDiffLines, type NumberedDiffLine } from './git-diff-lines.js'
 import { agreesWithWhole, coversChangesOnly, GitNoteEvidence, GitNoteRows, type GitNoteFingerprint, type NoteLocation } from './git-note-anchors.js'
 import {
   MAX_PREVIOUS_EXPLANATIONS, regenerationBlocker, type GitNoteRefresh, type GitNoteRefreshRequest,
@@ -10,7 +10,11 @@ import {
 } from './git-note-refresh.js'
 import { GitNotesReads, REPOSITORY_GONE, type GitNotesReader, type GitNotesReadsDeps } from './git-notes-reads.js'
 import { composeLineQuestionPrompt, maskSecrets } from './git-prompt.js'
-import type { GitEntryView, GitNotesDiff, GitNotesWithheldReason, GitRepoStatusView } from './git-types.js'
+import {
+  coverChanges, defaultRepo, MAX_REVIEW_FILES, MAX_SUMMARY_CHARS, reviewEntries,
+  type GitNotesFileCoverage, type GitNotesFileReason, type GitNotesOverview, type GitNotesTarget,
+} from './git-notes-review.js'
+import { GIT_SUBSCRIPTION_MISSING, type GitEntryView, type GitNotesDiff, type GitNotesWithheldReason, type GitRepoStatusView } from './git-types.js'
 
 export type DiffNoteSide = 'new' | 'old'
 export type DiffNoteDeliveryState = 'prepared' | 'submitted' | 'manual'
@@ -154,14 +158,18 @@ export type GitDiffNotesRequest =
   | { action: 'add'; contextId: string; notes: GitDiffNoteDraftInput[] }
   | { action: 'reply'; noteId: string; questionId?: string | undefined; text: string }
   | { action: 'delete'; noteId: string; contextId?: string | undefined }
+  | { action: 'targets' }
+  | { action: 'open'; targetId: string }
+  | { action: 'summary'; contextId: string; text: string }
 
 export interface GitDiffNotesChangedEvent {
   /** Only a question or reply changed on this already verified display. */
   threadDiffHash?: string | undefined
   profileId: string
   repoFolder: string
-  path: string
-  staged: boolean
+  /** Absent when only the summary of the repository changed. */
+  path?: string
+  staged?: boolean
 }
 
 export interface GitDiffNotesDeps extends GitNotesReadsDeps {
@@ -172,6 +180,8 @@ export interface GitDiffNotesDeps extends GitNotesReadsDeps {
   canAccessSharedTab(sessionId: string, profileId: string): boolean
   /** Whether this session tab still exists, running or not. */
   sessionExists(sessionId: string): boolean
+  /** The folder that this session was started in, or null when it is not known. */
+  sessionFolder(sessionId: string): string | null
   readRepoStatus(profileId: string, senderId: number, repoId: string): Promise<GitRepoStatusView>
   readRepoDiff(profileId: string, senderId: number, repoId: string, entryId: string, staged: boolean, wholeFile: boolean): Promise<GitNotesDiff>
   resolveRepoFolder(profileId: string, senderId: number, repoId: string): Promise<{ folder: string; name: string } | null>
@@ -195,10 +205,19 @@ const QUESTION_ID_RE = /^q-[0-9a-f]{8,16}$/
 const CONTEXT_ID_RE = /^ctx-[0-9a-f]{16,32}$/
 /** Issued by main for **Add notes** and **Refresh notes**. Each names one file, side and view for one session. */
 const REQUEST_ID_RE = /^(?:notes|refresh)-[0-9a-f]{32}$/
+/** Issued for all changes of a repository. `.3` is its third file, which then works like a request of its own. */
+const REVIEW_ID_RE = /^review-[0-9a-f]{32}$/
+const REVIEW_FILE_ID_RE = /^(review-[0-9a-f]{32})\.([1-9]\d{0,3})$/
+const TARGET_ID_RE = /^target-[0-9a-f]{32}$/
+const MAX_TARGETS = 20
+/** The helpers give up after 30 seconds. What was not looked at by then is reported as such. */
+const REVIEW_READ_MS = 18_000
+const PANEL_READ_MS = 120_000
 const MAX_REQUESTS = 32
 const REQUEST_TTL = 30 * 60_000
 const REFRESH_EXPIRED = 'The refresh request expired or the diff changed. Ask the person to refresh again.'
 const NOTES_EXPIRED = 'The notes request expired or ended. Ask the person to choose Add notes again.'
+const REVIEW_EXPIRED = 'This request expired or ended. Run targets and open again, or ask the person to choose Explain all changes again.'
 
 interface StoredBucket {
   repoFolder: string
@@ -231,15 +250,36 @@ interface NotesRequest {
   diffHash: string | null
   /** The pages of that diff that the session has read, counted from 1. */
   pagesRead: Set<number>
-  request: GitNoteRefresh | { mode: 'add' }
+  request: GitNoteRefresh | { mode: 'add' } | { mode: 'review'; files: ReviewFile[] }
   reader: GitNotesReader
   expires: number
   timer: NodeJS.Timeout
 }
 
+/** One file of a request for all changes. Its number never changes, so new files go to the end. */
+interface ReviewFile {
+  path: string
+  staged: boolean
+  diffHash: string | null
+  pagesRead: Set<number>
+}
+
+interface StoredSummary {
+  text: string
+  savedAt: string
+  /** Stands for all changes that it was written about. */
+  changes: string
+  /** Not every file could be read then, so a difference proves nothing. */
+  partial?: true
+  /** Size and time of the changed files, for those whose content nobody could compare. */
+  stamp?: string
+}
+
 interface StoredWorkspaceNotes {
   version: 1
   buckets: Record<string, StoredBucket>
+  /** What all uncommitted changes of a repository do together, by its folder. */
+  summaries: Record<string, StoredSummary>
 }
 
 interface ActiveDiffContext {
@@ -399,6 +439,10 @@ function diffPages(snapshot: AuthoritativeDiffSnapshot): DiffPage[] {
   return pages
 }
 
+function knownContextId(id: string, review = false): boolean {
+  return CONTEXT_ID_RE.test(id) || REQUEST_ID_RE.test(id) || (review && (REVIEW_ID_RE.test(id) || REVIEW_FILE_ID_RE.test(id)))
+}
+
 /** Validate untrusted request JSON from Host HTTP or WSL socket before dispatching. */
 export function parseGitNotesRequest(value: unknown): GitDiffNotesRequest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -416,7 +460,7 @@ export function parseGitNotesRequest(value: unknown): GitDiffNotesRequest {
   }
   if (action === 'list') {
     allow(['action', 'contextId', 'page'])
-    if (obj.contextId !== undefined && (typeof obj.contextId !== 'string' || (!CONTEXT_ID_RE.test(obj.contextId) && !REQUEST_ID_RE.test(obj.contextId)))) {
+    if (obj.contextId !== undefined && (typeof obj.contextId !== 'string' || !knownContextId(obj.contextId, true))) {
       throw new Error('Invalid contextId.')
     }
     const { page } = obj
@@ -427,7 +471,7 @@ export function parseGitNotesRequest(value: unknown): GitDiffNotesRequest {
   }
   if (action === 'add') {
     allow(['action', 'contextId', 'notes'])
-    if (typeof obj.contextId !== 'string' || (!CONTEXT_ID_RE.test(obj.contextId) && !REQUEST_ID_RE.test(obj.contextId))) {
+    if (typeof obj.contextId !== 'string' || !knownContextId(obj.contextId, true)) {
       throw new Error('add requires a valid contextId. Use the ID supplied with the request, or the one from current.')
     }
     if (!Array.isArray(obj.notes) || obj.notes.length < 1 || obj.notes.length > MAX_ADD_BATCH) {
@@ -493,7 +537,22 @@ export function parseGitNotesRequest(value: unknown): GitDiffNotesRequest {
       ...(typeof obj.contextId === 'string' ? { contextId: obj.contextId } : {}),
     }
   }
-  throw new Error('Unknown git-notes action. Use current, list, add, reply, or delete.')
+  if (action === 'targets') {
+    allow(['action'])
+    return { action }
+  }
+  if (action === 'open') {
+    allow(['action', 'targetId'])
+    if (typeof obj.targetId !== 'string' || !TARGET_ID_RE.test(obj.targetId)) throw new Error('open requires a targetId from targets.')
+    return { action, targetId: obj.targetId }
+  }
+  if (action === 'summary') {
+    allow(['action', 'contextId', 'text'])
+    if (typeof obj.contextId !== 'string' || !REVIEW_ID_RE.test(obj.contextId)) throw new Error('summary requires the review ID of the request.')
+    if (typeof obj.text !== 'string' || !obj.text.trim() || obj.text.length > MAX_SUMMARY_CHARS * 2) throw new Error('Invalid summary text.')
+    return { action, contextId: obj.contextId, text: obj.text }
+  }
+  throw new Error('Unknown git-notes action. Use current, list, add, reply, delete, targets, open or summary.')
 }
 
 export class GitDiffNotesService {
@@ -506,6 +565,8 @@ export class GitDiffNotesService {
   private readonly reads: GitNotesReads
   // These guards live only for the duration of an IPC send, including the wait for a paste echo.
   private readonly sending = new Set<string>()
+  /** What `targets` offered to a session. It picks one of these and never names a folder itself. */
+  private readonly targets = new Map<string, { profileId: string; offered: Map<string, GitNotesTarget> }>()
   private contextSeq = 0
 
   constructor(private readonly deps: GitDiffNotesDeps) {
@@ -532,7 +593,7 @@ export class GitDiffNotesService {
     for (const [k, b] of Object.entries(data.buckets)) {
       buckets[k] = { repoFolder: b.repoFolder, path: b.path, staged: b.staged, notes: b.notes.map(n => this.cloneNote(n)) }
     }
-    return { version: 1, buckets }
+    return { version: 1, buckets, summaries: Object.assign(Object.create(null) as Record<string, StoredSummary>, data.summaries) }
   }
 
   private async loadWorkspace(profileId: string): Promise<StoredWorkspaceNotes> {
@@ -568,12 +629,19 @@ export class GitDiffNotesService {
           }
         }
       }
-      const loaded: StoredWorkspaceNotes = { version: 1, buckets }
+      const summaries = Object.create(null) as Record<string, StoredSummary>
+      for (const [folder, entry] of Object.entries((raw as { summaries?: unknown }).summaries ?? {})) {
+        const { text, savedAt, changes, partial, stamp } = (entry ?? {}) as Partial<StoredSummary>
+        if (typeof text === 'string' && typeof savedAt === 'string' && typeof changes === 'string') {
+          summaries[folder] = { text: maskAndClean(text, MAX_SUMMARY_CHARS), savedAt: savedAt.slice(0, 32), changes, ...(partial === true && { partial }), ...(typeof stamp === 'string' && { stamp: stamp.slice(0, 64) }) }
+        }
+      }
+      const loaded: StoredWorkspaceNotes = { version: 1, buckets, summaries }
       this.cache.set(profileId, loaded)
       return this.cloneWorkspace(loaded)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        const empty: StoredWorkspaceNotes = { version: 1, buckets: Object.create(null) as Record<string, StoredBucket> }
+        const empty: StoredWorkspaceNotes = { version: 1, buckets: Object.create(null) as Record<string, StoredBucket>, summaries: Object.create(null) as Record<string, StoredSummary> }
         this.cache.set(profileId, empty)
         return this.cloneWorkspace(empty)
       }
@@ -654,6 +722,7 @@ export class GitDiffNotesService {
   /** The process that was asked is gone. One started in its place must not use the IDs that this one got. */
   endSession(sessionId: string): void {
     this.sessionContexts.delete(sessionId)
+    this.targets.delete(sessionId)
     for (const ctx of [...this.requests.values()]) if (ctx.sessionId === sessionId) this.endRequest(ctx)
   }
 
@@ -673,6 +742,7 @@ export class GitDiffNotesService {
         if (ctx.profileId === profileId) contexts.delete(id)
       }
     }
+    for (const [sessionId, asked] of this.targets) if (asked.profileId === profileId) this.targets.delete(sessionId)
   }
 
   /** Remove all cached contexts and persisted notes when a workspace is removed. */
@@ -1418,7 +1488,7 @@ export class GitDiffNotesService {
   private checkRequest(ctx: NotesRequest, ownerId: string): void {
     if (this.requests.get(ctx.id) === ctx && Date.now() < ctx.expires && this.stillOwned(ctx, ownerId)) return
     this.endRequest(ctx)
-    throw new Error(ctx.request.mode === 'add' ? NOTES_EXPIRED : REFRESH_EXPIRED)
+    throw new Error(ctx.request.mode === 'review' ? REVIEW_EXPIRED : ctx.request.mode === 'add' ? NOTES_EXPIRED : REFRESH_EXPIRED)
   }
 
   private async useRequest(sessionId: string, profileId: string, ownerId: string, id: string, items?: GitDiffNoteDraftInput[], page?: number) {
@@ -1426,14 +1496,22 @@ export class GitDiffNotesService {
     if (!ctx || ctx.sessionId !== sessionId || ctx.profileId !== profileId) {
       throw new Error(id.startsWith('notes-') ? NOTES_EXPIRED : REFRESH_EXPIRED)
     }
+    const { request } = ctx
+    if (request.mode === 'review') throw new Error(REVIEW_EXPIRED)
     this.checkRequest(ctx, ownerId)
-    const { repoFolder, path, staged, wholeFile, request } = ctx
+    const { repoFolder, path, staged, wholeFile } = ctx
     const snapshot = await ctx.reader.read(repoFolder, (reader, repoId) =>
       this.loadAuthoritativeDiff(profileId, reader, repoId, path, staged, wholeFile))
     this.checkRequest(ctx, ownerId)
     if (request.mode !== 'add') return this.useRefresh(ctx, request, ownerId, snapshot, items, page)
     // Several batches can take longer than one period. A request nobody uses still ends on time.
     ctx.expires = Date.now() + REQUEST_TTL
+    return this.useDiff(ctx, id, snapshot, () => this.checkRequest(ctx, ownerId), items, page)
+  }
+
+  /** Read a page of a requested diff, or add notes to what was read of it. */
+  private async useDiff(ctx: { id: string; repoFolder: string; path: string; staged: boolean; wholeFile: boolean; diffHash: string | null; pagesRead: Set<number> },
+    id: string, snapshot: AuthoritativeDiffSnapshot, check: () => void, items?: GitDiffNoteDraftInput[], page?: number) {
     if (!items) {
       if (ctx.diffHash !== snapshot.diffHash) {
         // What the session read of the earlier diff says nothing about this one.
@@ -1444,7 +1522,7 @@ export class GitDiffNotesService {
       return this.openDiff(ctx, snapshot, page)
     }
     if (ctx.diffHash === null) throw new Error(`Read the diff with list ${id} before adding notes.`)
-    return this.addToDiff(ctx, snapshot, items, `Run list ${id} again before adding notes.`, () => this.checkRequest(ctx, ownerId))
+    return this.addToDiff(ctx, snapshot, items, `Run list ${id} again before adding notes.`, check)
   }
 
   private async useRefresh(ctx: NotesRequest, request: GitNoteRefresh, ownerId: string, snapshot: AuthoritativeDiffSnapshot,
@@ -1490,6 +1568,182 @@ export class GitDiffNotesService {
     this.endRequest(ctx)
     this.deps.onChanged?.({ profileId, repoFolder, path, staged })
     return { repoFolder, path, staged, regenerated: this.cliNote(note) }
+  }
+
+  /** Offer the repositories of the workspace, the one that the session works in first. */
+  private async listTargets(sessionId: string, profileId: string) {
+    if (!this.deps.canAccessSharedTab(sessionId, profileId)) throw new Error('This session cannot read the Git panel of this workspace now. Ask the person to open its tab.')
+    // In place before the reads, so a session or workspace that ends meanwhile takes it away.
+    const offered = new Map<string, GitNotesTarget>()
+    this.targets.set(sessionId, { profileId, offered })
+    const reader = this.reads.hold(profileId)
+    try {
+      const { subscriberId, repos } = await reader.repos()
+      const first = defaultRepo(repos, this.deps.sessionFolder(sessionId))
+      const listed = [...first ? [first] : [], ...repos.filter(repo => repo !== first)].slice(0, MAX_TARGETS)
+      const targets = []
+      for (const repo of listed) {
+        const about = { repoName: repo.name, repoFolder: repo.folder, branch: repo.branch, default: repo === first }
+        const status = await this.deps.readRepoStatus(profileId, subscriberId, repo.id).catch(() => null)
+        if (!status || status.summary.state !== 'ready') {
+          targets.push({ ...about, unavailable: status?.summary.state === 'needs-review'
+            ? 'The person must review the settings of this repository in the Git panel first.' : 'Git could not read this repository.' })
+          continue
+        }
+        const targetId = 'target-' + randomBytes(16).toString('hex')
+        offered.set(targetId, { kind: 'uncommitted', repoFolder: repo.folder, repoName: repo.name })
+        targets.push({ targetId, kind: 'uncommitted', ...about, changedFiles: reviewEntries(status).length + (status.truncated ? '+' : '') })
+      }
+      return { targets, ...(repos.length > listed.length && { moreRepositories: repos.length - listed.length }) }
+    } finally { reader.release() }
+  }
+
+  /** Bind a request to all changes of one repository. The files are listed when the session reads it. */
+  prepareReview(input: { sessionId: string; ownerId: string; profileId: string; toolTabId: string; target: GitNotesTarget }) {
+    const { target: { repoFolder, repoName }, ...asked } = input
+    const ctx = this.issueRequest({
+      ...asked, id: 'review-' + randomBytes(16).toString('hex'), path: '', staged: false, wholeFile: false,
+      repoFolder, repoName, diffHash: null, request: { mode: 'review', files: [] },
+    })
+    return { contextId: ctx.id, ...this.issued(ctx) }
+  }
+
+  private review(sessionId: string, profileId: string, ownerId: string, id: string) {
+    const ctx = this.requests.get(id)
+    if (!ctx || ctx.sessionId !== sessionId || ctx.profileId !== profileId || ctx.request.mode !== 'review') throw new Error(REVIEW_EXPIRED)
+    this.checkRequest(ctx, ownerId)
+    ctx.expires = Date.now() + REQUEST_TTL
+    return { ctx, files: ctx.request.files, check: () => this.checkRequest(ctx, ownerId) }
+  }
+
+  /** The files of a review with what is still unexplained. Files keep their number while others come and go. */
+  private async listReview(sessionId: string, profileId: string, ownerId: string, id: string) {
+    const { ctx, files, check } = this.review(sessionId, profileId, ownerId, id)
+    const { overview } = await ctx.reader.read(ctx.repoFolder, (reader, repoId) => this.measure(profileId, reader, repoId))
+    check()
+    return { reviewId: id, repoFolder: ctx.repoFolder, repoName: ctx.repoName, ...this.reviewFiles(id, files, overview),
+      summary: overview.summary }
+  }
+
+  private reviewFiles(id: string, files: ReviewFile[], overview: GitNotesOverview) {
+    const listed = overview.files.map(({ path, staged, changes, explained, missing, reason }) => {
+      let index = files.findIndex(file => file.path === path && file.staged === staged)
+      if (index < 0) index = files.push({ path, staged, diffHash: null, pagesRead: new Set() }) - 1
+      const readable = !reason || reason === 'not-checked' || reason === 'too-many-lines'
+      return { ...(readable && { contextId: `${id}.${index + 1}` }), path, staged, changes, explained,
+        ...(missing.length && { unexplained: missing.slice(0, 50) }), ...(reason && { reason }) }
+    })
+    const left = overview.files.reduce((sum, file) => sum + file.missing.length, 0)
+    return { files: listed, unexplainedChanges: left, ...(overview.moreFiles && { moreFiles: overview.moreFiles }) }
+  }
+
+  private async useReviewFile(sessionId: string, profileId: string, ownerId: string, id: string, items?: GitDiffNoteDraftInput[], page?: number) {
+    const [, reviewId, number] = REVIEW_FILE_ID_RE.exec(id)!
+    const { ctx, files, check } = this.review(sessionId, profileId, ownerId, reviewId!)
+    const file = files[Number(number) - 1]
+    if (!file) throw new Error(`This request has no such file. Run list ${reviewId}.`)
+    const { repoFolder } = ctx
+    const snapshot = await ctx.reader.read(repoFolder, (reader, repoId) =>
+      this.loadAuthoritativeDiff(profileId, reader, repoId, file.path, file.staged, false))
+    check()
+    const view = { id, repoFolder, wholeFile: false, ...file }
+    try { return await this.useDiff(view, id, snapshot, check, items, page) }
+    finally { file.diffHash = view.diffHash }
+  }
+
+  /** Keep what the changes do together, and tell the session what its notes still leave out. */
+  private async saveSummary(sessionId: string, profileId: string, ownerId: string, id: string, raw: string) {
+    const { ctx, files, check } = this.review(sessionId, profileId, ownerId, id)
+    const text = maskAndClean(raw, MAX_SUMMARY_CHARS)
+    if (!text) throw new Error('The summary is empty.')
+    const { repoFolder } = ctx
+    const { overview, ...measured } = await ctx.reader.read(repoFolder, (reader, repoId) => this.measure(profileId, reader, repoId))
+    await this.enqueue(profileId, async () => {
+      check()
+      const data = await this.loadWorkspace(profileId)
+      data.summaries[repoFolder] = { text, savedAt: new Date().toISOString(), ...measured }
+      await this.saveWorkspace(profileId, data)
+    })
+    this.deps.onChanged?.({ profileId, repoFolder })
+    return { saved: true, ...this.reviewFiles(id, files, overview) }
+  }
+
+  /** What the panel shows about all changes of a repository. */
+  async overview(profileId: string, senderId: number, repoId: string): Promise<GitNotesOverview> {
+    // The panel shows progress and has no request that times out, so it can read a large change to the end.
+    return (await this.measure(profileId, senderId, repoId, PANEL_READ_MS)).overview
+  }
+
+  async clearSummary(profileId: string, senderId: number, repoId: string): Promise<void> {
+    const repo = await this.deps.resolveRepoFolder(profileId, senderId, repoId)
+    if (!repo) throw new Error(REPOSITORY_GONE)
+    await this.enqueue(profileId, async () => {
+      const data = await this.loadWorkspace(profileId)
+      if (!data.summaries[repo.folder]) return
+      delete data.summaries[repo.folder]
+      await this.saveWorkspace(profileId, data)
+    })
+    this.deps.onChanged?.({ profileId, repoFolder: repo.folder })
+  }
+
+  /**
+   * Read every changed file and count which changes a current explanation covers. This takes a while, so it works on a copy
+   * outside the queue: replies and other notes go on meanwhile, and nothing is saved here.
+   */
+  private async measure(profileId: string, senderId: number, repoId: string, budget = REVIEW_READ_MS): Promise<Pick<StoredSummary, 'changes' | 'partial' | 'stamp'> & { overview: GitNotesOverview }> {
+    const until = Date.now() + budget
+    const status = await this.deps.readRepoStatus(profileId, senderId, repoId)
+    if (status.summary.state !== 'ready') throw new Error('Git could not read this repository, or its settings need a review in the Git panel first.')
+    const repoFolder = status.summary.folder
+    const data = await this.enqueue(profileId, () => this.loadWorkspace(profileId))
+    const entries = reviewEntries(status)
+    const files: GitNotesFileCoverage[] = []
+    // Staging moves a change to the other side without changing it, so the side does not count.
+    const parts: [path: string, content: string][] = []
+    let unread = false
+    for (const { entry, staged } of entries.slice(0, MAX_REVIEW_FILES)) {
+      const { path } = entry
+      const none = (reason: GitNotesFileReason): void => {
+        files.push({ path, staged, changes: 0, explained: 0, missing: [], reason })
+        parts.push([path, reason])
+        unread = true
+      }
+      if (entry.isDirectory) { none('directory'); continue }
+      if (Date.now() > until) { none('not-checked'); continue }
+      let snapshot: AuthoritativeDiffSnapshot
+      try { snapshot = await this.loadAuthoritativeDiff(profileId, senderId, repoId, path, staged, false, status) }
+      catch (error) {
+        if (error instanceof Error && error.message.includes(GIT_SUBSCRIPTION_MISSING)) throw error
+        none('unavailable')
+        continue
+      }
+      const { kind, truncated, withheldReason } = snapshot.viewDiff
+      // Git and Desktop read a new file in different ways before and after it is staged. An empty one can be a diff with headers
+      // only, and a large one is cut elsewhere, so nothing here may depend on that. `numberedLines` counts headers to its limit.
+      const code = kind === 'empty' || (kind === 'text' && !truncated)
+      parts.push([path, code ? hashText(diffChangeSignature(snapshot.viewDiff.text)) : 'no code'])
+      if (!code || withheldReason) unread = true
+      if (kind !== 'text' || withheldReason) {
+        files.push({ path, staged, changes: 0, explained: 0, missing: [], reason: withheldReason ?? (kind as Exclude<typeof kind, 'text'>) })
+        continue
+      }
+      const view = await this.reconcile(data, snapshot)
+      const current = view.target.notes.filter(note => !note.kind && !note.stale && !note.unanchored && !view.locations.has(note.id))
+      files.push({ path, staged, ...coverChanges(snapshot.numberedLines, current),
+        ...((truncated || snapshot.numberedLines.length > MAX_RENDERED_LINES) && { reason: 'too-many-lines' as const }) })
+    }
+    const changes = hashText(JSON.stringify(parts.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)))
+    const partial = files.some(file => file.reason === 'not-checked' || file.reason === 'unavailable')
+    const moreFiles = Math.max(entries.length, status.truncated ? status.totalEntries : 0) - files.length
+    // Binary files and the like always look the same here. Their size and time tell when they may have changed.
+    const stamp = moreFiles > 0 || unread ? status.summary.contentStamp : undefined
+    const saved = data.summaries[repoFolder]
+    const same = saved?.changes === changes
+    const unsure = same ? saved.stamp !== stamp : partial || saved?.partial
+    return { changes, ...(partial && { partial }), ...(stamp && { stamp }), overview: {
+      repoFolder, files, moreFiles,
+      summary: saved ? { text: saved.text, savedAt: saved.savedAt, outdated: unsure ? null : !same } : null,
+    } }
   }
 
   /** One page of the diff, which then counts as read. A short diff is a single page and says nothing about pages. */
@@ -1610,7 +1864,7 @@ export class GitDiffNotesService {
       if (!range) { skip('invalid-line-range'); continue }
       const unread = this.unreadPage(ctx, snapshot, item)
       if (unread) { skipped.push({ side, startLine, endLine, reason: 'page-not-read', page: unread }); continue }
-      if (uncovered && (side !== 'new' || !range.anchor?.changesOnly)) { skip('not-an-uncovered-addition'); continue }
+      if (uncovered && !range.anchor?.changesOnly) { skip('not-an-uncovered-change'); continue }
       const overlap = bucket.notes.find(n => occupiesRange(n, undefined, side, startLine, endLine))
       if (overlap) { skip('already-noted', overlap); continue }
       // An explanation whose own code was edited gives way to the new one. One with a conversation stays with the person, and
@@ -1620,7 +1874,7 @@ export class GitDiffNotesService {
       const kept = outdated.find(n => n.thread.length > 0 || view.locations.get(n.id) !== 'changed')
       if (kept) { skip('changed-note-reattach-first', kept); continue }
       if (uncovered) {
-        const possible = unresolved.find(n => !outdated.includes(n) && !replaced.includes(n.id) && snapshot.rows.possibleOverlap(n, startLine, endLine))
+        const possible = unresolved.find(n => n.side === side && !outdated.includes(n) && !replaced.includes(n.id) && snapshot.rows.possibleOverlap(n, startLine, endLine))
         if (possible) { skip('possible-match-reattach-first', possible); continue }
       }
       const body = maskAndClean(item.body, MAX_NOTE_BODY_CHARS)
@@ -1685,6 +1939,30 @@ export class GitDiffNotesService {
       const id = request.contextId
       return this.enqueue(profileId, () => request.action === 'add' ? this.useRequest(sessionId, profileId, ownerId, id, request.notes)
         : this.useRequest(sessionId, profileId, ownerId, id, undefined, request.page))
+    }
+
+    if (request.action === 'targets') return this.listTargets(sessionId, profileId)
+    if (request.action === 'open') {
+      const asked = this.targets.get(sessionId)
+      const target = asked?.profileId === profileId ? asked.offered.get(request.targetId) : undefined
+      if (!target) throw new Error('This target is no longer valid. Run targets again.')
+      const { contextId, revoke } = this.prepareReview({ sessionId, ownerId, profileId, toolTabId: '', target })
+      try { return await this.listReview(sessionId, profileId, ownerId, contextId) }
+      catch (error) {
+        // The session never got the ID.
+        revoke()
+        throw error
+      }
+    }
+    if (request.action === 'summary') return this.saveSummary(sessionId, profileId, ownerId, request.contextId, request.text)
+    if ((request.action === 'list' || request.action === 'add') && request.contextId?.startsWith('review-')) {
+      const id = request.contextId
+      if (REVIEW_ID_RE.test(id)) {
+        if (request.action === 'add') throw new Error(`Add notes to one file at a time. Run list ${id} and use the contextId of the file.`)
+        return this.listReview(sessionId, profileId, ownerId, id)
+      }
+      return this.enqueue(profileId, () => request.action === 'add' ? this.useReviewFile(sessionId, profileId, ownerId, id, request.notes)
+        : this.useReviewFile(sessionId, profileId, ownerId, id, undefined, request.page))
     }
 
     if (request.action === 'current') {

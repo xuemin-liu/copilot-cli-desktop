@@ -1,4 +1,4 @@
-import { GIT_SUBSCRIPTION_MISSING, type GitProjectView } from './git-types.js'
+import { GIT_SUBSCRIPTION_MISSING, type GitProjectView, type GitRepoSummary } from './git-types.js'
 
 export interface GitNotesReadsDeps {
   /** Opens (or refreshes) Git reads for a subscriber that is not a window. */
@@ -9,6 +9,8 @@ export interface GitNotesReadsDeps {
 export interface GitNotesReader {
   /** Runs `work` for the repository in `folder`. Its ID can change after a reconnect, so it is looked up each time. */
   read<T>(folder: string, work: (subscriberId: number, repoId: string) => Promise<T>): Promise<T>
+  /** The repositories of the workspace, with the subscriber that can read them. */
+  repos(): Promise<{ subscriberId: number; repos: GitRepoSummary[] }>
   release(): void
 }
 
@@ -43,14 +45,25 @@ export class GitNotesReads {
     if (!entry) this.shared.set(profileId, entry = { subscriberId: this.nextSubscriber--, holders: 0, view: undefined })
     const held = entry
     held.holders++
+    let fresh = !held.view
     // Start before the panel can let go. A failure is reported by the first read, which opens again.
     this.open(profileId, held).catch(() => undefined)
     let released = false
     const check = (): void => { if (released) throw new Error('This notes request has ended.') }
     return {
+      repos: async () => {
+        check()
+        // Repositories come and go while a request is open, so look again, unless this request only just opened them.
+        if (!fresh) held.view = undefined
+        fresh = false
+        const view = await this.open(profileId, held)
+        check()
+        return { subscriberId: held.subscriberId, repos: view.repos }
+      },
       read: async (folder, work) => {
         for (let retried = false; ; retried = true) {
           check()
+          fresh = false
           const opening = this.open(profileId, held)
           try {
             const view = await opening

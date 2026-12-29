@@ -132,6 +132,11 @@ export function gitDiffNotes(): GitDiffNotesService {
     tabOwner: (profileId, toolTabId) => projectTools().gitTabOwner(profileId, toolTabId),
     canAccessSharedTab: (sessionId, profileId) => projectTools().canAccessSharedTab(sessionId, profileId),
     sessionExists: sessionId => tabsState.tabs.some(tab => tab.id === sessionId),
+    sessionFolder: sessionId => {
+      const tab = tabsState.tabs.find(candidate => candidate.id === sessionId)
+      const profile = desktopConfig.profiles.find(candidate => candidate.id === tab?.workspaceProfileId)
+      return (tab?.wslDistro ? tab.wslWorktree?.path ?? profile?.wsl?.root : tab?.sessionCwd ?? tab?.launchWorktreePath ?? profile?.path) ?? null
+    },
     // The session that was asked runs in this distribution, so a lost WSL connection may be started again for it.
     openReads: async (profileId, subscriberId): Promise<GitProjectView> => {
       const remote = wsl.git(profileId, subscriberId, 'open', [profileId, true])

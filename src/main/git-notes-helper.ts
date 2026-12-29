@@ -98,7 +98,8 @@ export async function readBoundedStdin(
 }
 
 const REQUEST_GUIDE = `When the request supplies an ID (notes-... or refresh-...), inspect it with list ID and pass that exact ID as contextId to add. It stays on the requested file while the person looks at something else, so never replace it with one from current. If the diff changed, run list with the same notes ID again. A long diff comes in pages: when the result has more, read every further page with list ID PAGE and explain it too. Desktop skips notes on pages that you have not read as page-not-read. On expiry ask the person to choose the action again.
-For a Refresh notes request, regenerate only the specified note and exact range, or explain only uncovered contiguous new-side additions as requested. Leave possible matches for Reattach.
+For a Refresh notes request, regenerate only the specified note and exact range, or explain only uncovered added or deleted lines as requested. Leave possible matches for Reattach.
+To explain all uncommitted changes, use the review ID (review-...) of the request. When the person asks for that in the chat, run targets, which needs no open diff, take the one marked default unless the person names another repository, and run open TARGET_ID. Both open and list REVIEW_ID return the changed files. Each file has its own contextId (REVIEW_ID.1 and so on) for list and add. Explain the changes listed as unexplained, skip files with a reason, then save a short overall summary with summary REVIEW_ID TEXT_FILE. Its answer lists what is still unexplained.
 A new explanation replaces an outdated (stale) one on the same lines. One with a conversation, or whose code moved elsewhere, is never replaced: Desktop reports changed-note-reattach-first, and the person reattaches it.`
 
 const WRITING_GUIDE = `Writing for Git diff panel notes and replies only
@@ -200,6 +201,18 @@ try {
         $body = $payload | ConvertTo-Json -Compress
       }
     }
+    'targets' {
+      $body = @{ action = 'targets' } | ConvertTo-Json -Compress
+    }
+    'open' {
+      if (!$Arg1) { throw 'Use open TARGET_ID with an ID from targets.' }
+      $body = @{ action = 'open'; targetId = $Arg1 } | ConvertTo-Json -Compress
+    }
+    'summary' {
+      if (!$Arg1) { throw 'Use summary REVIEW_ID TEXT_FILE, or pipe the text on stdin.' }
+      $text = if ($Arg2) { Read-BoundedFile $Arg2 65536 } else { Read-BoundedStdin 65536 }
+      $body = @{ action = 'summary'; contextId = $Arg1; text = [string]$text } | ConvertTo-Json -Compress
+    }
     'delete' {
       if (!$Arg1) { throw 'Use delete NOTE_ID [CONTEXT_ID].' }
       $payload = @{ action = 'delete'; noteId = $Arg1 }
@@ -207,7 +220,7 @@ try {
       $body = $payload | ConvertTo-Json -Compress
     }
     default {
-      throw 'Use current, list [CONTEXT_ID [PAGE]], add [JSON_FILE], reply NOTE_ID [QUESTION_ID] (or JSON_FILE), or delete NOTE_ID [CONTEXT_ID].'
+      throw 'Use current, list [CONTEXT_ID [PAGE]], add [JSON_FILE], reply NOTE_ID [QUESTION_ID] (or JSON_FILE), delete NOTE_ID [CONTEXT_ID], targets, open TARGET_ID or summary REVIEW_ID [TEXT_FILE].'
     }
   }
   $resp = Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -Uri "http://127.0.0.1:$($control.port)/git-notes" -Method Post -Headers @{ Authorization = "Bearer $($control.token)" } -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 30
@@ -289,6 +302,23 @@ case "$command" in
       fi
     fi
     ;;
+  targets)
+    body='{"action":"targets"}'
+    ;;
+  open)
+    [ -n "$arg1" ] || { echo 'Use open TARGET_ID with an ID from targets.' >&2; exit 1; }
+    body=$(printf '{"action":"open","targetId":"%s"}' "$(printf '%s' "$arg1" | json_escape)")
+    ;;
+  summary)
+    [ -n "$arg1" ] || { echo 'Use summary REVIEW_ID TEXT_FILE, or pipe the text on stdin.' >&2; exit 1; }
+    if [ -n "$arg2" ]; then
+      [ -f "$arg2" ] && [ "$(wc -c < "$arg2")" -le 65536 ] || { echo 'Invalid or oversized text file.' >&2; exit 1; }
+      text=$(cat "$arg2")
+    else
+      text=$(read_stdin_bounded)
+    fi
+    body=$(printf '{"action":"summary","contextId":"%s","text":"%s"}' "$(printf '%s' "$arg1" | json_escape)" "$(printf '%s' "$text" | json_escape)")
+    ;;
   delete)
     [ -n "$arg1" ] || { echo 'Use delete NOTE_ID [CONTEXT_ID].' >&2; exit 1; }
     if [ -n "$arg2" ]; then
@@ -298,7 +328,7 @@ case "$command" in
     fi
     ;;
   *)
-    echo 'Use current, list [CONTEXT_ID [PAGE]], add [JSON_FILE], reply NOTE_ID [QUESTION_ID] (or JSON_FILE), or delete NOTE_ID [CONTEXT_ID].' >&2
+    echo 'Use current, list [CONTEXT_ID [PAGE]], add [JSON_FILE], reply NOTE_ID [QUESTION_ID] (or JSON_FILE), delete NOTE_ID [CONTEXT_ID], targets, open TARGET_ID or summary REVIEW_ID [TEXT_FILE].' >&2
     exit 1
     ;;
 esac

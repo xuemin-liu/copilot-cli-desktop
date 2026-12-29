@@ -18,11 +18,50 @@ export function diffQuestionReply(request) {
     return { role: 'assistant', content: null, tool_calls: [{ id: 'call_notes_' + results.length, type: 'function',
       function: { name: windows ? 'powershell' : 'bash', arguments: JSON.stringify({ command, description: 'Explain the test change in the Git panel' }) } }] }
   }
+  // Like a real answer to Explain all changes: list the files, read each one, explain what is open, then save the summary.
+  // Asked in the chat, it first picks the repository that Desktop marks as the default.
+  function explainAllReply(chat, content, results) {
+    const done = text => ({ role: 'assistant', content: text })
+    const plain = results.map(result => {
+      const value = JSON.parse(result)
+      return typeof value === 'string' ? value : value.map(part => part.text ?? '').join('')
+    })
+    const windows = process.platform === 'win32'
+    const helper = windows ? 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_GIT_NOTES_HELPER"' : 'sh "$COPILOT_DESKTOP_GIT_NOTES_HELPER"'
+    const pipe = (text, command) => windows ? `'${text}' | ${helper} ${command}` : `echo '${text}' | ${helper} ${command}`
+    const run = command => ({ role: 'assistant', content: null, tool_calls: [{ id: 'call_all_' + results.length, type: 'function',
+      function: { name: windows ? 'powershell' : 'bash', arguments: JSON.stringify({ command, description: 'Explain all test changes in the Git panel' }) } }] })
+    if (chat && !results.length) return run(helper + ' targets')
+    if (chat && results.length === 1) {
+      const target = plain[0].match(/"targetId":\s*"(target-[0-9a-f]{32})"/)?.[1]
+      return target ? run(helper + ' open ' + target) : done('Explain all failed: ' + plain[0].slice(0, 300))
+    }
+    if (!chat && !results.length) return run(helper + ' list ' + content.match(/ list (review-[0-9a-f]{32})/)[1])
+    const [listing, ...later] = plain.slice(chat ? 1 : 0)
+    const review = listing.match(/"reviewId":\s*"(review-[0-9a-f]{32})"/)?.[1]
+    if (!review) return done('Explain all failed: ' + listing.slice(0, 300))
+    const open = [...listing.replace(/\s/g, '').matchAll(/"contextId":"(review-[0-9a-f]{32}\.\d+)","path":"[^"]*","staged":(?:true|false),"changes":\d+,"explained":\d+,"unexplained":\[(.*?)\]/g)]
+      .map(match => ({ contextId: match[1], ranges: JSON.parse('[' + match[2] + ']') }))
+    if (open.length && later.length === 0) return run(open.map(file => helper + ' list ' + file.contextId).join('; '))
+    if (open.length && later.length === 1) {
+      return run(open.map(file => pipe(JSON.stringify({ action: 'add', contextId: file.contextId,
+        notes: file.ranges.map(range => ({ ...range, title: 'A new test text', body: 'Explained with all changes. Not tested.' })) }), 'add')).join('; '))
+    }
+    if (later.length === (open.length ? 2 : 0)) {
+      return run(pipe((chat ? 'Asked in the chat' : 'Asked with the button') + ': the test texts changed. Not tested.', 'summary ' + review))
+    }
+    const saved = later.at(-1).replace(/\s/g, '')
+    return done(saved.includes('"saved":true') && saved.includes('"unexplainedChanges":0') ? 'Finished explain-all' : 'Explain all failed: ' + later.at(-1).slice(0, 300))
+  }
   const messages = request.messages ?? []
   const index = messages.findLastIndex(m => m.role === 'user')
   const content = JSON.stringify(messages[index]?.content ?? '')
   const requested = content.match(/ list (notes-[0-9a-f]{32})/)?.[1]
   if (requested) return addNotesReply(requested, messages.slice(index + 1).filter(m => m.role === 'tool').map(m => JSON.stringify(m.content)))
+  const chat = content.includes('Explain all my uncommitted changes in the Git panel')
+  if (chat || / list review-[0-9a-f]{32}/.test(content)) {
+    return explainAllReply(chat, content, messages.slice(index + 1).filter(m => m.role === 'tool').map(m => JSON.stringify(m.content)))
+  }
   const key = content.match(/ask-(?:add|del|context|follow|note|again|next)/g)?.at(-1)
   if (!key && content.includes('Prepare the fixture conversation')) return { role: 'assistant', content: 'Fixture prepared.' }
   if (!key) return
@@ -78,9 +117,9 @@ export async function checkDiffQuestions(win, tabId, { commands = [], conversati
     // Read anew each time, as the panel does: the conversation can be another one by then.
     const read = readiness()
     for (const end = Date.now() + 60_000; Date.now() < end; await delay(200)) {
-      // A resumed CLI can repaint its startup notices after the first empty frame.
+      // A resumed or new conversation can still print its notices after the first empty frame. Asked then, Desktop offers Retry.
       const settled = Date.now() - sessionLastOutputAt.get(tabId) >= MEETING_SETTLE_MS
-      if (beforeFollowUp && !settled) continue
+      if (!settled) continue
       if (afterSlash) {
         // Wait for the real prompt and any receipt check. Only the click can verify the conversation.
         if (session.status === 'running' && session.idleCopilotPrompt === 'empty' && read().draftQuiet) return
@@ -89,7 +128,7 @@ export async function checkDiffQuestions(win, tabId, { commands = [], conversati
       // Only the UI action itself may retire a stale host badge. Never clear it by polling the submission code here.
       if (session.status === 'approval-needed') {
         if (session.activity === 'idle' && session.composer?.state === 'empty' && !session.copilotApprovalOutsidePrompt
-          && !session.copilotApprovalVisible && settled) return
+          && !session.copilotApprovalVisible) return
       } else if (!notesRequestBlocker(read())) return
     }
     const state = read()
@@ -253,7 +292,7 @@ export async function checkDiffQuestions(win, tabId, { commands = [], conversati
     }
     await click('.git-diff-add-notes:enabled')
     // The turn is over once the screen is idle again and stays so. Counting its lines fails, as /clear removes earlier ones.
-    for (const end = Date.now() + 90_000; seen.length < 2 || session.screenActivity !== 'idle'
+    for (const end = Date.now() + 90_000; seen.length < 2 || (session.screenActivity ?? session.activity) !== 'idle'
       || Date.now() - sessionLastOutputAt.get(tabId) < 2000; await delay(200)) {
       assert.ok(Date.now() < end, 'Add notes after ' + command + ' ' + JSON.stringify(seen) + '\n' + plain(await backlog()).slice(-600))
     }
@@ -261,4 +300,50 @@ export async function checkDiffQuestions(win, tabId, { commands = [], conversati
     assert.deepEqual(seen, [{ action: 'list' }, { action: 'add' }])
     console.log('Ask and Add notes work after', command)
   }
+
+  // Like Add notes, Explain all changes keeps the strict guard, and this fixture counts what was sent.
+  if (beforeFollowUp) return
+
+  // Everything at once: with the button, then asked in the chat. The panel is hidden while the CLI works.
+  const summary = 'document.querySelector(".git-notes-summary-text")?.textContent ?? ""'
+  const explainAll = async (label, start, first) => {
+    await waitForIdle()
+    seen.length = 0
+    service.handleCliRequest = async (tab, profile, owner, request) => {
+      const step = { action: request.action }
+      seen.push(step)
+      try { return await handle(tab, profile, owner, request) } catch (error) { step.error = String(error); throw error }
+    }
+    await start()
+    await click('.session-git-toggle')
+    await wait('!document.querySelector(".git-panel")?.getBoundingClientRect().width', 'hidden Git panel')
+    for (const end = Date.now() + 120_000; !seen.some(step => step.action === 'summary') || (session.screenActivity ?? session.activity) !== 'idle'
+      || Date.now() - sessionLastOutputAt.get(tabId) < 2000; await delay(200)) {
+      assert.ok(Date.now() < end, 'Explain all changes ' + label + ' ' + JSON.stringify(seen) + '\n' + plain(await backlog()).slice(-900))
+    }
+    service.handleCliRequest = handle
+    assert.deepEqual(seen.filter(step => step.error), [])
+    assert.deepEqual(seen.slice(0, first.length).map(step => step.action), first)
+    assert.ok(!seen.some(step => step.action === 'current'), 'no open diff is needed')
+    await click('.session-git-toggle')
+    await wait(`(${summary}).startsWith(${JSON.stringify('Asked ' + label)})`, 'the summary asked for ' + label)
+    await wait('/^Notes explain all [1-9]\\d* changes that could be read/.test(document.querySelector(".git-notes-coverage")?.textContent ?? "")', 'every change explained')
+    const warning = await ui('document.querySelector(".git-notes-summary .git-message")?.textContent ?? ""')
+    assert.equal(warning, '', 'the summary is current ' + JSON.stringify(await ui(`window.copilotDesktop.getState().then(state =>
+      window.copilotDesktop.gitNotesOverview(state.activeProfileId, ${JSON.stringify(repoId)}))`)))
+    console.log('Explain all changes works', label, JSON.stringify(seen.map(step => step.action)), await ui('document.querySelector(".git-notes-coverage").textContent'))
+  }
+  await wait('!!document.querySelector(".git-notes-coverage")', 'the overview of all changes')
+  console.log('Before:', await ui('document.querySelector(".git-notes-coverage").textContent'))
+  await explainAll('with the button', () => click('.git-notes-explain-all:enabled'), ['list', 'list'])
+  await explainAll('in the chat', async () => {
+    await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tabId)}, 'Explain all my uncommitted changes in the Git panel')`)
+    await delay(800)
+    await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tabId)}, '\\r')`)
+  }, ['targets', 'open', 'summary'])
+  const binary = '[...document.querySelectorAll(".git-notes-missing li")].find(node => node.textContent.includes("logo.bin"))'
+  assert.match(await ui(binary + '?.textContent ?? ""'), /Binary file/)
+  await ui(binary + '.querySelector("button").click()')
+  await wait(`!!document.querySelector('.git-entry-selected[title^="logo.bin"]')`, 'the listed file opens')
+  console.log('Files without an explanation are listed with the reason and open with a click')
 }

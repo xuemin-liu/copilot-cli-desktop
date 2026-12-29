@@ -3,6 +3,8 @@ import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { GitDiffNote } from './git-diff-notes.js'
 import { GitNotesBar, GitNotesLimit, mergeNoteThreads } from '../renderer/components/GitNotesBar.js'
+import { GitNotesOverviewView } from '../renderer/components/GitNotesOverview.js'
+import type { GitNotesOverview as GitNotesOverviewData } from './git-notes-review.js'
 import { CommentRecovery, GitDiffView, createCommentDraft, createNoteDrafts, diffChangeSignature, diffCommentKey, diffLineKind, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
 import { GitMarkedBar, GitNotesNotice, GitPanel, RepoRow, acquireGitProjectSubscription, applyGitNoteAskOutcome, applyGitNotesRequestOutcome, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
 import { GitRepoOverview, groupOverviewRepos, overviewBranchLabel, overviewStatus } from '../renderer/components/GitRepoOverview.js'
@@ -1257,6 +1259,30 @@ test('a question to a closed session and a full workspace say what the person ca
   assert.doesNotMatch(html, /git-diff-note-retry/)
   assert.match(renderToStaticMarkup(<GitNotesLimit profileId="p" full="workspace" onCleared={() => {}} onError={() => {}} />), /never removed for you.*Review conversations/)
   assert.doesNotMatch(renderToStaticMarkup(<GitNotesLimit profileId="p" full="file" onCleared={() => {}} onError={() => {}} />), /Review conversations/)
+})
+
+test('the overview shows the summary, what is not explained and why, and opens nothing by itself', () => {
+  const file = { path: 'src/a.ts', staged: false, changes: 3, explained: 1, missing: [{ side: 'new' as const, startLine: 2, endLine: 3 }, { side: 'old' as const, startLine: 9, endLine: 9 }] }
+  const view = (overview: Partial<GitNotesOverviewData>) => renderToStaticMarkup(<GitNotesOverviewView onOpen={() => {}} onClearSummary={() => {}}
+    overview={{ repoFolder: '/w', files: [], moreFiles: 0, summary: null, ...overview }} />)
+  const html = view({ files: [file, { path: 'logo.png', staged: true, changes: 0, explained: 0, missing: [], reason: 'binary' },
+    { path: 'done.ts', staged: false, changes: 2, explained: 2, missing: [] }], moreFiles: 4,
+    summary: { text: '<b>Orders</b> are checked twice.', savedAt: '', outdated: true } })
+  assert.match(html, /&lt;b&gt;Orders&lt;\/b&gt; are checked twice\./)
+  assert.match(html, /files changed after this summary/)
+  assert.match(html, /Notes explain 3 of 5 changes/)
+  assert.match(html, /Not explained: 2 changes/)
+  assert.match(html, /src\/a\.ts<\/button> 2 of 3 not explained/)
+  assert.match(html, /logo\.png \(staged\).*Binary file/)
+  assert.match(html, /4 more changed files were not looked at/)
+  assert.doesNotMatch(html, /done\.ts/)
+  const complete = view({ files: [{ ...file, explained: 3, missing: [] }] })
+  assert.match(complete, /Notes explain all 3 changes that could be read/)
+  assert.doesNotMatch(complete, /details|summary was written/)
+  assert.equal(view({}), '')
+  const summary = (outdated: boolean | null) => view({ summary: { text: 'Done', savedAt: '', outdated } })
+  assert.match(summary(null), /may have changed after this summary/)
+  assert.doesNotMatch(summary(false), /changed after/)
 })
 
 test('GitDiffView renders AI Notes as plain text with threads, pending states, unanchored fallback, and drag-selection exclusion', () => {

@@ -86,7 +86,7 @@ export function GitNotesBar({ items, disabled, refreshUnavailable, onRefresh, on
       </> : <>
         <span className="git-diff-notes-count">{items.length} {items.some(n => n.kind === 'question') ? 'thread' : 'AI note'}{items.length === 1 ? '' : 's'}</span>
         <button type="button" disabled={disabled || !!refreshUnavailable} className="git-refresh-notes"
-          title={refreshUnavailable ?? 'Explain uncovered added lines. Use Regenerate on a note to update just that explanation.'}
+          title={refreshUnavailable ?? 'Explain uncovered added or deleted lines. Use Regenerate on a note to update just that explanation.'}
           onClick={onRefresh}>Refresh notes</button>
         {local.length > 0 && <button type="button" disabled={disabled} onClick={() => setConfirm(select(false))}
           title="Remove notes and questions on this side, including the archive">Clear notes and questions</button>}

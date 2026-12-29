@@ -26,6 +26,9 @@ class FakeStdin extends EventEmitter implements BoundedStdinStream {
   resume() { this.resumed = true; return this }
 }
 
+const TARGET = 'target-' + 'a'.repeat(32)
+const REVIEW = 'review-' + 'b'.repeat(32)
+
 test('readBoundedStdin rejects TTY, enforces 256 KiB cap, times out, and reads valid UTF-8', async () => {
   const tty = new FakeStdin()
   tty.isTTY = true
@@ -65,6 +68,14 @@ test('parseSessionCommand accepts valid WSL git-notes payloads and rejects malfo
   for (const wrong of [{ page: 2 }, { contextId: REQUEST, page: 0 }, { contextId: REQUEST, page: 1.5 }, { contextId: REQUEST, page: '2' }]) {
     assert.throws(list(wrong), /A page is a number/)
   }
+})
+
+test('the WSL channel accepts the steps for all changes, also from a new conversation', () => {
+  for (const request of [{ action: 'targets' }, { action: 'open', targetId: TARGET }, { action: 'list', contextId: REVIEW + '.3', page: 2 },
+    { action: 'summary', contextId: REVIEW, text: 'Orders are checked twice.' }]) {
+    assert.deepEqual(parseSessionCommand({ tool: { kind: 'git-notes', request }, caller: 'process' }), { kind: 'git-notes', request })
+  }
+  assert.throws(() => parseSessionCommand({ tool: { kind: 'git-notes', request: { action: 'open', targetId: '/work/demo' } } }))
 })
 
 test('a caller that Linux checked only by its process can use git-notes and no other tool', () => {
@@ -399,6 +410,19 @@ test('GIT_NOTES_HELPER_PS accepts add payloads without action and preserves UTF-
     assert.deepEqual(received[1], { action: 'list', contextId: 'ctx-0123456789abcdef', page: 2 })
     await assert.rejects(list('x'), /page number/)
     assert.equal(received.length, 2)
+    const run = (...args: string[]) => execFileAsync('powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, ...args],
+      { env: { ...process.env, COPILOT_DESKTOP_GIT_NOTES_STATE: statePath }, encoding: 'utf8', timeout: 30_000 })
+    const summaryPath = join(dir, 'summary.txt')
+    const summary = `"Quoted" and \\ kept.\n${utf8Sample}`
+    await writeFile(summaryPath, summary, 'utf8')
+    await run('targets')
+    await run('open', TARGET)
+    await run('summary', REVIEW, summaryPath)
+    assert.deepEqual(received.slice(2), [{ action: 'targets' }, { action: 'open', targetId: TARGET },
+      { action: 'summary', contextId: REVIEW, text: summary }])
+    await assert.rejects(run('open'), /ID from targets/)
+    assert.equal(received.length, 5)
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()))
     await rm(dir, { recursive: true, force: true })
@@ -426,6 +450,18 @@ test('GIT_NOTES_HELPER_SH asks for one page of a long diff', { skip: process.pla
     ])
     for (const page of ['x', '1;2', '12345']) await assert.rejects(list(page), /page number/)
     assert.equal(received.length, 2)
+    const run = (...args: string[]) => promisify(execFile)('sh', [script, ...args],
+      { env: { ...process.env, COPILOT_DESKTOP_GIT_NOTES_STATE: state }, timeout: 30_000 })
+    const summaryPath = join(dir, 'summary.txt')
+    const summary = '"Quoted" and \\ kept.\nRetry — café 日本語'
+    await writeFile(summaryPath, summary)
+    await run('targets')
+    await run('open', TARGET)
+    await run('summary', REVIEW, summaryPath)
+    assert.deepEqual(received.slice(2), [{ action: 'targets' }, { action: 'open', targetId: TARGET },
+      { action: 'summary', contextId: REVIEW, text: summary }])
+    await assert.rejects(run('open'), /ID from targets/)
+    assert.equal(received.length, 5)
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()))
     await rm(dir, { recursive: true, force: true })
@@ -437,7 +473,7 @@ test('refresh prompts use the scoped list and add pair on every bridge', () => {
   for (const platform of ['win32', 'linux'] as const) for (const wsl of [true, false]) {
     const base = { contextId, repoName: 'demo', path: 'p'.repeat(12_000), folder: 'f'.repeat(4_096), staged: false, wsl, platform }
     const prompt = composeAddDiffNotesPrompt({ ...base, refresh: { mode: 'uncovered', contextId } })
-    assert.match(prompt, /only uncovered added lines/)
+    assert.match(prompt, /only uncovered added or deleted lines/)
     const single = composeAddDiffNotesPrompt({ ...base, refresh: { mode: 'regenerate', contextId,
       noteId: 'n-12345678', side: 'old', startLine: 9, endLine: 12 } })
     assert.match(single, /only the explanation for n-12345678.*side "old", startLine 9 and endLine 12/)

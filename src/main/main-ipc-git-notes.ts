@@ -20,6 +20,7 @@ import type {
 } from './git-diff-notes.js'
 import {
   composeAddDiffNotesPrompt,
+  composeExplainAllPrompt,
   composeNoteQuestionPrompt,
 } from './git-prompt.js'
 import {
@@ -145,6 +146,61 @@ export function registerGitNoteIpc(): void {
       gitNotesRequests.delete(tabId)
     }
   })
+
+  // Everything uncommitted in one repository. Nothing has to be selected or open in the panel.
+  ipcMain.handle('desktop:git-notes-explain-all', async (event, profileId: unknown, repoId: unknown, toolTabId: unknown, tabId: unknown): Promise<GitNotesRequestOutcome> => {
+    const pid = assertGitNotesSender(event, profileId)
+    const rid = validGitRepoId(repoId)
+    if (!isSessionTabId(tabId) || typeof toolTabId !== 'string' || !/^[a-f0-9-]{36}$/.test(toolTabId)) throw new Error('Invalid notes request')
+    const refused = (message: string): GitNotesRequestOutcome => ({ result: 'refused', message })
+    const tab = tabsState.tabs.find(candidate => candidate.id === tabId && candidate.workspaceProfileId === pid)
+    const session = managedTabs.get(tabId)?.session
+    if (!tab || !session?.acceptsInput || (tab.status !== 'running' && tab.status !== 'approval-needed')) {
+      return refused('The target session is no longer running in this workspace.')
+    }
+    projectTools().refreshConnections()
+    const ownerId = projectTools().gitNotesOwner(tabId, pid)
+    if (!ownerId || !projectTools().hasGitNotesBridge(tabId)) {
+      return refused('This session does not have an active Git notes bridge. Use a running local or WSL Copilot session.')
+    }
+    const panel = projectTools().resolveGitTab(pid, toolTabId, event.sender.id)
+    if (!panel || (panel.ownerId !== undefined ? panel.ownerId !== ownerId : !projectTools().canAccessSharedTab(tabId, pid))) {
+      return refused('This Git tab belongs to another session.')
+    }
+    const detached = toolWindows.forSender(event.sender)?.kind === 'git'
+    if (detached && tab.wslDistro) return refused('Return this Git tab to the panel to send to a WSL session.')
+    if (gitNotesRequests.has(tabId)) return refused('A Git diff request is already being sent to this session.')
+    const repo = gitNotesRepo(pid, event.sender.id, rid)
+    if (!repo) return refused('This repository is no longer available. Rescan repositories and try again.')
+    gitNotesRequests.add(tabId)
+    let revoke: (() => void) | undefined
+    try {
+      const prepared = gitDiffNotes().prepareReview({ sessionId: tabId, ownerId, profileId: pid, toolTabId,
+        target: { kind: 'uncommitted', repoFolder: repo.folder, repoName: repo.name } })
+      revoke = prepared.revoke
+      const prompt = composeExplainAllPrompt({ reviewId: prepared.contextId, repoName: repo.name, folder: repo.folder, wsl: Boolean(tab.wslDistro) })
+      if (detached) {
+        revoke = undefined
+        return { result: 'paste', reason: 'detached', prompt }
+      }
+      const outcome = await submitGitNotesRequest(tabId, session, prompt,
+        gitNotesReadiness(tabId, session, () => ownsActiveSession(event, tabId, pid)), () => prepared.pending() ? 'same' : 'different')
+      if (outcome.result !== 'changed') revoke = undefined
+      if (outcome.result === 'paste') return { ...outcome, prompt }
+      if (!outcome.typed) return { result: outcome.result }
+      keepUnsentInput(tabId, outcome.typed)
+      return { result: outcome.result, typed: true }
+    } finally {
+      revoke?.()
+      gitNotesRequests.delete(tabId)
+    }
+  })
+
+  ipcMain.handle('desktop:git-notes-overview', (event, profileId: unknown, repoId: unknown) =>
+    gitDiffNotes().overview(assertGitNotesSender(event, profileId), event.sender.id, validGitRepoId(repoId)))
+
+  ipcMain.handle('desktop:git-notes-clear-summary', (event, profileId: unknown, repoId: unknown) =>
+    gitDiffNotes().clearSummary(assertGitNotesSender(event, profileId), event.sender.id, validGitRepoId(repoId)))
 
   ipcMain.handle('desktop:git-line-ask', async (event, report: unknown, tabId: unknown, anchor: unknown, question: unknown): Promise<GitLineAskOutcome> => {
     const asked = validGitDiffContext(event, report)

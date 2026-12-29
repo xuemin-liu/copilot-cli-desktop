@@ -182,8 +182,15 @@ async function run(kind: string, command: string, args: string[]) {
       }
     } else if (command === 'delete' && (args.length === 1 || args.length === 2)) {
       request = { action: 'delete', noteId: args[0], ...(args.length === 2 ? { contextId: args[1] } : {}) }
+    } else if (command === 'targets' && args.length === 0) {
+      request = { action: 'targets' }
+    } else if (command === 'open' && args.length === 1) {
+      request = { action: 'open', targetId: args[0] }
+    } else if (command === 'summary' && (args.length === 1 || args.length === 2)) {
+      const text = args.length === 2 ? (await input(args[1]!, '', 64 * 1024)).toString('utf8') : await readBoundedStdin(process.stdin, 64 * 1024)
+      request = { action: 'summary', contextId: args[0], text: text.replace(/^\uFEFF/, '') }
     } else {
-      throw new Error('Use current, list [CONTEXT_ID [PAGE]], add [/tmp/notes.json], reply NOTE_ID [QUESTION_ID] (text on stdin) or delete NOTE_ID [CONTEXT_ID].')
+      throw new Error('Use current, list [CONTEXT_ID [PAGE]], add [/tmp/notes.json], reply NOTE_ID [QUESTION_ID] (text on stdin), delete NOTE_ID [CONTEXT_ID], targets, open TARGET_ID or summary REVIEW_ID [/tmp/summary.txt].')
     }
     return send({ kind, request })
   }

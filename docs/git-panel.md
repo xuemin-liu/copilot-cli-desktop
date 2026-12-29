@@ -373,6 +373,16 @@ and refreshed notes to explain why the code matters first, and for replies to an
   `COPILOT_DESKTOP_GIT_NOTES_HELPER` (`list` with the ID of your request, or `current`), adds focused notes for each
   distinct changed hunk or logical block (up to 50 notes per `add` call, splitting larger diffs across additional calls),
   skips code ranges that already have a current AI note, and leaves source files untouched. Line questions can coexist with AI notes on the same code.
+- **Explain all changes.** Choose **Explain all changes** above the file list, or ask in the chat, for example *“explain all my
+  uncommitted changes in the Git panel”*. No file has to be open. The session writes a short summary and notes for each file, staged and
+  unstaged. **What changed** then shows the summary and how many changes the notes explain. One change is one unbroken run of
+  added and deleted lines. **Not explained** lists the rest by file, also binary, withheld and too large files with the reason. Click a
+  file to open it. The count comes from Desktop, not from the session. If the files change later, the summary says so. Staging alone does not count
+  as a change, except for a renamed file, one that also has unstaged changes, or a new text file that Git treats as binary or that is
+  close to the size limit of 512 KB. An edited binary or too large file, or one past the
+  limit, is only seen by its size and time, so the summary then says that the files may have changed.
+  From the chat, a session that runs in a linked worktree starts with that worktree. One request covers up to 300 files. With
+  more than 50 changed files, choose **Check files** to count them.
 - **Long diffs are read in pages.** The session is told how many pages there are and can only add notes to pages it has read.
 - **Written for reading without the code.** Each note is asked to say in plain words what behaves differently now, what
   could break or who is affected, and which test or command was run with its result, or “Not tested”. The session that
@@ -398,7 +408,7 @@ and refreshed notes to explain why the code matters first, and for replies to an
 - **Outdated explanations are replaced.** When the explained code changed, a new note for those lines takes the old one's
   place and keeps the old text under **Previous explanations** (up to five). A note with a question, or whose code moved elsewhere,
   is never replaced. Reattach that one yourself.
-- **Refresh notes** asks the session to explain uncovered additions. Current notes and possible matches are skipped.
+- **Refresh notes** asks the session to explain uncovered additions and deletions. Current notes and possible matches are skipped.
   To update one explanation, reattach it first if needed, then choose **Regenerate** on the inline note. Questions
   and answers stay in place. **Previous explanations** holds up to five earlier versions. At that limit Desktop
   disables regeneration to keep every version. The same terminal checks apply as for **Add notes**. Start a new
