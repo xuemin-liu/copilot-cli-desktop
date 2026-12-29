@@ -96,7 +96,7 @@ test('ordinary WSL code meetings prefer a unique trusted clone with the commit o
   assert.deepEqual(network, [])
 })
 
-test('only an ordinary review can fetch missing branches from a unique trusted checkout', async t => {
+test('a review fetches missing branches only from a unique trusted checkout, and reading the identity fetches nothing', async t => {
   const f = await createGitFixture()
   if (!f) { t.skip('Git unavailable'); return }
   t.after(() => f.cleanup())
@@ -104,18 +104,20 @@ test('only an ordinary review can fetch missing branches from a unique trusted c
   const trust = new GitTrustStore(join(f.root, 'trust.json'))
   const origin = 'https://fixture-user@bitbucket.org/org/repo.git'
   f.plain(path, 'remote', 'add', 'origin', origin)
-  const { revision } = await readReviewRepo(path, f.runner, trust, { meeting: true })
+  const head = f.plain(path, 'rev-parse', 'HEAD').trim()
   const options = { runner: f.runner, trust, current: () => true, projects: () => [{ id: 'saved', path }], meeting: true }
   const run = f.runner.run.bind(f.runner)
   const fetches: string[][] = []
   f.runner.run = async request => {
     if (request.kind === 'network' || request.args.includes('fetch')) {
       fetches.push([...request.args])
-      f.plain(path, 'update-ref', 'refs/remotes/origin/main', revision.head)
+      f.plain(path, 'update-ref', 'refs/remotes/origin/main', head)
       return run({ ...request, kind: 'read', args: ['rev-parse', 'HEAD'] })
     }
     return run(request)
   }
+  const { revision } = await readReviewRepo(path, f.runner, trust, { meeting: true })
+  assert.equal(revision.head, head)
   assert.deepEqual(fetches, [])
   const selected = await chooseWslCheckout(options, revision, [revision.head])
   assert.ok(typeof selected !== 'string' && selected.privateHistory)

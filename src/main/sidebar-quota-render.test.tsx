@@ -142,7 +142,7 @@ test('Sidebar applies amber/red title classes when 5h or weekly limits are close
   assert.match(html, /sidebar-session-title">Copilot Reviewer/)
 })
 
-test('Sidebar clears warning/critical highlight once resetsAt passes even while idle with actions menu closed', () => {
+test('Sidebar shows no quota highlight on a render after resetsAt', () => {
   const realDateNow = Date.now
   let fakeNow = Date.parse('2026-11-29T10:00:00.000Z')
   Date.now = () => fakeNow
@@ -194,7 +194,7 @@ test('Sidebar clears warning/critical highlight once resetsAt passes even while 
     const beforeHtml = renderSidebar(quotas)
     assert.match(beforeHtml, /sidebar-session-title sidebar-session-quota-critical">Claude Idle/)
 
-    // Advance past resetsAt with no activityDetail ticking and actions menu closed.
+    // A static render runs no effects, so this does not cover the timer that renders again at the reset.
     fakeNow += 120_000
     const decayedQuotas: CliQuotasState = {
       ...quotas,

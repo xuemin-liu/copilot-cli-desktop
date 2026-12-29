@@ -616,10 +616,13 @@ test('withLocalGitWorktreeLock serializes across linked worktrees and aborts wai
     const linked = join(f.root, 'linked-wt')
     f.plain(project, 'worktree', 'add', '-q', '--detach', linked, 'HEAD')
 
+    // A caller queues on the lock soon after its rev-parse has answered, and that can take long on a busy computer.
+    let answered = 0
+    const runner = { run: async (request: Parameters<typeof f.runner.run>[0]) => { const result = await f.runner.run(request); answered++; return result } }
     const order: string[] = []
     let releaseFirst!: () => void
     const firstEntered = new Promise<void>((resolveEnter) => {
-      void withLocalGitWorktreeLock(f.runner, project, async () => {
+      void withLocalGitWorktreeLock(runner, project, async () => {
         order.push('first-start')
         resolveEnter()
         await new Promise<void>((resolveDone) => { releaseFirst = resolveDone })
@@ -629,15 +632,18 @@ test('withLocalGitWorktreeLock serializes across linked worktrees and aborts wai
     await firstEntered
 
     const abortSecond = new AbortController()
-    const secondPromise = withLocalGitWorktreeLock(f.runner, linked, async () => {
+    const secondPromise = withLocalGitWorktreeLock(runner, linked, async () => {
       order.push('second-ran')
     }, { signal: abortSecond.signal })
 
-    const thirdPromise = withLocalGitWorktreeLock(f.runner, linked, async () => {
+    const thirdPromise = withLocalGitWorktreeLock(runner, linked, async () => {
       order.push('third-start')
     })
 
-    // Give second & third a tick to queue on the same canonical --git-common-dir lock.
+    // Let second & third queue on the same canonical --git-common-dir lock.
+    const deadline = Date.now() + 30_000
+    while (answered < 3 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10))
+    assert.equal(answered, 3)
     await new Promise((r) => setTimeout(r, 50))
     abortSecond.abort()
     await assert.rejects(secondPromise, /Reviewer launch cancelled/)

@@ -637,9 +637,9 @@ test('Linux reviewer slots stay held through close and require independent Retry
   } finally { finish(); review.close() }
 }))
 
-test('hidden meeting reviewers link desktopTabId without tab tags, release held Round 1 on 0-seat dismiss, and serialize overlapping close-tab + stop teardown', async () => fixture(async (h, directory) => {
+test('hidden meeting reviewers link desktopTabId without tab tags, release held Round 1 on 0-seat dismiss, and serialize overlapping close-tab + stop teardown', async t => fixture(async (h, directory) => {
   const gitExe = await findGitForTests()
-  if (!gitExe) return
+  if (!gitExe) return t.skip('Git unavailable')
   const repo = join(directory, 'meeting-repo')
   await mkdir(repo, { recursive: true })
   const plain = (...args: string[]): string => execFileSync(gitExe.path, ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: repo, encoding: 'utf8' })

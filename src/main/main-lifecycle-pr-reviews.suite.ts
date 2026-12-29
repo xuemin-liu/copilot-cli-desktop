@@ -39,9 +39,9 @@ import {
   worktreeRepository,
 } from './main-lifecycle.helpers.suite.js'
 
-test('sandboxed PR review tabs enforce full isolation, provenance checks, close cleanup, and legacy startup filtering', async () => fixture(async (h, directory) => {
+test('sandboxed PR review tabs enforce full isolation, provenance checks, close cleanup, and legacy startup filtering', async t => fixture(async (h, directory) => {
   const gitExe = await findGitForTests()
-  if (!gitExe) return
+  if (!gitExe) return t.skip('Git unavailable')
   const bare = join(directory, 'origin.git')
   const repo = join(directory, 'review-project')
   await mkdir(bare, { recursive: true })

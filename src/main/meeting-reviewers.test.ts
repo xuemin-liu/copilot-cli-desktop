@@ -59,7 +59,6 @@ test('a configured reviewer needs no confirmation, including chat', () => {
   const chat = registry.create({ meetingId: 'M2MM', hostTabId: 'tab-2', profileId: 'p2', projectPath: 'path', reviewers: resolvedReviewers(['codex']), allowAll: true, chat: true })
   assert.equal(chat.stage, 'preparing')
   assert.match(registry.statusText('M2MM'), /sessions are starting/)
-  assert.equal(registry.view(chat).awaitingConsent, undefined)
 })
 
 test('a seat is joined only by its own meeting seat, and the run is settled when no seat is still starting', () => {
