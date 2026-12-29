@@ -234,6 +234,7 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
     await click('.git-commit-file')
     await until('document.querySelector(".git-commit-details .git-diff-notes-only")?.ariaPressed === "true"', 'only the notes in a commit')
     await click('.git-commit-details .git-diff-notes-only')
+    await until('document.querySelector(".git-commit-details .git-diff-notes-only")?.ariaPressed === "false"', 'the code in the commit')
     await ui('[...document.querySelectorAll(".git-panel [role=tab]")].find(node => /changes/i.test(node.textContent)).click()')
     await until(`!!document.querySelector('.git-diff-area .git-diff-lines ${thread}') && !document.querySelector('.git-reading')`, 'the code is back in Changes')
     window.setContentSize(460, 900)
