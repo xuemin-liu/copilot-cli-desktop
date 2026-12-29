@@ -28,7 +28,7 @@ import { meetingResumeGuidance, type GuestContact } from './meeting-contact.js'
 import { MAX_MEETING_MAX_ROUNDS } from './meeting-settings.js'
 import { minorDeferralActive } from './review-deferral.js'
 import type { MeetingUsage } from './meeting-turns.js'
-import { MAX_SESSION_CHAT_POST_CHARS, type SessionChatMessage, type SessionChatView } from './session-chat-types.js'
+import { MAX_SESSION_CHAT_POST_CHARS, SESSION_CHAT_IDLE_MINUTES, type SessionChatMessage, type SessionChatView } from './session-chat-types.js'
 
 /**
  * Review meetings between sessions (docs/session-meeting-plan.md). One host session owns the material; participants review
@@ -131,6 +131,7 @@ export interface MeetingDelivery { meetingId: string; round: number; kind: Meeti
   again?:true }
 
 export interface MeetingEffects {
+  chatSeatStarting?(id: string): boolean
   /** Queue a message (or, for `add-dir`, a command) for the session; it is typed when the session can take it. */
   deliver(tabId: string, delivery: MeetingDelivery): void
   /** Drop anything not yet typed for this meeting, in one session or in all of them. */
@@ -264,6 +265,7 @@ interface Meeting {
 }
 
 interface ChatState {
+  idleClosed?: boolean
   ownerTabId: string
   messages: SessionChatMessage[]
   nextMessageId: number
@@ -325,6 +327,8 @@ const NO_USAGE: MeetingUsage = { nanoAiu: 0, premiumRequests: 0 }
 
 export class MeetingHub {
   private readonly meetings = new Map<string, Meeting>()
+  // Keep just the last timed-out conversation per live owner after its meeting and strip entry expire.
+  private readonly idleChats = new Map<string, { view: SessionChatView; folder: string }>()
 
   constructor(
     /** Read when a meeting starts: the app's data folder is known only once Electron is set up. */
@@ -357,7 +361,7 @@ export class MeetingHub {
   }
 
   folderOf(id: string): string | null {
-    return this.meetings.get(id)?.folder ?? null
+    return this.meetings.get(id)?.folder ?? this.idleChats.get(id)?.folder ?? null
   }
 
   /** Whether the hub still holds this meeting or chat (closed ones are forgotten a while after they close; see prune). */
@@ -386,35 +390,51 @@ export class MeetingHub {
   }
 
   isChat(id: string): boolean {
-    return this.meetings.get(id)?.chat != null
+    return this.meetings.get(id)?.chat != null || this.idleChats.has(id)
   }
 
   chatViews(ownerTabId?: string): SessionChatView[] {
     this.forgetOldMeetings()
-    return [...this.meetings.values()].flatMap(meeting => {
-      const { chat } = meeting
-      if (!chat || (ownerTabId !== undefined && chat.ownerTabId !== ownerTabId)) return []
-      let stage: SessionChatView['stage'] = 'waiting'
-      if (meeting.stage === 'closed') stage = 'closed'
-      else if (meeting.gathering) stage = 'starting'
-      else if (meeting.stage === 'reviewing') stage = meeting.discussing ? 'discussing' : 'answering'
-      else if (meeting.stage === 'host' && meeting.participants.size > 0) stage = 'ready'
-      return [{
-        id: meeting.id,
-        ownerTabId: chat.ownerTabId,
-        round: meeting.round,
-        stage,
-        messages: [...chat.messages],
-        earlierMessages: chat.messages[0]?.id !== 1,
-        closeReason: chat.closeReason,
-      }]
-    })
+    const views: SessionChatView[] = []
+    for (const meeting of this.meetings.values()) {
+      if (meeting.chat && (ownerTabId === undefined || meeting.chat.ownerTabId === ownerTabId)) {
+        views.push(this.chatView(meeting, meeting.chat))
+      }
+    }
+    for (const { view } of this.idleChats.values()) {
+      if (ownerTabId === undefined || view.ownerTabId === ownerTabId) views.push(view)
+    }
+    return views
+  }
+
+  private chatView(meeting: Meeting, chat: ChatState): SessionChatView {
+    let stage: SessionChatView['stage'] = 'waiting'
+    if (meeting.stage === 'closed') stage = 'closed'
+    else if (meeting.gathering) stage = 'starting'
+    else if (meeting.stage === 'reviewing') stage = meeting.discussing ? 'discussing' : 'answering'
+    else if (meeting.stage === 'host' && meeting.participants.size > 0) stage = 'ready'
+    return {
+      id: meeting.id,
+      ownerTabId: chat.ownerTabId,
+      round: meeting.round,
+      stage,
+      messages: [...chat.messages],
+      earlierMessages: chat.messages[0]?.id !== 1,
+      closeReason: chat.closeReason,
+    }
+  }
+
+  private forgetIdleChat(ownerTabId: string): void {
+    for (const [id, { view }] of this.idleChats) {
+      if (view.ownerTabId === ownerTabId) this.idleChats.delete(id)
+    }
   }
 
   startChat(owner: MeetingParty & { tabId: string }, text: string): string {
     const post = this.chatPost(text)
     const host = { ...owner, tabId: `chat:${owner.tabId}` }
     if (this.meetingOf(host.tabId)) throw new MeetingError('A chat is already open for this session.')
+    this.forgetIdleChat(owner.tabId)
     for (const meeting of this.meetings.values()) {
       if (meeting.chat?.ownerTabId === owner.tabId && meeting.stage === 'closed') this.meetings.delete(meeting.id)
     }
@@ -431,6 +451,8 @@ export class MeetingHub {
   }
 
   stopChat(ownerTabId: string, id: string): void {
+    // A close confirmation can race the idle deadline for this exact chat.
+    if (this.chatViews(ownerTabId).some(view => view.id === id && view.stage === 'closed')) return
     this.close(this.ownedChat(ownerTabId, id), 'stopped')
   }
 
@@ -442,8 +464,11 @@ export class MeetingHub {
   }
 
   closeChatsForOwner(tabId: string): void {
+    this.forgetIdleChat(tabId)
     for (const meeting of this.meetings.values()) {
-      if (meeting.chat?.ownerTabId === tabId && meeting.stage !== 'closed') this.close(meeting, 'host-left')
+      if (meeting.chat?.ownerTabId !== tabId) continue
+      if (meeting.stage !== 'closed') this.close(meeting, 'host-left')
+      else if (meeting.chat.idleClosed) this.meetings.delete(meeting.id)
     }
   }
 
@@ -538,7 +563,7 @@ export class MeetingHub {
 
   private startMeeting(host: MeetingParty & { tabId: string }, request: StartMeeting, usage: MeetingUsage | null, chat: ChatState | null): MeetingView {
     const post = this.validateStart(host.tabId, request.post)
-    const id = this.newId((candidate) => this.meetings.has(candidate) || this.effects.folderExists?.(candidate) === true)
+    const id = this.newId((candidate) => this.meetings.has(candidate) || this.idleChats.has(candidate) || this.effects.folderExists?.(candidate) === true)
     const meeting: Meeting = {
       id,
       coWork: request.coWork === true,
@@ -1153,6 +1178,7 @@ export class MeetingHub {
   }
 
   dispose(): void {
+    this.idleChats.clear()
     for (const meeting of this.meetings.values()) meeting.cancelTimer?.()
     this.meetings.clear()
   }
@@ -1182,8 +1208,28 @@ export class MeetingHub {
     this.effects.cancel(meeting.id, tabId)
   }
 
+  // The host stage shares the round timer slot. Opening a round, closing and disposal already cancel it.
+  private syncChatIdleTimer(meeting: Meeting, chat: ChatState): void {
+    if (meeting.participants.size === 0) {
+      meeting.cancelTimer?.()
+      meeting.cancelTimer = null
+      return
+    }
+    meeting.cancelTimer ??= this.timers.set(() => {
+      if (meeting.stage !== 'host' || !meeting.participants.size) return
+      meeting.cancelTimer = null
+      if (this.effects.chatSeatStarting?.(meeting.id)) {
+        this.syncChatIdleTimer(meeting, chat)
+        return
+      }
+      chat.idleClosed = true
+      this.closeChat(meeting.id, `Chat closed after ${SESSION_CHAT_IDLE_MINUTES} minutes without a new message.`)
+    }, SESSION_CHAT_IDLE_MINUTES * 60_000)
+  }
+
   /** The renderer is told, and the meeting is saved, after every change. */
   private changed(meeting: Meeting): void {
+    if (meeting.chat && meeting.stage === 'host') this.syncChatIdleTimer(meeting, meeting.chat)
     // Session chats have no restorable host or seats. Their transcript and round material are still written.
     if (!meeting.chat) this.effects.write(meeting.id, join(meeting.folder, MEETING_STATE_FILE), JSON.stringify(this.snapshot(meeting)))
     this.effects.changed()
@@ -1614,7 +1660,9 @@ export class MeetingHub {
   private forgetOldMeetings(): void {
     const now = this.timers.now()
     for (const [id, meeting] of this.meetings) {
-      if (meeting.closedAt !== null && now - meeting.closedAt > CLOSED_MEETING_LINGER_MS) this.meetings.delete(id)
+      if (meeting.closedAt === null || now - meeting.closedAt <= CLOSED_MEETING_LINGER_MS) continue
+      if (meeting.chat?.idleClosed) this.idleChats.set(id, { view: this.chatView(meeting, meeting.chat), folder: meeting.folder })
+      this.meetings.delete(id)
     }
   }
 }

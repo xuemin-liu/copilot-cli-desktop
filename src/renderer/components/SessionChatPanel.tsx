@@ -1,10 +1,55 @@
 import { useCallback, useLayoutEffect, useRef, useState, type FormEvent, type JSX, type ReactNode } from 'react'
-import { MAX_SESSION_CHAT_POST_CHARS, type SessionChatAction, type SessionChatView } from '../../main/session-chat-types.js'
+import { MAX_SESSION_CHAT_POST_CHARS, SESSION_CHAT_IDLE_MINUTES, type SessionChatAction, type SessionChatView } from '../../main/session-chat-types.js'
 import type { TempReviewerGroupView } from '../../main/types.js'
 import { errorMessage } from '../errors.js'
 import { GIT_PANEL_DEFAULT_WIDTH, ProjectDock, type ProjectDockProps } from './ProjectDock.js'
 
 export const SESSION_CHAT_TOOL_ID = 'session-chat'
+
+export function CloseChatDialog({ chat, hasDraft, onCancel, onClose }: {
+  chat: SessionChatView; hasDraft: boolean; onCancel(): void; onClose(): void
+}): JSX.Element {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState('')
+  useLayoutEffect(() => {
+    const element = dialog.current!
+    element.showModal()
+    return () => element.close()
+  }, [])
+  useLayoutEffect(() => {
+    if (!pending && chat.stage === 'closed') onCancel()
+  }, [chat.stage, pending, onCancel])
+
+  const stop = async (): Promise<void> => {
+    setPending(true)
+    setError('')
+    try {
+      await window.copilotDesktop.sessionChatAction(chat.ownerTabId, { type: 'stop', chatId: chat.id })
+      // Switching owner or replacing the chat unmounts this dialog, invalidating this request.
+      if (dialog.current?.open) onClose()
+    } catch (cause) {
+      setError(errorMessage(cause))
+      setPending(false)
+    }
+  }
+
+  return (
+    <dialog ref={dialog} className="input-dialog close-chat-dialog" aria-labelledby="close-chat-title"
+      aria-describedby="close-chat-detail" onCancel={event => { event.preventDefault(); if (!pending) onCancel() }}>
+      <h2 id="close-chat-title">Close the Chat tab?</h2>
+      <p id="close-chat-detail">Stop the background sessions or keep them running for follow-up questions.
+        {' '}Once Chat is ready, it stops after {SESSION_CHAT_IDLE_MINUTES} minutes without a new message.
+        {hasDraft && ' Closing the tab discards your unsent message.'}</p>
+      {error && <p role="alert" className="input-dialog-error">{error}</p>}
+      <div className="input-dialog-actions">
+        <button type="button" disabled={pending} onClick={onCancel}>Cancel</button>
+        <button type="button" disabled={pending} onClick={onClose}>Keep running</button>
+        <button type="button" disabled={pending} onClick={() => void stop()}>{pending ? 'Stopping…' : 'Stop chat and close'}</button>
+      </div>
+    </dialog>
+  )
+}
 
 export function DetachedSessionChatDock({ children, chat, onClose, onLayout }: {
   children: ReactNode; chat: ReactNode; onClose(): void; onLayout?: ProjectDockProps['onLayout']
@@ -31,7 +76,7 @@ const STAGE_LABEL: Record<SessionChatView['stage'], string> = {
   starting: 'Starting background sessions…',
   answering: 'Waiting for answers…',
   discussing: 'Participants are discussing the answers…',
-  ready: 'Ready for your next message.',
+  ready: `Ready. Stops after ${SESSION_CHAT_IDLE_MINUTES} min idle.`,
   waiting: 'Waiting for a background session to join.',
   closed: 'Chat closed.',
 }

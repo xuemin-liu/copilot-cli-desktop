@@ -33,7 +33,7 @@ const MEETINGS = 'C:\\meetings'
 const at = (...parts: string[]): string => join(MEETINGS, ...parts)
 
 function harness(settings: MeetingSettings = { maxRounds: 6, roundTimeoutMinutes: 10 }, existingFolders: readonly string[] = [],
-  dropsWhenSilent?: (tabId: string) => boolean, transport: Pick<MeetingEffects, 'inTurn' | 'undelivered'> = {}): Harness {
+  dropsWhenSilent?: (tabId: string) => boolean, transport: Pick<MeetingEffects, 'inTurn' | 'undelivered' | 'chatSeatStarting'> = {}): Harness {
   let now = 1_000
   let timers: Array<{ at: number; callback: () => void; live: boolean }> = []
   const clock: MeetingTimers = {
@@ -144,6 +144,122 @@ test('session chat holds its question, admits managed seats, discusses once and 
   assert.equal(h.files.has(at(id, 'meeting.json')), false)
   assert.match(h.files.get(at(id, 'transcript.md')) ?? '', /You stopped the chat/)
   assert.ok(h.cancelled.some(cancelled => cancelled.meetingId === id && cancelled.tabId === reviewerB.tabId))
+})
+
+const idlePeriod = 30 * 60_000
+
+test('only ready time counts toward idle close, and an accepted follow-up gets its own deadline', () => {
+  const h = harness({ maxRounds: 6, roundTimeoutMinutes: 60 })
+  const id = h.hub.startChat(host, 'Question')
+  const stage = () => h.hub.chatViews()[0]?.stage
+  h.hub.join(reviewerB, id, { chatSeat: true })
+  h.hub.join(reviewerC, id, { chatSeat: true })
+  h.advance(idlePeriod)
+  assert.equal(stage(), 'starting')
+  h.hub.release(id)
+  h.advance(idlePeriod)
+  assert.equal(stage(), 'answering')
+  const answer = () => {
+    for (const { tabId } of [reviewerB, reviewerC]) h.hub.turnCompleted(tabId, h.last(tabId), 'Reply')
+  }
+  answer()
+  h.advance(idlePeriod)
+  assert.equal(stage(), 'discussing')
+  answer()
+  h.advance(idlePeriod - 1)
+  assert.equal(stage(), 'ready')
+  h.hub.sendChat(host.tabId, id, 1, 'More?')
+  h.advance(1)
+  assert.equal(stage(), 'answering')
+  answer()
+  answer()
+  h.advance(idlePeriod - 1)
+  assert.equal(stage(), 'ready')
+  assert.throws(() => h.hub.sendChat(host.tabId, id, 2, '  '), /Enter a chat message/)
+  const before = h.cancelled.length
+  h.advance(1)
+  assert.equal(stage(), 'closed')
+  assert.deepEqual(h.cancelled.slice(before).map(entry => entry.tabId), [reviewerB.tabId, reviewerC.tabId])
+  assert.deepEqual(h.notes, [])
+  assert.match(h.files.get(at(id, 'transcript.md'))!, /Chat closed after 30 minutes/)
+  h.hub.stopChat(host.tabId, id) // a confirmation already in flight
+  assert.throws(() => h.hub.stopChat('another', id), /no longer open/)
+  assert.match(h.hub.chatViews()[0]!.closeReason!, /30 minutes/)
+})
+
+test('idle chat survives strip pruning only for its owner until replacement or owner teardown', () => {
+  for (const replace of [true, false]) {
+    const h = harness()
+    const id = h.hub.startChat(host, 'Question')
+    h.hub.join(reviewerB, id, { chatSeat: true })
+    h.hub.release(id)
+    h.advance(10 * 60_000) // no answer, round timed out
+    assert.equal(h.hub.chatViews()[0]?.stage, 'ready')
+    h.advance(idlePeriod)
+    const closed = h.hub.chatViews(host.tabId)
+    assert.equal(closed[0]?.stage, 'closed')
+    h.advance(60 * 60_000)
+    h.hub.prune()
+    assert.equal(h.hub.has(id), false)
+    assert.equal(h.hub.nextForgetAt(), null)
+    assert.deepEqual(h.hub.chatViews(host.tabId), closed)
+    assert.deepEqual(h.hub.chatViews('another'), [])
+    assert.equal(h.hub.isChat(id), true, 'retained transcripts still require the owner’s Chat controls')
+    assert.equal(h.hub.folderOf(id), at(id))
+    if (replace) h.hub.startChat(host, 'New')
+    else h.hub.closeChatsForOwner(host.tabId)
+    assert.equal(h.hub.folderOf(id), null)
+    assert.equal(h.hub.isChat(id), false)
+    assert.equal(h.hub.chatViews().length, replace ? 1 : 0)
+  }
+})
+
+test('losing the last participant suspends idle close and a retry in progress defers expiry', () => {
+  let starting = false
+  const h = harness(undefined, [], undefined, { chatSeatStarting: () => starting })
+  const id = h.hub.startChat(host, 'Question')
+  h.hub.join(reviewerB, id, { chatSeat: true })
+  h.hub.release(id)
+  h.hub.turnCompleted(reviewerB.tabId, h.last(reviewerB.tabId), 'Reply')
+  h.advance(idlePeriod - 1)
+  h.hub.leave(reviewerB.tabId)
+  h.advance(idlePeriod)
+  assert.equal(h.hub.chatViews()[0]?.stage, 'waiting')
+  h.hub.join(reviewerB, id, { chatSeat: true })
+  h.advance(idlePeriod - 1)
+  assert.equal(h.hub.chatViews()[0]?.stage, 'ready')
+  starting = true
+  h.advance(1)
+  assert.equal(h.hub.isOpen(id), true)
+  starting = false
+  h.advance(idlePeriod - 1)
+  h.hub.join(reviewerC, id, { chatSeat: true })
+  h.hub.leave(reviewerB.tabId)
+  assert.equal(h.hub.isOpen(id), true)
+  h.advance(1)
+  assert.equal(h.hub.isOpen(id), false)
+})
+
+test('a chat deadline cannot close an ordinary meeting or survive hub disposal', () => {
+  const h = harness()
+  const { id } = h.hub.start(host, { topic: 'Review', post: 'Plan', changes: null })
+  h.hub.join(reviewerB, id)
+  h.hub.turnCompleted(reviewerB.tabId, h.last(reviewerB.tabId), 'Ready')
+  const chat = h.hub.startChat(host, 'Question')
+  h.hub.join(reviewerC, chat, { chatSeat: true })
+  h.hub.release(chat)
+  h.hub.turnCompleted(reviewerC.tabId, h.last(reviewerC.tabId), 'Reply')
+  h.advance(idlePeriod)
+  assert.equal(h.hub.isOpen(id), true)
+  assert.equal(h.hub.isOpen(chat), false)
+  const next = h.hub.startChat(host, 'Next')
+  h.hub.join(reviewerC, next, { chatSeat: true })
+  h.hub.release(next)
+  h.hub.turnCompleted(reviewerC.tabId, h.last(reviewerC.tabId), 'Reply')
+  h.hub.dispose()
+  h.advance(idlePeriod)
+  assert.deepEqual(h.hub.chatViews(), [])
+  assert.doesNotMatch(h.files.get(at(next, 'transcript.md'))!, /Chat closed/)
 })
 
 test('session chat bounds an undelivered question and detaches when its owner goes away', () => {

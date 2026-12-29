@@ -1,4 +1,5 @@
 export const MAX_SESSION_CHAT_POST_CHARS = 16_000
+export const SESSION_CHAT_IDLE_MINUTES = 30
 
 export type SessionChatAction =
   | { type: 'start'; text: string; wslTarget?: string }
