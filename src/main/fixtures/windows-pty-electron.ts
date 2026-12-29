@@ -9,7 +9,8 @@ import { stopBackgroundExec } from '../background-exec.js'
 import { killWindowsProcessTree, taskkill } from '../process-tree.js'
 import { windowsSystemExecutable } from '../resolve-copilot.js'
 import { hasWindowsPtys, stopWindowsPtys } from '../windows-pty.js'
-import { windowsProcessInventory } from '../windows-process-watchdog.js'
+import { hasConsoleClient, windowsProcessInventory } from '../windows-process-watchdog.js'
+import { ConsoleCheckError, observeConsole } from './windows-pty-console.js'
 import { checkFallbackTarget, FallbackCheckError, spawnFallbackTarget } from './windows-pty-fallback.js'
 
 const root = process.argv[2]!
@@ -19,13 +20,19 @@ const report = (value: object): void => {
   renameSync(join(root, 'tmp'), join(root, 'report'))
 }
 const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true } catch { return false } }
-async function until(check: () => boolean, what: string): Promise<void> {
+async function until(check: () => boolean, what: string | (() => string)): Promise<void> {
   const deadline = Date.now() + 20_000
-  while (!check()) { assert.ok(Date.now() < deadline, what); await delay(25) }
+  while (!check()) {
+    if (Date.now() >= deadline) {
+      if (typeof what === 'function') throw new ConsoleCheckError(what())
+      assert.fail(what)
+    }
+    await delay(25)
+  }
 }
 const options = { cwd: root, cols: 120, rows: 24, env: process.env }
 const cmd = windowsSystemExecutable('cmd.exe')
-async function shell() {
+async function startShell() {
   const pty = await spawnNodePty(cmd, ['/d', '/q'], options)
   let output = ''
   pty.onData(data => { output += data })
@@ -33,9 +40,14 @@ async function shell() {
   pty.resize(112, 30)
   pty.write('echo hello-pty\r')
   await until(() => output.includes('hello-pty'), 'missing shell output')
-  const helper = [...windowsProcessInventory()].find(([, children]) => children.some(child => child.pid === pty.pid))![0]
+  return { pty, done, output: () => output }
+}
+
+async function shell() {
+  const started = await startShell()
+  const helper = [...windowsProcessInventory()].find(([, children]) => children.some(child => child.pid === started.pty.pid))![0]
   assert.notEqual(helper, process.pid)
-  return { pty, done, helper, output: () => output }
+  return { ...started, helper }
 }
 
 async function check(): Promise<void> {
@@ -53,13 +65,13 @@ async function check(): Promise<void> {
     confirmGone: pid => until(() => !alive(pid), 'fallback left a child running without koffi'),
   })
   await assert.rejects(spawnNodePty(join(root, 'missing.exe'), [], options))
-  const plain = await shell()
-  const children = windowsProcessInventory().get(plain.helper)!
+  const plain = await startShell()
+  const children = observeConsole(process.pid, plain.pty.pid!, windowsProcessInventory, hasConsoleClient)
   plain.pty.write('echo last-marker & exit 37\r')
   assert.equal(await plain.done, 37)
   assert.match(plain.output(), /last-marker/)
   assert.ok(!hasWindowsPtys())
-  await until(() => children.every(child => !alive(child.pid)), 'console host left behind')
+  await until(children.gone, children.failure)
 
   const lost = await shell()
   process.kill(lost.helper)
@@ -136,6 +148,6 @@ async function check(): Promise<void> {
 app.setPath('userData', join(root, 'data'))
 app.disableHardwareAcceleration()
 void app.whenReady().then(check).catch(error => {
-  report({ error: error instanceof FallbackCheckError ? error.message : String(error.stack) })
+  report({ error: error instanceof FallbackCheckError || error instanceof ConsoleCheckError ? error.message : String(error.stack) })
   app.exit(1)
 })
