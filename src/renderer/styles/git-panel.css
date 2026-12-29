@@ -259,6 +259,17 @@
 .git-diff-notes-unanchored summary { position: sticky; top: 0; padding: 5px 8px; background: #111923; color: #c8d2e2; font-weight: 600; cursor: pointer; }
 .git-diff-notes-unanchored summary:hover { background: #192433; }
 .git-diff-notes-unanchored summary:focus-visible { outline: 2px solid #4f88ff; outline-offset: -2px; }
+.git-diff-head .git-diff-notes-only[aria-pressed="true"], .git-commit-diff-mode .git-diff-notes-only[aria-pressed="true"] { border-color: #4f88ff; color: #a9c9ff; }
+.git-commit-diff-mode { padding: 4px 8px; }
+.git-commit-diff-mode button { padding: 3px 8px; font-size: 11px; }
+.git-reading { padding: 4px 0 6px; max-height: 55vh; overflow-y: auto; scrollbar-width: thin; }
+.git-changes-split .git-reading { flex: 1; min-height: 0; max-height: none; }
+.git-reading-block { margin: 4px 8px 12px; }
+.git-reading-block .git-diff-note { margin: 0; }
+.git-reading-code summary { padding: 4px 10px; color: #929baa; font-size: 11px; cursor: pointer; }
+.git-reading-code summary:focus-visible { outline: 2px solid #4f88ff; outline-offset: -2px; }
+.git-reading-code .git-diff-lines { max-height: 40vh; }
+.git-reading-missing { border-left: 3px solid #3a4a66; }
 .git-diff-notes-bar { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 8px; border-top: 1px solid #252a33; font-size: 11px; color: #929baa; }
 .git-diff-notes-bar button { padding: 4px 9px; font-size: 11px; }
 .git-notes-overview { padding: 6px 8px; border-bottom: 1px solid #252a33; font-size: 12px; }

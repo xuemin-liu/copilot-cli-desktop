@@ -356,7 +356,13 @@ export async function checkDiffQuestions(win, tabId, { commitAll, commands = [],
     await wait('!document.querySelector(".git-panel")?.getBoundingClientRect().width', 'hidden Git panel')
     for (const end = Date.now() + 120_000; !seen.some(step => step.action === 'summary') || (session.screenActivity ?? session.activity) !== 'idle'
       || Date.now() - sessionLastOutputAt.get(tabId) < 2000; await delay(200)) {
-      if (Date.now() >= end) assert.fail('Explain all changes ' + label + ' ' + JSON.stringify(seen) + '\nThe panel said: ' + await ui(messages) + '\n' + await sessionState())
+      if (Date.now() >= end) {
+        const state = await sessionState()
+        // The panel only says what became of the request while it is open.
+        await click('.session-git-toggle')
+        await delay(3000)
+        assert.fail('Explain all changes ' + label + ' ' + JSON.stringify(seen) + '\nThe panel said: ' + await ui(messages) + '\n' + state)
+      }
     }
     requests.handleCliRequest = handle
     assert.deepEqual(seen.filter(step => step.error), [])
@@ -406,6 +412,16 @@ export async function checkDiffQuestions(win, tabId, { commitAll, commands = [],
   assert.equal(await ui(`!!${inline('The answer is 42 higher')}`), false)
   console.log('This is wrong: the session fixed the code and the note moved to it')
 
+  // Read only the notes, and unfold the code of one.
+  const read = (area, title) => `[...document.querySelectorAll('${area} .git-reading-block')].find(node => node.textContent.includes('${title}'))`
+  const unfold = async (area, title) => {
+    await wait(`!!${read(area, title)} && !document.querySelector('${area} .git-diff-lines')`, 'only the notes in ' + area)
+    await ui(`${read(area, title)}.querySelector('.git-reading-code summary').click()`)
+    await wait(`${read(area, title)}.querySelector('.git-diff-lines')?.innerText.includes('+return counter + 43')`, 'the code of a note in ' + area)
+  }
+  await click('.git-diff-area .git-diff-notes-only')
+  await unfold('.git-diff-area', 'The answer is 43 higher')
+
   // Commit everything. The notes move to the commit. Only a file that could not be read before it was committed is still open.
   await waitForIdle()
   const unread = commitAll()
@@ -417,7 +433,10 @@ export async function checkDiffQuestions(win, tabId, { commitAll, commands = [],
   console.log('The notes came along with the commit:', await ui('document.querySelector(".git-commit-details .git-notes-coverage").textContent'))
   await ui('[...document.querySelectorAll(".git-commit-file")].find(node => /^a\\.txt$/i.test(node.textContent)).click()')
   const moved = `[...document.querySelectorAll('.git-commit-details .git-diff-note')].find(node => node.textContent.includes('The answer is 43 higher'))`
-  await wait('!!' + moved, 'a note on the diff of the commit')
+  await unfold('.git-commit-details', 'The answer is 43 higher')
+  console.log('Notes only shows the notes with their code folded, also in a commit')
+  await click('.git-commit-details .git-diff-notes-only')
+  await wait('!!' + moved + ' && !!document.querySelector(".git-commit-details .git-diff-viewport, .git-commit-details .git-diff > .git-diff-lines")', 'a note on the diff of the commit')
   await ui(`[...${moved}.querySelectorAll('.git-diff-note-actions button')].find(node => /ask|follow/i.test(node.textContent)).click()`)
   await wait(`!!${moved}.querySelector('.git-diff-note-ask-form textarea')`, 'question editor on the commit')
   await ui(`(() => {

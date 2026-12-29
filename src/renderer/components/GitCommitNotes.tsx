@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type JSX } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type JSX } from 'react'
 import { diffFingerprintText } from '../../main/git-diff-lines.js'
 import type { GitDiffNotesFileView, GitNoteQuestionTarget } from '../../main/git-diff-notes.js'
 import { gitNotesWithheldMessage } from '../../main/git-prompt.js'
@@ -41,6 +41,41 @@ export const commitNotesRepo = (repoId: string, oid: string): string => `${repoI
 export async function displayedDiffHash(diff: GitDiff): Promise<string> {
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(diffFingerprintText(diff)))
   return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('')
+}
+
+const NOTES_ONLY_KEY = 'git-diff-notes-only'
+
+const notesOnlyListeners = new Set<() => void>()
+/** The choice while the browser storage cannot hold it. */
+let unsavedNotesOnly: boolean | null = null
+const listenNotesOnly = (listener: () => void): (() => void) => {
+  notesOnlyListeners.add(listener)
+  // Another window changed it.
+  window.addEventListener('storage', listener)
+  return () => {
+    notesOnlyListeners.delete(listener)
+    window.removeEventListener('storage', listener)
+  }
+}
+const readNotesOnly = (): boolean => {
+  if (unsavedNotesOnly !== null) return unsavedNotesOnly
+  try { return localStorage.getItem(NOTES_ONLY_KEY) === '1' } catch { return false }
+}
+
+/** Whether diffs show only their notes, with the code folded away: one choice for uncommitted changes and commits. */
+export function useNotesOnly(): [boolean, (next: boolean) => void] {
+  return [useSyncExternalStore(listenNotesOnly, readNotesOnly, readNotesOnly), next => {
+    unsavedNotesOnly = null
+    try { localStorage.setItem(NOTES_ONLY_KEY, next ? '1' : '0') } catch { unsavedNotesOnly = next }
+    for (const listener of notesOnlyListeners) listener()
+  }]
+}
+
+export function NotesOnlyButton({ notesOnly, onChange }: { notesOnly: boolean; onChange(next: boolean): void }): JSX.Element {
+  return <button type="button" className="git-diff-notes-only" aria-pressed={notesOnly} onClick={() => onChange(!notesOnly)}
+    title={notesOnly ? 'Show the code with the notes between the lines' : 'Read the notes, with the code folded under each'}>
+    Notes only
+  </button>
 }
 
 /** The notes on one file of a commit. A commit cannot change, so its notes never need a refresh or another place. */

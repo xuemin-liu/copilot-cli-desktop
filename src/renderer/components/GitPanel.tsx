@@ -11,7 +11,7 @@ import type { DiffNoteSide, GitDiffNote, GitDiffNotesChangedEvent, GitNoteAskOut
 import type { GitNoteRefresh } from '../../main/git-note-refresh.js'
 import { GitNotesBar, GitNotesLimit, mergeNoteThreads } from './GitNotesBar.js'
 import { GitNotesOverview } from './GitNotesOverview.js'
-import { commitNotesRepo, displayedDiffHash, type AskPlace } from './GitCommitNotes.js'
+import { commitNotesRepo, displayedDiffHash, NotesOnlyButton, useNotesOnly, type AskPlace } from './GitCommitNotes.js'
 import { diffFingerprintText } from '../../main/git-diff-lines.js'
 import type { ResolvePullSituation } from '../../main/git-prompt.js'
 import { filesInTheWay } from '../../main/git-sync.js'
@@ -974,7 +974,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const previousStatus = useRef<GitRepoStatusView | null>(null)
   const [diff, setDiff] = useState<{ key: string; scope: string; value: GitDiff } | null>(null)
   const [diffFailure, setDiffFailure] = useState<{ key: string; message: string } | null>(null)
-  const [wholeFile, setWholeFile] = useState(readWholeFile)
+  const [notesOnly, setNotesOnly] = useNotesOnly()
+  const [wholeFileChosen, setWholeFile] = useState(readWholeFile)
+  // Without the code there is nothing more to show of the file.
+  const wholeFile = wholeFileChosen && !notesOnly
   const [changeToolbar, setChangeToolbar] = useState<HTMLSpanElement | null>(null)
   const [listShare, setListShare] = useState(readListShare)
   const changesRef = useRef<HTMLDivElement>(null)
@@ -1185,14 +1188,16 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const diffReady = !!diff && diff.key === diffKey && !waitingForStatus && !diffError && !currentStatusError
   const notesKey = repo && selection ? JSON.stringify([profileId, repo.id, selection.path, selection.staged]) : null
   const [aiNotes, setAiNotes] = useState<{
-    key: string; items: GitDiffNote[]; diffKey: string; display: string; withheldReason: GitNotesWithheldReason | null; full?: 'file' | 'workspace' | undefined
+    key: string; items: GitDiffNote[]; diff: GitDiff; diffKey: string; display: string; withheldReason: GitNotesWithheldReason | null; full?: 'file' | 'workspace' | undefined
   } | null>(null)
   const [notesFailure, setNotesFailure] = useState<{ key: string; diffKey: string; display: string; message: string } | null>(null)
   const [notesReload, setNotesReload] = useState<{ event?: GitDiffNotesChangedEvent }>({})
   const [askedDiffs] = useState(() => new WeakMap<GitDiff, string>())
   const display = useMemo(() => diff ? diffFingerprintText(diff.value) : '', [diff])
   const sameDisplay = aiNotes?.key === notesKey && aiNotes.diffKey === diff?.key && aiNotes.display === display
-  const currentAiNotes = sameDisplay ? aiNotes.items : []
+  // Without the code, the notes are all there is to read. Keep them with their own diff until the next ones are here.
+  const heldNotes = notesOnly && !sameDisplay && aiNotes?.key === notesKey ? aiNotes : null
+  const currentAiNotes = sameDisplay ? aiNotes.items : heldNotes?.items ?? []
   // A failed read settles this layout without making the notes ready for actions.
   const failedDisplay = notesFailure?.key === notesKey && notesFailure.diffKey === diff?.key && notesFailure.display === display
   // Report the currently visible diff selection to main so the CLI's `git-notes current` knows which file is open.
@@ -1245,7 +1250,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       if (!stale) setNotesFailure(null)
       if (!stale) setAiNotes(current => result.threadOnly && current?.key === key && current.diffKey === diffKey && current.display === display
         ? { ...current, items: mergeNoteThreads(current.items, result.notes), full: result.full }
-        : { key, items: result.notes, diffKey, display, withheldReason: result.withheldReason, full: result.full })
+        : { key, items: result.notes, diff: diff.value, diffKey, display, withheldReason: result.withheldReason, full: result.full })
     }
     void load()
       .catch((cause: unknown) => {
@@ -1287,7 +1292,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     }
     setNoteJump(null)
   }, [noteJump, notesKey, notesReady, aiNotes, repo, wholeFile, active, showOverview, tab, diffError, updateFeedback])
-  const cursorScope = JSON.stringify([repo?.id, repo?.branch, repo?.headOid, selection, wholeFile, tab, showOverview, promptTarget?.id])
+  const cursorScope = JSON.stringify([repo?.id, repo?.branch, repo?.headOid, selection, wholeFile, notesOnly, tab, showOverview, promptTarget?.id])
   const activeCursor = !showOverview && cursor?.scope === cursorScope && diffReady && tab === 'changes'
     && cursor.diffText === diff.value.text ? cursor.anchor : null
   useLayoutEffect(() => { setCursor(null) }, [cursorScope])
@@ -2280,10 +2285,11 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                         <span className="git-diff-path" title={selection.path}>{selection.path}</span>
                         <span className="git-diff-side">{selection.staged ? 'staged' : 'working tree'}</span>
                         <span className="git-diff-mode">
-                          <button type="button" className="git-diff-whole-file" aria-pressed={wholeFile} onClick={toggleWholeFile}
+                          <NotesOnlyButton notesOnly={notesOnly} onChange={setNotesOnly} />
+                          {!notesOnly && <button type="button" className="git-diff-whole-file" aria-pressed={wholeFile} onClick={toggleWholeFile}
                             title={wholeFile ? 'Show only the changes and the lines around them' : 'Show the whole file with the changes in place'}>
                             Whole file
-                          </button>
+                          </button>}
                           {wholeFile && <span ref={setChangeToolbar} className="git-change-tools" />}
                         </span>
                         <span className="git-diff-file-actions">
@@ -2305,9 +2311,9 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                       {diffError && <p className="git-message git-message-error" role="alert">{diffError}</p>}
                       {!diffError && selectedEntry === null && currentStatus?.truncated && <p className="git-message" role="status">This file is outside the displayed changes.</p>}
                       {diff && diff.scope === diffScope && (
-                        <GitDiffView key={diff.scope} diff={diff.value} cursor={activeCursor}
+                        <GitDiffView key={diff.scope} diff={heldNotes?.diff ?? diff.value} cursor={activeCursor} notesOnly={notesOnly}
                           {...(wsl && !noteJump ? { scroll: {
-                            memory: diffScroll, display, active,
+                            memory: diffScroll, display: notesOnly ? 'notes:' + display : display, active,
                             noteLayout: sameDisplay ? 'ready' : failedDisplay || !window.copilotDesktop.gitNotesGet ? 'unavailable' : 'pending',
                           } } : {})}
                           {...(wholeFile ? { navigation: { toolbar: changeToolbar, ready: diffReady } } : {})}
@@ -2319,10 +2325,11 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                               ? { onSend: (anchor, text) => keepSubscribed(sendLine(anchor, text)) } : {}),
                             ...(canInsert ? { onAddToPrompt: addLineToPrompt } : { promptUnavailable: noPromptTarget }) }}
                           notes={{
-                            drafts: noteDrafts, items: currentAiNotes, refreshing: !notesReady, busy: notesBusy,
+                            drafts: noteDrafts, items: currentAiNotes, refreshing: !notesReady, held: !!heldNotes, busy: notesBusy,
                             verifyUnavailable, refreshUnavailable,
                             ...(!wholeFile && notesKey ? { onReveal: (note: GitDiffNote) => {
                               setNoteJump({ key: notesKey, note })
+                              setNotesOnly(false)
                               setWholeFile(true)
                             } } : {}),
                             onReattach: (...args) => keepSubscribed(reattachNote(...args)),

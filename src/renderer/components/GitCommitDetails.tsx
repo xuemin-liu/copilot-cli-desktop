@@ -3,7 +3,7 @@ import type { JSX } from 'react'
 import type { GitCommitDetails, GitDiffView as GitDiff, GitLogEntry } from '../../main/git-types.js'
 import { errorMessage } from '../errors.js'
 import { GitRequestContext } from '../git-request.js'
-import { commitNotesRepo, useCommitNotes, type CommitNotesHost } from './GitCommitNotes.js'
+import { commitNotesRepo, NotesOnlyButton, useCommitNotes, useNotesOnly, type CommitNotesHost } from './GitCommitNotes.js'
 import { GitDiffView } from './GitDiffView.js'
 import { GitNotesOverview } from './GitNotesOverview.js'
 
@@ -26,9 +26,14 @@ function CommitPatch({ profileId, repoId, entry, file, notes: host }: CommitProp
     text: patch?.text ?? '', truncated: patch?.truncated ?? false, added: file.added, deleted: file.deleted,
   }, [patch, file, entry.hash])
   const { notes, message } = useCommitNotes({ profileId, repoId, oid: entry.hash, path: file.path, diff, host })
+  const [notesOnly, setNotesOnly] = useNotesOnly()
   if (error) return <p role="alert" className="git-message git-message-error">{error}</p>
   if (!diff) return <p role="status">Loading diff…</p>
-  return <>{message}<GitDiffView diff={diff} {...(notes ? { notes } : {})} /></>
+  return <>
+    {notes && <div className="git-commit-diff-mode"><NotesOnlyButton notesOnly={notesOnly} onChange={setNotesOnly} /></div>}
+    {message}
+    <GitDiffView diff={diff} notesOnly={notesOnly} {...(notes ? { notes } : {})} />
+  </>
 }
 
 export function CommitDetails({ profileId, repoId, entry, navigation, notes }: CommitProps & { navigation?: { path: string | null } }): JSX.Element {

@@ -21,6 +21,10 @@ Each Git view retains its repository selection, commit draft, and diff selection
 - **Diff.** Select a file to see its diff, coloured by line. Untracked files are shown as all-added. Binary files, folders
   and very large files show a notice instead of content. **Whole file** in the diff header switches between the changes
   with a few lines around them and the whole file with its changes in place. The panel remembers your choice.
+- **Notes only.** Choose **Notes only** in the diff header, or above the diff of a file in a commit, to read the AI notes without
+  the code. They follow the order of the code, and **Code** under a note unfolds the lines that it explains. A change without a note
+  is listed as **Not explained**. Asking, **This is wrong** and the other note actions work as usual. The choice stays for every file
+  and repository. To comment on a line, or to ask about code without a note, switch **Notes only** off again.
 - **Whole file navigation.** Use **Previous change** and **Next change** beside the toggle to cycle through blocks of
   edits. A replacement counts as one change. The count follows you as you scroll. When no edit is in view, the
   counter shows the total. Next jumps to the first edit below and Previous to the last one above, wrapping at the ends.
