@@ -99,23 +99,25 @@ import {
 import { DesktopControl } from './desktop-control.js'
 import {
   broadcastState,
-  deliveryError,
-  deliveryJournal,
   deliveryTiming,
-  desktopConfig,
   getModelCatalog,
   guestDeps,
   guestMailbox,
-  guestsReady,
-  mainWindow,
   meetingHub,
   meetingTabTag,
   projectTools,
-  tabsState,
   tempReviewers,
+} from './main.js'
+import {
+  deliveryError,
+  deliveryJournal,
+  desktopConfig,
+  guestsReady,
+  mainWindow,
+  tabsState,
   workflowError,
   workflowStore,
-} from './main.js'
+} from './main-variables.js'
 import { taskStoreUnavailable } from './main-automation-launch.js'
 import { operationNotice } from './main-workflow-stores.js'
 import { scheduleActivityBroadcast } from './main-session-events.js'
@@ -268,11 +270,17 @@ export function wslToolsFor(profile: WorkspaceProfile, cli: WslSession['cli'], r
       if (conversation === null) conversation = id
       else if (id !== conversation) changed = true
     })
-    const currentLaunch = () => {
+    // This process and place, whatever conversation it is in after /new, /clear or /resume.
+    const sameProcess = () => {
       const current = desktopConfig.profiles.find(p => p.id === profile.id)?.wsl
       const live = tabsState.tabs.find(t => t.id === tab.id)
-      if (shuttingDown() || !current || current.name !== target.name || wslKey(current) !== wslKey(target) || !matches(live)
-        || (session.status !== 'running' && session.status !== 'approval-needed')) return false
+      return !shuttingDown() && !!current && current.name === target.name && wslKey(current) === wslKey(target) && matches(live)
+        && (session.status === 'running' || session.status === 'approval-needed')
+    }
+    // Every tool but git-notes depends on this. Notes use `sameProcess`, see `openWslBridge`.
+    const currentLaunch = () => {
+      const live = tabsState.tabs.find(t => t.id === tab.id)
+      if (!live || !sameProcess()) return false
       const id = session.lastSessionId
       if (cli === 'copilot') return !!conversation && id === conversation && live.lastSessionId === conversation
       // The tab hears of the first ID just after the session, or not at all when it cannot take it.
@@ -284,7 +292,7 @@ export function wslToolsFor(profile: WorkspaceProfile, cli: WslSession['cli'], r
       && conversation && wslSessionToolsAllowed(tab)
       ? desktopControl.openWsl(tab.id, () => currentLaunch() && wslSessionToolsAllowed(tabsState.tabs.find(t => t.id === tab.id)))
       : undefined
-    return projectTools().openWslBridge(tab.id, profile.id, target.name, currentLaunch, desktop)
+    return projectTools().openWslBridge(tab.id, profile.id, target.name, currentLaunch, sameProcess, desktop)
   }
 }
 
@@ -348,6 +356,9 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
     delivery.authorized(request.prompt, tabForLaunch()?.lastSessionId, profile.id, request.action === 'start' ? request.retryOf : undefined)
   const failure = (message: string) => ({ ok: false, message })
   const status = (review: TempReviewerGroup) => ({ ok: true, message: wslPrStatus(tempGroupStatusPayload(review)) })
+  // The check right before a merge comes after the reviewers exited. Only this launch's own approved run qualifies.
+  const recheck = (request: WslPrAction, tabId: string) => request.action === 'finish' && group?.stage === 'ended'
+    && group.outcome === 'approved' && tempReviewers.latestForHost(tabId) === group
   const closed = 'There is no active PR review for this WSL launch.'
   const invalid = 'Desktop could not verify this open, same-repository pull request and both exact commits. Check the forge, Git panels, account and reviewers in Desktop.'
   return {
@@ -360,10 +371,11 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
         if (request.prompt.intent === 'deliver-pr' && (!grantFor(request) || !planned())) {
           return 'The delivery review needs a positive vote on the matching proposal in the same /deliver-pr turn.'
         }
-      } else if (!group || group.stage === 'ended' || tempReviewers.activeForHost(tab.id) !== group) return closed
+      } else if (!recheck(request, tab.id) && (!group || group.stage === 'ended' || tempReviewers.activeForHost(tab.id) !== group)) return closed
       // A question about a review that ends meanwhile goes away with it.
       const asking = request.action === 'start' ? null : group
-      const open = () => current() && (asking === null || (group === asking && asking.stage !== 'ended' && tempReviewers.activeForHost(tab.id) === asking))
+      const open = () => current() && (asking === null || (group === asking
+        && (recheck(request, tab.id) || (asking.stage !== 'ended' && tempReviewers.activeForHost(tab.id) === asking))))
       if (request.action === 'start' || request.action === 'round') {
         const url = request.action === 'start' ? request.pr : group!.prUrl
         const pull = url && wslPull(url)
@@ -432,17 +444,17 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
         }
         if (!group || tempReviewers.activeForHost(tab.id) !== group || group.projectPath !== project || group.origin !== selected.origin) return failure(closed)
         const result = await advanceGroupTempReviewers(group, group.projectPath, request.head, request.base, request.text, { wsl }).catch(() => null)
-        return result?.ok && current() ? status(group) : failure('Check reviewer status, the round limit and both PR revisions before trying again.')
+        return result?.ok && current() ? status(group) : failure(result?.reason ?? 'Check reviewer status, the round limit and both PR revisions before trying again.')
       }
       if (!group) return failure(closed)
       if (request.action === 'wait') await waitGroupTempReviewers(group, request.seconds, signal)
-      else if (request.action === 'status') group.lastObservedHostSettledKey = tempReviewers.settledStateKey(group)
+      else if (request.action === 'status') group.lastObservedHostSettledKey = tempReviewers.waitStateKey(group)
       else {
-        if (tempReviewers.activeForHost(tab.id) !== group) return failure(closed)
+        if (!recheck(request, tab.id) && tempReviewers.activeForHost(tab.id) !== group) return failure(closed)
         const result = await finishGroupTempReviewers(group, request.action === 'finish' ? 'approved' : request.action === 'stop' ? 'stopped' : 'round-limit',
           request.action === 'round-limit' ? { recordId: request.recordId,
             ...(request.blockingHead ? { blockingHead: request.blockingHead } : {}) } : {}, current)
-        if (!result.ok) return failure('Check the current reviewer verdicts, exact head and base, and required PR evidence in Desktop before finishing.')
+        if (!result.ok) return failure(result.reason ?? 'Check the current reviewer verdicts, exact head and base, and required PR evidence in Desktop before finishing.')
       }
       return status(group)
     },
@@ -662,6 +674,11 @@ export function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => Deskto
 /** A meeting message for a guest: show commands in place of meeting files, and the file to write its reply to. */
 export function deliverToGuest(seatId: string, delivery: MeetingDelivery): void {
   if (delivery.kind === 'add-dir') return
+  const guest = guestMailbox.seat(seatId)
+  if (guest?.managed && guest.wsl && !meetingHub.isChat(delivery.meetingId)) {
+    guestMailbox.enqueue(seatId, { ...delivery, roundTimeoutMinutes: desktopConfig.meetingRoundTimeoutMinutes })
+    return
+  }
   // Kept as the hub wrote it; the mailbox words it for the guest's channel when `next` hands it out.
   guestMailbox.enqueue(seatId, delivery)
 }

@@ -25,7 +25,13 @@ import { isSameFolder } from './file-view.js'
 import type { PtySession } from './pty-session.js'
 import { killProcessTree } from './process-tree.js'
 import {
+  formatMeetingSeatTimeout,
+  meetingSeatOverride,
+  meetingSeatTimeoutMs,
+} from './meeting-settings.js'
+import {
   meetingCopilotPrimer,
+  meetingDeliveryTimeout,
   MeetingReviewerError,
   type MeetingReviewerGroup,
   type MeetingReviewerSeat,
@@ -57,7 +63,6 @@ import type {
 import {
   broadcastState,
   deliveryTiming,
-  desktopConfig,
   guestDeps,
   guestMailbox,
   guestMcp,
@@ -65,10 +70,13 @@ import {
   meetingHub,
   meetingOutbox,
   meetingReviewers,
-  tabsState,
   writeAppLog,
   wsl,
 } from './main.js'
+import {
+  desktopConfig,
+  tabsState,
+} from './main-variables.js'
 import {
   operationNotice,
   reviewReservations,
@@ -128,10 +136,8 @@ export function meetingPlaceProblem(meetingId: string, view?: MeetingView): stri
 }
 
 /** How long a started reviewer has to take its seat in the meeting before its seat counts as failed. */
-const DEFAULT_MEETING_SEAT_JOIN_MS = 4 * 60_000
 export function meetingSeatJoinMs(): number {
-  const raw = Number(process.env.COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS)
-  return Number.isFinite(raw) && raw >= 1_000 && raw <= 60 * 60_000 ? raw : DEFAULT_MEETING_SEAT_JOIN_MS
+  return meetingSeatTimeoutMs(desktopConfig.meetingSeatJoinMinutes, meetingSeatOverride(process.env.COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS))
 }
 /** One per launch of a seat, by its generation. */
 export const meetingSeatJoinTimers = new Map<string, NodeJS.Timeout>()
@@ -618,14 +624,12 @@ export async function launchLinuxReviewer(group: MeetingReviewerGroup, seat: Mee
   if (error) throw new Error(error)
   guestMailbox.joined(guest)
   void driveLinuxReviewer(guestMailbox, guestDeps, guest, review, signal, current,
-    turn => client.call({ op: 'reviewer-turn', turn })).catch(failed)
+    (turn, roundTimeoutMinutes) => client.call({ op: 'reviewer-turn', turn, ...(roundTimeoutMinutes !== undefined ? { roundTimeoutMinutes } : {}) })).catch(failed)
 }
 
 /** How long a meeting message may wait to be typed into a hidden Copilot reviewer before its seat counts as lost. */
-const DEFAULT_MEETING_SEAT_DELIVERY_MS = 3 * 60_000
 function meetingSeatDeliveryMs(): number {
-  const raw = Number(process.env.COPILOT_DESKTOP_MEETING_SEAT_DELIVERY_MS)
-  return Number.isFinite(raw) && raw >= 1_000 && raw <= 60 * 60_000 ? raw : DEFAULT_MEETING_SEAT_DELIVERY_MS
+  return meetingSeatTimeoutMs(desktopConfig.meetingSeatDeliveryMinutes, meetingSeatOverride(process.env.COPILOT_DESKTOP_MEETING_SEAT_DELIVERY_MS))
 }
 /** One per joined Copilot seat, by its generation. */
 const meetingCopilotWatches = new Map<string, NodeJS.Timeout>()
@@ -643,8 +647,9 @@ function stopMeetingCopilotWatch(generation: string): void {
  */
 function watchMeetingCopilotDeliveries(group: MeetingReviewerGroup, seat: MeetingReviewerSeat, tabId: string): void {
   const generation = seat.generation
-  const limit = meetingSeatDeliveryMs()
-  let since: number | null = null
+  // All saved minute values poll every five seconds. Short process overrides need a faster poll.
+  const pollMs = Math.min(5_000, Math.max(250, Math.floor(meetingSeatDeliveryMs() / 4)))
+  const timedOut = meetingDeliveryTimeout(meetingSeatDeliveryMs)
   stopMeetingCopilotWatch(generation)
   const timer = setInterval(() => {
     if (seat.generation !== generation || seat.lifecycle !== 'joined' || seat.tabId !== tabId || group.stage === 'ended') { stopMeetingCopilotWatch(generation); return }
@@ -653,13 +658,12 @@ function watchMeetingCopilotDeliveries(group: MeetingReviewerGroup, seat: Meetin
       lost: lostMeetingDeliveries().some((item) => item.tabId === tabId && item.meetingId === group.meetingId),
       blockReason: meetingBlockReason(tabId),
     })
-    if (why === null) { since = null; return }
-    since ??= Date.now()
-    if (Date.now() - since < limit) return
+    const limit = timedOut(why !== null, Date.now())
+    if (limit === null) return
     stopMeetingCopilotWatch(generation)
-    if (!meetingReviewers.seatExited(seat, generation, `A meeting message did not reach it for ${Math.max(1, Math.round(limit / 60_000))} minute(s): ${why} Look at its tab with Peek, then Retry or Dismiss.`)) return
+    if (!meetingReviewers.seatExited(seat, generation, `A meeting message did not reach it for ${formatMeetingSeatTimeout(limit)}: ${why} Look at its tab with Peek, then Retry or Dismiss.`)) return
     void releaseMeetingReviewerSeat(seat, 'A meeting message could not reach this reviewer.', { keepTab: true }).then(() => broadcastState())
-  }, Math.min(5_000, Math.max(250, Math.floor(limit / 4))))
+  }, pollMs)
   timer.unref?.()
   meetingCopilotWatches.set(generation, timer)
 }
@@ -680,8 +684,7 @@ export async function trustReviewerFolderOnce(session: PtySession, current: () =
 export async function joinMeetingCopilotSeat(group: MeetingReviewerGroup, seat: MeetingReviewerSeat, tabId: string, session: PtySession, area: ReviewerArea, launchSessionId: string | null, cancelled: () => boolean): Promise<void> {
   const generation = seat.generation
   const joinMs = meetingSeatJoinMs()
-  let deadline = Date.now() + joinMs
-  const minutes = Math.max(1, Math.round(joinMs / 60_000))
+  const deadline = Date.now() + joinMs
   // The conversation the first prompt went to, and how many desktop prompts its reader had recorded before it.
   let primed: { sessionId: string; promptsBefore: number } | null = null
   // A removed seat already has a cleanup owner. Revocation alone leaves the gate waiting
@@ -699,6 +702,13 @@ export async function joinMeetingCopilotSeat(group: MeetingReviewerGroup, seat: 
     const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
     if (!tab || managedTabs.get(tabId)?.session !== session || tab.status === 'crashed' || tab.status === 'completed') return
     const reader = meetingReader(tabId)
+    if (Date.now() >= deadline) {
+      if (primed) reader.cancelExpectedDesktopPrompt()
+      const duration = formatMeetingSeatTimeout(joinMs)
+      throw new Error(primed
+        ? `It was not ready for meeting messages within ${duration}: ${meetingBlockReason(tabId) ?? (reader.desktopPromptCount > primed.promptsBefore ? 'unknown' : 'Its session did not record its first prompt.')} Look at its tab with Peek, then Retry or Dismiss.`
+        : `Its session did not reach a prompt within ${duration}. Look at its tab with Peek, then Retry or Dismiss.`)
+    }
     if (!primed) {
       // The conversation this launch was started with, when the CLI takes an id for it: no other one is primed. (A
       // change the tab has published already failed the seat; this is the one it has not published yet.)
@@ -720,6 +730,7 @@ export async function joinMeetingCopilotSeat(group: MeetingReviewerGroup, seat: 
         // holding with any input, output or binding change before the paste.
         const verified = await session.prepareMeetingDelivery(sessionId)
         if (stopped()) return
+        if (Date.now() >= deadline) continue
         const sameRecipient = (): boolean => managedTabs.get(tabId)?.session === session && tabsState.tabs.find((candidate) => candidate.id === tabId)?.lastSessionId === sessionId
         // The desktop's own turn: a prompt the person did not type authorizes nothing (starting a meeting, for one).
         reader.expectDesktopPrompt(text)
@@ -738,12 +749,6 @@ export async function joinMeetingCopilotSeat(group: MeetingReviewerGroup, seat: 
     } else if (reader.desktopPromptCount > primed.promptsBefore && meetingBlockReason(tabId) === null) {
       // That session recorded the first prompt as the desktop's, and would take a message now.
       break
-    }
-    if (Date.now() >= deadline) {
-      if (primed) reader.cancelExpectedDesktopPrompt()
-      throw new Error(primed
-        ? `It was not ready for meeting messages within ${minutes} minute(s): ${meetingBlockReason(tabId) ?? (reader.desktopPromptCount > primed.promptsBefore ? 'unknown' : 'Its session did not record its first prompt.')} Look at its tab with Peek, then Retry or Dismiss.`
-        : `Its session did not reach a prompt within ${minutes} minute(s). Look at its tab with Peek, then Retry or Dismiss.`)
     }
     await new Promise((resolveWait) => setTimeout(resolveWait, 250))
   }

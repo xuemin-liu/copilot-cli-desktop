@@ -64,10 +64,8 @@ import type {
   DesktopState,
   WorkspaceProfile,
 } from './types.js'
-import {
-  browserSessionPaths,
-  protectBrowserSessionsRoot,
-} from './browser-session.js'
+import { browserSessionPaths } from './browser-session.js'
+import { protectBrowserSessionsRoot } from './browser-session-root.js'
 import { selectBrowserProfileId } from './browser-profile.js'
 import { removeBrowserLaunch } from './browser-cleanup.js'
 import {
@@ -127,21 +125,23 @@ import {
   broadcastState,
   buildSessionSpawnPlan,
   bundledPrWorkflows,
-  copilotCapabilities,
   copilotSessionStored,
-  desktopConfig,
   launchId,
   linuxWorktrees,
   meetingControl,
-  setTabsState,
   state,
-  tabsState,
   takeNextTabSequence,
-  usageService,
   writeAppLog,
   wsl,
   wslWorkflows,
 } from './main.js'
+import {
+  copilotCapabilities,
+  desktopConfig,
+  setTabsState,
+  tabsState,
+  usageService,
+} from './main-variables.js'
 import { discardFailedSessionTab } from './main-document-mode.js'
 import { wireSessionEvents } from './main-session-events.js'
 import { startOtherCliTab } from './main-other-cli-spawn.js'

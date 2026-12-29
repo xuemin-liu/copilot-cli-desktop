@@ -5,7 +5,7 @@ import { join } from 'node:path'
 // The stub reviewer. `--print <prompt>` names its brief; the brief holds the seat credential.
 const STUB = String.raw`
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 const args = process.argv.slice(2)
 if (args[0] === 'models') process.exit(0)
@@ -19,7 +19,13 @@ const dumpDir = process.env.E2E_STUB_DUMP_DIR
 let behavior = { mode: 'review' }
 try { behavior = JSON.parse(readFileSync(process.env.E2E_STUB_BEHAVIOR_FILE, 'utf8')) } catch {}
 const prompt = args[args.indexOf('--print') + 1] ?? ''
-const dump = (extra) => { mkdirSync(dumpDir, { recursive: true }); writeFileSync(join(dumpDir, 'agy-' + pid + '.json'), JSON.stringify({ pid: Number(pid), cwd: process.cwd(), args, mode: behavior.mode, ...extra }, null, 2)) }
+// The test reads these while a reviewer is moving between stages. Publish only complete JSON.
+const dump = (extra) => {
+  mkdirSync(dumpDir, { recursive: true })
+  const file = join(dumpDir, 'agy-' + pid + '.json')
+  writeFileSync(file + '.tmp', JSON.stringify({ pid: Number(pid), cwd: process.cwd(), args, mode: behavior.mode, ...extra }, null, 2))
+  renameSync(file + '.tmp', file)
+}
 dump({ stage: 'started' })
 if (behavior.echoInput) {
   const label = args.includes('--print') ? 'REVIEWER' : 'HOST'

@@ -39,6 +39,8 @@ import {
 } from './main-session-names.js'
 import {
   broadcastState,
+} from './main.js'
+import {
   desktopConfig,
   mainWindow,
   modeTransition,
@@ -48,7 +50,7 @@ import {
   setMultipleDocuments,
   setTabsState,
   tabsState,
-} from './main.js'
+} from './main-variables.js'
 import { operationNotice } from './main-workflow-stores.js'
 
 export let focusedPeekTabId: string | null = null

@@ -310,6 +310,16 @@ if (!process.versions.electron) {
       const status = await browserCommand(['status'])
       assert.equal(status.testing.report?.continuation?.pageId, browser.snapshot.activePageId, JSON.stringify(status.testing))
       assert.equal(browser.snapshot.testing.report?.pageId, opener)
+      assert.equal(browser.testActivity, null, 'a handoff report alone marks neither page')
+      await until(() => !browser.snapshot.loading, 'popup loaded')
+      const continuation = request(plan([{ action: 'waitFor', selector: '#pending', condition: 'visible' },
+        { action: 'assert', selector: 'body', condition: 'visible' }]))
+      await until(() => browser.snapshot.testing.currentAction?.action === 'waitFor', 'test now on the popup')
+      assert.equal(browser.testActivity.pageId, popup.continuation.pageId)
+      assert.notEqual(browser.testActivity.pageId, opener)
+      browser.action('testing:off')
+      assert.equal(browser.testActivity, null)
+      assert.equal((await (await continuation).json()).stop.reason, 'user-stopped')
       results.popupBranch = true
 
       // Enter on the button opens the popup on keyDown: the key stays delivered and hands off like a click.
@@ -483,7 +493,9 @@ if (!process.versions.electron) {
       browser.action('new-page'); const closing = await fresh()
       pending = request(plan([{ action: 'waitFor', selector: '#never', condition: 'visible', timeoutMs: 10000 }, { action: 'assert', selector: 'body', condition: 'visible' }]))
       await until(() => browser.snapshot.testing.currentAction?.action === 'waitFor', 'test started for close')
+      assert.equal(browser.testActivity.pageId, closing)
       await browser.closePage(closing)
+      assert.equal(browser.testActivity, null, 'closing the page removes its activity')
       assert.equal((await (await pending).json()).stop.reason, 'page-closed')
       results.stopReasons = true
 

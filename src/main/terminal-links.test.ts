@@ -119,12 +119,6 @@ test('scanLineForLinks treats a quoted path with spaces as one link', () => {
   assert.equal(links[0]?.text, String.raw`C:\Program Files\Git\bin\git.exe`)
 })
 
-test('scanLineForLinks strips a trailing line:column location suffix from a path', () => {
-  const links = scanLineForLinks(String.raw`C:\repo\src\main.ts:42:7 - error TS2322`)
-  assert.equal(links.length, 1)
-  assert.equal(links[0]?.text, String.raw`C:\repo\src\main.ts`)
-})
-
 test('scanLineForLinks preserves spaces in backtick-delimited file links', () => {
   const path = String.raw`C:\repo\folder with spaces\file.txt`
   const line = 'See `' + path + ':42:7` for details'

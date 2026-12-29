@@ -1,6 +1,7 @@
 import { cp, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { inlineStyles } from './styles-inline.mjs'
 
 async function copyIfExists(from, to) {
   if (!existsSync(from)) return
@@ -20,11 +21,10 @@ await copyIfExists('resources/pr-workflows/pr-revision.mjs', 'dist/resources/pr-
 await copyIfExists('resources/pr-workflows/delivery-timing.mjs', 'dist/resources/pr-workflows/delivery-timing.mjs')
 await copyIfExists('src/renderer/index.html', 'dist/src/renderer/index.html')
 await copyIfExists('src/renderer/settings.html', 'dist/src/renderer/settings.html')
-await copyIfExists('src/renderer/styles.css', 'dist/src/renderer/styles.css')
+// styles.css lists its parts; the app is given them as one file, as it always was.
+await writeFile('dist/src/renderer/styles.css', await inlineStyles())
 await cp('src/renderer/cli-icons', 'dist/src/renderer/cli-icons', { recursive: true })
 await copyIfExists('src/renderer/browser-toolbar.css', 'dist/src/renderer/browser-toolbar.css')
-await copyIfExists('src/preload/preload.cjs', 'dist/src/preload/preload.cjs')
-await copyIfExists('src/preload/settings-preload.cjs', 'dist/src/preload/settings-preload.cjs')
 await copyIfExists('node_modules/@xterm/xterm/css/xterm.css', 'dist/src/renderer/xterm.css')
 await copyIfExists('build/icon.png', 'dist/build/icon.png')
 await copyIfExists('vendor/myterminal/electron', 'dist/vendor/myterminal/electron')

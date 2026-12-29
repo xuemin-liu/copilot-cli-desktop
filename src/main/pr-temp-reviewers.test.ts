@@ -25,6 +25,7 @@ import {
   claudeBypassesPermissions,
   claudeTrustFolderForCheckout,
   interactiveSeatsToReconcile,
+  isRecoveryReplay,
   buildReviewerBrief,
   cleanupReviewerSeatCredentials,
   parseAnyPullRequestInput,
@@ -848,6 +849,22 @@ test('TempReviewerRegistry refuses local-only / PR-less runs, tracks hidden revi
   assert.equal(finished.view.stage, 'ended')
   assert.equal(finished.view.outcome, 'approved')
   assert.equal(finished.seats.length, 2)
+
+  // Repeating it is the check before a merge. The reviewed base is never replaced by the live one.
+  assert.equal(registry.finishByHost(group.id, 'approved').seats.length, 0)
+  registry.acceptBase(group, HEAD)
+  const kept = JSON.parse(registry.statusPayload(group))
+  assert.deepEqual(kept.retainedReview, { reviewedHead: HEAD2, reviewedBase: BASE, liveBase: HEAD })
+  assert.equal(kept.group.base, BASE)
+  assert.match(kept.group.notice, /were not independently reviewed/)
+  registry.acceptBase(group, BASE)
+  assert.equal(JSON.parse(registry.statusPayload(group)).retainedReview, null)
+  assert.doesNotMatch(JSON.parse(registry.statusPayload(group)).group.notice, /Review kept/)
+  group.obsolete = 'The PR changed.'
+  assert.throws(() => registry.finishByHost(group.id, 'approved'), /The PR changed/)
+  delete group.obsolete
+  group.skippedSeatsForHead.add('claude')
+  assert.throws(() => registry.finishByHost(group.id, 'approved'), /cannot authorize a merge/)
 })
 
 function blockerReview() {
@@ -932,6 +949,7 @@ test('a verified blocker handoff allows one linked review of the fix, even at a 
   assert.throws(() => registry.createGroup(fix), /handoff/)
   assert.throws(() => registry.finishByHost(first.id, 'round-limit', '41', 'HEAD'), /full live head/)
   registry.finishByHost(first.id, 'round-limit', '41', HEAD2)
+  assert.throws(() => registry.finishByHost(first.id, 'approved'), /ended as round-limit, not approved/)
   assert.throws(() => registry.createGroup(init), /new user message/)
   assert.throws(() => registry.createGroup({ ...fix, personTurn: {} }), /handoff/)
   assert.equal(JSON.parse(registry.statusPayload(first)).roundLimit.blockingHead, HEAD2)
@@ -1039,6 +1057,62 @@ test('a moved base settles finished and idle Copilot seats without approving the
     assert.equal(registry.allApprovedCurrentHead(group), false)
     assert.equal(group.requiredSeats.get('claude')!.priorHead, null)
   }
+})
+
+test('late merge evidence wakes the author without changing the finish or round-limit evidence', async () => {
+  const { registry, group, first, last, offer } = wakeRound()
+  group.stage = 'active'
+  group.consentGranted = true
+  group.maxRounds = 1
+  group.obsolete = 'Target changed'
+  group.pause = { state: 'checking' }
+  registry.recordSeatOutcome(first, 'approved')
+  registry.recordSeatOutcome(last, 'incomplete')
+  const wake = offer()!
+  const stable = registry.settledStateKey(group)
+  const before = registry.waitStateKey(group)
+  group.pause = { state: 'conflict', live: { head: HEAD, base: HEAD2 }, conflictSeen: true }
+  last.explained = true
+  registry.wakeAll()
+  assert.equal(wake.ready, true)
+  assert.notEqual(registry.waitStateKey(group), before)
+  assert.equal(registry.settledStateKey(group), stable)
+  const status = JSON.parse(registry.statusPayload(group))
+  assert.equal(status.group.pause.atLimit, true)
+  assert.equal(status.group.seats[1].needsAttention, false)
+  assert.equal(status.group.seats[1].explained, true)
+  assert.equal(status.allApprovedCurrentHead, false)
+  assert.equal(status.allSeatsSettledForRound, true)
+  assert.equal(offer(), null)
+  assert.throws(() => registry.advanceRound(group.id, HEAD, HEAD2, 'Updated'), /round PR review limit/)
+})
+
+test('a crash during a target move remains recorded, and the next round keeps both independent reviewers', async () => {
+  const { registry, group, first, last } = wakeRound()
+  group.stage = 'active'
+  group.consentGranted = true
+  group.pause = { state: 'checking' }
+  for (const seat of [first, last]) {
+    seat.lifecycle = 'running'
+    await reconcileSeatWithEvidenceLoader({
+      registry, group, seat, trigger: seat === first ? 'idle' : 'crashed',
+      loadEvidence: async () => ({ supported: true, verified: null, obsolete: 'Moved', explained: seat === first }),
+    })
+  }
+  assert.equal(last.lifecycle, 'failed')
+  assert.match(last.error!, /exited with an error/)
+  assert.equal(first.explained, true)
+  assert.equal(group.claimedEvidenceKeys.size, 0)
+  assert.equal(registry.allSeatsSettledForRound(group), true)
+  registry.advanceRound(group.id, HEAD2, 'd'.repeat(40), 'Resolved')
+  assert.equal(group.pause, undefined)
+  assert.equal(first.explained, undefined)
+  assert.deepEqual([...group.requiredSeats.keys()], ['claude', 'codex'])
+  assert.equal(registry.allApprovedCurrentHead(group), false)
+  assert.ok(isRecoveryReplay(group, group.head.toUpperCase(), group.base, ' Resolved '))
+  assert.ok(!isRecoveryReplay(group, group.head, group.base, 'Review again'))
+  registry.advanceRound(group.id, group.head, group.base, 'Review again')
+  assert.ok(!isRecoveryReplay(group, group.head, group.base, 'Resolved'))
 })
 
 test('an idle seat survives an inconclusive forge read without losing its timer', async () => {

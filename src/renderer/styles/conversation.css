@@ -1,0 +1,110 @@
+.session-pane-header .conversation-toggle[aria-pressed="true"] {
+  background: #20395c;
+  color: #b3d6ff;
+}
+.conversation-notice:not(:empty) { color: #c3cfe1; }
+.conversation-notice:not(:empty) + span { display: none; }
+/* The reader covers only output. Xterm's internal paint layers stay below
+   it, while copy feedback, link notices and dialogs retain their own layers. */
+.terminal-viewport:has(+ .conversation-reader) > .xterm { isolation: isolate; }
+.conversation-reader {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: #e1e7f0;
+  background: #0b1020;
+  font-size: 14px;
+  line-height: 1.6;
+}
+.conversation-reader > header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 15px;
+  font-size: 12px;
+  color: #bac8dc;
+  border-bottom: 1px solid #232e42;
+}
+.conversation-reader > header [role="status"] { color: #85d5c4; }
+.conversation-reader > header button {
+  margin-left: auto;
+  padding: 3px 8px;
+  border: 1px solid #35445a;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+}
+.conversation-reader > header button:hover { background: #20304b; color: white; }
+.conversation-messages {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  user-select: text;
+  cursor: text;
+  scrollbar-gutter: stable;
+  padding: 22px clamp(14px, 4%, 52px);
+}
+.conversation-reader :focus-visible { outline: 2px solid #7db8ff; outline-offset: -2px; }
+.conversation-turn { max-width: 52rem; margin: 0 auto; overflow-wrap: anywhere; }
+.conversation-turn + .conversation-turn { margin-top: 28px; }
+.conversation-prompt {
+  width: fit-content;
+  max-width: 92%;
+  margin: 0 0 16px auto;
+  background: #182942;
+  padding: 10px 16px 12px;
+  border-radius: 13px 13px 3px 13px;
+}
+.conversation-author {
+  display: block;
+  margin-bottom: 4px;
+  color: #94c8ff;
+  font-size: 12px;
+  font-weight: 600;
+}
+.conversation-answer .conversation-author { color: #85d5c4; }
+.conversation-missing { color: #adbad0; font-size: 13px; }
+.conversation-plain { white-space: pre-wrap; }
+.conversation-markdown > :first-child { margin-top: 0; }
+.conversation-markdown > :last-child { margin-bottom: 0; }
+.conversation-markdown :is(p, ol, ul, blockquote, pre, table) { margin-block: 0.65em; }
+.conversation-markdown :is(h1, h2, h3, h4, h5, h6) { margin-block: 1em 0.4em; font-size: 1.1em; }
+.conversation-markdown h1 { font-size: 1.3em; }
+.conversation-markdown :is(ol, ul) { padding-left: 1.6em; }
+.conversation-markdown blockquote {
+  margin-inline: 0;
+  border-left: 3px solid #496382;
+  padding-left: 12px;
+  color: #b8c8db;
+}
+.conversation-markdown a[data-url] { color: #8ec6ff; text-decoration: underline; cursor: pointer; }
+.conversation-markdown code { font: 0.93em/1.55 'Cascadia Code', Consolas, monospace; }
+.conversation-markdown :not(pre) > code { background: #253249; padding: 1px 4px; border-radius: 4px; }
+.conversation-markdown pre {
+  background: #090d17;
+  border: 1px solid #28354b;
+  border-radius: 7px;
+  padding: 12px 14px;
+  overflow: auto;
+}
+.conversation-markdown table { display: block; overflow: auto; border-collapse: collapse; }
+.conversation-markdown :is(th, td) { padding: 5px 10px; border: 1px solid #3c4a62; }
+.conversation-link-preview {
+  position: absolute;
+  inset: auto auto 0 0;
+  max-width: 100%;
+  padding: 3px 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: #25334a;
+  color: #dae8fa;
+  pointer-events: none;
+  font-size: 12px;
+}

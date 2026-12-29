@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Container, FolderOpen, GitBranch, Globe, MessagesSquare, Server, SquareTerminal, type LucideIcon } from 'lucide-react'
+import { Bot, Container, FolderOpen, GitBranch, Globe, MessagesSquare, Server, SquareTerminal, type LucideIcon } from 'lucide-react'
 import type { JSX, ReactNode } from 'react'
 import type { DesktopState } from '../../main/types.js'
+import { browserTestLabel } from '../../main/browser-test-activity.js'
 import type { ProjectTools, ToolsAction, ToolsState, ToolTab, ToolTabKind } from '../../main/tool-tabs.js'
 import { dockedReorder, isTerminalKind, panelTabs } from '../../main/tool-tabs.js'
 import { visibleSessionTabs } from '../../main/session-tab-machine.js'
 import { resolveToolPanelPromptTarget } from '../peek-state.js'
-import { sessionTaskBlocker } from '../../main/session-task.js'
+import { fixBlocker, sessionTaskBlocker } from '../../main/session-task.js'
 import { ProjectDock } from './ProjectDock.js'
 import { BrowserPanel } from './BrowserPanel.js'
 import { GitPanel } from './GitPanel.js'
@@ -94,10 +95,12 @@ function resolveProjectPrompt(project: ProjectTools, desktop: DesktopState, visi
   const browserPrompt = { promptTargetId: gitSession?.id ?? null, promptTextOnly: !!profile?.wsl }
   const promptTarget = gitSession ? { id: gitSession.id, title: gitSession.title, cwd: (profile?.wsl ? gitSession.wslWorktree?.path : gitSession.sessionCwd) ?? profile?.wsl?.root ?? profile?.path ?? null,
     manualOnly: !!profile?.wsl && !!gitSession.cli,
-    canSendLine: !gitSession.cli && !gitSession.sideChat && !gitSession.remote && gitSession.status === 'running',
+    canSendLine: !gitSession.sideChat && !gitSession.remote && gitSession.status === 'running',
     gitNotesReady: Boolean(gitSession.gitNotesReady),
-    gitNotesManual: !!gitSession.cli,
-    questionUnavailable: gitSession.remote || gitSession.sideChat ? 'Switch to a local or WSL Copilot session to ask inline.' : undefined,
+    gitNotesPaste: !!gitSession.cli,
+    gitNotesRefused: !!profile?.wsl && gitSession.terminalShellOnly === true,
+    questionUnavailable: gitSession.remote || gitSession.sideChat ? 'Switch to a session on this computer or in WSL to ask inline.' : undefined,
+    fixUnavailable: fixBlocker(gitSession),
     taskBlocker: sessionTaskBlocker({ cli: gitSession.cli, status: gitSession.status, preset: gitSession.sessionPermissionPreset, sideChat: gitSession.sideChat === true, remote: gitSession.remote }) } : null
   return { profile, sessions, launcher, prompt, filePrompt: gitSession, browserPrompt, promptTarget }
 }
@@ -129,14 +132,23 @@ function ToolsPanelShell({ activeProject, desktop, tools, open, chatTab, visible
 
   const action = (value: ToolsAction): void => { if (activeProject) act(activeProject.profileId, value) }
   // A page in its own window leaves the strip, as in Chrome; Return to panel in that window brings it back.
-  const tabs = strip.filter(tab => !tab.detached).map(tab => ({
-    id: tab.id,
-    label: (tab.global ? 'All · ' : activeProject?.ownerId && !tab.ownerId ? 'Workspace · ' : '') + (tab.label || tab.title),
-    color: tab.color, terminal: isTerminalKind(tab.kind),
-    isLocal: tab.kind !== 'ssh', config: tab.terminal?.temporary ? tab.terminal : null, sessionId: tab.terminal?.temporary ? null : tab.terminal?.connectionId,
-  }))
+  const tabs = strip.filter(tab => !tab.detached).map(tab => {
+    const label = (tab.global ? 'All · ' : activeProject?.ownerId && !tab.ownerId ? 'Workspace · ' : '') + (tab.label || tab.title)
+    // Keep the same space for the Browser icon so starting a test never adds a scrollbar.
+    // Resolve renames by the verified caller's ID even when another session is in front.
+    const test = tab.browserTest
+    const badge = tab.kind === 'browser' ? {
+      title: test ? `${label} — ${browserTestLabel(desktop.tabs.find(session => session.id === test.sessionId)?.title)}` : undefined,
+      icon: test ? <Bot className="browser-tab-icon browser-test-badge" size={16} aria-hidden="true" />
+        : <Globe className="browser-tab-icon" size={16} aria-hidden="true" />,
+    } : undefined
+    return {
+      id: tab.id, label, badge, color: tab.color, terminal: isTerminalKind(tab.kind),
+      isLocal: tab.kind !== 'ssh', config: tab.terminal?.temporary ? tab.terminal : null, sessionId: tab.terminal?.temporary ? null : tab.terminal?.connectionId,
+    }
+  })
   // Put the transient tab last so indexes for real tabs still match the docked strip.
-  if (chatTab) tabs.push({ id: SESSION_CHAT_TOOL_ID, label: 'Chat', color: undefined, terminal: false, isLocal: true, config: null, sessionId: null })
+  if (chatTab) tabs.push({ id: SESSION_CHAT_TOOL_ID, label: 'Chat', badge: undefined, color: undefined, terminal: false, isLocal: true, config: null, sessionId: null })
   const closeTab = (id: string): void => {
     if (id === SESSION_CHAT_TOOL_ID) chatTab?.close()
     else action({ type: 'close', id })

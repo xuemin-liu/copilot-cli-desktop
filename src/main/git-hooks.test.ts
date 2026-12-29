@@ -35,7 +35,7 @@ test('a file counts as a commit hook by its name, and samples never do', () => {
   assert.ok(COMMIT_HOOKS.has('pre-commit') && !COMMIT_HOOKS.has('pre-push'))
 })
 
-test('the inventory lists the repository\'s real hooks and hashes their exact contents', { skip }, async (t) => {
+test('the inventory lists the repository\'s real hooks and hashes every byte of them, however large', { skip }, async (t) => {
   const fixture = (await createGitFixture())!
   t.after(() => fixture.cleanup())
   const repo = fixture.repo('hooked')
@@ -58,6 +58,13 @@ test('the inventory lists the repository\'s real hooks and hashes their exact co
   writeFileSync(join(hooks, 'commit-msg'), '#!/bin/sh\n')
   writeFileSync(join(hooks, 'pre-push'), '#!/bin/sh\n')
   assert.deepEqual((await inspectCommitHooks(fixture.runner, repo)).hooks, ['commit-msg', 'pre-commit'], 'only hooks a commit can run are listed')
+
+  const body = (word: string): string => `#!/bin/sh\n#${'x'.repeat(600_000)}\necho ${word}\n`
+  writeFileSync(join(hooks, 'pre-commit'), body('OLD'))
+  const old = await inspectCommitHooks(fixture.runner, repo)
+  writeFileSync(join(hooks, 'pre-commit'), body('NEW'))
+  assert.equal(old.unverifiable.length, 0, 'a hook this size is hashed completely')
+  assert.notEqual((await inspectCommitHooks(fixture.runner, repo)).hash, old.hash, 'a same-size replacement changes the hash')
 })
 
 test('a repository that points git at another hooks folder is inspected there', { skip }, async (t) => {
@@ -73,21 +80,6 @@ test('a repository that points git at another hooks folder is inspected there', 
   const inventory = await inspectCommitHooks(fixture.runner, repo)
   assert.deepEqual(inventory.hooks, ['post-commit'], 'git would run the custom folder, not .git/hooks')
   assert.equal(inventory.directory.toLowerCase(), custom.toLowerCase())
-})
-
-test('every byte of a hook counts, however large it is', { skip }, async (t) => {
-  const fixture = (await createGitFixture())!
-  t.after(() => fixture.cleanup())
-  const repo = fixture.repo('big')
-  const hooks = join(repo, '.git', 'hooks')
-  mkdirSync(hooks, { recursive: true })
-  const body = (word: string): string => `#!/bin/sh\n#${'x'.repeat(600_000)}\necho ${word}\n`
-  writeFileSync(join(hooks, 'pre-commit'), body('OLD'))
-  const old = await inspectCommitHooks(fixture.runner, repo)
-  writeFileSync(join(hooks, 'pre-commit'), body('NEW'))
-  const next = await inspectCommitHooks(fixture.runner, repo)
-  assert.equal(old.unverifiable.length, 0, 'a hook this size is hashed completely')
-  assert.notEqual(next.hash, old.hash, 'a same-size replacement changes the hash')
 })
 
 test('a hook larger than the limit, a link and a folder in a hook\'s place cannot be verified', { skip }, async (t) => {

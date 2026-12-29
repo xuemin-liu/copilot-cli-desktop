@@ -1,0 +1,130 @@
+.settings-field-action {
+  display: flex;
+  align-items: end;
+  gap: 8px;
+}
+
+.settings-app input:disabled,
+.settings-app select:disabled {
+  opacity: .5;
+}
+
+.settings-app progress {
+  width: 100%;
+  accent-color: #4f88ff;
+}
+
+.settings-card {
+  margin: 10px 0;
+  padding: 14px;
+  border: 1px solid #2d323d;
+  border-radius: 10px;
+  background: #121720;
+}
+
+.settings-card-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 7px;
+}
+
+.settings-card-heading span {
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgb(79 136 255 / 14%);
+  color: #9db9ff;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.desktop-defaults fieldset {
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  border: 0;
+}
+
+.defaults-copy,
+.defaults-preview {
+  padding: 12px;
+  margin: 12px 0;
+  border-radius: 8px;
+  background: #1a2230;
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.defaults-copy summary { cursor: pointer; color: #b5ceff; }
+.defaults-copy[open] summary { margin-bottom: 10px; }
+.defaults-copy select { max-width: 100%; }
+.defaults-preview ul { padding-left: 18px; margin: 6px 0; }
+.defaults-preview li + li { margin-top: 4px; }
+.launch-field, .model-field { min-width: 0; }
+.launch-source {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+  color: #9faab9;
+  font-size: 11px;
+}
+
+.settings-app .launch-source button {
+  color: #a4c4ff;
+  padding: 2px;
+  min-height: 0;
+  border: none;
+  background: transparent;
+  font-size: 11px;
+}
+
+.settings-app .launch-source button:hover { text-decoration: underline; }
+
+.settings-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 13px 0;
+}
+
+.settings-form-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: #aeb6c4;
+  font-size: 12px;
+}
+
+.settings-form-grid .workspace-default-toggle label {
+  flex-direction: row;
+  align-items: center;
+  color: inherit;
+  font-size: 13px;
+}
+
+.workspace-default-toggle p {
+  margin: 5px 0 0 23px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #aeb6c4;
+}
+
+.settings-form-grid > label.settings-checkbox {
+  flex-direction: row;
+  align-items: flex-start;
+  line-height: 1.4;
+}
+
+.settings-form-grid > label.settings-checkbox > input {
+  flex: none;
+  margin: 2px 0 0;
+}
+
+.settings-grid-wide {
+  grid-column: 1 / -1;
+}
+

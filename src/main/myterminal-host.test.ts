@@ -401,3 +401,28 @@ test('a tool terminal nobody is looking at is read less often, and at once when 
     else Object.defineProperty(globalThis, 'document', { configurable: true, writable: true, value: previousDocument })
   }
 })
+
+test('each terminal pane keeps its scroll place, and gives it up when it is replaced, closed or stopped', async t => {
+  const bundle = await build({ entryPoints: ['src/renderer/myterminal-host.ts'], bundle: true, platform: 'node', format: 'esm', write: false })
+  const { createMyTerminalHost } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0]!.contents).toString('base64')}`) as typeof import('../renderer/myterminal-host.js')
+  const previous = globalThis.window
+  Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: { copilotDesktop: {} } })
+  t.after(() => { Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: previous }) })
+  const host = createMyTerminalHost('project', 'terminal', () => {}, () => {})
+  const pane = () => {
+    const resize = () => {}
+    const listeners = () => ({ dispose: () => {} })
+    const term = { element: new EventTarget(), resize, parser: { registerCsiHandler: listeners }, onWriteParsed: listeners }
+    return { term: term as unknown as import('@xterm/xterm').Terminal, installed: () => term.resize !== resize }
+  }
+  const [main, split, replacement] = [pane(), pane(), pane()]
+  host.onTerminal(main.term)
+  host.onTerminal(split.term, 'split')
+  assert.deepEqual([main.installed(), split.installed()], [true, true])
+  host.onTerminal(replacement.term, 'split')
+  assert.deepEqual([main.installed(), split.installed(), replacement.installed()], [true, false, true], 'the split pane has a new terminal')
+  host.onTerminal(null, 'split')
+  assert.deepEqual([main.installed(), replacement.installed()], [true, false], 'the split pane was closed')
+  host.stop()
+  assert.equal(main.installed(), false)
+})

@@ -1,10 +1,11 @@
 import { documentMeeting } from '../../main/meeting-windows.js'
+import { pauseAdvice, pauseNextStep, requiresReviewStop } from '../../main/pr-review-pause.js'
 import { PrTestEvidence } from './PrTestEvidence.js'
 import { PrVerificationProgress } from './PrVerificationProgress.js'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties, JSX, ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { guestQuiet, guestStalled, type GuestContact } from '../../main/meeting-contact.js'
+import { guestQuiet, guestStalled, meetingResumeLabel, type GuestContact } from '../../main/meeting-contact.js'
 import type { MeetingView } from '../../main/meeting.js'
 import type { DesktopSessionTab, TempReviewerGroupView, TempReviewerSeatVerdict } from '../../main/types.js'
 import {
@@ -75,7 +76,7 @@ export interface StripDrafts {
 export interface StripActions {
   meeting(meeting: MeetingView, action: 'stop' | 'resume' | 'join' | 'invite-wsl' | 'remove' | 'transcript' | 'use-answer', tabId?: string, role?: string, target?: string): void
   invite(meeting: MeetingView, short: boolean): void
-  run(group: TempReviewerGroupView, action: 'stop' | 'retry' | 'dismiss', seatId?: string): void
+  run(group: TempReviewerGroupView, action: 'stop' | 'retry' | 'dismiss' | 'check-revision', seatId?: string): void
   peek(tabId: string | null): void
   openUrl(url: string): void
   copy(text: string): void
@@ -195,8 +196,9 @@ export function MeetingDetails({ ownsReviewers = true, meeting, meetings, tabs, 
             onClick={() => { drafts.setInviting(drafts.inviting === meeting.id ? null : meeting.id); drafts.setInvited(null); drafts.setJoinCopied(null) }}>Invite outside agent…</button>
         )}
         {(meeting.stage === 'paused' || (meeting.stage === 'host' && meeting.hostBlock && meeting.hostBlock !== 'delivery')) && (
-          <button type="button" className="meeting-bar-button" onClick={() => actions.meeting(meeting, 'resume')}>
-            {meeting.pauseReason === 'round-limit' ? 'Allow 3 more rounds' : 'Remind the host'}
+          <button type="button" className="meeting-bar-button" onClick={() => actions.meeting(meeting, 'resume')}
+            title={meeting.stage === 'paused' && meeting.pauseReason !== 'round-limit' ? 'Resume this round and remind the host to answer' : undefined}>
+            {meetingResumeLabel(meeting)}
           </button>
         )}
         <button type="button" className="meeting-bar-button" onClick={() => actions.meeting(meeting, 'transcript')}>Transcript</button>
@@ -321,6 +323,7 @@ export function runStageSummary(group: TempReviewerGroupView): string {
   const meeting = group.meetingId !== undefined
   if (group.sessionChat) return ended ? 'Chat closed' : group.awaitingConsent ? 'Waiting for approval' : group.stage === 'starting' ? 'Starting background sessions…' : 'Background sessions'
   if (ended) return group.outcome ? (meeting ? MEETING_OUTCOME_LABEL : OUTCOME_LABEL)[group.outcome] : 'Ended'
+  if (group.pause) return group.pause.state === 'conflict' ? 'Review paused — merge conflict detected' : 'Review paused'
   if (group.stage === 'starting') return meeting ? 'Starting reviewers; round 1 waits for them…' : 'Starting reviewers…'
   return meeting ? 'Reviewers in the meeting' : 'Reviewing on PR'
 }
@@ -339,6 +342,7 @@ export function RunDetails({ group, peekTabId, busy, actions, inMeeting = false 
   const ended = group.stage === 'ended'
   const meeting = group.meetingId !== undefined
   const verdictLabel = meeting ? MEETING_VERDICT_LABEL : VERDICT_LABEL
+  const pause = group.pause
   return (
     <section className={`meeting-strip-section reviewer-run reviewer-run-${ended ? 'ended' : 'active'}`}
       aria-label={meeting ? `Hidden reviewers for ${group.prLabel}` : `Temporary PR reviewers for ${group.prLabel}`}>
@@ -351,35 +355,47 @@ export function RunDetails({ group, peekTabId, busy, actions, inMeeting = false 
           ) : (
             <span className="reviewer-bar-pr" title={group.repository}>{group.prLabel}</span>
           )}
-        <span className="reviewer-bar-meta">
+        {pause ? <span className="reviewer-bar-meta">Round {group.round}</span> : <span className="reviewer-bar-meta">
           {meeting
             ? <>{group.head ? <><code title="The commit each reviewer's checkout is pinned to">{group.head.slice(0, 7)}</code> · </> : 'no checkout · '}{runStageSummary(group)}</>
             : <><code>{group.head.slice(0, 7)}</code> · R{group.round} · {runStageSummary(group)}</>}
-        </span>
+        </span>}
         {!ended && (
           <button type="button" className="meeting-bar-button meeting-bar-stop" disabled={busy} onClick={() => actions.run(group, 'stop')}>
             {group.sessionChat ? 'Stop chat' : 'Stop reviewers'}
           </button>
         )}
       </div>
+      {pause && <div className="reviewer-pause">
+        <div role="status">
+          <strong>{runStageSummary(group)}</strong>
+          <p>{pauseAdvice(pause)}</p>
+          {!requiresReviewStop(pause) &&
+            <p className="meeting-bar-note">{pauseNextStep(pause)}</p>}
+        </div>
+        {pause.state !== 'checking' && !requiresReviewStop(pause) &&
+          <button type="button" className="meeting-bar-button" disabled={busy} onClick={() => actions.run(group, 'check-revision')}>Check again</button>}
+      </div>}
+      {pause && <strong>Previous revision</strong>}
       <ul className="reviewer-bar-seats" aria-label={`Reviewer seats for ${group.prLabel}`}>
         {group.seats.map((seat) => {
           const peeking = seat.tabId !== null && peekTabId === seat.tabId
           return (
-            <li key={seat.id} className={`reviewer-seat reviewer-seat-${seat.verdict}${seat.needsAttention ? ' reviewer-seat-attention' : ''}`} title={seat.error ?? undefined}>
+            <li key={seat.id} className={`reviewer-seat reviewer-seat-${pause ? 'previous' : seat.verdict}${seat.needsAttention ? ' reviewer-seat-attention' : ''}`} title={pause ? undefined : seat.error ?? undefined}>
               <span className="reviewer-seat-name">{seat.label}</span>
               <span className="reviewer-seat-verdict">
-                {group.sessionChat && seat.verdict === 'reviewing' ? 'joined' : seat.needsAttention && seat.verdict === 'reviewing' ? 'needs approval' : verdictLabel[seat.verdict]}
+                {pause && seat.verdict === 'incomplete' ? seat.explained ? 'commented · no verdict' : 'interrupted · no verdict'
+                  : group.sessionChat && seat.verdict === 'reviewing' ? 'joined' : seat.needsAttention && seat.verdict === 'reviewing' ? 'needs approval' : verdictLabel[seat.verdict]}
               </span>
               {seat.tabId !== null && (
                 <button type="button" className="meeting-bar-button" aria-pressed={peeking} onClick={() => actions.peek(peeking ? null : seat.tabId)}>
                   {peeking ? 'Hide' : 'Peek'}
                 </button>
               )}
-              {!ended && seat.verdict !== 'starting' && (
+              {!ended && !pause && seat.verdict !== 'starting' && (
                 <button type="button" className="meeting-bar-button" disabled={busy} onClick={() => actions.run(group, 'retry', seat.id)}>Retry</button>
               )}
-              {!ended && (
+              {!ended && !pause && (
                 <button type="button" className="meeting-bar-button" disabled={busy} title={`Remove ${seat.label} from required reviewers for this run`}
                   onClick={() => actions.run(group, 'dismiss', seat.id)}>Dismiss</button>
               )}
@@ -393,8 +409,15 @@ export function RunDetails({ group, peekTabId, busy, actions, inMeeting = false 
       {!meeting && !group.sessionChat && group.hasTestEvidenceSource && (
         <PrTestEvidence key={group.id + group.head} id={group.id} head={group.head} openUrl={actions.openUrl} />
       )}
-      {group.notice && <p className="meeting-bar-note reviewer-bar-notice">{group.notice}</p>}
-      {!ended && group.seats.filter((seat) => seat.error).map((seat) => (
+      {pause && <details className="reviewer-pause-details">
+        <summary>Technical details</summary>
+        <p>Reviewed head <code>{group.head}</code> · base <code>{group.base}</code></p>
+        {pause.live && <p>Last checked head <code>{pause.live.head}</code> · base <code>{pause.live.base}</code></p>}
+        {group.notice && <p>Original notice — {group.notice}</p>}
+        {group.seats.filter(seat => seat.error).map(seat => <p key={seat.id}>{seat.label} — {seat.error}</p>)}
+      </details>}
+      {!pause && group.notice && <p className="meeting-bar-note reviewer-bar-notice">{group.notice}</p>}
+      {!ended && !pause && group.seats.filter((seat) => seat.error).map((seat) => (
         <p key={`${seat.id}-err`} className="meeting-bar-note meeting-bar-quiet">{seat.label}: {seat.error}</p>
       ))}
     </section>
@@ -707,7 +730,7 @@ export function MeetingStrip({
     run: (group, action, seatId) => {
       clearError(key)
       setBusyGroupIds((current) => new Set([...current, group.id]))
-      void window.copilotDesktop.tempReviewerAction(group.id, action, seatId)
+      void window.copilotDesktop.tempReviewerAction(group.id, action, seatId, group.round)
         .catch(fail(key))
         .finally(() => setBusyGroupIds((current) => {
           if (!current.has(group.id)) return current

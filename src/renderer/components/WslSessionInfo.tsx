@@ -92,6 +92,7 @@ function ToolbarFeatures({ distro, cli, tools, chat, allowAll = false, shellOnly
         : <>
           <p>Open the web app in Browser, then ask {name} to {cli === 'copilot' || cli === 'codex' ? 'inspect the page or run a UI test.'
             : <>“Read <code>$COPILOT_DESKTOP_BROWSER_GUIDE</code> and inspect the page” or run a UI test.</>}</p>
+          {!detached && !shellOnly && <p>In Git, choose <strong>Add notes</strong> or <strong>Explain all changes</strong> and {name} writes notes on the diff.</p>}
           <p>In Browser, <strong>Add to prompt</strong> takes page elements, console errors and recordings. Screenshots can’t be attached in WSL.</p>
           {cli !== 'copilot' && cli !== 'codex' && !allowAll
             ? <p>Session terminals need a {name} session launched with Desktop <strong>Allow all</strong>.</p>
@@ -111,12 +112,11 @@ function ToolbarFeatures({ distro, cli, tools, chat, allowAll = false, shellOnly
       {cli === 'copilot' && <p><KeepGoingIcon /> Keep going and scheduled prompts require the verified CLI version, shell access and a connected helper for this conversation.</p>}
       {cli === 'copilot' && <p><DesktopControlIcon /> Desktop control is off by default. Allow it in Settings and restart a Copilot session
         with shell access. Use the monitor button to manage Windows app approvals. Press Ctrl+Alt+Shift+X to stop.</p>}
-      <h4>Unavailable in WSL</h4>
-      <p>For these features, use a supported CLI in a local Windows project.</p>
-      <ul>
-        {cli === 'copilot' && <li>Full-display screenshots</li>}
-        {cli !== 'copilot' && <li>AI notes in the Git diff</li>}
-      </ul>
+      {cli === 'copilot' && <>
+        <h4>Unavailable in WSL</h4>
+        <p>For these features, use a supported CLI in a local Windows project.</p>
+        <ul><li>Full-display screenshots</li></ul>
+      </>}
     </>
   )
 }

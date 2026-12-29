@@ -6,7 +6,7 @@ import type { CodePin } from './wsl-protocol.js'
 import { repoConfigFiles } from './git-discovery.js'
 import { folderChanges, type FolderChangesDeps } from './meeting-folder-changes.js'
 import { localSnapshotId, type LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
-import { MAX_LINUX_REVIEW_STEPS, type LinuxReviewPin, type LinuxReviewTurn, type WslRequest } from './wsl-protocol.js'
+import { MAX_LINUX_REVIEW_STEPS, linuxMeetingBudget, type LinuxReviewPin, type LinuxReviewTurn, type WslRequest } from './wsl-protocol.js'
 import { linuxReviewCommand, runLinuxReview, type ReviewCommand } from './wsl-review-command.js'
 
 async function directoryId(path: string): Promise<string> {
@@ -39,11 +39,13 @@ export async function codePin(root: string, deps: FolderChangesDeps): Promise<Co
 }
 
 type Open = Extract<WslRequest, { op: 'reviewer-open' }>
+type Turn = Extract<WslRequest, { op: 'reviewer-turn' }>
 
 /** A private repository with no remotes or alternates. Local snapshots only
  * expose one commit. Ordinary meetings and PRs also need its ancestry. */
 export class LinuxReviewSeat {
   private readonly abort = new AbortController()
+  private activeSignal = this.abort.signal
   private directory?: { path: string; id: string; git?: string; head?: string; baseline?: string }
   private code: CodePin | null | undefined
   private command?: ReviewCommand
@@ -53,16 +55,39 @@ export class LinuxReviewSeat {
   constructor(private readonly root: string, private readonly deps: FolderChangesDeps,
     private readonly resolve = linuxReviewCommand) {}
 
-  async request(request: Open | Extract<WslRequest, { op: 'reviewer-turn' }>, progress?: (step: number) => void) {
+  async request(request: Open | Turn, progress?: (step: number) => void) {
     if (this.closing || this.pending) throw new Error('This reviewer is busy or stopped.')
-    this.pending = request.op === 'reviewer-open' ? this.open(request) : this.turn(request.turn, progress)
+    this.pending = request.op === 'reviewer-open' ? this.open(request) : this.review(request, progress)
     try { return await this.pending } finally { this.pending = undefined }
+  }
+
+  private async review(request: Turn, progress?: (step: number) => void) {
+    const budget = linuxMeetingBudget(request)
+    if (!budget) return this.turn(request.turn, progress)
+    // The seat runs one request at a time. Bound Git checks and every CLI
+    // invocation together, without cancelling the seat's subsequent cleanup.
+    const timeout = new AbortController()
+    const deadline = performance.now() + budget.workerMs
+    const timer = setTimeout(() => timeout.abort(), budget.workerMs)
+    this.activeSignal = AbortSignal.any([this.abort.signal, timeout.signal])
+    try {
+      const result = await this.turn(request.turn, progress, deadline)
+      this.activeSignal.throwIfAborted()
+      return result
+    } catch (error) {
+      if (this.abort.signal.aborted) throw new Error('Linux reviewer stopped.')
+      if (timeout.signal.aborted) throw new Error(`Linux reviewer timed out after ${budget.workerMs / 60_000} minutes. Retry the seat.`)
+      throw error
+    } finally {
+      clearTimeout(timer)
+      this.activeSignal = this.abort.signal
+    }
   }
 
   private async git(cwd: string, args: string[], stdin?: string, cleanup = false) {
     const result = await this.deps.runner.run({
       cwd, args, stdin, kind: 'read', disableHooks: true, timeoutMs: 120_000,
-      maxStdoutBytes: 32 * 1024 * 1024, signal: cleanup ? undefined : this.abort.signal,
+      maxStdoutBytes: 32 * 1024 * 1024, signal: cleanup ? undefined : this.activeSignal,
       environment: { extra: { GIT_NO_REPLACE_OBJECTS: '1', GIT_ALLOW_PROTOCOL: '',
         ...(cwd === this.root ? {} : { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' }) } },
     })
@@ -150,12 +175,12 @@ export class LinuxReviewSeat {
     }
   }
 
-  private async turn(turn: LinuxReviewTurn, progress?: (step: number) => void) {
+  private async turn(turn: LinuxReviewTurn, progress?: (step: number) => void, deadline?: number) {
     if (!this.directory || !this.command || (this.code === undefined && localSnapshotId(turn.changes) !== turn.snapshot)) throw new Error('Invalid reviewer input.')
     await this.check()
     if (this.code === undefined) {
       if (turn.mode) throw new Error('Invalid local review mode.')
-      const reply = await runLinuxReview(this.command, this.directory.path, turn, this.abort.signal)
+      const reply = await runLinuxReview(this.command, this.directory.path, turn, this.activeSignal, deadline)
       await this.check()
       return reply
     }
@@ -183,7 +208,7 @@ export class LinuxReviewSeat {
       if (step) progress?.(step)
       const input = { ...turn, context }
       if (Buffer.byteLength(JSON.stringify(input)) > 12 * 1024 * 1024) throw new Error('Review input exceeds the Linux reviewer limit.')
-      const reply = await runLinuxReview(this.command, this.directory.path, input, this.abort.signal)
+      const reply = await runLinuxReview(this.command, this.directory.path, input, this.activeSignal, deadline)
       await this.check()
       if (!reply.startsWith('READ ')) return reply
       let paths: unknown

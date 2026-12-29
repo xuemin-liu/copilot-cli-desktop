@@ -11,6 +11,7 @@
 .browser-toolbar button[aria-pressed="true"], .browser-toolbar button[aria-expanded="true"] { border-color: #4f88ff; color: #a9c9ff; }
 .browser-not-secure { flex: none; color: #ff8c95; font-size: 13px; white-space: nowrap; }
 .browser-not-secure-text { display: none; }
+.browser-test-badge { flex: none; display: block; color: #72e4b1; pointer-events: none; }
 .browser-toolbar-message { min-width: 0; max-width: 25%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 .browser-toolbar-message[hidden] { display: none; }
 .browser-toolbar-error { color: #f0883e; }
@@ -50,6 +51,9 @@
 @container browser-toolbar (width >= 400px) {
   .browser-not-secure-text { display: inline; }
 }
+@container browser-toolbar (300px <= width < 320px) {
+  .browser-toolbar:has(#test-activity:not([hidden])) { gap: 2px; padding-inline: 4px; }
+}
 @container browser-toolbar (width < 300px) {
   .browser-toolbar { gap: 2px; padding-inline: 4px; }
   .browser-toolbar button { width: 22px; height: 26px; }
@@ -57,6 +61,9 @@
 }
 @container browser-toolbar (width < 250px) {
   .browser-toolbar .browser-go { display: none; }
+  /* At 200px both the certificate warning and the test icon must fit alongside the address. */
+  .browser-toolbar:has(#test-activity:not([hidden])) { gap: 1px; padding-inline: 2px; }
+  .browser-toolbar:has(#test-activity:not([hidden])) button { width: 20px; }
 }
 @container browser-toolbar (width < 400px) {
   .browser-toolbar:has(.browser-toolbar-error:not([hidden])) { flex-wrap: wrap; align-content: center; row-gap: 1px; }

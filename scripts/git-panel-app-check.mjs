@@ -20,7 +20,7 @@ if (!process.versions.electron) {
   const directory = await mkdtemp(join(tmpdir(), 'git-panel-app-'))
   const env = { ...process.env, GIT_PANEL_APP_DIR: directory, GIT_PANEL_APP_ARTIFACTS: artifacts }
   delete env.ELECTRON_RUN_AS_NODE
-  const model = questions && createCheckModelServer({ reply: diffQuestionReply })
+  const model = questions && createCheckModelServer({ reply: diffQuestionReply, delayMs: 500 })
   if (model) {
     await new Promise(accept => model.listen(0, '127.0.0.1', accept))
     Object.assign(env, {
@@ -76,6 +76,7 @@ if (!process.versions.electron) {
     }
     await writeFile(join(workspace, 'alpha', 'a.txt'), questions ? 'Upper\nreturn counter + 42\n' : 'one\ntwo\n')
     await writeFile(join(workspace, 'alpha', 'b.txt'), 'alpha\nbeta\n')
+    if (questions) await writeFile(join(workspace, 'alpha', 'logo.bin'), Buffer.from([0, 1, 2, 3]))
 
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
     const profile = createWorkspaceProfile(workspace, questions ? 'full-auto' : 'default')
@@ -141,7 +142,13 @@ if (!process.versions.electron) {
     await click('[data-pick]')
     if (questions) {
       const id = await ui('window.copilotDesktop.getState().then(state => state.activeTabId)')
-      await checkDiffQuestions(main, id)
+      await checkDiffQuestions(main, id, {
+        commitAll: () => {
+          git(join(workspace, 'alpha'), 'add', '-A')
+          git(join(workspace, 'alpha'), 'commit', '-qm', 'Commit of the notes check')
+          return []
+        },
+      })
       assert.equal(await ui('window.__inserted.length'), 0, 'Ask never falls back to Add to prompt')
       await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true }))
       app.quit()

@@ -207,31 +207,6 @@ test('no checkpoint, with the reason, for a sparse checkout, too many files, too
   assert.equal(existsSync(join(root, storeNameFor(refused), 'git')), false, 'a refused capture starts no Git at all')
 })
 
-test('a turn records both snapshots and its state', async (t) => {
-  const made = await setup(t)
-  if (!made) return
-  const { fixture, store } = made
-  const repo = fixture.repo('turns')
-  const turn = await store.beginTurn(repo, 's', 'add a file\nwith details')
-  await store.capture(repo, 's', turn, 'before')
-  writeFileSync(join(repo, 'made.txt'), 'by the agent\n')
-  await store.capture(repo, 's', turn, 'after')
-  const [record] = (await store.turns(repo)).s!
-  assert.equal(record!.label, 'add a file')
-  assert.equal(record!.state, 'complete')
-  assert.notEqual(record!.before!.commit, record!.after!.commit)
-  assert.equal(await store.fileAt(repo, record!.before!.commit!, 'made.txt'), null)
-  assert.equal((await store.fileAt(repo, record!.after!.commit!, 'made.txt'))?.toString(), 'by the agent\n')
-
-  const second = await store.beginTurn(repo, 's', 'next')
-  assert.equal(second, 2)
-  await store.closeOpenTurns()
-  const records = (await store.turns(repo)).s!
-  assert.equal(records[1]!.state, 'incomplete')
-  assert.match(records[1]!.note ?? '', /closed during this turn/)
-  assert.equal(records[0]!.state, 'complete')
-})
-
 test('prune drops sessions Copilot no longer has, old turns and turns over the cap, and gives the space back', async (t) => {
   const made = await setup(t, { maxTurnsPerSession: 2 })
   if (!made) return
@@ -276,16 +251,18 @@ test('prune enforces the size cap, deletes a store whose folder is gone, and cle
   if (!made) return
   const { fixture, store, root } = made
   const repo = fixture.repo('cap')
-  for (let index = 0; index < 3; index++) {
-    writeFileSync(join(repo, 'blob.bin'), randomBytes(300_000))
+  const blobs = [randomBytes(300_000), randomBytes(300_000)]
+  for (const [index, blob] of blobs.entries()) {
+    writeFileSync(join(repo, 'blob.bin'), blob)
     const turn = await store.beginTurn(repo, 's', `turn ${index}`)
     await store.capture(repo, 's', turn, 'before')
     await store.capture(repo, 's', turn, 'after')
   }
   await store.prune({ sessionExists: () => true })
   const left = (await store.turns(repo)).s ?? []
-  assert.ok(left.length < 3, 'old turns went to get under the cap')
-  if (existsSync(store.storeDirectory(repo))) assert.ok(await folderBytes(store.storeDirectory(repo)) <= 500_000)
+  assert.deepEqual(left.map(turn => turn.n), [2], 'only the oldest turn went to get under the cap')
+  assert.ok(await folderBytes(store.storeDirectory(repo)) <= 500_000)
+  assert.deepEqual(await store.fileAt(repo, left[0]!.after!.commit!, 'blob.bin'), blobs[1], 'the newest turn can still be read')
 
   const vanished = fixture.repo('vanished')
   await snap(store, vanished)
@@ -476,6 +453,13 @@ test('the Turns list: newest first, with the files and the patch of a turn, read
   for (const [session, turn] of [['two', refused], ['one', running], ['one', 99], ['nobody', 1]] as const) {
     await assert.rejects(() => store.turnFiles(repo, session, turn), /no snapshots to compare/)
   }
+
+  // The app closing ends the turn that still runs, and changes no other.
+  await store.closeOpenTurns()
+  const closed = await store.turns(repo)
+  assert.deepEqual(closed.one!.map(turn => turn.state), ['complete', 'incomplete'])
+  assert.match(closed.one![1]!.note ?? '', /closed during this turn/)
+  assert.equal(closed.two![1]!.note, 'This repository needs review')
 
   // Objects that are gone (space reclaimed, or a damaged store) are reported for that turn, not as a crash.
   rmSync(join(store.storeDirectory(repo), 'git', 'objects'), { recursive: true, force: true })

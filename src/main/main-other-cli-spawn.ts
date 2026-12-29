@@ -92,16 +92,18 @@ import {
 import { skillProvisioningFailed } from './main-session-names.js'
 import {
   broadcastState,
-  cliQuotaService,
-  desktopConfig,
   guestMcp,
   otherCliHelp,
   otherCliLaunchResolution,
   otherCliMeetingArgs,
-  setTabsState,
-  tabsState,
   takeNextTabSequence,
 } from './main.js'
+import {
+  cliQuotaService,
+  desktopConfig,
+  setTabsState,
+  tabsState,
+} from './main-variables.js'
 import { discardFailedSessionTab } from './main-document-mode.js'
 import { wireSessionEvents } from './main-session-events.js'
 import {

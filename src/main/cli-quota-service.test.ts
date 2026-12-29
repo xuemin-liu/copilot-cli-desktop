@@ -34,7 +34,7 @@ test('readLatestCodexRolloutSeed walks reverse dates by mtime and reads >64 KiB 
         },
       },
     })
-    await writeFile(older, `${tokenLine}\n`)
+    await writeFile(older, `${tokenLine.replace('"used_percent":42', '"used_percent":10')}\n`)
     // Put tokenLine BEFORE an 80 KiB trailing record so a 64 KiB tail would miss it,
     // verifying our 512 KiB chunked reader drops partial leading lines and still finds it.
     await writeFile(newer, `${tokenLine}\n${bigPadding}\n`)
@@ -292,7 +292,7 @@ test('invalidateCopilotContext aborts and discards an in-flight Copilot request 
   })
 })
 
-test('decorateSnapshotForRead preserves unsupported staleReason even when an unbridged tab is running', async () => {
+test('an unsupported --settings flag stays the reported reason while its tab runs', async () => {
   await withTempDir(async (dir) => {
     const svc = new CliQuotaService({
       userDataDir: dir,
@@ -302,7 +302,7 @@ test('decorateSnapshotForRead preserves unsupported staleReason even when an unb
       getCopilotEnv: async () => ({ env: {}, providerType: 'github', offline: false }),
       getOtherCliResolution: async (cli) => ({ cli, command: cli, prefixArgs: [], resolvedPath: cli, version: '1.0.0', error: null }),
       hasOpenRegularTab: (cli) => cli === 'claude',
-      hasUnbridgedRunningTab: (cli) => cli === 'claude',
+      getRunningStatusLineTabs: () => [{ tabId: 'tab-claude-1', cli: 'claude' }],
       onChange: () => {},
       readCodexRolloutSeed: async () => null,
     })
@@ -545,8 +545,7 @@ test('successful Antigravity launch marks installed/awaiting-session, and off/on
       getCopilotEnv: async () => ({ env: {}, providerType: 'github', offline: false }),
       getOtherCliResolution: async () => null,
       hasOpenRegularTab: (cli) => [...openTabs.values()].some((c) => c === cli),
-      // Mirrors main.ts: check bridge.hasActiveUnretiredSpawnForTab rather than cleanup map membership.
-      hasUnbridgedRunningTab: (cli) => [...openTabs.entries()].some(([tabId, c]) => c === cli && !svc.bridge.hasActiveUnretiredSpawnForTab(tabId)),
+      getRunningStatusLineTabs: () => [...openTabs.entries()].map(([tabId, cli]) => ({ tabId, cli })),
       onChange: () => {},
       readCodexRolloutSeed: async () => null,
       createBridge: (onTelemetry) => new CliStatuslineBridge(dir, onTelemetry, {

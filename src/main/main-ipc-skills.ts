@@ -39,12 +39,14 @@ import {
   skillImports,
 } from './main-skills.js'
 import {
+  wsl,
+} from './main.js'
+import {
   desktopConfig,
   mainWindow,
   migrationService,
   tabsState,
-  wsl,
-} from './main.js'
+} from './main-variables.js'
 
 export function registerSkillIpc(): void {
   ipcMain.handle('desktop:copy-wsl-skills', async (event, tabId: unknown) => {

@@ -46,23 +46,25 @@ import { settleEndedTempSeat } from './main-session-start.js'
 import { tabsStoppedForShutdown } from './main-session-close.js'
 import {
   broadcastState,
+  preloadPath,
+  rendererPath,
+  settingsPreloadPath,
+  tempReviewers,
+  writeAppLog,
+} from './main.js'
+import {
   cliQuotaService,
   closePromptAbort,
   desktopConfig,
   explicitQuitRequested,
   gitService,
   migrationService,
-  preloadPath,
   projectToolService,
-  rendererPath,
   setMainWindow,
   setTabsState,
-  settingsPreloadPath,
   tabsState,
-  tempReviewers,
   updateController,
-  writeAppLog,
-} from './main.js'
+} from './main-variables.js'
 import {
   finishClosePrompt,
   hideWindowToTray,

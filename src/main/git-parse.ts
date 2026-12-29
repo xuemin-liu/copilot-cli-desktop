@@ -357,14 +357,13 @@ export interface GitWorktreeEntry {
   prunable: string | null
 }
 
-/** Parse `worktreeListArgs()` output: blank-line separated blocks of `key [value]` lines, the first being `worktree <path>`.
- * Git prints paths with forward slashes; they are returned with backslashes, as the rest of the app shows folders. */
-export function parseWorktrees(output: string, max = 200): GitWorktreeEntry[] {
+/** Parse worktree porcelain. With -z, newlines and carriage returns in paths and lock reasons are literal data. */
+export function parseWorktrees(output: string, max = 200, separator: '\n' | '\0' = '\n'): GitWorktreeEntry[] {
   const result: GitWorktreeEntry[] = []
   let current: GitWorktreeEntry | null = null
   const finish = (): void => { if (current && result.length < max) result.push(current); current = null }
-  for (const raw of output.split(String.fromCharCode(10))) {
-    const line = raw.replace(String.fromCharCode(13), '')
+  for (const raw of output.split(separator)) {
+    const line = separator === '\0' ? raw : raw.replace('\r', '')
     if (line === '') { finish(); continue }
     const space = line.indexOf(' ')
     const key = space === -1 ? line : line.slice(0, space)

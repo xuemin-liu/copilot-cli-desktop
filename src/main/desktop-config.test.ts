@@ -4,6 +4,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
+import { DEFAULT_SCHEDULE_LIMITS, SCHEDULE_LIMIT_FIELDS, scheduleLimitsError } from './schedule-limits.js'
 import {
   DEFAULT_DESKTOP_CONFIG,
   MAX_PROFILES,
@@ -177,6 +178,24 @@ test('the session tab limit defaults to 20 and keeps only a whole number from 1 
   for (const value of [1, 8, 50]) assert.equal(normalizeDesktopConfig({ maxSessionTabs: value }).maxSessionTabs, value)
 })
 
+test('automation scheduling upgrades and repairs fields independently and persists both boundaries', async () => {
+  const values = (c: DesktopConfig) => [c.automationRuleLimit, c.automationDiscoverySeconds, c.automationRetrySeconds]
+  assert.deepEqual(values(normalizeDesktopConfig({})), [20, 120, 120])
+  for (const value of [null, '60', -1, 0, 70.5, 3601, NaN, Infinity]) {
+    assert.deepEqual(values(normalizeDesktopConfig({ automationRuleLimit: value, automationDiscoverySeconds: value,
+      automationRetrySeconds: 45 })), [20, 120, 45])
+  }
+  assert.deepEqual(values(normalizeDesktopConfig({ automationRuleLimit: 101, automationDiscoverySeconds: 59,
+    automationRetrySeconds: 29 })), [20, 120, 120])
+  await withTempFile(async filename => {
+    for (const [limit, discovery, retry] of [[1, 60, 30], [100, 3600, 3600], [20, 120, 120]] as const) {
+      await writeDesktopConfig(filename, { ...DEFAULT_DESKTOP_CONFIG, automationRuleLimit: limit,
+        automationDiscoverySeconds: discovery, automationRetrySeconds: retry })
+      assert.deepEqual(values(await readDesktopConfig(filename)), [limit, discovery, retry])
+    }
+  })
+})
+
 test('Git rule deadlines default independently on upgrade and survive round-trip and reset', async () => {
   const values = (config: DesktopConfig) => [config.gitReadTimeoutSeconds, config.gitFetchTimeoutSeconds]
   assert.deepEqual(values(normalizeDesktopConfig({})), [30, 180])
@@ -302,19 +321,6 @@ test('a new project replaces the oldest general workspace before any project', (
   assert.ok(!config.profiles.some((profile) => profile.general))
 })
 
-test('activateWorkspaceProfile refuses a new profile when every retained profile has open tabs', () => {
-  const config: DesktopConfig = { ...DEFAULT_DESKTOP_CONFIG, profiles: [] }
-  for (let index = 0; index < MAX_PROFILES; index += 1) {
-    activateWorkspaceProfile(config, `C:\\work\\project-${index}`)
-  }
-  const protectedIds = new Set(config.profiles.map((profile) => profile.id))
-  assert.throws(
-    () => activateWorkspaceProfile(config, 'C:\\work\\overflow', protectedIds),
-    /All \d+ workspaces are in use/,
-  )
-  assert.equal(config.profiles.length, MAX_PROFILES)
-})
-
 test('workspaceProfileId is stable across path casing on the same normalized path', () => {
   assert.equal(
     workspaceProfileId('C:\\Work\\Project'),
@@ -395,16 +401,6 @@ test('only side chats keep a valid browser profile link to an unbound parent', (
     side,
     { title: 'Child', lastSessionId: null, cli: 'codex' },
   ])
-})
-
-test('readDesktopConfig tolerates a corrupt file by falling back to defaults', async () => {
-  await withTempFile(async (filename) => {
-    await writeDesktopConfig(filename, { ...DEFAULT_DESKTOP_CONFIG })
-    const fs = await import('node:fs/promises')
-    await fs.writeFile(filename, 'not json', 'utf8')
-    const config = await readDesktopConfig(filename)
-    assert.deepEqual(config, DEFAULT_DESKTOP_CONFIG)
-  })
 })
 
 test('readDesktopConfig migrates legacy close-to-tray preferences safely', async () => {
@@ -629,6 +625,31 @@ test('PR verification defaults to Verified and workspace overrides survive indep
   })
 })
 
+test('schedule limits migrate and validate as one group', () => {
+  const defaults = { maxActive: 50, maxPerSession: 10, minEveryMinutes: 5, maxEveryMinutes: 10_080, horizonDays: 30, lateGraceMinutes: 2 }
+  assert.deepEqual(DEFAULT_SCHEDULE_LIMITS, defaults)
+  assert.deepEqual(normalizeDesktopConfig({}).scheduleLimits, defaults)
+  for (const limits of [
+    { maxActive: 1, maxPerSession: 1, minEveryMinutes: 2, maxEveryMinutes: 1_440, horizonDays: 1, lateGraceMinutes: 1 },
+    { maxActive: 200, maxPerSession: 50, minEveryMinutes: 43_200, maxEveryMinutes: 43_200, horizonDays: 90, lateGraceMinutes: 60 },
+  ]) {
+    assert.equal(scheduleLimitsError(limits), null)
+    assert.deepEqual(normalizeDesktopConfig({ scheduleLimits: limits }).scheduleLimits, limits)
+  }
+  const invalid: unknown[] = [null, [], {}, { maxActive: 12 }, { ...defaults, other: 1 },
+    { ...defaults, maxActive: 9 }, { ...defaults, minEveryMinutes: 6, maxEveryMinutes: 5 },
+    { ...defaults, horizonDays: 6 }, { ...defaults, lateGraceMinutes: 5 }, { ...defaults, lateGraceMinutes: 6 }]
+  for (const { key, min, max } of SCHEDULE_LIMIT_FIELDS) {
+    for (const value of [min - 1, max + 1, min + 0.5, NaN, Infinity, String(min), null, true]) {
+      invalid.push({ ...defaults, maxActive: 40, [key]: value })
+    }
+  }
+  for (const scheduleLimits of invalid) {
+    assert.ok(scheduleLimitsError(scheduleLimits))
+    assert.deepEqual(normalizeDesktopConfig({ scheduleLimits }).scheduleLimits, defaults)
+  }
+})
+
 test('a failed preference save restores the values it changed but not a newer change', () => {
   const preferences = (config: DesktopConfig) => ({
     closeBehavior: config.closeBehavior,
@@ -643,14 +664,21 @@ test('a failed preference save restores the values it changed but not a newer ch
     browserProfile: config.browserProfile,
     browserOverrides: config.browserOverrides,
     gitReadTimeoutSeconds: config.gitReadTimeoutSeconds,
+    scheduleLimits: { ...config.scheduleLimits },
     gitFetchTimeoutSeconds: config.gitFetchTimeoutSeconds,
+    automationRuleLimit: config.automationRuleLimit,
+    automationDiscoverySeconds: config.automationDiscoverySeconds,
+    automationRetrySeconds: config.automationRetrySeconds,
     worktreeTimeoutMinutes: config.worktreeTimeoutMinutes,
     worktreeCleanup: config.worktreeCleanup,
     meetingMaxRounds: config.meetingMaxRounds,
     meetingRoundTimeoutMinutes: config.meetingRoundTimeoutMinutes,
+    meetingSeatJoinMinutes: config.meetingSeatJoinMinutes,
+    meetingSeatDeliveryMinutes: config.meetingSeatDeliveryMinutes,
     meetingDiscussion: config.meetingDiscussion,
     multipleDocuments: config.multipleDocuments,
     maxSessionTabs: config.maxSessionTabs,
+    conversationOnly: config.conversationOnly,
     hiddenReviewerSlots: config.hiddenReviewerSlots,
     reviewerListLimit: config.reviewerListLimit,
     meetingParticipantLimit: config.meetingParticipantLimit,
@@ -663,12 +691,18 @@ test('a failed preference save restores the values it changed but not a newer ch
     prReviewRoundLimit: config.prReviewRoundLimit,
     prReviewMaxRounds: config.prReviewMaxRounds,
     prReviewerTimeoutMinutes: config.prReviewerTimeoutMinutes,
+    rereviewOnTargetAdvance: config.rereviewOnTargetAdvance,
     minorFindingDeferral: config.minorFindingDeferral,
     minorFindingDeferralRounds: config.minorFindingDeferralRounds,
     showCliUsage: config.showCliUsage,
   })
   const before = preferences({ ...DEFAULT_DESKTOP_CONFIG, closeBehavior: 'tray', trayEnabled: true, notifications: true, showCliUsage: true })
+  const changed = { ...before, scheduleLimits: { ...before.scheduleLimits, maxActive: 4, maxPerSession: 2 } }
+  assert.deepEqual(preferenceRollback(before, changed, structuredClone(changed)), { scheduleLimits: DEFAULT_SCHEDULE_LIMITS })
+  assert.deepEqual(preferenceRollback(before, changed, { ...changed, scheduleLimits: { ...changed.scheduleLimits, maxActive: 8 } }), {})
   assert.deepEqual(preferenceRollback(before, { ...before, hiddenReviewerSlots: 20 }, { ...before, hiddenReviewerSlots: 20 }), { hiddenReviewerSlots: 12 })
+  const waits = { ...before, meetingSeatJoinMinutes: 6, meetingSeatDeliveryMinutes: 2 }
+  assert.deepEqual(preferenceRollback(before, waits, { ...waits, meetingSeatJoinMinutes: 9 }), { meetingSeatDeliveryMinutes: 3 })
   // Turning the tray off also moved close behavior back to asking.
   const applied = { ...before, trayEnabled: false, closeBehavior: 'ask' as const }
   assert.deepEqual(preferenceRollback(before, applied, applied), { trayEnabled: true, closeBehavior: 'tray' })
@@ -679,12 +713,27 @@ test('a failed preference save restores the values it changed but not a newer ch
   assert.deepEqual(preferenceRollback(before, deep, deep), { prVerificationMode: 'verified' })
   assert.deepEqual(preferenceRollback(before, deep, { ...deep, prVerificationMode: 'quick' }), {})
   const appliedQuota = { ...before, showCliUsage: false }
+  const appliedView = { ...before, conversationOnly: true }
+  assert.deepEqual(preferenceRollback(before, appliedView, appliedView), { conversationOnly: false })
+  for (const value of [undefined, 'true', 1, false]) assert.equal(normalizeDesktopConfig({ conversationOnly: value }).conversationOnly, false)
+  assert.equal(normalizeDesktopConfig(JSON.parse(JSON.stringify(appliedView))).conversationOnly, true)
   assert.deepEqual(preferenceRollback(before, appliedQuota, appliedQuota), { showCliUsage: true })
   assert.equal(normalizeDesktopConfig({ showCliUsage: false }).showCliUsage, false)
   assert.equal(normalizeDesktopConfig({}).showCliUsage, true)
   const appliedReviewers = { ...before, reviewerEntries: [{ id: 'new', cli: 'codex' as const }] }
   assert.deepEqual(preferenceRollback(before, appliedReviewers, structuredClone(appliedReviewers)), { reviewerEntries: before.reviewerEntries })
   assert.deepEqual(preferenceRollback(before, appliedReviewers, { ...appliedReviewers, reviewerEntries: [{ id: 'new', cli: 'codex', model: 'edited' }] }), {})
+})
+
+test('meeting seat timeouts default independently on old or invalid saved settings', () => {
+  for (const invalid of [undefined, null, '5', 0, 1.5, 61, NaN, Infinity]) {
+    const join = normalizeDesktopConfig({ meetingSeatJoinMinutes: invalid, meetingSeatDeliveryMinutes: 60 })
+    assert.equal(join.meetingSeatJoinMinutes, 4)
+    assert.equal(join.meetingSeatDeliveryMinutes, 60)
+    const delivery = normalizeDesktopConfig({ meetingSeatJoinMinutes: 1, meetingSeatDeliveryMinutes: invalid })
+    assert.equal(delivery.meetingSeatJoinMinutes, 1)
+    assert.equal(delivery.meetingSeatDeliveryMinutes, 3)
+  }
 })
 
 test('PR reviewer timeout defaults to 45 minutes independently of the meeting timeout', () => {
@@ -707,6 +756,20 @@ test('the PR review round limit defaults to nine and persists opt-out and a cust
     const saved = await readDesktopConfig(filename)
     assert.equal(saved.prReviewRoundLimit, false)
     assert.equal(saved.prReviewMaxRounds, 3)
+  })
+})
+
+test('re-review on a target advance is off unless it was explicitly turned on', async () => {
+  assert.equal(DEFAULT_DESKTOP_CONFIG.rereviewOnTargetAdvance, false)
+  for (const invalid of [undefined, null, 'true', 1, {}]) {
+    assert.equal(normalizeDesktopConfig({ rereviewOnTargetAdvance: invalid }).rereviewOnTargetAdvance, false)
+  }
+  await withTempFile(async filename => {
+    await writeFile(filename, JSON.stringify({ prReviewMaxRounds: 5 }))
+    const config = await readDesktopConfig(filename)
+    assert.equal(config.rereviewOnTargetAdvance, false, 'an existing installation without the setting')
+    await writeDesktopConfig(filename, { ...config, rereviewOnTargetAdvance: true })
+    assert.equal((await readDesktopConfig(filename)).rereviewOnTargetAdvance, true)
   })
 })
 

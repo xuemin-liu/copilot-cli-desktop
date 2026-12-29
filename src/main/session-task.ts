@@ -2,6 +2,7 @@ import type { PermissionPreset } from './permission-presets.js'
 import type { SessionActivity } from './session-activity.js'
 import type { SessionLifecycleStatus } from './types.js'
 import { sessionCliLabel, type OtherCli } from './session-cli.js'
+import type { PerCliConfig } from './agent-cli-settings.js'
 import type { Composer } from './terminal-activity.js'
 
 /**
@@ -36,6 +37,15 @@ export interface SessionTaskState {
   typing: boolean
   /** The terminal has bracketed paste on, so a multi-line task arrives as one paste instead of a line at a time. */
   bracketedPaste: boolean
+}
+
+/** Why a session cannot be asked to change files, or undefined when it can. */
+export function fixBlocker(tab: { cli?: OtherCli | undefined; sessionPermissionPreset?: PermissionPreset | null | undefined
+  otherCliConfig?: PerCliConfig | undefined; sideChat?: boolean | undefined; reviewer?: unknown; tempReviewer?: unknown }): string | undefined {
+  const { approval, sandbox } = tab.otherCliConfig ?? {}
+  const readsOnly = tab.sideChat || tab.reviewer || tab.tempReviewer ||
+    (tab.cli ? approval === 'plan' || (tab.cli === 'codex' && sandbox === 'read-only' && approval !== 'allow-all') : tab.sessionPermissionPreset === 'read-only')
+  return readsOnly ? 'This session can only read files. Switch to a session that can edit them to ask for a fix.' : undefined
 }
 
 const MAX_TASK_CHARS = 12_000
@@ -215,23 +225,46 @@ export interface NotesRequestState {
   heldInput: boolean
   reservedTurn: boolean
   bridgeReady: boolean
+  /** Only a WSL inline question that needed extra verification carries this through Enter. */
+  wslProof?: 'idle' | 'active' | 'unavailable' | 'changed' | 'expired'
 }
 
-/** Why a request for diff notes cannot be typed and sent now, or null when it can. A `/command` that may have left a panel
- * open does not count: the box is seen empty and in use before the paste, and seen holding the paste before Enter. */
+/** Keep the existing paste reason priority, but retain every failed check without retaining the composer text. */
+export function notesRequestChecks(state: NotesRequestState) {
+  const checks: [keyof NotesRequestState, NotesRequestPasteReason, boolean][] = [
+    ['turnRunning', 'busy', !state.turnRunning],
+    ['tabStatus', 'busy', state.tabStatus === 'running'],
+    ['sessionStatus', 'busy', state.sessionStatus === 'running'],
+    ['approvalPending', 'busy', !state.approvalPending],
+    ['inputTransitionPending', 'busy', !state.inputTransitionPending],
+    ['heldInput', 'busy', !state.heldInput],
+    ['reservedTurn', 'busy', !state.reservedTurn],
+    ['draftEmpty', 'draft', state.draftEmpty],
+    ['composer', state.composer?.state === 'text' ? 'draft' : 'unverified', state.composer?.state === 'empty'],
+    ['acceptsInput', 'unverified', state.acceptsInput],
+    ['bracketedPaste', 'unverified', state.bracketedPaste],
+    ['activeOwner', 'unverified', state.activeOwner],
+    ['sameRecipient', 'unverified', state.sameRecipient],
+    ['trustBlocked', 'unverified', !state.trustBlocked],
+    ['draftQuiet', 'unverified', state.draftQuiet],
+    ['beforeFirstEnter', 'unverified', !state.beforeFirstEnter],
+    ['awaitingConversation', 'unverified', !state.awaitingConversation],
+    ['dialogOpen', 'unverified', !state.dialogOpen],
+    ['bridgeReady', 'unverified', state.bridgeReady],
+    ['wslProof', 'unverified', state.wslProof === undefined || state.wslProof === 'idle'],
+  ]
+  const failed = checks.filter(([, , passed]) => !passed)
+  return { reason: failed[0]?.[1] ?? null, failed: failed.map(([name]) => name) }
+}
+
 export function notesRequestBlocker(state: NotesRequestState): NotesRequestPasteReason | null {
-  if (state.turnRunning || state.tabStatus !== 'running' || state.sessionStatus !== 'running' || state.approvalPending
-    || state.inputTransitionPending || state.heldInput || state.reservedTurn) return 'busy'
-  if (!state.draftEmpty || state.composer?.state === 'text') return 'draft'
-  if (state.composer?.state !== 'empty' || !state.acceptsInput || !state.bracketedPaste || !state.activeOwner || !state.sameRecipient
-    || state.trustBlocked || !state.draftQuiet || state.beforeFirstEnter || state.awaitingConversation || state.dialogOpen
-    || !state.bridgeReady) return 'unverified'
-  return null
+  return notesRequestChecks(state).reason
 }
 
 function notesRecipientUnchanged(state: NotesRequestState): boolean {
   return !state.turnRunning && state.acceptsInput && state.bracketedPaste && state.activeOwner && state.sameRecipient
     && !state.trustBlocked && !state.dialogOpen && !state.inputTransitionPending && !state.reservedTurn && state.bridgeReady
+    && (state.wslProof === undefined || state.wslProof === 'idle')
 }
 
 /** Whether Enter would still reach the session, conversation and window the paste went to. */
@@ -244,15 +277,16 @@ export type NotesRequestSubmit =
   | { result: 'sent'; typed?: string }
   /** The text is in the box, but was not seen there in time: the person checks it and presses Enter. */
   | { result: 'pasted'; typed?: string }
-  /** The session, its window or the open diff changed after the paste: nothing was submitted. */
+  /** The session or its window changed after the paste, or the request ended: nothing was submitted. */
   | { result: 'changed'; typed?: string }
   /** Nothing was typed. */
   | { result: 'paste'; reason: NotesRequestPasteReason }
 
 export interface NotesRequestController {
   read(pasted?: string): NotesRequestState
-  /** The diff the session would read now, against the one asked about. `missing` while the panel is loading it again. */
-  diff(): 'same' | 'missing' | 'different'
+  beforePaste?(state: NotesRequestState, checks: ReturnType<typeof notesRequestChecks>): void
+  /** Whether the request still stands for the diff that was asked about. */
+  diff(): 'same' | 'different'
   /** Hold back the person's keys until the outcome is known. */
   beginHold(): void
   holding(): boolean
@@ -275,8 +309,10 @@ const NOTES_REQUEST_SETTLE_MS = 15_000
  * there after a doubtful paste is the person's to look at.
  */
 export async function runNotesRequestSubmit(text: string, controller: NotesRequestController): Promise<NotesRequestSubmit> {
-  const reason = notesRequestBlocker(controller.read())
-  if (reason) return { result: 'paste', reason }
+  const state = controller.read()
+  const checks = notesRequestChecks(state)
+  controller.beforePaste?.(state, checks)
+  if (checks.reason) return { result: 'paste', reason: checks.reason }
   const now = controller.now ?? Date.now
   const sequence = taskPasteSequence(text)
   const pasted = sequence.slice('\u001b[200~'.length, -'\u001b[201~'.length)
@@ -291,14 +327,13 @@ export async function runNotesRequestSubmit(text: string, controller: NotesReque
       let sent = false
       try {
         const state = controller.read(controller.holding() ? pasted : undefined)
-        const diff = controller.diff()
         const ready = notesRequestUnchanged(state)
         // A split repaint can set the approval badge before the paste can be verified. Only wait, under the same deadline.
         const waiting = state.approvalEchoPending && state.tabStatus === 'approval-needed' && state.sessionStatus === 'approval-needed'
           && notesRecipientUnchanged(state)
-        if (!controller.holding() || (!ready && !waiting) || diff === 'different') {
+        if (!controller.holding() || (!ready && !waiting) || controller.diff() === 'different') {
           finishWithHeldInput('changed')
-        } else if (ready && diff === 'same' && pasteLanded(state.composer, pasted)) {
+        } else if (ready && pasteLanded(state.composer, pasted)) {
           controller.writeEnter()
           sent = true
           controller.releaseHeld()

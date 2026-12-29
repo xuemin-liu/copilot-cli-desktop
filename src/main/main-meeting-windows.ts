@@ -29,16 +29,18 @@ import type { TempReviewerGroupView } from './types.js'
 import { guestRoot } from './main-wsl-meetings.js'
 import { meetingViews } from './main-meeting-commands.js'
 import {
-  desktopConfig,
-  guestEndpointWrite,
   guestMailbox,
   guestMcp,
-  mainWindow,
   meetingControl,
   meetingReviewers,
+} from './main.js'
+import {
+  desktopConfig,
+  guestEndpointWrite,
+  mainWindow,
   multipleDocuments,
   tabsState,
-} from './main.js'
+} from './main-variables.js'
 import { sessionWindowId } from './main-session-windows.js'
 
 function stripDocumentId(event: IpcMainInvokeEvent): string | null {

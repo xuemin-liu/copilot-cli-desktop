@@ -1,6 +1,7 @@
 import { deliveryStartAllowed, readDeliveryTarget, type DeliveryGrant, type DeliveryTarget } from './deliver-pr.js'
 import { parseAnyPullRequestInput } from './pr-temp-reviewers.js'
 import { isBlockingHead, isPrReviewRecordId } from './pr-review-limit.js'
+import { pauseAdvice, pauseNextStep, UNCHECKED_MERGE, type ReviewPauseView } from './pr-review-pause.js'
 import type { TempReviewerGroupView } from './types.js'
 import type { WslHostPrompt, WslPrAction } from './wsl-protocol.js'
 import { fullCommit, reviewRepository } from './wsl-review-repo.js'
@@ -80,16 +81,36 @@ export class WslDelivery {
   }
 }
 
+function retained(value: unknown) {
+  const { reviewedHead, reviewedBase, liveBase } = (value ?? {}) as Record<string, string>
+  return [reviewedHead, reviewedBase, liveBase].every(sha => fullCommit(sha)) ? { reviewedHead, reviewedBase, liveBase } : null
+}
+
+function safePause(value?: ReviewPauseView) {
+  if (!value || !['checking', 'missing', 'unverified', 'old-git', 'conflict', 'clean', 'updated', 'rewritten', 'closed', 'retargeted'].includes(value.state)) return
+  const { state, live, blocked } = value
+  const pause: ReviewPauseView = {
+    state, waitingForSeats: value.waitingForSeats === true, atLimit: value.atLimit === true,
+    ...(live && fullCommit(live.head) && fullCommit(live.base) && { live: { head: live.head, base: live.base } }),
+    ...(value.conflictSeen === true && { conflictSeen: true }),
+    ...(blocked && ['capacity', 'configuration', 'authorization'].includes(blocked) && { blocked }),
+  }
+  return { ...pause, advice: pauseAdvice(pause), nextStep: pauseNextStep(pause) }
+}
+
 /** Exclude Windows paths, host credentials, tab references and free-form diagnostics. */
 export function wslPrStatus(payload: string): string {
   const { done, outcome, retryOf, roundLimit, dismissedReviewerTags, allSeatsSettledForRound, allApprovedCurrentHead,
-    skippedSeatsForHead, expectedReviewerTags, requireExactReviewerTags, minorDeferral, obsolete, group } = JSON.parse(payload)
+    skippedSeatsForHead, expectedReviewerTags, requireExactReviewerTags, minorDeferral, obsolete, rereviewOnTargetAdvance, retainedReview, group } = JSON.parse(payload)
   const { repository, prLabel, prNumber, prUrl, head, base, stage, round, seats, awaitingConsent } = group as TempReviewerGroupView
   return JSON.stringify({ done, outcome, retryOf, roundLimit, dismissedReviewerTags, allSeatsSettledForRound, allApprovedCurrentHead,
     skippedSeatsForHead, expectedReviewerTags, requireExactReviewerTags, minorDeferral, obsolete: Boolean(obsolete),
-    group: { repository, prLabel, prNumber, prUrl, head, base, stage, round, outcome, awaitingConsent,
-      seats: seats.map(({ id, label, tag, cli, verdict, checkedOut, needsAttention, error }) => ({
+    rereviewOnTargetAdvance: rereviewOnTargetAdvance === true, retainedReview: retained(retainedReview),
+    group: { repository, prLabel, prNumber, prUrl, head, base, stage, round, outcome, awaitingConsent, pause: safePause(group.pause),
+      ...(group.notice === UNCHECKED_MERGE && { notice: UNCHECKED_MERGE }),
+      seats: seats.map(({ id, label, tag, cli, verdict, checkedOut, needsAttention, error, explained }) => ({
         id, label, tag, cli, verdict, checkedOut: fullCommit(checkedOut) ? checkedOut : null, needsAttention,
+        ...(explained === true && { explained: true }),
         error: error ? 'Inspect this reviewer in Desktop.' : null,
       })) } })
 }

@@ -11,6 +11,7 @@
 import { withLocalGitWorktreeLock } from './pr-review-launch.js'
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import {
   app,
   session as electronSession,
@@ -18,10 +19,17 @@ import {
 } from 'electron'
 import {
   inspectDesktopWorktree,
-  removalIsSafe,
+  isDesktopWorktreeFolder,
   removeDesktopWorktree,
+  sameCleanupPreview,
   worktreeCleanupDecision,
+  WorktreeKeptError,
 } from './session-worktree-cleanup.js'
+import {
+  exists,
+  keepReason,
+  sameRegistration,
+} from './session-worktree-operation.js'
 import {
   GitRunner,
   resolveGitExecutable,
@@ -128,27 +136,29 @@ import {
 } from './main-session-close.js'
 import {
   broadcastState,
-  cliQuotaService,
   copilotSessionStored,
-  desktopConfig,
-  followups,
   launchId,
   linuxWorktrees,
   meetingControl,
   meetingHub,
   meetingReviewers,
-  multipleDocuments,
   projectTools,
-  projectToolService,
   saveClosedSessionPreview,
   sessionLogs,
+  tempReviewers,
+  writeAppLog,
+} from './main.js'
+import {
+  cliQuotaService,
+  desktopConfig,
+  followups,
+  multipleDocuments,
+  projectToolService,
   setTabsState,
   setWorktreeCleanupQueue,
   tabsState,
-  tempReviewers,
   worktreeCleanupQueue,
-  writeAppLog,
-} from './main.js'
+} from './main-variables.js'
 import { gitServiceInstance } from './main-git-service.js'
 import {
   reviewReservations,
@@ -434,50 +444,69 @@ function cleanUpSessionWorktree(tab: DesktopSessionTab): void {
     return
   }
   const folder = ownedSessionWorktree(tab)
-  if (!folder) return
+  if (!folder || !isDesktopWorktreeFolder(folder)) return
   if (desktopConfig.worktreeCleanup === 'keep') return
   const log = (message: string): void => { void writeAppLog(message).catch(() => {}) }
+  const notify = (title: string, message: string): void => {
+    log(`${title}: ${message} (${folder})`)
+    // A rejected queue would skip every later cleanup.
+    try { showNotification(title, `${message}\n${folder}`.trim()) }
+    catch (error) { log(`Could not show a notification: ${String(error)}`) }
+  }
+  const kept = async (reason: string): Promise<void> => {
+    const present = await exists(folder).catch(() => null)
+    if (present !== false) notify(present ? 'Worktree kept' : 'Worktree cleanup skipped', reason)
+  }
+  const unavailable = async () => shuttingDown() || desktopConfig.worktreeCleanup === 'keep' || await openTabUsesFolder(folder)
+  const owned = async () => {
+    if (!tab.ownsLaunchWorktree) return true
+    // Dormant tabs may only have a saved path. Verify it still names a linked checkout of this project.
+    const profile = desktopConfig.profiles.find(entry => entry.id === tab.workspaceProfileId)
+    const linked = profile && !profile.wsl && await resolveLinkedWorktree(profile.path, folder)
+    return !!linked && samePath(linked.root, folder)
+  }
   setWorktreeCleanupQueue(worktreeCleanupQueue.then(async () => {
-    if (shuttingDown() || await openTabUsesFolder(folder)) return
-    if (tab.ownsLaunchWorktree) {
-      // Dormant tabs may only have a saved path. Verify it still names a linked checkout of this project.
-      const profile = desktopConfig.profiles.find(entry => entry.id === tab.workspaceProfileId)
-      const linked = profile && !profile.wsl && await resolveLinkedWorktree(profile.path, folder)
-      if (!linked || !samePath(linked.root, folder)) return
-    }
+    if (await unavailable()) return
+    if (!await owned()) return kept(keepReason('unknown'))
     const executable = await resolveGitExecutable()
-    if (!executable) return
+    if (!executable) return kept('Git is unavailable. Check this worktree with git status before removing it.')
     const runner = new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: join(app.getPath('userData'), 'git-no-hooks') })
     const runGit = (request: Parameters<GitRunner['run']>[0]): ReturnType<GitRunner['run']> => runner.run(request)
-    const state = await inspectDesktopWorktree(folder, runGit)
-    if (!state) { log(`Kept the worktree of a closed session; it could not be checked: ${folder}`); return }
+    const inspect = () => inspectDesktopWorktree(folder, runGit).catch(() => null)
+    let state = await inspect()
+    // A just-stopped CLI may still be releasing a lock. Never wait for a paused operation or hold a lock while waiting.
+    if (state?.operation === 'busy' && !state.locked) {
+      await delay(1000)
+      if (await unavailable()) return
+      if (!await owned()) return kept(keepReason('unknown'))
+      const retry = await inspect()
+      if (!retry || !sameRegistration(state.registration, retry.registration)) return kept(keepReason('unknown'))
+      state = retry
+    }
+    if (!state) return kept(keepReason('unknown'))
+    if (state.operation !== 'idle') return kept(keepReason(state.operation))
     const decision = worktreeCleanupDecision(desktopConfig.worktreeCleanup, state)
     const asked = decision === 'ask'
     if (decision === 'keep' || (asked && !await askToRemoveWorktree(state))) return
-    // The prompt can stay open a long time: a tab may have started there, or the worktree changed, since it was read.
-    if (shuttingDown() || await openTabUsesFolder(folder)) return
-    const remove = async (): Promise<void> => {
-      const current = await inspectDesktopWorktree(folder, runGit)
-      if (!current || current.locked || current.head !== state.head || current.branch !== state.branch || current.changes !== state.changes
-        || (!asked && !removalIsSafe(current))) {
-        log(`Kept the worktree of a closed session; it changed while it was being checked: ${folder}`)
-        return
-      }
-      const removed = await withSessionWorktree(folder, () => withLocalGitWorktreeLock(runner, current.mainPath, async () => {
-        if (shuttingDown() || await openTabUsesFolder(folder)) return null
-        return removeDesktopWorktree(current, runGit, { trash: (path) => shell.trashItem(path) })
-      }))
-      if (!removed) return
-      const { branchDeleted } = removed
-      log(`Removed the worktree of a closed session${branchDeleted ? ' and its branch' : ''}: ${current.path}`)
-    }
-    // The first Git panel can open while the trash operation is still pending.
+    if (await unavailable()) return
+    // Either the prompt or a lock wait can outlive the preview. Inspect inside all three guards.
     const service = gitServiceInstance()
-    if (service) await service.withWorktreeRemoval(folder, remove)
-  }).catch((error: unknown) => {
-    log(`Could not remove the worktree of a closed session (${folder}): ${String(error)}`)
-    // A rejected queue would skip every later cleanup, so a failing notification must not reject it.
-    try { showNotification('Worktree cleanup failed', `${error instanceof Error ? error.message : ''}\n${folder}`.trim()) }
-    catch (notifyError) { log(`Could not show a notification: ${String(notifyError)}`) }
+    if (!service) return
+    const remove = async (): Promise<void> => {
+      if (await unavailable()) return
+      if (!await owned()) return kept(keepReason('unknown'))
+      const current = await inspect()
+      if (!current) return kept(keepReason('unknown'))
+      if (current.operation !== 'idle') return kept(keepReason(current.operation))
+      if (!sameCleanupPreview(state, current)) return kept('The worktree changed. Check git status before removing it.')
+      if (await unavailable() || (!asked && worktreeCleanupDecision(desktopConfig.worktreeCleanup, current) !== 'remove')) return
+      const removed = await removeDesktopWorktree(current, runGit, { trash: (path) => shell.trashItem(path) })
+      log(`Removed the worktree of a closed session${removed.branchDeleted ? ' and its branch' : ''}: ${current.path}`)
+      if (removed.warning) notify('Worktree removed', removed.warning)
+    }
+    await service.withWorktreeRemoval(folder, () => withSessionWorktree(folder, () => withLocalGitWorktreeLock(runner, state.mainPath, remove)))
+  }).catch(async (error: unknown) => {
+    if (error instanceof WorktreeKeptError) return kept(error.message)
+    notify('Worktree cleanup failed', error instanceof Error ? error.message : String(error))
   }))
 }

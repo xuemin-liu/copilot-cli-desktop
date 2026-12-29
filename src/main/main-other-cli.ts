@@ -78,7 +78,6 @@ import type {
 import { guestRoot } from './main-wsl-meetings.js'
 import {
   bundledPrWorkflows,
-  desktopConfig,
   getModelCatalog,
   meetingTabTag,
   modelCatalogs,
@@ -88,8 +87,11 @@ import {
   persistConfig,
   sessionFolderChecks,
   state,
-  tabsState,
 } from './main.js'
+import {
+  desktopConfig,
+  tabsState,
+} from './main-variables.js'
 import { startOtherCliTab } from './main-other-cli-spawn.js'
 import {
   managedTabs,

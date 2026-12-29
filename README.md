@@ -17,6 +17,8 @@ handle, only input/output/resize events.
 
 ## Features
 
+- **[Conversation Only](#conversation-only)** lets you read your prompts and final answers above the running CLI's input.
+  Switch back to **Full Terminal** for the complete output.
 - **[WSL workspaces](#wsl-workspaces)** on Windows open a Linux folder in a local distribution and run sessions,
   terminals, file previews and Git there.
 - **Task outcomes** work with every detected Copilot CLI version. They track submitted work locally and accept structured
@@ -40,8 +42,9 @@ handle, only input/output/resize events.
 - **Keep going** (the tapping hand in a Copilot session's header) nudges an agent that stops after one item of its task list to
   continue, after a wait you choose, until it reports, says `KEEP-GOING: DONE`, stops making progress, or uses up its
   nudges; typing in the session turns it off. **Scheduled prompts** send a message of yours to the session at a set
-  time, once or every N minutes, while Desktop runs and the session is idle; a one-time prompt more than two minutes
-  late (Desktop was closed or the computer slept) waits for you in Needs you, and a repeat skips missed times. See [keep going](docs/keep-going.md) and [scheduled prompts](docs/scheduled-prompts.md).
+  time, once or every N minutes, while Desktop runs and the session is idle. Beyond the grace period (two minutes by
+  default), a one-time prompt waits in Needs you and a repeat skips missed times. Adjust quotas and timing under
+  **Settings → Advanced schedule limits**. See [keep going](docs/keep-going.md) and [scheduled prompts](docs/scheduled-prompts.md).
 - **Needs you** collects approvals, crashed sessions, and paused review meetings across open projects. Open an item
   to reach its session; seeing it does not dismiss the underlying approval or question.
 - **Export and import your setup** from Settings → Migration: move CLI settings,
@@ -255,6 +258,9 @@ handle, only input/output/resize events.
   the other choices. Desktop leaves existing checkouts and those used by another tab alone.
   For local projects, Desktop deletes the generated branch only if another branch contains
   its commits and sends changed worktrees to the Recycle Bin only after confirmation.
+  Desktop keeps a worktree if it detects an unfinished Git operation or cannot verify
+  the operation state, even after confirmation. Run `git status` in that worktree
+  and finish or abort any paused operation before removing it.
   [WSL workspaces](#wsl-workspaces) keep changed worktrees, including those with ignored
   files or unique commits. Linux removal is permanent.
 - A Copilot management center that can install, repair, and update the official
@@ -320,6 +326,23 @@ See [Google's Antigravity installation guide](https://antigravity.google/docs/ge
 
 `pnpm other-cli:check` checks how the desktop launches and restarts these tabs. It uses Claude Code and Codex CLI
 with isolated homes, and a local executable fixture for `agy`.
+
+## Conversation Only
+
+Select **Show Conversation Only** (speech bubbles) in the session toolbar. Type in the CLI's usual input.
+The reader shows saved prompts and confirmed final answers, including Markdown, code and links. **Working…**
+indicates a turn in progress. Click **Full Terminal** to see commands, tool output and progress at any time.
+Switching views keeps the running process, draft, terminal size and scrollback. To type after selecting
+text in the reader, click the CLI input or press Escape.
+
+Choose **Settings → Window and startup → Default session view** to set the default. It starts at **Full Terminal**.
+A toolbar choice overrides the default for that open tab, including in its own window. Reopening a closed session
+uses the default and reads the CLI's history again.
+
+Desktop reveals the terminal for approvals, questions, errors and unrecognized input layouts. Respond there
+as usual. When Desktop can identify the CLI input again it restores the reader. If the session cannot be
+verified, the toolbar explains why the terminal is visible. An interrupted or unconfirmed turn can have a
+prompt with no answer. See [CLI and platform support](docs/conversation-only.md) for details.
 
 ## Switch AI agent
 
@@ -662,10 +685,33 @@ A meeting lets several sessions review one session's plan or local changes witho
   reviewer's role, and what the meeting has cost so far (the AI credits, and premium requests if any, its sessions used
   since they joined, read from each session's own usage records), with **Transcript** and **Stop**.
   A meeting pauses at its round limit (Settings, default 6) and asks whether to allow 3 more rounds. A round stops waiting
-  for a reviewer after the round timeout (Settings, default 10 minutes).
+  for a reply after the round timeout (Settings, default 10 minutes). A message still waiting for delivery can extend the round.
+- **Meeting reviewer timeouts** under Settings → Automation & Review apply to local hidden reviewers and background
+  Session Chat participants. Each field accepts 1–60 whole minutes and has its own **Reset** button.
+  - **Join** defaults to 4 minutes per reviewer, starting after its session launches. Checkout preparation is separate.
+    A reviewer that misses the deadline fails to join. Use **Peek**, **Retry** or **Dismiss** in the meeting details.
+  - **Delivery** defaults to 3 minutes per continuous stall for interactive Copilot reviewers. If a message cannot be
+    typed or its receipt cannot be confirmed in time, the reviewer leaves the meeting. Its tab stays available for **Peek**.
+  - Changes apply to new join attempts (including retries) and the next delivery stall. Active waits keep their deadlines.
+    WSL Linux workers join directly and use neither timer. Meeting round and PR reviewer timeouts have separate settings.
+  - For **WSL review meetings and local reviews**, the host waits for the configured round time.
+    Each Linux reviewer gets one limit across all its source reads for that post, discussion or vote.
+    To allow late answers, the worker stops after the greater of 10 minutes or the round time, plus one minute.
+    Windows allows another minute for the worker to return its result. With a 20-minute round, those limits
+    are 21 and 22 minutes. WSL Session Chat and PR reviewers retain their separate 10-minute CLI limit per invocation.
+  - `COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS` and `COPILOT_DESKTOP_MEETING_SEAT_DELIVERY_MS` override the respective
+    saved values when set to 1,000–3,600,000 milliseconds. Settings shows the effective limit and flags ignored values
+    outside that range or invalid numbers. You can edit or reset the saved value while an override is active.
+    Remove the override and restart Desktop to use the saved value.
 - **PR reviewer timeout** under Settings → Reviewers gives each pull request reviewer 1–120 minutes per round
   (default 45). Changes apply to new rounds and retries. Setting `COPILOT_DESKTOP_REVIEWER_TIMEOUT_MS` to a value
   from 500 to 2147483647 milliseconds overrides this preference.
+- **Require re-review when the target branch advances without conflicts** (Settings → Reviewers, off by default):
+  when off, a completed PR review is kept if only the same target branch moved forward and the PR head did not change. Desktop
+  rechecks the live branches, history, the exact merge, the host's answer and every approval, both when the review finishes and
+  before the merge. It reports the reviewed base and the live base, because the new target commits were not reviewed. A new
+  head, conflict, retarget or rewritten history always needs a fresh review. This needs Git 2.38 or later and the
+  target commit fetched locally. Turn it on to review every new target revision.
 - **Test evidence** in a GitHub PR reviewer run (including ended runs in the strip) uses the signed-in GitHub CLI
   on demand. It lists check runs and PR artifacts for the reviewed commit, with unassociated artifacts shown separately.
   Links open GitHub in your browser. A report alone cannot tell you whether tests passed, and checks can run without a report.
@@ -759,6 +805,8 @@ Desktop runs each configured reviewer in the same distribution, in a private det
 of the Linux commit. A trusted repository with a local commit is enough, including a linked worktree.
 No remote, Windows clone or Windows Git credentials are required. Install and sign in to the selected
 Linux CLIs first. Desktop sends the verified snapshot to each read-only reviewer on standard input.
+For Copilot reviewers, Desktop disables account history sync and checks that the CLI received the
+complete prompt and returned the expected receipt. Copilot can still save the review in its local session history.
 If startup fails, correct the reported problem and choose **Retry**. Changed files or settings need a
 fresh request. A reviewer replaced during a round needs a new full round before sign-off.
 Closing the meeting stops reviewers and removes clean private checkouts. Inspect any path Desktop
@@ -784,6 +832,10 @@ desktop starts one hidden session for each row under **Settings → Reviewers**.
 Each row follows that workspace's model and reasoning settings unless you choose overrides. You can add the same CLI more than once.
 
 #### Reviewer capacity
+
+To try limiting **local builds, Electron or WSL tests** across worktrees, see the
+[opt-in local check pilot](docs/delivery-timing.md#limit-local-checks). These limits start off
+and operate independently of delivery workers and reviewer slots.
 
 Under **Settings → Reviewers**, check how many hidden slots are in use and how many are available.
 Choose **Save reviewer limits** to apply changes to future launches and retries without restarting.
@@ -829,9 +881,8 @@ The refusal leaves the round number and inspection evidence unchanged.
   asking again. Manual attendees retain separate access controls.
 - PR reviewers can use existing repository configuration. Desktop stops before launching a PR revision
   with changed CLI or MCP startup configuration or an incomplete configuration scan.
-- **Round 1 waits** until each hidden reviewer has joined or failed to, so a fast reviewer does not answer alone. Each
-  reviewer has four minutes from its own start to join; the preparation of the
-  checkouts come before that.
+- **Round 1 waits** until each hidden reviewer has joined, failed or been dismissed. You can adjust the join
+  timeout in Settings → Automation & Review.
 - **The meeting's details** (its chip in the strip above the terminal) show each seat: joining, in the meeting, failed or
   left, with **Peek** to look at its terminal, **Retry** to start it again (it joins from the next round), **Dismiss**, and **Stop** for all of them. A
   seat that fails says why.
@@ -1166,6 +1217,8 @@ macOS asks you to confirm the first time you open the app (System Settings → P
 
 ## Development
 
+See the [maintainer checklist](PROJECT_HEALTH.md) for test coverage, failure triage and the weekly review.
+
 The proposed [task and automation workflow plan](docs/task-workflows-plan.md) covers attention, task outcomes,
 durable handoffs, and opt-in GitHub follow-ups. It describes future work, not currently available features.
 
@@ -1179,8 +1232,37 @@ corepack pnpm start
 ```
 
 Before pushing, run `corepack pnpm typecheck`. It checks the one-name-per-line import
-convention in `src/main/main.ts` and `main-*.ts` before TypeScript runs. For a quick
-check while editing, `corepack pnpm check:imports` runs that same test without a build.
+convention in `src/main/main.ts`, `main-*.ts` and the main lifecycle test files
+(`main-lifecycle*.suite.ts`), that `main-lifecycle.suite.ts` lists every area file, and
+that `src/main/main-variables.ts` loads neither `main.ts`, another `main-*.ts` file nor
+`electron`, before TypeScript runs. That file holds the variables the main process shares
+(`desktopConfig`, `tabsState`, the windows and services), each with a setter: import them
+from there, not from `main.ts`, and read them inside functions only. For a quick check while editing, `corepack pnpm check:imports`
+runs those same tests without a build.
+
+A call from a page to the main process is defined once, in the file of its area in
+`src/bridge/`: `src/bridge/meetings.ts` goes with `src/main/main-ipc-meetings.ts`, and so on;
+`settings-*.ts` are the calls of the Settings window. The file holds the type of the call in
+its interface and, below it, the function the page calls, which names the channel. To add a
+call, add both there and `ipcMain.handle` with the same channel name, written out in quotes,
+in the handler file; `window.copilotDesktop` gets it from there. An event goes in the file of
+the calls it belongs to. The preload scripts (`src/preload/*.ts`) put the parts together, and
+the build bundles each into one file, because a sandboxed preload script can load nothing but
+`electron`; so files in `src/bridge/` import types only. `src/main/ipc-channels.test.ts`,
+which `corepack pnpm check:imports` also runs, fails when a channel called in `src/bridge/`
+has no handler, a handler has no entry there, a name is used twice, or an event is sent that
+no entry listens to. It does not check that an entry passes on the arguments its type names.
+
+The styles of the app are in `src/renderer/styles/`, one file for a component or a group of
+them (`git-panel.css`, `sidebar-sessions.css`, `settings-fields.css`, …). Put a rule in the
+file of its component, or add a file. `src/renderer/styles.css` only lists those files, in
+the order in which the rules apply; a later file wins over an earlier one, so add a new file
+where its rules should apply. The build puts the files together into the one
+`styles.css` the app loads. `scripts/styles-inline.test.mjs`, which
+`corepack pnpm check:imports` also runs, fails when a file is not listed, is listed twice, or
+does not end at the end of a rule. A file there cannot use `@import` or a relative `url(…)`.
+A script that reads `styles.css` itself must call `inlineStyles()` of
+`scripts/styles-inline.mjs` to get the whole stylesheet.
 
 `pnpm smoke` and `pnpm cli:smoke` are best-effort: without a real `copilot`
 binary on PATH they log that and exit successfully.
@@ -1194,6 +1276,16 @@ commits, terminal and CLI working folders, restart, restoration and process clea
 session storage and submits no prompts by default. Add `--meetings` to check hosting, joining, reviewer votes
 and PR workflows with Linux Copilot, a mock model, a private Linux reviewer fixture and a Linux loopback forge.
 For the hosted meeting, PR and delivery checks alone, use `--review-meetings`.
+Use `--local-review` to run two real Linux Copilot reviewers against a large synthetic patch in a
+repository with no remote. A loopback model verifies the snapshot before replying and voting.
+For a **live, billable check** after building on Windows, run
+`node scripts/wsl-live-review-check.mjs Rocky10` with your distribution name.
+This uses the distribution's signed-in Copilot CLI with `claude-opus-5.5` and `gemini-4-neon`
+at high effort. It sends a generated boundary-condition change from a temporary repository,
+checks the host digest and both snapshot receipts, then removes the test checkouts.
+Add `--past-eleven` to delay the single Gemini invocation by 675 seconds before launching Copilot.
+That exercises both historical timeouts under a 20-minute setting. The delay is part of the reported elapsed time.
+The check runs the Windows meeting and WSL worker code without opening the Electron UI.
 Use `--meeting-chat` for two private Chat rounds and a direct invitation from a Windows host.
 Set `WSL_CHECK_COPILOT` to the absolute Linux path of the Copilot version listed in the WSL toolbar
 if your distribution defaults to a different version.
@@ -1689,6 +1781,9 @@ Both run the same package audit as Windows. CI builds both, unsigned, on every p
 
 ## Releases
 
+Even a documentation merge can ship a new version. If a change needs a manual check before publication,
+follow the [release hold and recovery procedure](docs/release-recovery.md) **before merging**.
+
 For automatic releases after merges, set both GitHub Actions repository variables
 `RELEASE_ON_MAIN=true` and `RELEASE_AUTO_PUBLISH=true`. After a push to `main` passes CI on all three
 platforms, the `release-main` job cuts the next patch tag from that tested commit and starts the
@@ -1711,9 +1806,10 @@ With `RELEASE_AUTO_PUBLISH=true`, both automatically and manually created tags p
 platforms pass verification. This applies to signed and unsigned builds. Pull requests and ordinary
 manual workflow runs only check the build. To keep drafts for manual review, disable automatic tagging
 and set `RELEASE_AUTO_PUBLISH=false` before pushing a tag. A queued run may already have the previous value.
-To stop a pending publication, cancel the Windows release run for that tag.
+To stop a pending publication, [hold subsequent releases too](docs/release-recovery.md#stop-publication).
 
-For manual publication or recovery, use the actual tag from the release run.
+For manual publication or recovery, use the actual tag from the release run. This command can publish a
+draft even when automatic publication is disabled. Never use it for a read-only check.
 
 ```bash
 pnpm release publish v0.1.221

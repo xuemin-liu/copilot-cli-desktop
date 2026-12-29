@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { pruneBrowserProfiles } from './browser-cleanup.js'
-import { activeConfigRecovery, preserveUnreadableFile, resolveConfigRecovery } from './config-recovery.js'
+import { activeConfigRecovery, resolveConfigRecovery } from './config-recovery.js'
 import { readDesktopConfig, writeDesktopConfig } from './desktop-config.js'
 
 async function withDir(run: (dir: string) => Promise<void>): Promise<void> {
@@ -15,50 +15,6 @@ async function withDir(run: (dir: string) => Promise<void>): Promise<void> {
 const failing = async (): Promise<never> => { throw Object.assign(new Error('locked'), { code: 'EBUSY' }) }
 const lockedRename = failing as unknown as typeof rename
 const lockedCopy = failing as unknown as typeof copyFile
-
-test('preserveUnreadableFile moves the file aside when rename works', async () => {
-  await withDir(async (dir) => {
-    const file = join(dir, 'desktop.json')
-    await writeFile(file, '{ bad')
-    const preserved = await preserveUnreadableFile(file)
-    assert.ok(preserved)
-    assert.equal(await readFile(preserved, 'utf8'), '{ bad')
-    await assert.rejects(() => stat(file))
-  })
-})
-
-test('preserveUnreadableFile falls back to a verified copy when rename is locked', async () => {
-  await withDir(async (dir) => {
-    const file = join(dir, 'desktop.json')
-    await writeFile(file, '{ bad')
-    const preserved = await preserveUnreadableFile(file, { rename: lockedRename, copyFile })
-    assert.ok(preserved)
-    assert.equal(await readFile(preserved, 'utf8'), '{ bad')
-    assert.equal(await readFile(file, 'utf8'), '{ bad')
-  })
-})
-
-test('preserveUnreadableFile returns null and leaves no partial backup when nothing can be preserved', async () => {
-  await withDir(async (dir) => {
-    const file = join(dir, 'desktop.json')
-    await writeFile(file, '{ bad')
-    assert.equal(await preserveUnreadableFile(file, { rename: lockedRename, copyFile: lockedCopy }), null)
-    assert.deepEqual(await readdir(dir), ['desktop.json'])
-  })
-})
-
-test('an unpreservable unreadable config blocks writes instead of being replaced', async () => {
-  await withDir(async (dir) => {
-    const file = join(dir, 'desktop.json')
-    await writeFile(file, '{ bad')
-    const outcome = await resolveConfigRecovery(file, join(dir, 'config-recovery.json'), true, {
-      rename: lockedRename,
-      copyFile: lockedCopy,
-    })
-    assert.deepEqual(outcome, { hold: null, writesBlocked: true, newlyPreserved: false })
-    assert.equal(await readFile(file, 'utf8'), '{ bad')
-  })
-})
 
 test('browser profiles survive a second startup until the preserved config is restored or deleted', async () => {
   await withDir(async (dir) => {
@@ -125,21 +81,23 @@ test('the hold is published before the original moves, so a later launch still f
     await writeFile(file, '{ bad')
     const first = await resolveConfigRecovery(file, marker, true)
     assert.ok(first.hold)
+    assert.equal(await readFile(first.hold, 'utf8'), '{ bad')
     // Simulate the next launch: desktop.json is gone, so defaults read as valid; the marker must still hold.
     await assert.rejects(() => stat(file))
     assert.equal((await resolveConfigRecovery(file, marker, false)).hold, first.hold)
   })
 })
 
-test('a preserve failure after the marker write removes the marker and leaves the original', async () => {
+test('a preserve failure after the marker write blocks writes, and leaves the original with no marker or partial backup', async () => {
   await withDir(async (dir) => {
     const file = join(dir, 'desktop.json')
     const marker = join(dir, 'config-recovery.json')
     await writeFile(file, '{ bad')
-    const outcome = await resolveConfigRecovery(file, marker, true, { rename: lockedRename, copyFile: lockedCopy })
-    assert.equal(outcome.writesBlocked, true)
+    const brokenCopy = (async (_from, to) => { await writeFile(to as string, '{ b'); throw new Error('disk full') }) as typeof copyFile
+    const outcome = await resolveConfigRecovery(file, marker, true, { rename: lockedRename, copyFile: brokenCopy })
+    assert.deepEqual(outcome, { hold: null, writesBlocked: true, newlyPreserved: false })
     assert.equal(await readFile(file, 'utf8'), '{ bad')
-    await assert.rejects(() => stat(marker))
+    assert.deepEqual(await readdir(dir), ['desktop.json'])
   })
 })
 
@@ -335,6 +293,7 @@ test('resolveConfigRecovery reuses an identical active backup across repeated lo
     assert.ok(first.hold)
     assert.equal(first.newlyPreserved, true)
     assert.equal(first.preservedMethod, 'copied')
+    for (const path of [first.hold, file]) assert.equal(await readFile(path, 'utf8'), '{ locked-corrupt')
 
     const second = await resolveConfigRecovery(file, marker, true, { rename: lockedRename, copyFile })
     assert.deepEqual(second, { hold: first.hold, writesBlocked: true, newlyPreserved: false })

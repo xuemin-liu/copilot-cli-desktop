@@ -1,0 +1,57 @@
+.diagnostics-view {
+  max-width: 640px;
+  margin: 40px auto;
+  padding: 0 20px;
+}
+
+.diagnostics-view-compact {
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 10px 14px;
+  border-bottom: 1px solid #654f1d;
+  background: #2a2415;
+}
+
+.diagnostics-view-compact h1 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.diagnostics-view-compact p {
+  margin: 4px 0;
+}
+
+.diagnostics-view-compact .diagnostics-actions {
+  margin: 8px 0 0;
+}
+
+.diagnostics-view-compact .diagnostics-detail pre {
+  max-height: 88px;
+  margin-bottom: 0;
+  overflow: auto;
+}
+
+.diagnostics-actions {
+  display: flex;
+  gap: 8px;
+  margin: 16px 0;
+}
+
+.diagnostics-detail pre {
+  white-space: pre-wrap;
+  background: #0f1730;
+  border: 1px solid #1c2740;
+  border-radius: 6px;
+  padding: 12px;
+  font-size: 12px;
+}
+
+@media (max-width: 780px) {
+  .app-shell { grid-template-columns: 224px minmax(0, 1fr); }
+  .app-shell.app-shell-sidebar-collapsed { grid-template-columns: 64px minmax(0, 1fr); }
+  .sidebar { padding-inline: 8px; }
+  .sidebar-brand { gap: 4px; padding-inline: 3px; }
+  .sidebar-session-status { display: none; }
+}
+

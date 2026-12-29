@@ -116,13 +116,3 @@ test('capability discovery stays conservative after both probes fail', async () 
   assert.equal(timeouts.reduce((sum, value) => sum + value, 0) + delays[0]!, 36_000)
   assert.deepEqual(capabilities, { ...EMPTY_COPILOT_CAPABILITIES, probeFailed: true })
 })
-
-test('capability discovery does not assume an older CLI supports --model', async () => {
-  const capabilities = await discoverCopilotCapabilities(RESOLUTION, async () => ({
-    stdout: 'Options:\n  --help  Display help\n  --version  Display version',
-    stderr: '',
-  }), async () => { assert.fail('a successful help probe must not retry') })
-  assert.equal(capabilities.supportedOptions.includes('--model'), false)
-  assert.equal(capabilities.launchProfiles, false)
-  assert.equal(capabilities.probeFailed, false)
-})

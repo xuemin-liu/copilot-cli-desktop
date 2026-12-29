@@ -23,7 +23,7 @@ import { readWslAsset } from './wsl-file-view.js'
 import { proveWslFile, wslRevealSize } from './wsl-file-copy.js'
 import { listWorkspaceFolder, workspaceFolderEntry } from './workspace-folder.js'
 import { discoverRepos } from './git-discovery.js'
-import { gitDiffReadArgs, registerGitIpc, type GitIpcEvent } from './git-ipc.js'
+import { gitCommitNotesReadArgs, gitDiffReadArgs, registerGitIpc, type GitIpcEvent } from './git-ipc.js'
 import { GitService, type GitServiceOptions } from './git-service.js'
 import type { GitOperationResult } from './git-types.js'
 import { CheckoutFailure } from './checkout-failure.js'
@@ -34,7 +34,7 @@ import { inspectLinuxTools, linuxCliVersion, resolveLinuxGit, verifyLinuxToolDir
 import { wslToolDirectories, WslToolDirectoryError } from './wsl-tools.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
 import { linuxClis, LinuxDiscoveries, linuxRemoteSession, linuxSession, linuxSessionExport, linuxSessionTitle, resolveCli } from './wsl-linux-session.js'
-import { linuxSessionName, linuxTransferReady } from './wsl-linux-conversation.js'
+import { linuxConversationView, linuxSessionName, linuxTransferReady } from './wsl-linux-conversation.js'
 import { linuxSideFork, linuxSideSession } from './wsl-linux-side-chat.js'
 import { LinuxAttachments } from './wsl-linux-attachments.js'
 import { createContinuation, verifyContinuation } from './switch-destination.js'
@@ -220,6 +220,7 @@ registerGitIpc({
 })
 // Internal notes read from main. The renderer still has only the ordinary display diff.
 handlers.set('desktop:git-notes-diff', (event: GitIpcEvent, ...args) => git.getNotesDiff(event.sender.id, ...gitDiffReadArgs(args)))
+handlers.set('desktop:git-commit-notes-diff', (event: GitIpcEvent, ...args) => git.getCommitNotesDiff(event.sender.id, ...gitCommitNotesReadArgs(args)))
 
 const discoveries = new LinuxDiscoveries()
 const terminalPulls = new LinuxTerminalPulls()
@@ -329,6 +330,9 @@ async function handle(request: WslRequest, id: number, checkout?: CheckoutContex
     if (request.op === 'desktop-current' && profileId === 'tools' && relay) {
       return relay.desktopProof().catch(() => 'unavailable')
     }
+    if (request.op === 'git-question-readiness' && profileId === 'tools' && relay) {
+      return Object.keys(request).length === 1 ? relay.gitQuestionReadiness().catch(() => null) : null
+    }
     if (request.op === 'prompt-status' && relay) {
       // Never forward an exception containing Linux event data or filesystem paths.
       try { return await relay.probe(request) } catch { return null }
@@ -425,6 +429,11 @@ async function handle(request: WslRequest, id: number, checkout?: CheckoutContex
   switch (request.op) {
     case 'session-folder': return root
     case 'session-name': return linuxSessionName(root, request).catch(() => null)
+    case 'conversation-view': {
+      const view = await linuxConversationView(root, request).catch(() => ({ kind: 'unverified' }))
+      await verifyRoot()
+      return view
+    }
     case 'transfer-ready': return linuxTransferReady(root, request).catch(() => false)
     case 'connect': return linuxRemoteSession(request.id)
     case 'session-export': {

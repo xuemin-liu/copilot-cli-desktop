@@ -106,6 +106,12 @@ export function gitDiffReadArgs([profileId, repoId, entryId, staged, wholeFile]:
   return [profileIdArg(profileId), repoIdArg(repoId), entryId, staged, wholeFile === true] as const
 }
 
+export function gitCommitNotesReadArgs([profileId, repoId, oid, path, wholeFile]: unknown[]) {
+  if (typeof path !== 'string' || !path || path.includes('\0') || path.length > 32_767) throw new Error('Invalid file path')
+  if (typeof wholeFile !== 'boolean') throw new Error('Invalid diff view')
+  return [profileIdArg(profileId), repoIdArg(repoId), commitOid(oid), path, wholeFile] as const
+}
+
 export function registerGitIpc(deps: GitIpcDeps): void {
   const watched = new Set<number>()
   const guard = (event: GitIpcEvent, profileId: unknown): GitService => {
@@ -164,13 +170,14 @@ export function registerGitIpc(deps: GitIpcDeps): void {
     for (const id of value) if (typeof id !== 'string' || !ENTRY_ID.test(id)) throw new Error('Invalid file')
     return value as string[]
   }
-  for (const operation of ['stage', 'unstage'] as const) {
-    handle(`desktop:git-${operation}`, (service, event, profileId: unknown, repoId: unknown, entryIds: unknown, generation: unknown) => {
-      const ids = entryIdsArg(entryIds)
-      const seen = boundedInteger(generation, 'file list version', 0, 1_000_000_000)
-      return service[operation](event.sender.id, profileIdArg(profileId), repoIdArg(repoId), ids, seen)
-    })
+  // Every channel is registered under its name written out in quotes, so that a search finds it.
+  const stageOrUnstage = (operation: 'stage' | 'unstage') => (service: GitService, event: GitIpcEvent, profileId: unknown, repoId: unknown, entryIds: unknown, generation: unknown) => {
+    const ids = entryIdsArg(entryIds)
+    const seen = boundedInteger(generation, 'file list version', 0, 1_000_000_000)
+    return service[operation](event.sender.id, profileIdArg(profileId), repoIdArg(repoId), ids, seen)
   }
+  handle('desktop:git-stage', stageOrUnstage('stage'))
+  handle('desktop:git-unstage', stageOrUnstage('unstage'))
   handle('desktop:git-commit', (service, event, profileId: unknown, repoId: unknown, message: unknown, generation: unknown, approvedHooksHash: unknown, expected: unknown) => {
     if (typeof message !== 'string' || message.trim() === '' || message.length > 100_000 || message.includes('\0')) throw new Error('Invalid commit message')
     if (approvedHooksHash !== null && (typeof approvedHooksHash !== 'string' || !CONFIG_HASH.test(approvedHooksHash))) throw new Error('Invalid hooks approval')

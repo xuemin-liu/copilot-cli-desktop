@@ -1,4 +1,6 @@
+import { automationSchedule, DEFAULT_AUTOMATION_SCHEDULE, type AutomationSchedule } from './automation-schedule.js'
 import { DEFAULT_REVIEWER_LIMITS, reviewerLimits, type ReviewerLimits } from './reviewer-capacity.js'
+import { DEFAULT_SCHEDULE_LIMITS, scheduleLimitsError, type ScheduleLimits } from './schedule-limits.js'
 import { isDeepStrictEqual } from 'node:util'
 import {
   LEGACY_WORKSPACE_DEFAULTS, assertWorkspaceChanges, changedWorkspaceFields, launchSettings, normalizeWorkspaceDefaults,
@@ -25,7 +27,10 @@ import { savedWslWorktree } from './wsl-worktree-workspace.js'
 import { checkoutTimeouts, DEFAULT_CHECKOUT_TIMEOUTS } from './checkout-timeouts.js'
 import { DEFAULT_WORKTREE_TIMEOUT_MINUTES, normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
 import { DEFAULT_WORKTREE_CLEANUP, isWorktreeCleanupMode, type WorktreeCleanupMode } from './session-worktree-cleanup.js'
-import { DEFAULT_MEETING_MAX_ROUNDS, DEFAULT_MEETING_ROUND_TIMEOUT_MINUTES, normalizeMeetingMaxRounds, normalizeMeetingRoundTimeoutMinutes } from './meeting-settings.js'
+import {
+  DEFAULT_MEETING_MAX_ROUNDS, DEFAULT_MEETING_ROUND_TIMEOUT_MINUTES, DEFAULT_MEETING_SEAT_TIMEOUTS,
+  isMeetingSeatMinutes, normalizeMeetingMaxRounds, normalizeMeetingRoundTimeoutMinutes,
+} from './meeting-settings.js'
 import { DEFAULT_MINOR_DEFERRAL_ROUNDS, isMinorDeferralRounds } from './review-deferral.js'
 import { DEFAULT_PR_REVIEW_ROUNDS, isPrReviewMaxRounds, DEFAULT_PR_REVIEWER_TIMEOUT_MINUTES, isPrReviewerTimeoutMinutes } from './pr-review-limit.js'
 import { DEFAULT_PR_VERIFICATION, isPrVerificationMode, type PrVerificationMode } from './pr-verification.js'
@@ -38,7 +43,7 @@ export function isReopenShortcut(value: unknown): value is ReopenShortcut {
   return value === 't' || value === 'j' || value === 'off'
 }
 
-export interface DesktopConfig extends CliUpdatePreferences, ReviewerLimits {
+export interface DesktopConfig extends CliUpdatePreferences, ReviewerLimits, AutomationSchedule {
   workspaceDefaultsVersion: 1
   workspaceDefaults: WorkspaceDefaults
   profiles: WorkspaceProfile[]
@@ -61,6 +66,7 @@ export interface DesktopConfig extends CliUpdatePreferences, ReviewerLimits {
   browserProfile: BrowserProfileMode
   /** Whether a new session's browser uses the DevTools settings and Local Overrides every session shares, or its own. */
   browserOverrides: BrowserOverridesMode
+  scheduleLimits: ScheduleLimits
   gitReadTimeoutSeconds: number
   gitFetchTimeoutSeconds: number
   worktreeTimeoutMinutes: number
@@ -70,11 +76,15 @@ export interface DesktopConfig extends CliUpdatePreferences, ReviewerLimits {
   meetingMaxRounds: number
   /** How long a meeting round waits for every reviewer's reply. */
   meetingRoundTimeoutMinutes: number
+  meetingSeatJoinMinutes: number
+  meetingSeatDeliveryMinutes: number
   /** After a meeting round's reviews are in, each reviewer reads the others' and answers them before the host sees all of it. */
   meetingDiscussion: boolean
   /** How many session tabs may be open at once; lowering it leaves tabs already open alone. */
   multipleDocuments: boolean
   maxSessionTabs: number
+  /** Initial view of interactive sessions. Toolbar overrides live only for the open tab. */
+  conversationOnly: boolean
   /** Lets a session that starts while this is on use desktop control, which the person still turns on per session (Windows only). */
   desktopControl: boolean
   /** A clicked path outside the session's workspace opens in a File tab too. Off: such paths are refused, as before. */
@@ -89,6 +99,8 @@ export interface DesktopConfig extends CliUpdatePreferences, ReviewerLimits {
   prReviewRoundLimit: boolean
   prReviewMaxRounds: number
   prReviewerTimeoutMinutes: number
+  /** Repeat a completed review when only the target branch advanced and the PR still merges cleanly. */
+  rereviewOnTargetAdvance: boolean
   tieredReview: TieredReviewSettings
   /** From `minorFindingDeferralRounds` review rounds on, reviewers may record minor findings as follow-ups (off by default). */
   minorFindingDeferral: boolean
@@ -103,10 +115,12 @@ function tieredProfileFields(value: unknown): { tieredReview?: TieredReviewSetti
   return tieredReview ? { tieredReview } : {}
 }
 
-export type DesktopPreferences = CliUpdatePreferences & ReviewerLimits & Pick<
+export type DesktopPreferences = CliUpdatePreferences & ReviewerLimits & AutomationSchedule & Pick<
   DesktopConfig,
-  'prVerificationMode' |
-  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
+  'meetingSeatJoinMinutes' | 'meetingSeatDeliveryMinutes' |
+  'prVerificationMode' | 'rereviewOnTargetAdvance' |
+  'scheduleLimits' |
+  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'conversationOnly' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
 >
 
 export function sameReviewerEntries(left: readonly ReviewerEntry[], right: readonly ReviewerEntry[]): boolean {
@@ -133,6 +147,12 @@ export function preferenceRollback(
 ): Partial<DesktopPreferences> {
   const rollback: Partial<DesktopPreferences> = {}
   for (const key of Object.keys(before) as Array<keyof DesktopPreferences>) {
+    if (key === 'scheduleLimits') {
+      if (!isDeepStrictEqual(before[key], applied[key]) && isDeepStrictEqual(current[key], applied[key])) {
+        rollback.scheduleLimits = { ...before[key] }
+      }
+      continue
+    }
     if (key === 'reviewerEntries') {
       if (!sameReviewerEntries(before.reviewerEntries, applied.reviewerEntries) && sameReviewerEntries(current.reviewerEntries, applied.reviewerEntries)) {
         rollback.reviewerEntries = before.reviewerEntries.map((entry) => ({ ...entry }))
@@ -202,16 +222,20 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   launchAtLogin: false,
   browserProfile: 'separate',
   browserOverrides: 'shared',
+  ...DEFAULT_AUTOMATION_SCHEDULE,
   ...DEFAULT_CHECKOUT_TIMEOUTS,
+  scheduleLimits: { ...DEFAULT_SCHEDULE_LIMITS },
   worktreeTimeoutMinutes: DEFAULT_WORKTREE_TIMEOUT_MINUTES,
   worktreeCleanup: DEFAULT_WORKTREE_CLEANUP,
   meetingMaxRounds: DEFAULT_MEETING_MAX_ROUNDS,
   meetingRoundTimeoutMinutes: DEFAULT_MEETING_ROUND_TIMEOUT_MINUTES,
+  ...DEFAULT_MEETING_SEAT_TIMEOUTS,
   meetingDiscussion: false,
   multipleDocuments: false,
   maxSessionTabs: DEFAULT_MAX_SESSION_TABS,
   desktopControl: false,
   openFilesOutsideWorkspace: false,
+  conversationOnly: false,
   turnCheckpoints: true,
   ...DEFAULT_REVIEWER_LIMITS,
   reviewerEntries: normalizeReviewerEntries(undefined, undefined, DEFAULT_REVIEWER_CLIS),
@@ -220,6 +244,7 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   prVerificationMode: DEFAULT_PR_VERIFICATION,
   prReviewMaxRounds: DEFAULT_PR_REVIEW_ROUNDS,
   prReviewerTimeoutMinutes: DEFAULT_PR_REVIEWER_TIMEOUT_MINUTES,
+  rereviewOnTargetAdvance: false,
   tieredReview: DEFAULT_TIERED_REVIEW,
   minorFindingDeferral: false,
   minorFindingDeferralRounds: DEFAULT_MINOR_DEFERRAL_ROUNDS,
@@ -626,16 +651,23 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     launchAtLogin: typeof value.launchAtLogin === 'boolean' ? value.launchAtLogin : false,
     browserProfile: isBrowserProfileMode(value.browserProfile) ? value.browserProfile : 'separate',
     browserOverrides: isBrowserOverridesMode(value.browserOverrides) ? value.browserOverrides : 'shared',
+    ...automationSchedule(value),
     ...checkoutTimeouts(value),
+    scheduleLimits: { ...(scheduleLimitsError(value.scheduleLimits) ? DEFAULT_SCHEDULE_LIMITS : value.scheduleLimits as ScheduleLimits) },
     worktreeTimeoutMinutes: normalizeWorktreeTimeoutMinutes(value.worktreeTimeoutMinutes),
     worktreeCleanup: isWorktreeCleanupMode(value.worktreeCleanup) ? value.worktreeCleanup : DEFAULT_WORKTREE_CLEANUP,
     meetingMaxRounds: normalizeMeetingMaxRounds(value.meetingMaxRounds),
     meetingRoundTimeoutMinutes: normalizeMeetingRoundTimeoutMinutes(value.meetingRoundTimeoutMinutes),
+    meetingSeatJoinMinutes: isMeetingSeatMinutes(value.meetingSeatJoinMinutes)
+      ? value.meetingSeatJoinMinutes : DEFAULT_MEETING_SEAT_TIMEOUTS.meetingSeatJoinMinutes,
+    meetingSeatDeliveryMinutes: isMeetingSeatMinutes(value.meetingSeatDeliveryMinutes)
+      ? value.meetingSeatDeliveryMinutes : DEFAULT_MEETING_SEAT_TIMEOUTS.meetingSeatDeliveryMinutes,
     meetingDiscussion: value.meetingDiscussion === true,
     multipleDocuments: value.multipleDocuments === true,
     maxSessionTabs: normalizeMaxSessionTabs(value.maxSessionTabs),
     desktopControl: value.desktopControl === true,
     openFilesOutsideWorkspace: value.openFilesOutsideWorkspace === true,
+    conversationOnly: value.conversationOnly === true,
     turnCheckpoints: value.turnCheckpoints !== false,
     ...reviewerLimits(value),
     reviewerEntries: normalizeReviewerEntries(value.reviewerEntries, value.reviewerClis, DEFAULT_REVIEWER_CLIS),
@@ -643,6 +675,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     minorFindingDeferralRounds: isMinorDeferralRounds(value.minorFindingDeferralRounds) ? value.minorFindingDeferralRounds : DEFAULT_MINOR_DEFERRAL_ROUNDS,
     reviewerAllowAll: value.reviewerAllowAll !== false,
     prReviewRoundLimit: value.prReviewRoundLimit !== false,
+    rereviewOnTargetAdvance: value.rereviewOnTargetAdvance === true,
     prVerificationMode: isPrVerificationMode(value.prVerificationMode) ? value.prVerificationMode : DEFAULT_PR_VERIFICATION,
     prReviewerTimeoutMinutes: isPrReviewerTimeoutMinutes(value.prReviewerTimeoutMinutes)
       ? value.prReviewerTimeoutMinutes : DEFAULT_PR_REVIEWER_TIMEOUT_MINUTES,

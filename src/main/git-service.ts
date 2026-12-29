@@ -3,7 +3,7 @@ import { lstatSync } from 'node:fs'
 import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
-import { branchListArgs, commitArgs, commitOid, commitDiffTreeArgs, configGetArgs, headMessageArgs, headParentsArgs, headTreesArgs, publicationBranchesArgs, publishedRefsArgs, createBranchArgs, diffArgs, fastForwardArgs, fetchArgs, fetchRefspecsArgs, headRefArgs, logArgs, pushArgs, refFormatArgs, remoteListArgs, remoteUrlArgs, restoreArgs, stageArgs, stagedRawArgs, statusArgs, switchArgs, trackingArgs, unstageArgs, upstreamConfigArgs, worktreeListArgs, defaultBranchRefArgs, isAncestorArgs, verifyRefArgs, worktreeRemoveArgs, worktreeStatusArgs } from './git-commands.js'
+import { branchListArgs, commitArgs, commitOid, commitDiffTreeArgs, commitRenamesArgs, configGetArgs, headMessageArgs, headParentsArgs, headTreesArgs, publicationBranchesArgs, publishedRefsArgs, createBranchArgs, diffArgs, fastForwardArgs, fetchArgs, fetchRefspecsArgs, headRefArgs, logArgs, pushArgs, refFormatArgs, remoteListArgs, remoteUrlArgs, restoreArgs, stageArgs, stagedRawArgs, statusArgs, switchArgs, trackingArgs, unstageArgs, upstreamConfigArgs, worktreeListArgs, defaultBranchRefArgs, isAncestorArgs, verifyRefArgs, worktreeRemoveArgs, worktreeStatusArgs } from './git-commands.js'
 import { branchNameProblem, describeSwitchFailure } from './git-branch.js'
 import { DiscardRefused, checkSnapshotable, checkTrashable, pruneSnapshots, saveSnapshot, stampFiles } from './git-discard.js'
 import type { Snapshot } from './git-discard.js'
@@ -62,6 +62,8 @@ export interface GitServiceOptions {
   onChanged(subscriberId: number, profileId: string, view: GitProjectView): void
   /** Output from a running write, for example a commit hook's messages. */
   onProgress?(subscriberId: number, profileId: string, event: GitProgressEvent): void
+  /** The next refresh waits this many times as long as the last one took. Tests set 0. */
+  refreshGapFactor?: number
   /** How long a write waits for another process's `index.lock` before saying so. */
   lockWaitMs?: number
   lockPollMs?: number
@@ -234,12 +236,16 @@ export const STATUS_TOO_LARGE_MESSAGE = 'This repository has too many changed fi
 const CONTENT_STAMP_FILES = 400
 
 /**
- * Changes when a file with unstaged changes is edited again. The status list cannot show that: the file was "modified"
+ * Changes when a changed file is edited again, but not when it is only staged. The status list cannot show that: the file was "modified"
  * before and is "modified" after, so nothing in the list changes and a diff that is open stays as it was.
  */
 export async function worktreeContentStamp(root: string, entries: readonly GitStatusEntry[]): Promise<string> {
   const hash = createHash('sha256')
-  const changed = entries.filter(entry => !entry.isDirectory && !entry.submodule && (entry.kind === 'untracked' || entry.kind === 'unmerged' || entry.worktree !== '.')).slice(0, CONTENT_STAMP_FILES)
+  const unstaged = (entry: GitStatusEntry): boolean => entry.kind === 'untracked' || entry.kind === 'unmerged' || entry.worktree !== '.'
+  const files = entries.filter(entry => !entry.isDirectory && !entry.submodule)
+  // Past the limit, unstaged files matter more. In the order of their paths, because staging moves a file in the list.
+  const changed = [...files.filter(unstaged), ...files.filter(entry => !unstaged(entry))].slice(0, CONTENT_STAMP_FILES)
+    .sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
   const facts = await Promise.all(changed.map(entry => lstat(join(root, entry.path)).then(info => `${info.mtimeMs}:${info.size}`, () => 'gone')))
   changed.forEach((entry, index) => hash.update(`${entry.path}\0${facts[index]}\0`))
   return hash.digest('hex').slice(0, 16)
@@ -489,7 +495,7 @@ export class GitService {
   private schedule(project: ProjectRuntime, delay: number): void {
     if (this.isPaused() || project.debounce) return
     // Adaptive spacing: never start the next refresh sooner than three times the last one took.
-    const minGap = Math.min(10_000, project.lastDuration * 3) - (Date.now() - project.lastFinished)
+    const minGap = Math.min(10_000, project.lastDuration * (this.options.refreshGapFactor ?? 3)) - (Date.now() - project.lastFinished)
     project.debounce = setTimeout(() => {
       project.debounce = undefined
       void this.refreshProject(project).catch(() => undefined)
@@ -960,7 +966,10 @@ export class GitService {
     return { headOid, entries, restart, cursor: digest(offset + pageIds.length) }
   }
 
-  private async readCommit(subscriberId: number, profileId: string, repoId: string, oid: string, path?: string): Promise<{ body: string; missingParent: string | null; changes: GitRunResult | null }> {
+  private async readCommit(subscriberId: number, profileId: string, repoId: string, oid: string, path?: string, wholeFile = false): Promise<{
+    body: string; committedAt: number | null; parent: string | null; missingParent: string | null; changes: GitRunResult | null
+    root: string; runner: GitRunner; signal: AbortSignal
+  }> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
     const runtime = await this.runtimeFor(project, repo)
@@ -969,12 +978,15 @@ export class GitService {
     const root = repo.discovered.root
     const run = (args: string[]) => runtime.runner.run({ cwd: root, args, signal: project.abort.signal, maxStdoutBytes: MAX_DIFF_BYTES + 64 * 1024 })
     const revision = commitOid(oid) + '^{commit}'
-    const metadata = await run(['show', '-s', '--no-notes', '--no-show-signature', path === undefined ? '--format=%P%x00%b' : '--format=%P%x00', revision, '--'])
+    const metadata = await run(['show', '-s', '--no-notes', '--no-show-signature', path === undefined ? '--format=%ct%x00%P%x00%b' : '--format=%ct%x00%P%x00', revision, '--'])
     if (!gitSucceeded(metadata)) throw new Error(describeFailure(metadata, 'git show', root))
-    const separator = metadata.stdout.indexOf(0)
-    if (separator < 0) throw new Error('Git could not read this commit.')
+    const dated = metadata.stdout.indexOf(0)
+    const separator = metadata.stdout.indexOf(0, dated + 1)
+    if (dated < 0 || separator < 0) throw new Error('Git could not read this commit.')
+    const seconds = metadata.stdout.subarray(0, dated).toString('ascii')
+    const source = { committedAt: /^\d{1,12}$/.test(seconds) ? Number(seconds) : null, root, runner: runtime.runner, signal: project.abort.signal }
     const body = metadata.stdout.subarray(separator + 1).toString('utf8').trimEnd()
-    let parent = metadata.stdout.subarray(0, separator).toString('ascii').split(' ')[0] || null
+    let parent = metadata.stdout.subarray(dated + 1, separator).toString('ascii').split(' ')[0] || null
     if (!parent) {
       // The revision walker hides parents at shallow boundaries. The commit object's header retains them.
       const raw = await run(['cat-file', 'commit', revision])
@@ -983,22 +995,22 @@ export class GitService {
       parent = /^tree [0-9a-f]+\nparent ([0-9a-f]+)\n/.exec(header)?.[1] ?? null
       if (parent) {
         const available = await run(['rev-parse', '--verify', '--quiet', commitOid(parent) + '^{tree}'])
-        if (available.exitCode === 1 && !available.cancelled && !available.timedOut) return { body, missingParent: parent, changes: null }
+        if (available.exitCode === 1 && !available.cancelled && !available.timedOut) return { ...source, body, parent, missingParent: parent, changes: null }
         if (!gitSucceeded(available)) throw new Error(describeFailure(available, 'git rev-parse', root))
       }
     }
-    const changes = await run(commitDiffTreeArgs(oid, parent, path))
+    const changes = await run(commitDiffTreeArgs(oid, parent, path, wholeFile))
     if (changes.cancelled || changes.timedOut || (!gitSucceeded(changes) && !changes.stdoutTruncated)) throw new Error(describeFailure(changes, 'git diff-tree', root))
-    return { body, missingParent: null, changes }
+    return { ...source, body, parent, missingParent: null, changes }
   }
 
   async getCommitDetails(subscriberId: number, profileId: string, repoId: string, oid: string): Promise<GitCommitDetails> {
-    const { body, missingParent, changes } = await this.readCommit(subscriberId, profileId, repoId, oid)
-    if (!changes) return { body, missingParent, files: [], truncated: false }
+    const { body, committedAt, missingParent, changes } = await this.readCommit(subscriberId, profileId, repoId, oid)
+    if (!changes) return { body, committedAt, missingParent, files: [], truncated: false }
     // Only complete NUL-terminated records can name a selectable file.
     const stats = changes.stdout.subarray(0, changes.stdout.lastIndexOf(0) + 1).toString('utf8')
     const files = parseNumstat(stats)
-    return { body, missingParent, files: files.slice(0, 5_000), truncated: changes.stdoutTruncated || files.length > 5_000 }
+    return { body, committedAt, missingParent, files: files.slice(0, 5_000), truncated: changes.stdoutTruncated || files.length > 5_000 }
   }
 
   async getCommitDiff(subscriberId: number, profileId: string, repoId: string, oid: string, path: string): Promise<{ text: string; truncated: boolean }> {
@@ -1006,6 +1018,25 @@ export class GitService {
     if (!result) throw new Error('Fetch the parent commit to view its changes.')
     const bounded = boundText(result.stdout, MAX_DIFF_BYTES)
     return { text: bounded.text, truncated: result.stdoutTruncated || bounded.truncated }
+  }
+
+  /** The change of one file in a commit, checked line by line for secrets in the same way as uncommitted ones. */
+  async getCommitNotesDiff(subscriberId: number, profileId: string, repoId: string, oid: string, path: string, wholeFile: boolean): Promise<GitNotesDiff> {
+    const { changes, parent, root, runner, signal } = await this.readCommit(subscriberId, profileId, repoId, oid, path, wholeFile)
+    if (!changes) throw new Error('Fetch the parent commit to view its changes.')
+    const { text, truncated } = boundText(changes.stdout, MAX_DIFF_BYTES)
+    const binary = !/^@@/m.test(text) && /^(?:Binary files .+ differ|GIT binary patch)$/m.test(text)
+    const kind = !text.trim() ? 'empty' as const : binary ? 'binary' as const : 'text' as const
+    let originalPath: string | null = null
+    if (parent && /^new file mode /m.test(text.split('\n@@', 1)[0]!)) {
+      // A file with secrets stays withheld under its new name, as it was while the rename was staged.
+      const renames = await runner.run({ cwd: root, args: commitRenamesArgs(oid, parent), signal, maxStdoutBytes: MAX_DIFF_BYTES * 4 })
+      if (!gitSucceeded(renames) || renames.stdoutTruncated) throw new Error(describeFailure(renames, 'git diff-tree', root))
+      const fields = renames.stdout.toString('utf8').split('\0')
+      for (let i = 0; i + 2 < fields.length; i += 3) if (fields[i + 2] === path) originalPath = fields[i + 1]!
+    }
+    return inspectNotesDiff({ entryId: oid, path, kind, text: kind === 'text' ? text : '', truncated: changes.stdoutTruncated || truncated, added: null, deleted: null },
+      { entry: { kind: 'changed', originalPath }, runner, root, signal, wholeArgs: commitDiffTreeArgs(oid, parent, path, true) }, false, wholeFile)
   }
 
   // ---- trust --------------------------------------------------------------------------------------

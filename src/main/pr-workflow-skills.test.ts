@@ -57,7 +57,7 @@ test('archives only unchanged Desktop-managed Crew skills and preserves existing
   }
 })
 
-test('provisions every bundled skill across Copilot, Claude, Codex, and Antigravity', async (t) => {
+test('provisions every bundled skill across Copilot, Claude, Codex, and Antigravity, and an edited one no longer counts as installed', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pr-workflow-skills-'))
   t.after(() => rm(root, { recursive: true, force: true }))
 
@@ -69,7 +69,10 @@ test('provisions every bundled skill across Copilot, Claude, Codex, and Antigrav
   }
 
   for (const cli of SESSION_CLIS) {
+    const intact = () => bundledSkillInstalled(cli, BUNDLED_PR_TOOLS, 'review-pr', env, root)
+    assert.equal(await intact(), false, 'not installed yet')
     await provisionPrWorkflowSkillsForCli(cli, BUNDLED_PR_TOOLS, env, root)
+    assert.equal(await intact(), true)
     const { skillsDir } = cliSkillsLocations(cli, env, root)
     for (const skillName of PR_WORKFLOW_SKILL_NAMES) {
       const expected = await readFile(join(BUNDLED_PR_TOOLS, 'skills', skillName, 'SKILL.md'), 'utf8')
@@ -80,6 +83,11 @@ test('provisions every bundled skill across Copilot, Claude, Codex, and Antigrav
       assert.equal(marker.skill, skillName)
       assert.match(marker.sha256, /^[a-f0-9]{64}$/)
     }
+    const installed = join(skillsDir, 'review-pr', 'SKILL.md')
+    await writeFile(installed, '')
+    await provisionPrWorkflowSkillsForCli(cli, BUNDLED_PR_TOOLS, env, root)
+    assert.equal(await readFile(installed, 'utf8'), '', 'provisioning keeps the edit')
+    assert.equal(await intact(), false)
   }
 
   assert.equal(
@@ -87,6 +95,11 @@ test('provisions every bundled skill across Copilot, Claude, Codex, and Antigrav
     join(root, 'gemini-home', 'config', 'skills'),
     'Antigravity uses <gemini>/config/skills',
   )
+  // Without those variables each CLI has its folder in the home folder.
+  assert.deepEqual(SESSION_CLIS.map(cli => [cli, cliSkillsLocations(cli, {}, root).skillsDir]), [
+    ['copilot', join(root, '.copilot', 'skills')], ['claude', join(root, '.claude', 'skills')],
+    ['codex', join(root, '.codex', 'skills')], ['antigravity', join(root, '.gemini', 'config', 'skills')],
+  ])
 })
 
 test('backs up pre-existing unmanaged skills outside skills/, removes stale helper scripts, and preserves later user edits', async (t) => {
@@ -254,23 +267,6 @@ test('allocates suffixed backup paths on repeated unmanaged replacements and sup
   await assert.rejects(stat(join(hostHome, '.claude', 'skills')), { code: 'ENOENT' })
 })
 
-test('a bundled skill that was emptied, edited or removed does not count as installed', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'pr-workflow-skills-intact-'))
-  t.after(() => rm(root, { recursive: true, force: true }))
-  const tools = resolve('resources/pr-workflows'), env = {}
-  for (const cli of SESSION_CLIS) {
-    const intact = () => bundledSkillInstalled(cli, tools, 'review-pr', env, root)
-    assert.equal(await intact(), false, 'not installed yet')
-    await provisionPrWorkflowSkillsForCli(cli, tools, env, root)
-    assert.equal(await intact(), true)
-    const installed = join(cliSkillsLocations(cli, env, root).skillsDir, 'review-pr', 'SKILL.md')
-    await writeFile(installed, '')
-    await provisionPrWorkflowSkillsForCli(cli, tools, env, root)
-    assert.equal(await readFile(installed, 'utf8'), '', 'provisioning keeps the edit')
-    assert.equal(await intact(), false)
-  }
-})
-
 test('every bundled skill ships a SKILL.md and both meeting skills use the correct start options', async () => {
   const skills = resolve('resources/pr-workflows/skills')
   assert.deepEqual((await readdir(skills)).sort(), [...PR_WORKFLOW_SKILL_NAMES].sort(), 'the folder and the list of provisioned skills are the same')
@@ -336,10 +332,27 @@ test('deliver-pr brings in a moved target by merging it, within the review, and 
   assert.match(section, /confirm that another review round is available/)
   assert.match(section, /Never rebase, force-push or commit to the target/)
   assert.match(section, /git merge --abort.*leave the PR open and ask the person/)
-  assert.match(section, /including a moved base without a conflict/)
+  assert.match(section, /`rereviewOnTargetAdvance`/)
+  assert.match(section, /\*\*Off\*\* \(`false`, the default\).*Desktop checks the live PR, history, exact merge and approvals/)
+  assert.match(section, /\*\*On\*\* \(`true`\), or a status without the field: a moved base needs approvals for the live head and base/)
+  assert.match(section, /Never describe the new target commits as independently reviewed/)
+  assert.match(section, /call `pr_reviewers_finish` with `approved` again immediately before every merge attempt/)
+  assert.match(section, /If Desktop no longer has the run, the live base must equal the reviewed base exactly/)
+  assert.match(section, /Integrating the target changes the head, so it always needs a fresh review/)
   assert.match(section, /In native Copilot and WSL the delivery authorization is already used/)
   // Both gates point at it.
   assert.equal(guide.split('**When the target branch moves**').length - 1, 2)
+})
+
+test('review-and-fix-pr follows the re-review setting when only the base moved', async () => {
+  const guide = await readFile(join(BUNDLED_PR_TOOLS, 'skills', 'review-and-fix-pr', 'SKILL.md'), 'utf8')
+  assert.match(guide, /only the base moved, try `pr_reviewers_finish\(outcome: "approved"\)` first when `rereviewOnTargetAdvance` is `false`/)
+  assert.match(guide, /Base moved, head unchanged, every seat approved.*every approval is still live.*were not independently reviewed/)
+  assert.match(guide, /Base moved, new round needed.*`true` or absent.*earlier approvals stop counting/)
+  assert.match(guide, /Do not ask for .*Retry.*Dismiss.*obsolete revision/)
+  assert.match(guide, /Wait for all seats to settle.*fetch both branches.*handoff before changing code/)
+  assert.match(guide, /one fresh whole-group round.*Replaying.*starts no new round.*different summary/)
+  assert.match(guide, /never turns a stopped or round-limit run into an approval/)
 })
 
 test('author fixes verified blockers before one linked review and stops at a second blocking handoff', async () => {
@@ -396,6 +409,8 @@ test('delivery and PR review skills default to targeted testing while preserving
     assert.match(guide, /Confirm unrelated pre-existing test failures with evidence/, name)
     assert.match(guide, /Avoid repeated investigation unless the failure, affected code or evidence changes/, name)
     assert.match(guide, /Required CI checks and merge protections remain enforced/, name)
+    assert.match(guide, /local-check\.mjs status/, name)
+    assert.match(guide, /Command not started/, name)
   }
   const delivery = await readFile(join(BUNDLED_PR_TOOLS, 'skills', 'deliver-pr', 'SKILL.md'), 'utf8')
   assert.match(delivery, /non-optional CI applicable to the PR's exact current head to complete successfully/)
@@ -434,7 +449,7 @@ test('managed author guides separate Desktop settlement from forge evidence and 
 
 test('bundled skills name only helper flags, meeting tools and paths that exist', async () => {
   const tools = resolve('resources/pr-workflows')
-  const scripts = ['local-review.mjs', 'pr-poll.mjs', 'pr-approve.mjs', 'pr-seat-receipt.mjs', 'pr-verify.mjs'] as const
+  const scripts = ['local-check.mjs', 'local-review.mjs', 'pr-poll.mjs', 'pr-approve.mjs', 'pr-seat-receipt.mjs', 'pr-verify.mjs'] as const
   const sources = new Map<string, string>()
   for (const script of scripts) sources.set(script, await readFile(join(tools, script), 'utf8'))
   // A flag a script reads is written there as a quoted string: flag('--snapshot'), opt('--kind'), new Set(['--origin']).

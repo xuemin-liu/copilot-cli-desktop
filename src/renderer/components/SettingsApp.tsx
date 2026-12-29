@@ -14,7 +14,9 @@ import {
 } from '../../main/workspace-defaults.js'
 import type { WorkspaceProfile } from '../../main/types.js'
 import { REASONING_EFFORTS } from '../../main/session-launch.js'
+import { AUTOMATION_FIELDS, DEFAULT_AUTOMATION_SCHEDULE, type AutomationSchedule } from '../../main/automation-schedule.js'
 import { REVIEWER_LIMIT_FIELDS, type ReviewerLimits } from '../../main/reviewer-capacity.js'
+import { DEFAULT_SCHEDULE_LIMITS, SCHEDULE_LIMIT_FIELDS, scheduleLimitsError, type ScheduleLimits } from '../../main/schedule-limits.js'
 import type { TimedReviewerSlot } from '../../main/reviewer-slots.js'
 import { reviewerEfforts, profileModelEffortError, reviewerModelEffortError, reviewerWorkspaceModels, type ReviewerEntry } from '../../main/reviewer-settings.js'
 import type { CliModelOption } from '../../main/cli-model-catalog.js'
@@ -30,7 +32,10 @@ import { LocalStorageSettings } from './LocalStorageSettings.js'
 import { isLinux, isMac, isWindows, TRASH_LABEL } from '../platform.js'
 import { DEFAULT_CHECKOUT_TIMEOUTS, MAX_GIT_FETCH_SECONDS, MAX_GIT_READ_SECONDS } from '../../main/checkout-timeouts.js'
 import { MAX_WORKTREE_TIMEOUT_MINUTES } from '../../main/worktree-timeout.js'
-import { MAX_MEETING_MAX_ROUNDS, MAX_MEETING_ROUND_TIMEOUT_MINUTES } from '../../main/meeting-settings.js'
+import {
+  DEFAULT_MEETING_SEAT_TIMEOUTS, formatMeetingSeatTimeout, MAX_MEETING_MAX_ROUNDS,
+  MAX_MEETING_ROUND_TIMEOUT_MINUTES, MAX_MEETING_SEAT_MINUTES, meetingSeatTimeoutMs,
+} from '../../main/meeting-settings.js'
 import { MAX_MINOR_DEFERRAL_ROUNDS, MIN_MINOR_DEFERRAL_ROUNDS } from '../../main/review-deferral.js'
 import { MAX_PR_REVIEW_ROUNDS, DEFAULT_PR_REVIEWER_TIMEOUT_MINUTES, MAX_PR_REVIEWER_TIMEOUT_MINUTES, MIN_PR_REVIEW_ROUNDS } from '../../main/pr-review-limit.js'
 import { PR_VERIFICATION_LABELS, type PrVerificationMode } from '../../main/pr-verification.js'
@@ -249,6 +254,80 @@ function ReviewerSlotList({ slots, recent = false }: { slots: TimedReviewerSlot[
       </li>
     })}
   </ul>
+}
+
+export function ScheduleLimitSettings({ limits, save }: { limits: ScheduleLimits; save: Save }): JSX.Element {
+  const [draft, setDraft] = useState<Partial<Record<keyof ScheduleLimits, string>>>({})
+  const [saving, setSaving] = useState(false)
+  const next = { ...limits }
+  for (const { key } of SCHEDULE_LIMIT_FIELDS) if (draft[key] !== undefined) next[key] = Number(draft[key])
+  const error = scheduleLimitsError(next)
+  const changed = SCHEDULE_LIMIT_FIELDS.some(({ key }) => next[key] !== limits[key])
+  const apply = (scheduleLimits: ScheduleLimits): void => {
+    setSaving(true)
+    void save(window.copilotDesktopSettings.updatePreferences({ scheduleLimits }).then(snapshot => {
+      setDraft({})
+      return snapshot
+    }), 'Schedule limits saved.').finally(() => setSaving(false))
+  }
+  return <fieldset className="settings-form-grid" disabled={saving}>
+    <legend>Copilot session prompts</legend>
+    <p className="settings-disclaimer settings-grid-wide">
+      These limits apply across local and WSL conversations. Project schedules have separate limits.
+      Held prompts count toward both quotas. You can add a schedule when both counts are below their limits.
+    </p>
+    {SCHEDULE_LIMIT_FIELDS.map(({ key, label, min, max }) => <label key={key}>
+      {label} ({min}–{max})
+      <input type="number" min={min} max={max} step={1} required value={draft[key] ?? limits[key]}
+        onChange={event => setDraft({ ...draft, [key]: event.target.value })} />
+    </label>)}
+    <p className="settings-disclaimer settings-grid-wide">
+      Existing schedules keep their timing and grace until you change when they run.
+      Beyond the grace period, one-time prompts wait for you and repeats skip missed times.
+      Reset saves all six defaults immediately.
+    </p>
+    {error && <p className="settings-grid-wide reviewer-settings-error" role="alert">{error}</p>}
+    <div className="settings-actions settings-grid-wide">
+      <button type="button" disabled={!!error || !changed} onClick={() => apply(next)}>Save schedule limits</button>
+      <button type="button" onClick={() => apply(DEFAULT_SCHEDULE_LIMITS)}>Reset schedule limits</button>
+      {Object.keys(draft).length > 0 && <button type="button" onClick={() => setDraft({})}>Discard changes</button>}
+    </div>
+  </fieldset>
+}
+
+export function AutomationScheduleSettings({ snapshot, update }: {
+  snapshot: AutomationSchedule
+  update: (patch: Partial<AutomationSchedule>) => void
+}): JSX.Element {
+  const polls = snapshot.automationRuleLimit * 3600 / snapshot.automationDiscoverySeconds
+  return <>
+    <p className="settings-disclaimer">
+      Lowering the limit only blocks new rules. Existing rules keep running. Discovery checks GitHub for new work.
+      Only refusals before creation can retry automatically. Capacity changes may wake waiting work sooner.
+    </p>
+    {AUTOMATION_FIELDS.map(({ key, label, min, max }) => <div key={key}>
+      <label className="settings-row settings-row-number">
+        {label}
+        <input key={snapshot[key]} type="number" min={min} max={max} step={1} required
+          defaultValue={snapshot[key]}
+          onBlur={event => {
+            const input = event.currentTarget
+            if (!input.reportValidity()) {
+              input.value = String(snapshot[key])
+              return
+            }
+            if (input.valueAsNumber !== snapshot[key]) update({ [key]: input.valueAsNumber })
+          }} />
+      </label>
+      <p className="settings-disclaimer">Enter a whole number from {min} to {max}. Default {DEFAULT_AUTOMATION_SCHEDULE[key]}.</p>
+    </div>)}
+    <p className="settings-disclaimer">
+      At this limit, idle assignment rules could use about {Math.ceil(5 * polls).toLocaleString()} GitHub requests
+      per hour locally or {Math.ceil(14 * polls).toLocaleString()} in WSL. Each retry can add requests per preview.
+      If you approach your account’s rate limit, increase the intervals.
+    </p>
+    <button type="button" onClick={() => update(DEFAULT_AUTOMATION_SCHEDULE)}>Reset automation schedule</button>
+  </>
 }
 
 export function ReviewerCapacitySettings({ snapshot, save }: {
@@ -1506,8 +1585,9 @@ export function SettingsApp(): JSX.Element | null {
   const updatePreference = (
     patch: Partial<Pick<
       DesktopSettingsSnapshot,
+      'meetingSeatJoinMinutes' | 'meetingSeatDeliveryMinutes' |
       'prVerificationMode' |
-      keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
+      keyof AutomationSchedule | keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'conversationOnly' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'rereviewOnTargetAdvance' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
     >>,
   ): void => {
     const changesCheckpoints = patch.turnCheckpoints !== undefined
@@ -1655,6 +1735,15 @@ export function SettingsApp(): JSX.Element | null {
           </select>
         </label>
         <p className="settings-disclaimer">Multiple documents opens each session in its own window. Closing a session window keeps the CLI running. Select it in the sidebar to reopen it. Switching to Single document returns sessions to the main window.</p>
+        <label className="settings-row settings-row-select">
+          Default session view
+          <select value={snapshot.conversationOnly ? 'conversation' : 'terminal'}
+            onChange={event => updatePreference({ conversationOnly: event.target.value === 'conversation' })}>
+            <option value="terminal">Full Terminal</option>
+            <option value="conversation">Conversation Only</option>
+          </select>
+        </label>
+        <p className="settings-disclaimer">Conversation Only shows your prompts and confirmed final answers above the CLI input. Full Terminal appears for interactions or when the conversation is unavailable. Use the session toolbar to override this setting for one tab.</p>
         <label className="settings-row settings-row-number">
           Most session tabs open at once
           <input
@@ -1728,6 +1817,7 @@ export function SettingsApp(): JSX.Element | null {
 
       <section>
         <h2>Automation &amp; Review</h2>
+        <AutomationScheduleSettings snapshot={snapshot} update={updatePreference} />
         <p className="settings-disclaimer">
           New rule launches use these Git timeouts. Worktree creation uses the timeout in Worktrees.
           Checking all objects in a commit has a separate 60-second limit.
@@ -1752,6 +1842,59 @@ export function SettingsApp(): JSX.Element | null {
           <p className="settings-disclaimer">{scope}. Enter 1–{max} seconds. Default {DEFAULT_CHECKOUT_TIMEOUTS[field]} seconds.</p>
         </div>)}
         <button type="button" onClick={() => updatePreference(DEFAULT_CHECKOUT_TIMEOUTS)}>Reset Git timeouts</button>
+
+        <h3>Meeting reviewer timeouts</h3>
+        <p className="settings-disclaimer">
+          For local hidden reviewers and background Session Chat participants. Linux workers in WSL use separate startup and delivery paths.
+          Enter 1–{MAX_MEETING_SEAT_MINUTES} whole minutes. Changes apply to new waits, including retries. Active waits keep their deadlines.
+        </p>
+        {([
+          ['meetingSeatJoinMinutes', 'Join', snapshot.meetingSeatJoinOverrideMs, 'COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS',
+            'Round 1 waits for each reviewer to join after its session starts. Checkout time is separate.'],
+          ['meetingSeatDeliveryMinutes', 'Delivery', snapshot.meetingSeatDeliveryOverrideMs, 'COPILOT_DESKTOP_MEETING_SEAT_DELIVERY_MS',
+            'Only for stalled messages to interactive Copilot reviewers. Undelivered messages can extend a round beyond its reply timeout.'],
+        ] as const).map(([field, label, override, variable, help]) => {
+          const minutes = DEFAULT_MEETING_SEAT_TIMEOUTS[field]
+          const effective = meetingSeatTimeoutMs(snapshot[field], override)
+          return <div key={field}>
+            <div className="settings-row settings-row-number">
+              <label htmlFor={field}>{label} timeout (minutes)</label>
+              <input id={field} key={snapshot[field]} type="number" min={1} max={MAX_MEETING_SEAT_MINUTES} step={1}
+                required disabled={snapshot.settingsReadOnly} defaultValue={snapshot[field]} aria-describedby={field + 'Help'}
+                onBlur={event => {
+                  const input = event.currentTarget
+                  if (!input.checkValidity()) {
+                    input.value = String(snapshot[field])
+                    return
+                  }
+                  if (input.valueAsNumber !== snapshot[field]) updatePreference({ [field]: input.valueAsNumber })
+                }} />
+              <button type="button" id={field + 'Reset'} disabled={snapshot.settingsReadOnly}
+                aria-label={`Reset ${label.toLowerCase()} timeout to ${minutes} minutes`}
+                // A pointer reset replaces the draft without a blur save. Tabbing to Reset still saves the edit.
+                onMouseDown={event => { if (event.button === 0) event.preventDefault() }}
+                onClick={() => {
+                  const input = document.getElementById(field)
+                  if (input instanceof HTMLInputElement) input.value = String(minutes)
+                  if (snapshot[field] !== minutes) updatePreference({ [field]: minutes })
+                }}>Reset</button>
+            </div>
+            <div id={field + 'Help'}>
+              <small role="status" className={override === 'invalid' ? 'settings-warning' : undefined}>
+                <strong>Effective {formatMeetingSeatTimeout(effective)}.</strong>
+                {typeof override === 'number' && <> <code>{variable}</code> overrides the saved value.</>}
+                {override === 'invalid' && <> <code>{variable}</code> is invalid and ignored. Using the saved value.
+                  Enter 1,000–3,600,000 ms for the override.</>}
+              </small>
+              <p className="settings-disclaimer">{help} Default {minutes} minutes.</p>
+            </div>
+          </div>
+        })}
+      </section>
+
+      <section>
+        <h2>Advanced schedule limits</h2>
+        <ScheduleLimitSettings limits={snapshot.scheduleLimits} save={save} />
       </section>
 
       <section>
@@ -1930,6 +2073,19 @@ export function SettingsApp(): JSX.Element | null {
           {snapshot.prReviewerTimeoutOverrideMs !== null && <>
             {' '}COPILOT_DESKTOP_REVIEWER_TIMEOUT_MS currently overrides this setting with {snapshot.prReviewerTimeoutOverrideMs} ms.
           </>}
+        </p>
+        <label className="settings-row">
+          <input
+            type="checkbox"
+            checked={snapshot.rereviewOnTargetAdvance}
+            onChange={(event) => updatePreference({ rereviewOnTargetAdvance: event.target.checked })}
+          />
+          Require re-review when the target branch advances without conflicts
+        </label>
+        <p className="settings-disclaimer">
+          Off by default: a completed review is kept when only the target branch moved forward and the pull request still
+          merges cleanly. The new target commits are not reviewed again. New commits, conflicts, a changed target branch or
+          rewritten history always need a fresh review. Applies to running reviews at their next check.
         </p>
         {/* Only the checkbox and its text are its label: a click by the round field must not toggle the setting. */}
         <div className="settings-row settings-deferral-row">

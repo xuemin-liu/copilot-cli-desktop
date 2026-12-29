@@ -76,18 +76,20 @@ import {
 import { quoteTrust } from './main-file-tabs.js'
 import {
   broadcastState,
+  meetingHub,
+  meetingOutbox,
+  scheduleTaskEnter,
+  tempReviewers,
+  writeAppLog,
+} from './main.js'
+import {
   deliveryError,
   deliveryJournal,
   desktopConfig,
   desktopSendsStartedAt,
-  meetingHub,
-  meetingOutbox,
   scheduleError,
-  scheduleTaskEnter,
   tabsState,
-  tempReviewers,
-  writeAppLog,
-} from './main.js'
+} from './main-variables.js'
 import {
   deliveryViews,
   workflows,
@@ -124,6 +126,13 @@ import { notePromptInput } from './main-prompt-input.js'
 export function sameSessionRecipient(tabId:string,session:PtySession,sessionId:string|null):boolean {
   return managedTabs.get(tabId)?.session===session&&tabsState.tabs.find(tab=>tab.id===tabId)?.lastSessionId===sessionId
     &&session.lastSessionId===sessionId&&!session.sessionBindingPending
+}
+/** The first conversation of a process that began without one. Codex and Antigravity get an ID only after the first prompt. */
+export const firstConversations=new WeakMap<PtySession,string>()
+/** Like `sameSessionRecipient`, but a session that had no ID yet may have received its first one since. */
+export function sameConversation(tabId:string,session:PtySession,sessionId:string|null):boolean {
+  const first=firstConversations.get(session)
+  return sameSessionRecipient(tabId,session,sessionId)||(sessionId===null&&first!==undefined&&sameSessionRecipient(tabId,session,first))
 }
 export function sessionTaskAvailability(tabId:string,needsWrite=true):SessionTaskSend {
   if(inputTransitionPending(tabId))return {result:'busy',message:'This session is changing. Wait for it to finish.'}

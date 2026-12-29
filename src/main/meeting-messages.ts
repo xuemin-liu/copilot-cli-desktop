@@ -20,6 +20,12 @@ export const MAX_MEETING_TOPIC_CHARS = 200
 const MAX_TITLE_CHARS = 80
 const SEPARATOR = '\n-----\n'
 
+/** Desktop notices belong before the separator, even if a reply contains more separators. */
+export function meetingHeaderEnd(text: string): number {
+  const separator = text.indexOf(SEPARATOR)
+  return separator === -1 ? text.length : separator
+}
+
 /**
  * How Copilot runs the meeting helper from its shell tool: inside that PowerShell on Windows, `sh` elsewhere. A nested
  * `powershell.exe -ExecutionPolicy Bypass` was blocked on one computer with no output at all, so an agent could not tell why.
@@ -182,8 +188,8 @@ export function nativeChangesCall(round: number, offset = 0): string {
  * what a local review asks of a reviewer. Only the header is rewritten, never the material below the separator.
  */
 export function nativeLocalReviewMessage(text: string, folder: string, round: number): string {
-  const separator = text.indexOf(SEPARATOR)
-  const header = separator === -1 ? text : text.slice(0, separator)
+  const end = meetingHeaderEnd(text)
+  const header = text.slice(0, end)
   const line = changesLine(roundPaths(folder, round).changes)
   if (!header.split('\n').includes(line)) return text
   const lines = [
@@ -191,7 +197,7 @@ export function nativeLocalReviewMessage(text: string, folder: string, round: nu
     'Run that command first, then the command each page ends with, in order, until a page ends with [end]. Read every page before you answer, and do not open the patch file itself: Desktop counts only the pages it serves you, and a page you skip leaves this review without sign-off.' + MEETING_HELPER_NOTE,
     'Check each layer and the selected files against the manifest. Report the snapshot ID, coverage gaps, and findings by layer, file, line, severity and evidence. If HEAD differs from the manifest, report a gap.',
   ]
-  return header.split('\n').map(each => each === line ? lines.join('\n') : each).join('\n') + (separator === -1 ? '' : text.slice(separator))
+  return header.split('\n').map(each => each === line ? lines.join('\n') : each).join('\n') + text.slice(end)
 }
 
 export interface VoteMessage { id: string; round: number; host: MeetingParty; summary: string; folder: string; joinedLate: boolean; role?: string | null; deferral?: boolean; coWork?: boolean }
@@ -279,6 +285,8 @@ export interface DigestMessage {
   vote: boolean
   folder: string
   replies: readonly MeetingReplyView[]
+  /** Mid-round replacements receive their first post next round. */
+  replacements?: number
   late: readonly MeetingReplyView[]
   coWork?: boolean
   /** The host's own workspace folder, when known in a co-work meeting. */
@@ -300,10 +308,15 @@ export function digestMessage(message: DigestMessage): string {
     `${MEETING_MARKER_PREFIX}${message.id} · round ${message.round} · replies · from the desktop]`,
     message.vote
       ? `Not everyone agreed to close meeting ${message.id}: ${objections.length} of ${message.replies.length} ${participants} objected or did not answer.`
+      : !message.coWork && !message.replies.length
+      ? `Round ${message.round} of meeting ${message.id} is over. No reviewers remained to answer this round. Check reviewer status and send a new round for any replacements.`
       : `Round ${message.round} of meeting ${message.id} is over: ${answered.length} of ${message.replies.length} ${participants} replied.`,
     ...workspaceLine(message.workspace, message.coWork),
   ]
   if (silent.length) lines.push(`No reply in time from: ${silent.map(partyLabel).join(', ')}.`)
+  if (!message.vote && !message.coWork && message.replacements && message.replies.length) {
+    lines.push(`The reply count excludes ${message.replacements} replacement ${message.replacements === 1 ? 'reviewer' : 'reviewers'} waiting for the next round.`)
+  }
   if (message.discussion) lines.push(`The ${participants} then read each other's replies and answered them; that discussion follows their replies.`)
   const silentDiscussion = message.coWork ? message.discussion?.filter((reply) => reply.text === null) : null
   if (silentDiscussion?.length) lines.push(`No discussion reply in time from: ${silentDiscussion.map(partyLabel).join(', ')}.`)

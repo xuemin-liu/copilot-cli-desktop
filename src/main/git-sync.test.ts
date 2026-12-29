@@ -104,6 +104,7 @@ test('no network command forces anything, prunes, recurses into submodules or re
   assert.equal(push.at(-1)!.startsWith('+'), false)
   assert.deepEqual(remoteUrlArgs('origin', true), ['remote', 'get-url', '--push', '--all', '--', 'origin'])
   assert.deepEqual(remoteUrlArgs('origin', false), ['remote', 'get-url', '--all', '--', 'origin'])
+  assert.deepEqual(fetchRefspecsArgs('origin'), ['config', '--get-all', 'remote.origin.fetch'])
   assert.throws(() => fetchArgs('a\0b'), /NUL/)
 })
 
@@ -133,10 +134,4 @@ test('fetch settings that stay inside the remote\'s own tracking branches are ac
     assert.equal(verdict.ok, false, spec)
     if (!verdict.ok) assert.match(verdict.reason, /writes outside its remote-tracking branches/)
   }
-})
-
-test('a fetch overrides pruning and tags, and its refspec lookup is a plain config read', () => {
-  const args = fetchArgs('origin')
-  for (const flag of ['--no-recurse-submodules', '--no-prune', '--no-prune-tags', '--no-tags']) assert.ok(args.includes(flag), flag)
-  assert.deepEqual(fetchRefspecsArgs('origin'), ['config', '--get-all', 'remote.origin.fetch'])
 })

@@ -124,6 +124,8 @@ export type WorkspaceProfile = import('./wsl-location.js').WorkspaceLocation & {
 export type CodexTerminalAccess = 'allow-all' | 'granted' | 'available' | 'restart' | 'ineligible'
 
 export interface DesktopSessionTab {
+  /** Effective view in the window that currently owns the terminal. */
+  conversationOnly?: boolean
   /** Transient count only. File names are available to the owning window on request. */
   wslAttachmentCount?: number
   wslAttachmentError?: boolean
@@ -283,6 +285,8 @@ export type TempReviewerSeatVerdict =
   | 'stopped'
 
 export interface TempReviewerSeatView {
+  /** An attributed comment on the interrupted revision, separate from a verdict. */
+  explained?: true
   verification?: {
     startedAt: number
     endedAt?: number
@@ -302,6 +306,7 @@ export interface TempReviewerSeatView {
 }
 
 export interface TempReviewerGroupView {
+  pause?: import('./pr-review-pause.js').ReviewPauseView
   verificationMode?: import('./pr-verification.js').PrVerificationMode
   hasTestEvidenceSource?: boolean
   id: string
@@ -431,6 +436,7 @@ export interface DesktopState {
   projectSchedules?: (Omit<import('./project-schedules.js').ProjectSchedule, 'snapshot' | 'text'> & { preview: string })[]
   projectScheduleError?: string | null
   schedules?: import('./workflow-schedules.js').ScheduleView[]
+  scheduleLimits?: import('./schedule-limits.js').ScheduleLimits
   scheduleError?: string | null
   workflowDeliveries?: import('./workflow-deliveries.js').WorkflowDelivery[]
   workflowDeliveryError?: string | null
@@ -442,7 +448,7 @@ export interface DesktopState {
   workflowPrPosts?: PrPostView[]
   workflowPrPostsError?: string | null
   workflowFollowupError?: string | null
-  workflowAutomation?: {rules:import('./workflow-automations.js').AutomationRule[];previews:import('./workflow-automations.js').AutomationPreview[]}
+  workflowAutomation?: {polling?:import('./workflow-automations.js').AutomationPolling;rules:import('./automation-status.js').AutomationRuleView[];previews:import('./workflow-automations.js').AutomationPreview[]}
   workflowAutomaticPaused?:boolean
   workflowPausedProjects?:string[]
   workflowAutomationError?:string|null

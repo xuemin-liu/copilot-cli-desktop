@@ -124,25 +124,30 @@ import {
 import { notePromptInput } from './main-prompt-input.js'
 import {
   broadcastState,
+  ensurePrLoopPosts,
+  githubPollBudget,
+  linuxProof,
+  meetingGitRunner,
+  meetingHub,
+  meetingOutbox,
+  meetingReviewers,
+  openReviewQueue,
+  persistConfig,
+  tempReviewers,
+  writeAppLog,
+  wsl,
+} from './main.js'
+import {
   configRecoveryHold,
   configWritesBlocked,
   deliveryError,
   deliveryJournal,
   desktopConfig,
-  ensurePrLoopPosts,
   followups,
-  githubPollBudget,
   legacyTabSanitizationUnflushed,
-  linuxProof,
   linuxReviews,
   mainWindow,
-  meetingGitRunner,
-  meetingHub,
-  meetingOutbox,
-  meetingReviewers,
   migrationService,
-  openReviewQueue,
-  persistConfig,
   prPosts,
   reservations,
   setDeliveryError,
@@ -154,13 +159,10 @@ import {
   setWorkflowNotice,
   setWorkflowStore,
   startupConfigPending,
-  tempReviewers,
   workflowError,
   workflowNotice,
   workflowStore,
-  writeAppLog,
-  wsl,
-} from './main.js'
+} from './main-variables.js'
 import { taskStoreUnavailable } from './main-automation-launch.js'
 import { preparingUpdate } from './main-ipc-settings.js'
 

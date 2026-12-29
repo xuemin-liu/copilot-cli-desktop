@@ -45,6 +45,16 @@ const meeting: MeetingView = {
   cost: { aiCredits: 1.2345, premiumRequests: 0 },
 }
 
+test('a paused host gets an explicit resume action separate from the round limit decision', () => {
+  const render = (pauseReason: MeetingView['pauseReason']): string => renderToStaticMarkup(
+    <StripMeetings meetings={[{ ...meeting, stage: 'paused', pauseReason }]} tabs={[tab('tab-host', 'host')]} activeTabId="tab-host" />,
+  )
+  assert.match(render('host-silent'), />Resume meeting</)
+  assert.match(render(null), />Resume meeting</)
+  assert.doesNotMatch(render('host-silent'), />Remind the host</)
+  assert.match(render('round-limit'), />Allow 3 more rounds</)
+})
+
 test('co-work can show a blocked host and a manual reminder while it stays active', () => {
   const tabs = [tab('tab-host', 'host'), tab('tab-b', 'attendee')]
   const blocked: MeetingView = { ...meeting, coWork: true, stage: 'host', hostBlock: 'model' }
@@ -700,6 +710,44 @@ test('history lists each finished item with its transcript or pull request, and 
     errorOf={(item) => item.kind === 'meeting' ? 'The meeting is no longer listed.' : undefined} />)
   assert.equal(flagged.match(/action failed/g)?.length, 1, 'only the entry whose action failed is flagged')
   assert.match(flagged, /Meeting K7QF<\/span>.*action failed.*no longer listed.*Dismiss.*<\/li>.*PR #42/s, 'its error, with Dismiss, is on its own row')
+})
+
+test('an interrupted PR review separates the previous verdicts from the next author action', () => {
+  const group = prRun('pr', { notice: 'Internal diagnostic', pause: { state: 'conflict', waitingForSeats: false, atLimit: false } })
+  const seat = group.seats[0]!
+  seat.verdict = 'incomplete'
+  seat.explained = true
+  group.seats.push({ ...seat, id: 'other', label: 'Second reviewer', verdict: 'approved' })
+  const item = { kind: 'run' as const, key: 'group:pr', group }
+  const html = () => renderToStaticMarkup(<RunDetails group={group} peekTabId={null} busy={false} actions={actions} />)
+  const details = html()
+  assert.match(stripItemLabel(item), /paused · merge conflict/)
+  assert.doesNotMatch(stripItemLabel(item), /approved|failed/)
+  assert.equal(stripAttention(item, 0), null)
+  assert.match(details, /Review paused — merge conflict detected/)
+  assert.match(details, /Waiting for the author to push a resolution/)
+  assert.match(details, /Previous revision.*commented · no verdict.*approved/)
+  assert.match(details, /<details[^>]*><summary>Technical details.*Internal diagnostic.*<\/details>/)
+  assert.doesNotMatch(details.split('<details')[0]!, /Internal diagnostic|aaaaaaa|no PR post|>Retry<|>Dismiss</)
+  assert.match(details, />Stop reviewers</)
+  assert.match(details, />Peek</)
+  assert.match(details, />Check again</)
+  group.pause!.state = 'checking'
+  assert.match(html(), /Desktop is checking the updated target/)
+  assert.doesNotMatch(html(), /merge conflict/)
+  group.pause!.state = 'clean'
+  assert.match(html(), /merges cleanly.*fresh round/)
+  group.pause!.atLimit = true
+  assert.match(html(), /round limit reached.*handoff/)
+  assert.doesNotMatch(html(), /controls return|fresh round/)
+  seat.verdict = 'reviewing'
+  seat.needsAttention = true
+  assert.equal(stripAttention(item, 0), 'needs approval')
+  assert.match(html(), /needs approval/)
+  delete group.pause
+  seat.verdict = 'failed'
+  assert.equal(stripAttention(item, 0), '1 failed')
+  assert.match(html(), />Retry<.*>Dismiss</)
 })
 
 test('test evidence is on demand for eligible live and retained PR runs only', () => {

@@ -6,6 +6,7 @@ import { createServer } from 'node:http'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { bundlePreload } from './preload-bundle.mjs'
 import { promisify } from 'node:util'
 import { tmpdir } from 'node:os'
 
@@ -28,6 +29,7 @@ const capture = async (contents, label) => {
 
 if (!process.versions.electron) {
   await mkdir(artifacts, { recursive: true })
+  await bundlePreload('preload', join(artifacts, 'preload.cjs'))
   await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: false }))
   await rm(join(artifacts, 'export-console.json'), { force: true })
   const { build } = await import('esbuild')
@@ -137,7 +139,7 @@ if (!process.versions.electron) {
     await new Promise(accept => site.listen(0, '127.0.0.1', accept))
     const url = `http://127.0.0.1:${site.address().port}/`
     const window = new BrowserWindow({ width: 1400, height: 960, show: false, webPreferences: {
-      preload: resolve('src/preload/preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false,
+      preload: join(artifacts, 'preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false,
     } })
     const browser = new BrowserDebug(window, join(artifacts, 'settings.json'))
     const secondEnv = await prepareBrowserSessionEnvironment(sessionRoot, 'tab-2', { ...process.env, COPILOT_CUSTOM_INSTRUCTIONS_DIRS: '' })

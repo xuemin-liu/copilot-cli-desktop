@@ -70,7 +70,7 @@ export interface GitRepoSummary {
   statusTruncated?: boolean
   /** Changes whenever the file list changes, so a view that shows the list knows to reload it. */
   generation: number
-  /** Changes when a file with unstaged changes is edited again, which the list does not show: an open diff reloads. */
+  /** Changes when a changed file is edited again, which the list does not show: an open diff reloads. Staging alone does not change it. */
   contentStamp?: string | undefined
   /** Current commit id (null before the first commit); changes with every commit, so history views know to reload. */
   headOid: string | null
@@ -293,6 +293,8 @@ export interface GitLogPage { headOid: string; entries: GitLogEntry[]; restart: 
 
 export interface GitCommitDetails {
   body: string
+  /** Seconds since 1970, or null when Git gave no date. */
+  committedAt: number | null
   missingParent: string | null
   files: Array<{ path: string; added: number | null; deleted: number | null; binary: boolean }>
   truncated: boolean

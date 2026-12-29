@@ -53,9 +53,10 @@ import {
 } from './rule-checkout.js'
 import {
   AutomationLaunchRefused,
-  type AutomationPreview,
+  type AutomationPolling,
   type AutomationRule,
   type DeliveryReviewers,
+  ProjectCapacityRefused,
   ReviewerCapacityRefused,
   WorkflowAutomations,
 } from './workflow-automations.js'
@@ -77,7 +78,7 @@ import { worktreeNameFor } from './session-store-discovery.js'
 import { createOtherCliWorktree } from './session-worktree-launch.js'
 import type { MeetingDelivery } from './meeting.js'
 import { resolveLinkedWorktree } from './git-discovery.js'
-import { regularTabCount } from './session-tab-machine.js'
+import { automationSchedule } from './automation-schedule.js'
 import { hiddenReviewerSlotsInUse } from './main-reviewer-capacity.js'
 import {
   meetingCapacityError,
@@ -93,10 +94,13 @@ import {
 } from './main-state.js'
 import { gitTrustStore } from './main-git-runtime.js'
 import {
+  automaticProjectBlock,
   automaticProjectReady,
   automaticSlots,
+  automaticTabRefusal,
   automationScope,
   beginAutomaticLaunch,
+  checkAutomationCapacity,
   checkIssueDelivery,
   checkLocalReview,
   checkWslReview,
@@ -114,26 +118,31 @@ import {
 } from './main-automation.js'
 import { sameRealPath } from './main-reviewer-tasks.js'
 import {
-  assertSavedTabCapacity,
   createSessionTab,
 } from './main-session-start.js'
 import { closeSessionTab } from './main-session-close.js'
 import {
   automationCloses,
-  automations,
   broadcastState,
-  deliveryError,
-  deliveryJournal,
   deliveryTiming,
-  desktopConfig,
+  githubPollBudget,
   guestMcp,
   linuxWorktrees,
   meetingGitRunner,
-  migrationService,
   openReviewQueue,
   otherCliMeetingArgs,
   otherCliResolution,
   prepareIssueSkills,
+  writeAppLog,
+  wsl,
+} from './main.js'
+import {
+  automationError,
+  automations,
+  deliveryError,
+  deliveryJournal,
+  desktopConfig,
+  migrationService,
   reviewQueue,
   setAutomationError,
   setAutomations,
@@ -142,9 +151,7 @@ import {
   startupConfigPending,
   tabsState,
   workflowError,
-  writeAppLog,
-  wsl,
-} from './main.js'
+} from './main-variables.js'
 import { workflows } from './main-workflow-stores.js'
 import {
   pendingSessionCreations,
@@ -169,12 +176,23 @@ export function taskStoreUnavailable(): void {
   setWorkflowError('Task tracking is unavailable. Your terminal sessions remain usable.')
 }
 
-export function automationViews():{rules:AutomationRule[];previews:AutomationPreview[]} {
-  try {if(automations?.failed)setAutomationError('Automatic work stopped after a storage failure. Restart Desktop to recover.');return {rules:automations?.views()??[],previews:automations?.previews()??[]}}
-  catch {setAutomationError('Automation history is unavailable; automatic work is disabled.');automations?.stop();return {rules:[],previews:[]}}
+export function automationViews(profiles: readonly {id:string}[]) {
+  const controller=automations
+  if(controller&&!controller.failed)try{
+    const {rules,previews}=controller.snapshot()
+    const workflowPausedProjects=profiles.filter(p=>controller.projectPaused(p.id)).map(p=>p.id)
+    return {workflowAutomation:{rules,previews,polling:controller.polling()},workflowPausedProjects}
+  }catch(error){controller.storeUnavailable(error)}
+  // A failed query must not prevent the state snapshot from reporting that polling stopped.
+  const polling:AutomationPolling|undefined=controller?.polling()
+  return {workflowAutomation:{rules:[],previews:[],...(polling&&{polling})},workflowPausedProjects:[]}
 }
 
 const deliveryReviewers: DeliveryReviewers = {
+  usage: () => ({
+    used: hiddenReviewerSlotsInUse(), limit: desktopConfig.hiddenReviewerSlots,
+    listLimit: desktopConfig.reviewerListLimit, meetingLimit: desktopConfig.meetingParticipantLimit,
+  }),
   available: () => desktopConfig.hiddenReviewerSlots - hiddenReviewerSlotsInUse(),
   groupLimit: () => Math.min(desktopConfig.reviewerListLimit, desktopConfig.meetingParticipantLimit),
   refusal: seats => meetingCapacityError(seats, 0),
@@ -230,16 +248,32 @@ async function inspectIssueWork(target:IssueTarget, report:IssueEvidence) {
   report.notes.push('Checks include Desktop tabs and tasks, issue-named branches and linked PRs. Other branch names and CLI histories may be missing.')
 }
 
-export function openAutomations():WorkflowAutomations {
-  if(automations)return automations
+export function openAutomations(pauseOnly=false):WorkflowAutomations {
+  if(automationError)throw new Error(automationError)
+  if(automations){
+    if(automations.failed&&!pauseOnly)throw new Error('Polling stopped. Quit and restart Desktop to recheck automation storage.')
+    return automations
+  }
   if(!deliveryJournal||deliveryError||!workflows())throw new Error('Workflow storage is unavailable')
+  try{return createAutomations()}catch{
+    // Never reopen under restored tabs. Their delivery markers must be reconciled at startup.
+    const message='Desktop could not open or verify automation storage. Automatic work is disabled.'
+    setAutomationError(message)
+    if(!startupConfigPending)broadcastState()
+    throw new Error(message)
+  }
+}
+
+function createAutomations():WorkflowAutomations {
   let apiPromise:ReturnType<typeof githubCliApi>|null=null
   const controller=new WorkflowAutomations(join(app.getPath('userData'),'workflow-automations.sqlite'),{
+    schedule:automationSchedule(desktopConfig),budget:githubPollBudget,tabRefusal:automaticTabRefusal,
     source:projectSource,inspectIssue:inspectIssueWork,
     reviewers:deliveryReviewers,
     api:async(path,paged)=>{apiPromise??=githubCliApi(app.getPath('userData'));try{return await (await apiPromise)(path,paged)}catch(error){apiPromise=null;throw error}},
     changed:()=>broadcastState(),interrupt:interruptAutomaticProject,scopeKey:automationScope,ready:automaticProjectReady,
     capacity:projectId=>({active:automaticSlots(projectId).size,tabLimit:desktopConfig.maxSessionTabs}),
+    projectBlock:automaticProjectBlock,
     deliveries:()=>shuttingDown()?[]:tabsState.tabs.flatMap(tab=>{
       if(!tab.issueDelivery || tab.sideChat || !['running','approval-needed'].includes(tab.status))return []
       const profile=desktopConfig.profiles.find(p=>p.id===tab.workspaceProfileId)
@@ -267,10 +301,7 @@ export function restoreDeliveryMarkers(controller:WorkflowAutomations|null):void
   let receipts:Set<string>|undefined
   if (controller) {
     try { receipts=new Set(controller.previews().flatMap(p=>p.deliveryBranch?[p.deliveryBranch]:[])) }
-    catch {
-      controller.stop()
-      setAutomationError('Automation history is unavailable; automatic work is disabled.')
-    }
+    catch(error){controller.storeUnavailable(error)}
   }
   for (const profile of desktopConfig.profiles) for (const tab of profile.tabs) {
     if (!tab.ownsLaunchWorktree || !tab.launchWorktreePath || tab.sideChat || tab.issueDelivery!==undefined) continue
@@ -299,11 +330,11 @@ export async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDel
   try {
     profile = await checkIssueDelivery(projectId, delivery)
     if (profile.wsl) throw new Error('Use Linux delivery.')
-    assertSavedTabCapacity(projectId)
-    if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error('Session tab limit reached')
+    checkAutomationCapacity(projectId)
     await prepareIssueSkills(cli)
-  } catch {
-    throw new AutomationLaunchRefused('Check CLI, model, skill and meeting availability, workspace permissions and tab capacity')
+  } catch (error) {
+    if (error instanceof ProjectCapacityRefused) throw error
+    throw new AutomationLaunchRefused('Check CLI, model, skill and meeting availability, and workspace permissions')
   }
   const git = checkoutRunner(runner, context)
   const verify = async (cwd:string, branch:string) => {
@@ -334,7 +365,8 @@ export async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDel
   if (!workspace) throw new AutomationLaunchRefused('Select an existing local workspace')
   try { await meetingRoster(workspace) }
   catch (error) { throw new AutomationLaunchRefused(error instanceof Error ? error.message : 'Could not resolve reviewers.') }
-  if (!current() || !automaticProjectReady(projectId)) throw new AutomationLaunchRefused('Automatic work is paused or busy')
+  if (!current()) throw new AutomationLaunchRefused('Automatic work is paused or busy')
+  checkAutomationCapacity(projectId)
   // Keep maintenance out between this check and the session's own launch guard, including worktree creation.
   if (cli === 'copilot' && copilotBeingReplaced) throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
   verifyReviewers()
@@ -400,10 +432,8 @@ export async function launchPullReview(rule:AutomationRule, choice:PullReview, e
   if (!project) throw new AutomationLaunchRefused('Select an existing project for this rule', 'rule')
   /** What passes by itself. It is checked first, so waiting for a slot never starts a WSL distribution. */
   const free = () => {
-    if (!current() || !automaticProjectReady(projectId)) throw new AutomationLaunchRefused('Automatic work is paused or busy')
-    if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new AutomationLaunchRefused('Close a session tab and retry')
-    try { assertSavedTabCapacity(projectId) }
-    catch { throw new AutomationLaunchRefused('Close a saved tab in this project and retry') }
+    if (!current()) throw new AutomationLaunchRefused('Automatic work is paused or busy')
+    checkAutomationCapacity(projectId)
     if (!project.wsl && cli === 'copilot' && copilotBeingReplaced) throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
   }
   free()

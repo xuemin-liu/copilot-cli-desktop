@@ -231,5 +231,36 @@ function emailDocument(html: string): string | null {
   return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${EMAIL_CSP}"><meta charset="utf-8"><style>${EMAIL_STYLE}</style></head><body>${template.innerHTML}</body></html>`
 }
 
-const viewer: TextViewer = { highlight, markdown, notebook, document: wordDocument, email: emailDocument }
+// Chat content must never borrow the file viewer's raw HTML or image handling.
+const chat = new MarkdownIt({ html: false, linkify: true, breaks: true })
+chat.renderer.rules.image = (tokens, index) => escapeHtml(tokens[index]!.content)
+const chatPurify = DOMPurify(window)
+function conversation(text: string): string {
+  const template = document.createElement('template')
+  template.innerHTML = chat.render(text)
+  const fragment = chatPurify.sanitize(template.content, {
+    ALLOWED_TAGS: ['p', 'br', 'hr', 'blockquote', 'pre', 'code', 'strong', 'em', 's', 'a',
+      'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tr', 'th', 'td'],
+    ALLOWED_ATTR: ['href', 'start'],
+    ALLOW_DATA_ATTR: false,
+    ALLOW_ARIA_ATTR: false,
+    RETURN_DOM_FRAGMENT: true,
+  })
+  for (const link of fragment.querySelectorAll('a')) {
+    const href = link.getAttribute('href') ?? ''
+    link.removeAttribute('href')
+    if (!/^https?:\/\//i.test(href)) continue
+    try {
+      const url = new URL(href)
+      if (url.username || url.password) continue
+      link.dataset.url = link.title = url.href
+      link.setAttribute('role', 'link')
+      link.tabIndex = 0
+    } catch { /* Non-web and malformed targets remain text. */ }
+  }
+  template.content.replaceChildren(fragment)
+  return template.innerHTML
+}
+
+const viewer: TextViewer = { highlight, markdown, conversation, notebook, document: wordDocument, email: emailDocument }
 window.copilotFileViewers = { ...window.copilotFileViewers, text: viewer }

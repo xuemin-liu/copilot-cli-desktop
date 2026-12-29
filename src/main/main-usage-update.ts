@@ -22,15 +22,17 @@ import { withShutdownDeadline } from './shutdown-deadline.js'
 import type { CliQuotasState } from './cli-quota-types.js'
 import type { PreparedStatusLineSpawn } from './cli-statusline-bridge.js'
 import {
-  cliQuotaService,
-  desktopConfig,
   linuxTurns,
-  mainWindow,
-  tabsState,
   writeAppLog,
   wslTelemetry,
   wslVersions,
 } from './main.js'
+import {
+  cliQuotaService,
+  desktopConfig,
+  mainWindow,
+  tabsState,
+} from './main-variables.js'
 import { settingsWindow } from './main-windows.js'
 import { managedTabs } from './main-state.js'
 import {

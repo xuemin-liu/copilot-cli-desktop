@@ -5,7 +5,7 @@ import { OTHER_CLIS } from './session-cli.js'
 export type SessionToolsPolicy = Partial<Pick<DesktopSessionTab,
   'cli' | 'otherCliConfig' | 'wslDistro' | 'sideChat' | 'remote' | 'tempReviewer' | 'reviewer' | 'sessionPermissionPreset'>>
 
-/** Copilot-only capabilities, including skill copying and Git notes. */
+/** Copilot-only capabilities, such as skill copying and desktop control. */
 export function wslSessionToolsAllowed(session: SessionToolsPolicy | undefined): boolean {
   return Boolean(session?.wslDistro && !session.cli && !session.remote && !session.sideChat && !session.reviewer
     && !session.tempReviewer && !session.otherCliConfig
@@ -27,6 +27,14 @@ export function wslBrowserAllowed(session: SessionToolsPolicy | undefined): bool
     || config.sandbox === 'read-only' || config.approval === 'plan') return false
   return ['approval', 'sandbox'].every(key => config[key] === undefined ||
     AGENT_CLI_SETTINGS[session.cli!].selectors.some(s => s.key === key && s.levels.some(level => level.value === config[key])))
+}
+
+/**
+ * AI notes on the Git diff, for every CLI. They only change what Desktop stores. Codex reaches them through its session
+ * tools alone, because its sandbox blocks the shell helper.
+ */
+export function wslGitNotesAllowed(session: SessionToolsPolicy | undefined, codexTools: boolean): boolean {
+  return wslBrowserAllowed(session) && (session?.cli !== 'codex' || codexTools)
 }
 
 export function wslTerminalAllowed(session: SessionToolsPolicy | undefined): boolean {

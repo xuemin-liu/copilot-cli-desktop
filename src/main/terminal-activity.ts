@@ -3,213 +3,23 @@ import { voiceFrame } from './codex-voice.js'
 import { UnicodeGraphemesAddon } from './copilot-unicode.js'
 import type { SessionCli } from './session-cli.js'
 import type { ScreenActivity } from './types.js'
-import { startupTrustPromptOnScreen } from './bundled-skills.js'
 import { isPassiveTerminalInput } from './session-task.js'
+import {
+  classifyScreen, claudePrompt, claudeTurn, clippedInterrupt, composerBox, divider, hasCodexInterrupt,
+  hasCodexModelOrContext, interrupt, menu, shortcuts, startsClaudeRow, titledRule,
+} from './terminal-controls.js'
+export { classifyScreen } from './terminal-controls.js'
 
-const divider = /^[─━]{4,}$/
 const dividerFragment = /^[─━]+$/
-/** Claude writes a session's name into the rule above its composer. A name that leaves no room for dashes has only a space in
- * front. Prose can look the same, so the caller also checks the row's width and that the prompt is directly below. */
-const titledRule = /^(?:[─━]+)? \S.* [─━]+$/
-const claudePrompt = /^❯(?:\s|$)/
-/** `✻ Simmering… (15s · ↓ 516 tokens)`, at first without the brackets. A finished turn leaves `✻ Simmered for 16s`.
- * A row padded to the full width can be joined with the tip or task below it, after at least two spaces. */
-const claudeProgress = /^[·✢✳✶✻✽*●] \S[^…]*…(?:\s*$| \(| {2})/
-/** What Claude starts in the first column: its progress row, replies, and what the person sent. `·` also separates the
- * details of the progress row, so a row that wraps there does not start a new one. */
-const startsClaudeRow = (row: string) => /^[✢✳✶✻✽*●❯]/.test(row) || claudeProgress.test(row)
-const claudeElapsed = /… \((?:.* · )?\d+[hms]\b/
-/** The mode that starts Claude's footer. A narrow pane or a background shell leaves no other sign of an idle prompt. */
-const claudeMode = /^(?:⏵⏵|⏸) (?:manual mode|accept edits|plan mode|auto mode|bypass permissions) on(?: |$)/i
 const graphemes = new Intl.Segmenter()
-const interrupt = /\b(?:esc|ctrl\+c) (?:to )?(?:interrupt|stop)\b/i
-const menu = /\b(?:enter (?:to )?(?:select|confirm)|esc (?:to )?(?:cancel|back|close)|navigate · enter)\b/i
-const shortcuts = /\? for shortcuts/i
-const codexProgress = /^[•◦●○◉◌] .{1,120}\([^)]{0,100}esc to interrupt\)(?: · .{1,120})?$/i
-const codexReducedMotion = /^(?![└›»↳] ).{1,120} \((?:\d+h )?(?:\d+m )?\d+s [•·] esc to interrupt\)(?: · .{1,120})?$/i
-const copilotModelSlug = /(?:^| )(?:auto|[a-z0-9]+(?:[-./:][a-z0-9._:/-]*[a-z0-9]|\d(?:[a-z0-9._:/-]*[a-z0-9])?))(?: \((?:none|minimal|low|medium|high|xhigh|max|fast)\))?(?: \(\d+(?:\.\d+)?x\))?$/i
-// The model at the right edge of the footer, as newer versions name it: `Claude Sonnet 5.5 · Medium`, also clipped (`· M…`).
-// Only a known family counts, so status words are never taken for a model.
-const copilotModelName = /(?:^| )(?:claude|gpt|gemini|grok|o\d)(?:(?=[^…]*\d)(?:[ -][\w.]+){0,5}(?: · (?:none|minimal|low|medium|high|xhigh|extra high|max|fast))?|(?:[ -][\w.]+){0,5}(?: ·(?: [a-z ]{0,10})?)?…)$/i
-const copilotApprovalLabels = ['manual approval', 'assisted approval', 'allow all'] as const
-const copilotClippedHintTargets = [
-  '/ commands · ? help · tab next tab',
-  '/ commands · tab next tab',
-  '/ commands · ctrl+y view/edit plan',
-  '@ files · # issues · ctrl+y view/edit plan',
-  '@ files/sessions · # issues · ctrl+y view/edit plan',
-] as const
-
-function isCopilotModelOnly(value: string): boolean {
-  const lower = value.trim().toLowerCase()
-  return lower !== '' && lower.replace(copilotModelSlug, '') === ''
-}
-
-function isCopilotKnownApproval(value: string, allowClipped: boolean): boolean {
-  const lower = value.trim().toLowerCase()
-  return copilotApprovalLabels.some(label => label === lower || (allowClipped && lower.length >= 5 && label.startsWith(lower)))
-}
-
-function isCopilotClippedHint(value: string): boolean {
-  const cleaned = value.replace(/\s*…$/, '').trim()
-  if (cleaned === '') return true
-  if (cleaned.startsWith('ctrl+y') && 'ctrl+y view/edit plan'.startsWith(cleaned)) return true
-  return copilotClippedHintTargets.some(target => target.startsWith(cleaned))
-}
-
-function matchesCopilotClippedIdle(rest: string): boolean {
-  const lower = rest.trim().toLowerCase()
-  if (isCopilotClippedHint(lower)) return true
-  const withoutModel = lower.replace(copilotModelSlug, '').trim()
-  return withoutModel !== lower && isCopilotClippedHint(withoutModel)
-}
-
-// A split redraw or narrow pane can cut off the interrupt hint. It is
-// neither an indented tool continuation nor evidence of an idle prompt.
-const clippedInterrupt = /\besc to i\w{0,7}(?:…|\.{3})?$/i
-function hasCodexInterrupt(row: string): boolean {
-  return interrupt.test(row) || clippedInterrupt.test(row)
-}
-
-function hasCodexModelOrContext(footer: string): boolean {
-  return /\d+% (?:context )?left\b/i.test(footer) || /^(?:gpt-|o\d|codex)[^·]+ · /i.test(footer)
-}
-
-/** Tips and tasks can stand between the progress row and the composer, but they are indented. The last marker in the first
- * column decides, so a reply, a new prompt or a finished turn ends an earlier progress row. With reduced motion Claude marks
- * its progress row with the `●` of a reply: only the elapsed time tells it from a reply that ends in an ellipsis. */
-function claudeTurn(above: string[]): 'running' | 'unclear' | 'none' {
-  const row = above.findLast(startsClaudeRow) ?? ''
-  if (!claudeProgress.test(row)) return 'none'
-  return row.startsWith('●') && !claudeElapsed.test(row) ? 'unclear' : 'running'
-}
-
-/** A narrow pane cuts off the end of the footer's hints, sometimes right after a separator. Only `← for agents` and
- * `↓ to manage` come after the interrupt hint, so any other last hint can hide it. */
-function clipsClaudeInterrupt(footer: string[]): boolean {
-  return footer.some(row => {
-    const hint = /(?:^|·)([^·]*)(?:…|·)$/.exec(row)?.[1]?.trim()
-    return hint !== undefined && ('esc to interrupt'.startsWith(hint.toLowerCase()) || (claudeMode.test(row) && !/^[←↓]/.test(hint)))
-  })
-}
-
-// A draft can span several lines, including lines resembling UI hints.
-function composerBox(lines: string[], prompt: RegExp) {
-  const bottom = lines.findLastIndex(line => divider.test(line))
-  const top = bottom > 0 ? lines.slice(0, bottom).findLastIndex(line => divider.test(line)) : -1
-  return top >= 0 && bottom > top + 1 && prompt.test(lines[top + 1]!)
-    && bottom >= lines.length - 4 && !lines.slice(bottom + 1).some(line => prompt.test(line))
-    ? { top, bottom } : null
-}
-
-/** Only inspect the controls adjacent to the last composer. In particular, Codex
- * keeps its idle footer visible while a separate row shows the active turn. */
-export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity | null {
-  const nonempty = rows.filter(line => line.trim())
-  const lines = nonempty.map(line => {
-    const text = line.trim().replace(/\s+/g, ' ')
-    // Codex uses either chevron for the composer and menu selections.
-    return cli === 'codex' ? text.replace(/^»(?= |$)/, '›') : text
-  })
-  const prompt = { codex: /^›(?: |$)/, claude: /^❯(?: |$)/, antigravity: /^>(?: |$)/, copilot: /^❯(?: |$)/ }[cli]
-  const box = composerBox(lines, prompt)
-  const index = box ? box.top + 1 : lines.findLastIndex(line => prompt.test(line))
-  const tail = lines.slice(-10)
-  const last = lines.at(-1) ?? ''
-  if (tail.some(line => /^is this a project you trust/i.test(line)
-    || (/^(?:do you trust|trust )/i.test(line) && startupTrustPromptOnScreen(line)))) return null
-
-  // A permission menu needs a question and actual choices. A standalone
-  // question in the conversation, or in a draft, is not an approval.
-  const question = tail.findLastIndex(line => /^(?:would you like to (?:run|allow)|do you want to (?:proceed|allow|make|run|create)|allow |approve |permission (?:request|required))/i.test(line))
-  if (question >= 0) {
-    const options = tail.slice(question + 1)
-    const choice = /^(?:[❯›>] )?(?:\d+[.)] )?(?:yes|allow|approve)\b/i
-    const decline = /^(?:[❯›>] )?(?:\d+[.)] )?(?:no|deny|reject)\b/i
-    if (options.some(line => choice.test(line)) && options.some(line => decline.test(line))
-      && (menu.test(last) || decline.test(last))) return 'approval-needed'
-  }
-
-  if (index < 0 || (!box && index < lines.length - 5)) return null
-  const statusIndex = (box?.top ?? index) - 1
-  const status = lines[statusIndex] ?? ''
-  const footer = lines.slice((box?.bottom ?? index) + 1).join(' ')
-  if (cli === 'codex') {
-    // The queued-input panel sits between the progress row and the composer.
-    const queueRow = /^(?:↳ |(?:• )?(?:Queued follow-up inputs|Messages to be submitted at end of turn)|.{0,32}edit last queued message$)/i
-    let progressIndex = statusIndex
-    while (progressIndex >= 0 && queueRow.test(lines[progressIndex]!)) progressIndex--
-    // Only cross a Codex detail block (└ and up to two indented continuations).
-    // A tool result can use the same tree glyph without a progress row.
-    let header = progressIndex
-    for (let i = progressIndex; i >= Math.max(1, progressIndex - 2); i--) {
-      if (lines[i]!.startsWith('└ ')) {
-        header = i - 1
-        break
-      }
-      if (!/^ {2,}/.test(nonempty[i]!) || /^[•◦●○◉◌›↳]/.test(lines[i]!) || hasCodexInterrupt(lines[i]!)) break
-    }
-    const progress = lines[header] ?? ''
-    if (codexProgress.test(progress) || codexReducedMotion.test(progress)) return 'working'
-    if (hasCodexInterrupt(progress)) return null
-    if (progressIndex !== statusIndex) return null
-    if (menu.test(footer) || /^(?:loading|connecting|starting|reconnecting)\b/i.test(footer) || interrupt.test(footer)) return null
-    return shortcuts.test(footer) || hasCodexModelOrContext(footer) ? 'idle' : null
-  }
-  if (!box) return null
-  // Claude drops `esc to interrupt` from its footer once a draft is typed during a turn.
-  const turn = cli === 'claude' ? claudeTurn(nonempty.slice(0, box.top)) : 'none'
-  if (turn === 'running') return 'working'
-  if (interrupt.test(footer)) return 'working'
-  if (cli === 'antigravity' && !/enter.*(?:confirm|select)/i.test(footer)
-    && (/esc to cancel/i.test(footer) || /^[⠁-⣿✦●◉] (?:thinking|working|generating)\b.{0,80}esc to (?:cancel|interrupt|stop)\)?$/i.test(status))) return 'working'
-  if (menu.test(footer) || /\b(?:loading|connecting|starting|reconnecting)\b/i.test(footer)) return null
-  switch (cli) {
-    case 'claude':
-      if (turn === 'unclear' || clipsClaudeInterrupt(lines.slice(box.bottom + 1))) return null
-      return shortcuts.test(footer) || /shift\+tab to cycle|← for agents/i.test(footer) || claudeMode.test(footer) ? 'idle' : null
-    case 'antigravity':
-      return shortcuts.test(footer) || /^(?:auto|accept edits|plan) · .+/i.test(footer)
-        // A narrow pane drops the mode, and a draft drops the shortcuts hint.
-        || /^gemini [\w. -]+ · (?:minimal|low|medium|high)$/i.test(footer) ? 'idle' : null
-    case 'copilot': {
-      // Beside the Git panel Copilot drops `open sidebar`, clips hints (with `…` in 1.0.129+),
-      // omits hints in Plan/Autopilot drafts, drops approval at <=42 cols, and cycles ○/◎/◉/● while working.
-      if (/^[○◎◉●◯◌◦•⠁-⣿] Working\b.*\besc esc edit prompt\b/i.test(footer)) return 'working'
-      if (/\b(?:thinking|working|esc to cancel|ctrl\+c again to exit)\b/i.test(footer)) return null
-      if (/^(?:← )?open sidebar · .*\/ commands · \? help/i.test(footer)
-        || /^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot) · [\w -]+ · (?:\/ commands|@ files(?:\/sessions)? · # issues)(?: |$)/i.test(footer)) {
-        return 'idle'
-      }
-      const mode = footer.replace(copilotModelName, '').trim()
-      if (mode !== footer) {
-        // Too narrow for anything but the mode and the model.
-        if (/^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot)$/i.test(mode)) return 'idle'
-        const named = /^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot) · ([\w -]+?)(?: ·(?: (.*))?)?$/i.exec(mode)
-        if (named && isCopilotKnownApproval(named[1]!, named[2] !== undefined)
-          && isCopilotClippedHint((named[2] ?? '').toLowerCase())) return 'idle'
-      }
-      const withSep = /^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot) · ([\w -]+) ·(?: (.*))?$/i.exec(footer)
-      if (withSep) {
-        return isCopilotKnownApproval(withSep[1]!, true) && matchesCopilotClippedIdle(withSep[2] ?? '') ? 'idle' : null
-      }
-      const noSepApproval = /^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot) · (Manual Approval|Assisted Approval|Allow All)(?: (.*))?$/i.exec(footer)
-      if (noSepApproval) {
-        const rest = noSepApproval[2] ?? ''
-        return rest === '' || isCopilotModelOnly(rest) ? 'idle' : null
-      }
-      const modeModelOnly = /^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot) (.+)$/i.exec(footer)
-      return modeModelOnly && isCopilotModelOnly(modeModelOnly[1]!) ? 'idle' : null
-    }
-  }
-}
 
 /** What the prompt box shows on the current screen. `text` has no whitespace, so the CLI's own line wrapping does not matter.
  * `cursorAtEnd` is false only when a visible cursor is somewhere else. */
 export type Composer = { state: 'empty' } | { state: 'text'; text: string; cursorAtEnd: boolean; clipped?: true }
 
 /** Commands that only show or change something in the CLI. Everything else that starts with `/` may start a turn. */
-const LOCAL_COMMANDS = new Set(['/usage', '/clear', '/help', '/model', '/status'])
+const LOCAL_COMMANDS = new Set(['/usage', '/clear', '/new', '/help', '/model', '/status'])
+const startsNoTurn = (typed: string | null): boolean => !!typed && (LOCAL_COMMANDS.has(typed.trim()) || /^\/(?:cwd|cd) \S/.test(typed.trim()))
 /** Signs of a running turn in rows joined without the space or the line break where a narrow pane split them: the hint, or
  * the elapsed time before it when the hint itself is cut off. `Ctrl+C to stop` is not one: servers print it. */
 const splitProgress = /(?:esc|ctrl\+c)\s*to\s*interrupt|esc\s*to\s*stop|\((?:\d+[hms]\s*)+[•·]/i
@@ -517,6 +327,12 @@ export class TerminalActivity {
     return this.value === 'idle' ? this.copilotFrame() : null
   }
 
+  /** The same, and also once the screen after a known local command such as `/new` shows the box again. The published activity
+   * waits for the next turn there. */
+  get settledCopilotPrompt(): 'empty' | 'draft' | null {
+    return this.value === null && this.submitted && this.localCommand && this.drawnSinceEnter ? this.copilotFrame() : this.idleCopilotPrompt
+  }
+
   /** Keep the transcript, composer and current controls separate, even on
    * narrow terminals where the sidebar hint is omitted. */
   get copilotInputFrame() {
@@ -669,9 +485,14 @@ export class TerminalActivity {
     }
   }
 
+  /** xterm keeps the rows of the alternate screen at their old length when it gets narrower. What is past the edge is not on the screen. */
+  private rowText(line: headless.IBufferLine, trim = true): string {
+    return line.translateToString(trim, 0, this.term.cols)
+  }
+
   /** The cursor and wrapping both use terminal columns, including wide and combined glyphs. */
   private endColumn(line: headless.IBufferLine): number {
-    for (let x = line.length - 1; x >= 0; x--) {
+    for (let x = Math.min(line.length, this.term.cols) - 1; x >= 0; x--) {
       const cell = line.getCell(x)
       if (!cell?.getChars().trim()) continue
       const end = x + cell.getWidth()
@@ -725,7 +546,10 @@ export class TerminalActivity {
   currentRows(): string[] | null {
     if (!this.complete) return null
     const screen = this.term.buffer.active
-    return Array.from({ length: this.term.rows }, (_, i) => screen.getLine(screen.baseY + i)?.translateToString(true) ?? '')
+    return Array.from({ length: this.term.rows }, (_, i) => {
+      const line = screen.getLine(screen.baseY + i)
+      return line ? this.rowText(line) : ''
+    })
   }
 
   private publish(value: ScreenActivity | null): void {
@@ -753,7 +577,7 @@ export class TerminalActivity {
         // Even when the first idle frame has not arrived, a relay must confirm an empty Enter.
         const trackedEnter = wait !== 'turn' && data === '\r' && this.cli === 'copilot'
         if (idle || trackedEnter || this.submitted === 'redraw' || this.idleBeforeResize || (this.value === null && this.draft) || this.awaitingRedraw) {
-          const command = local || LOCAL_COMMANDS.has(this.typed?.trim() ?? '')
+          const command = local || startsNoTurn(this.typed)
           // An earlier Enter still waiting for its turn is not explained by this command.
           this.localCommand = command && (!this.submitted || this.localCommand)
           this.submitted = trackedEnter && wait === 'redraw' && this.submitted !== 'turn' ? 'redraw' : 'turn'
@@ -1064,8 +888,9 @@ export class TerminalActivity {
   private titledRuleAt(row: number): boolean {
     const screen = this.term.buffer.active
     const line = screen.getLine(row)
-    return !!line && titledRule.test(line.translateToString(true)) && this.endColumn(line) === this.term.cols
-      && claudePrompt.test(screen.getLine(row + 1)?.translateToString(true) ?? '')
+    const next = screen.getLine(row + 1)
+    return !!line && titledRule.test(this.rowText(line)) && this.endColumn(line) === this.term.cols
+      && !!next && claudePrompt.test(this.rowText(next))
   }
 
   private logicalTail(splitRules = this.cli === 'codex' || this.cli === 'claude'): string[] {
@@ -1083,17 +908,18 @@ export class TerminalActivity {
     for (let i = screen.baseY + this.term.rows - 1; i >= screen.baseY && rows.length < limit; i--) {
       const line = screen.getLine(i)
       if (!line) break
-      let text = line.translateToString(true)
+      let text = this.rowText(line)
       if (titled(i)) {
         text = plainRule
         split = true
       }
       while (i > screen.baseY && screen.getLine(i)?.isWrapped) {
-        if (splitRules && this.cli === 'claude' && startsClaudeRow(screen.getLine(i)!.translateToString(true))) {
+        if (splitRules && this.cli === 'claude' && startsClaudeRow(this.rowText(screen.getLine(i)!))) {
           split = true
           break
         }
-        const previous = titled(i - 1) ? plainRule : screen.getLine(i - 1)?.translateToString(false) ?? ''
+        const above = screen.getLine(i - 1)
+        const previous = titled(i - 1) ? plainRule : above ? this.rowText(above, false) : ''
         // ConPTY can wrap directly into or out of a full-width rule.
         // Keep reflowed pieces of the same rule together, even a single cell.
         if (splitRules && rules < 2 && (

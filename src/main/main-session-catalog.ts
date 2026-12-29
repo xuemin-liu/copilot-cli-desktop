@@ -86,17 +86,19 @@ import type {
   WorkspaceProfile,
 } from './types.js'
 import {
-  configWritesBlocked,
-  desktopConfig,
-  mainWindow,
   otherCliLaunchResolution,
   persistConfig,
   sameOrInside,
   sessionFolderChecks,
-  tabsState,
   writeProfileTabsIntoConfig,
   wsl,
 } from './main.js'
+import {
+  configWritesBlocked,
+  desktopConfig,
+  mainWindow,
+  tabsState,
+} from './main-variables.js'
 import { restartSessionTab } from './main-session-restart-run.js'
 import {
   addDormantSessionTab,

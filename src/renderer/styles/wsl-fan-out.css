@@ -1,0 +1,8 @@
+.fan-out-notice:has(.wsl-fan-out-report) { left: auto; right: 16px; top: 56px; bottom: auto; transform: none; max-width: min(570px, 85vw); align-items: flex-start; }
+.wsl-fan-out-preview, .wsl-fan-out-report { overflow-wrap: anywhere; overflow-y: auto; user-select: text; }
+.wsl-fan-out-report summary { cursor: pointer; padding-block: 4px; }
+.wsl-fan-out-preview { max-height: 18vh; white-space: pre-wrap; }
+.wsl-fan-out-report { max-height: 44vh; min-width: 0; }
+.wsl-fan-out-report ol { padding-inline-start: 22px; }
+.wsl-fan-out-report li { margin-block: 6px; }
+.wsl-fan-out-report code { color: #b6c9ed; }

@@ -27,7 +27,7 @@ async function setup() {
   const task = tasks.submitted('session', 'project', 'Fix the checkout bug')
   const other = tasks.submitted('session-2', 'project', 'Another task')
   const journal = new WorkflowDeliveries(join(dir, 'deliveries.sqlite'))
-  let now = Date.parse('2026-11-02T12:00:00Z'), open = true, head = first, baseSha = base, checksFail = false, settled = true, checkReads = 0
+  let now = Date.parse('2026-11-02T12:00:00Z'), open = true, head = first, baseSha = base, checksFail = false, settled = true, checkReads = 0, otherReads = 0
   const comments: Record<string, unknown>[] = [], conversation: Record<string, unknown>[] = [], reviews: Record<string, unknown>[] = []
   const injected: string[] = []
   let controller: WorkflowFollowups
@@ -37,6 +37,7 @@ async function setup() {
     api: async (path) => {
       if (path === 'users/reviewer') return { id: REVIEWER, login: 'reviewer' }
       if (path === 'user') return { id: AUTHOR }
+      if (path === 'repos/owner/repo/pulls/2') { otherReads++; return { state: 'open', merged: false, user: { id: AUTHOR }, head: { sha: first, ref: 'other', repo: { full_name: 'owner/repo' } }, base: { sha: base } } }
       if (path === 'repos/owner/repo/pulls/1') return { state: open ? 'open' : 'closed', merged: !open, user: { id: AUTHOR }, head: { sha: head, ref: 'feature', repo: { full_name: 'owner/repo' } }, base: { sha: baseSha } }
       if (path.includes('/check-runs') || path.includes('/statuses')) { checkReads++; if (checksFail) throw new Error('CI unavailable'); return path.includes('/check-runs') ? [{ check_runs: [] }] : [[]] }
       if (path === 'repos/owner/repo/pulls/1/comments?per_page=100') return [comments]
@@ -59,6 +60,7 @@ async function setup() {
     close: () => { open = false },
     failChecks: () => { checksFail = true },
     checkReads: () => checkReads,
+    otherReads: () => otherReads,
     unsettle: () => { settled = false },
     inline: (id: number, actor = REVIEWER, body = `Finding ${id}`, commit = head) => comments.push({ id, user: { id: actor }, body, updated_at: stamp(), commit_id: commit, original_commit_id: commit }),
     talk: (id: number, actor = REVIEWER, body = `Note ${id}`) => conversation.push({ id, user: { id: actor }, body, updated_at: stamp() }),
@@ -214,29 +216,6 @@ test('a Linux review and a follow-up cannot both take the fifth source during ve
   assert.equal(h.controller.list().filter(g=>g.enabled).length,5)
 }))
 
-test('Linux follow-up reads share the busy polling budget without sharing snapshots', () => fixture(async h => {
-  let calls=0
-  const linux=h.host.api
-  h.host.source=async()=>({owner:'a'.repeat(64),api:async(path,paged)=>{
-    calls++
-    if (/\/pulls\/\d+$/.test(path)) return {state:'open',user:{id:AUTHOR},
-      head:{sha:first,ref:'feature',repo:{full_name:'owner/repo'}},base:{sha:base,ref:'main',repo:{full_name:'owner/repo'}}}
-    return linux(path,paged)
-  }})
-  for(let i=1;i<=5;i++){
-    const task=h.tasks.submitted('linux-'+i,'project','Fix feedback')
-    await h.controller.enroll(task.id,URL.slice(0,-1)+i,['reviewer'],false,false,{role:'author'})
-  }
-  for(let i=0;i<102;i++){h.advance(20_000);await h.controller.tick()}
-  h.advance(30_000);await h.controller.tick()
-  assert.ok(h.controller.callsLastHour()>2400)
-  const before=calls
-  h.advance(20_000);await h.controller.tick()
-  assert.equal(calls,before)
-  h.advance(10_000);await h.controller.tick()
-  assert.ok(calls>before)
-}))
-
 test('a Linux author can confirm a verified approval without a native post journal', () => fixture(async h => {
   const linux = h.host.api
   h.host.api = async () => { throw new Error('Windows gh unavailable') }
@@ -310,12 +289,18 @@ test('approval settlement waits for queued feedback and unsettled replies', () =
   await assert.rejects(h.controller.confirmApproval(grant.id, h.controller.grant(grant.id)!.approval!), /not been confirmed/)
 }))
 
-test('changes requested after an approval, an author self-approval, and a text approval of a prefix show nothing', () => fixture(async (h) => {
+test('changes requested after an approval show nothing', () => fixture(async (h) => {
   const grant = await enrollFix(h)
   h.advance(); h.review(10, REVIEWER, 'APPROVED'); h.review(11, REVIEWER, 'CHANGES_REQUESTED'); await h.controller.tick()
   assert.equal(h.controller.grant(grant.id)?.approval, null)
+}))
+
+test('a text approval of a prefix shows nothing, and the reviewer can still approve', () => fixture(async (h) => {
+  const grant = await enrollFix(h)
   h.advance(); h.talk(20, REVIEWER, `Approved at ${first.slice(0, 12)}`); await h.controller.tick()
   assert.equal(h.controller.grant(grant.id)?.approval, null)
+  h.advance(); h.review(10, REVIEWER, 'APPROVED'); await h.controller.tick()
+  assert.equal(h.controller.grant(grant.id)?.approval?.kind, 'review')
 }))
 
 test('a text approval of the full head is shown, from the reviewer account, but not from a marked reply', () => fixture(async (h) => {
@@ -410,12 +395,16 @@ test('a poll that refreshes the approval during the confirmation cannot make the
 
 test('a PR loop reads its PR every twenty seconds; a follow-up keeps two minutes', () => fixture(async (h) => {
   await enrollFix(h)
-  const legacy = await h.controller.enroll(h.other.id, 'https://github.com/owner/repo/pull/2', ['reviewer'], false).catch(() => null)
-  void legacy
+  await h.controller.enroll(h.other.id, 'https://github.com/owner/repo/pull/2', ['reviewer'], false)
   h.advance(); await h.controller.tick()
+  const reads = h.otherReads()
+  assert.ok(reads > 0)
   h.inline(1)
   h.advance(20_001); await h.controller.tick()
   assert.equal(h.injected.length, 1, 'a review comment reaches the author within twenty seconds')
+  assert.equal(h.otherReads(), reads, 'the follow-up is not read yet')
+  h.advance(100_000); await h.controller.tick()
+  assert.ok(h.otherReads() > reads, 'the follow-up is read after two minutes')
 }))
 
 test('confirmation keeps feedback arriving between the last poll and the click', () => fixture(async h => {

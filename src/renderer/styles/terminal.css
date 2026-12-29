@@ -1,0 +1,125 @@
+.terminal-pane {
+  position: absolute;
+  inset: 0;
+  display: none;
+  overflow: hidden;
+}
+
+.terminal-pane-active {
+  display: flex;
+  flex-direction: column;
+}
+
+/* A notice about a clicked link lies over the top of the terminal. It must never take space from it: a terminal that
+   changes size makes the CLI redraw its whole screen, which showed as a jump on every click. */
+.terminal-link-error {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 3;
+  max-height: 40%;
+  overflow: auto;
+  box-shadow: 0 4px 12px rgb(0 0 0 / 35%);
+  /* Only its dismiss button takes the pointer: a link in the rows under the notice can still be clicked. */
+  pointer-events: none;
+}
+
+.terminal-link-error button { pointer-events: auto; }
+
+.terminal-link-preview {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  z-index: 3;
+  max-width: calc(100% - 16px);
+  padding: 2px 8px;
+  border: 1px solid rgba(139, 148, 158, 0.35);
+  border-radius: 4px;
+  background: rgba(11, 16, 32, 0.92);
+  color: #c9d1d9;
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 35%);
+}
+
+.terminal-viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.terminal-pull-action {
+  width: 28px;
+  height: 28px;
+}
+.terminal-pull-action-slot {
+  display: flex;
+  flex: 0 0 28px;
+}
+.terminal-pull-action-slot:empty { display: none; }
+/* The preview button follows focus. Reserve its space in a split so the main toolbar keeps the same rows. */
+.terminal-area-split .session-pane-header:has(.session-fork) .terminal-pull-action-slot:empty { display: flex; height: 28px; }
+.session-pane-header:has(.terminal-pull-action),
+.terminal-area-split .session-pane-header:has(.session-fork) { gap: 2px; padding-inline: 5px; }
+.input-dialog.terminal-pull-dialog { width: min(600px, calc(100% - 32px)); color: inherit; max-height: calc(100vh - 32px); overflow: auto; }
+.terminal-pull-dialog::backdrop { background: rgb(4 6 10 / 72%); }
+.terminal-pull-url, .terminal-pull-dialog h3 { overflow-wrap: anywhere; }
+.terminal-pull-search { display: flex; gap: 8px; }
+.terminal-pull-search input { min-width: 0; }
+.terminal-pull-dialog button { padding: 7px 12px; }
+.terminal-pull-status { margin: 12px 0; color: #bac4d2; line-height: 1.6; overflow-wrap: anywhere; }
+.terminal-pull-options { max-height: min(45vh, max(120px, 100vh - 295px)); overflow: auto; }
+.terminal-pull-options section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; padding: 3px; }
+.terminal-pull-options section + section { margin-top: 10px; }
+.terminal-pull-options h3 { margin: 0 0 2px; font-size: 12px; color: #b8c0cc; }
+.terminal-pull-options button {
+  display: flex; flex-wrap: wrap; justify-content: space-between; gap: 3px 12px;
+  align-items: baseline; padding: 10px; overflow-wrap: anywhere; text-align: left; white-space: normal;
+  border: 1px solid #343e4d; background: #1d232e; color: inherit; border-radius: 7px;
+}
+.terminal-pull-options strong { color: #9ccaff; margin-right: 4px; }
+.terminal-pull-options small { color: #becada; font-size: 12px; }
+.terminal-pull-options .terminal-pull-match { background: #1c344d; border-color: #517eb7; }
+.terminal-pull-options button:hover, .terminal-pull-options button:focus-visible { background: #2b3e56; }
+.terminal-pull-dialog button:focus-visible { outline: 2px solid #94caff; outline-offset: 1px; }
+.terminal-pull-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 16px; }
+.terminal-pull-details dd { margin: 0; overflow-wrap: anywhere; text-transform: capitalize; }
+.terminal-pull-details code { text-transform: none; }
+
+/* FitAddon subtracts padding from the xterm element, not its parent. Keeping
+   terminal spacing here prevents it from allocating a row beneath the visible
+   pane and clipping that row in normal-size windows. */
+.terminal-viewport > .xterm {
+  padding: 10px;
+}
+
+/* xterm 6 draws its own overlay scrollbar, but its stock CSS still gives .xterm-viewport `overflow-y: scroll`, so
+   Chromium also painted a native scrollbar (with arrow buttons) along the right edge, misaligned with the rows. */
+.xterm .xterm-viewport {
+  scrollbar-width: none;
+}
+
+/* Keep xterm's draggable scrollbar available when the active buffer has history. */
+.terminal-viewport > .terminal-has-scrollback > .xterm-scrollable-element > .scrollbar.vertical {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.terminal-copy-status {
+  position: absolute;
+  z-index: 5;
+  display: none;
+  pointer-events: none;
+  white-space: pre;
+}
+
+.terminal-copy-status-visible {
+  display: block;
+}
+

@@ -23,18 +23,20 @@ import type { DeliveryGrant } from './deliver-pr.js'
 import { MeetingTurnReader } from './meeting-turns.js'
 import {
   broadcastState,
-  deliveryError,
-  deliveryJournal,
-  desktopConfig,
   followUpConfirmations,
-  guestsReady,
   meetingHub,
   meetingOutbox,
   meetingWrites,
-  quittingAllSessions,
-  tabsState,
   writeAppLog,
 } from './main.js'
+import {
+  deliveryError,
+  deliveryJournal,
+  desktopConfig,
+  guestsReady,
+  quittingAllSessions,
+  tabsState,
+} from './main-variables.js'
 import { deliveryViews } from './main-workflow-stores.js'
 import { scheduleMeetingPump } from './main-reviewer-seats.js'
 import {

@@ -10,7 +10,7 @@ import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { CO_WORK_GRACE_MS, MeetingHub, type MeetingDelivery, type MeetingTimers } from './meeting.js'
+import { CO_WORK_GRACE_MS, MEETING_TURN_RETRY_MS, MeetingHub, type MeetingDelivery, type MeetingTimers } from './meeting.js'
 import {
   GUEST_ENDPOINT_FILE, GUEST_HELPER, GUEST_HELPER_SH, GUEST_PAGE_CHARS, GUEST_UNUSED_SEAT_MS, GuestMailbox, MANAGED_SEAT_RESTARTED, guestHelperCommand,
   guestDeliveryText, guestHostInvitation, guestInvitation, guestMessage, guestReplyPath, handleGuestRequest, materialPage, NATIVE_HOST_COMMANDS, type GuestChannel, type GuestDeps, type GuestSeat,
@@ -24,7 +24,7 @@ import { promisify } from 'node:util'
 import { WslMeeting } from './wsl-meeting.js'
 import { WslInvitation } from './wsl-meeting-invitation.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
-import { runLinuxReview } from './wsl-review-command.js'
+import { linuxReviewPrompt } from './wsl-review-command.js'
 
 const MEETINGS = join('C:', 'meetings')
 const GUESTS = join('C:', 'guests')
@@ -85,6 +85,24 @@ test('Linux follow-up posts include peer replies without discussion, even for a 
   }
 })
 
+test('Linux reviewers get the time for each delivery outside the review material', async () => {
+  const mailbox = new GuestMailbox(clock())
+  const { seat } = mailbox.invite('K7QF', 'Linux', null, { managed: true, granted: true, wsl: true })
+  mailbox.enqueue(seat.id, { ...delivery(1), roundTimeoutMinutes: 20 })
+  mailbox.enqueue(seat.id, { ...delivery(1, 'Discuss', 'discussion'), roundTimeoutMinutes: 30 })
+  mailbox.enqueue(seat.id, { ...delivery(2, 'Close', 'vote'), roundTimeoutMinutes: 5 })
+  const controller = new AbortController()
+  const minutes: (number | undefined)[] = []
+  const deps: GuestDeps = { ...meeting().deps, material: async () => 'post',
+    turnCompleted: (_seat, item) => { if (item.kind === 'vote') controller.abort() } }
+  await driveLinuxReviewer(mailbox, deps, seat, { code: null, validate: async () => {} }, controller.signal, () => true, async (turn, budget) => {
+    minutes.push(budget)
+    assert.ok(!('roundTimeoutMinutes' in turn))
+    return 'OK'
+  })
+  assert.deepEqual(minutes, [20, 30, 5])
+})
+
 test('Linux chat uses recent questions and answers, discusses peer replies, and never reads patch material', async () => {
   const mailbox = new GuestMailbox(clock())
   const { seat } = mailbox.invite('K7QF', 'Linux', null, { managed: true, wsl: true, granted: false })
@@ -123,12 +141,10 @@ test('Linux chat uses recent questions and answers, discusses peer replies, and 
   assert.deepEqual(kinds, ['post', 'discussion'])
 })
 
-test('Linux discussion prompts identify the individual review in shared replies', { skip: process.platform !== 'linux' }, async () => {
+test('Linux discussion prompts identify the individual review in shared replies', async () => {
   const mailbox = new GuestMailbox(clock())
   const answers = ['B violates the minimum', 'B is valid']
   const shared = answers.join('\n')
-  const echo = { cli: 'copilot' as const, program: process.execPath, env: process.env,
-    args: ['-e', "console.log(require('node:fs').readFileSync(0, 'utf8').replace('Receipt: ', ''))"] }
   const prompts = await Promise.all(answers.map(async (answer, index) => {
     const { seat } = mailbox.invite('K7QF', 'Linux ' + index, null, { managed: true, granted: true, wsl: true })
     mailbox.enqueue(seat.id, delivery(1))
@@ -141,10 +157,10 @@ test('Linux discussion prompts identify the individual review in shared replies'
       turnCompleted: (_seat, item) => { if (item.kind === 'discussion') controller.abort() },
     }, seat, { code: null, validate: async () => {} }, controller.signal, () => true, async turn => {
       if (turn.kind === 'post') return answer
-      prompt = await runLinuxReview(echo, '/', turn, controller.signal)
+      prompt = linuxReviewPrompt(turn, 'END-test')
       return 'Discussed'
     })
-    return JSON.parse(prompt.split('\n').at(-1)!)
+    return JSON.parse(prompt.split('\n').at(-2)!)
   }))
   assert.deepEqual(prompts.map(turn => turn.ownReview), answers)
   assert.deepEqual(prompts.map(turn => turn.replies), [shared, shared])
@@ -393,6 +409,40 @@ function meeting(maxRounds = 6): {
     },
   }
 }
+
+for (const state of ['failed', 'left', 'starting'] as const) test(`the host sees a missing reviewer (${state}) on both an empty poll and a partial digest`, async () => {
+  const { mailbox, deps, hub, call } = meeting()
+  const { seat: host } = mailbox.invite('K7QF', 'Host', null, { kind: 'host', wsl: true })
+  hub.start({ tabId: host.id, title: host.name, folder: null }, { topic: 'Review', post: 'Review', changes: null })
+  mailbox.started(host, 'K7QF')
+  const registry = new MeetingReviewerRegistry()
+  const group = registry.create({ meetingId: 'K7QF', hostTabId: 'wsl', projectPath: '/', profileId: 'linux', allowAll: false,
+    reviewers: [{ cli: 'codex', id: 'one', label: 'Missing', name: 'Missing', config: {} },
+      { cli: 'codex', id: 'two', label: 'Remaining', name: 'Remaining', config: {} }] })
+  const missing = group.seats.get('one')!
+  const remaining = group.seats.get('two')!
+  group.stage = 'active'
+  assert.ok(registry.markJoined(remaining, remaining.generation))
+  if (state === 'left') assert.ok(registry.markJoined(missing, missing.generation))
+  assert.ok(registry.seatExited(missing, missing.generation, 'Linux reviewer timed out'))
+  if (state === 'starting') registry.replace(group.id, missing.id, 'host')
+  deps.reviewRound = () => ({ view: hub.views()[0]!, group })
+  const { seat } = mailbox.invite('K7QF', 'Remaining', null)
+  await call(seat, 'next')
+  const warning = `Unavailable reviewers: Missing (${state})`
+  const poll = await call(host, 'next', { wait: 1 })
+  assert.ok(poll.startsWith('Nothing yet.') && poll.includes(warning + '. Check status'))
+  const reply = 'Details\n-----\n```js\nconst x = 1'
+  await call(seat, 'reply', { text: reply })
+  const digest = await call(host, 'next', {}, 'mcp')
+  const boundary = digest.indexOf('\n-----\n')
+  assert.ok(boundary > 0)
+  const header = digest.slice(0, boundary)
+  assert.match(header, /1 of 1 reviewers replied/)
+  assert.ok(header.includes(warning + '. Check meeting_status'))
+  assert.ok(digest.slice(boundary).includes(reply))
+  assert.doesNotMatch(digest.slice(boundary), /Unavailable reviewers:/)
+})
 
 test('verified WSL host and managed MCP reviewer need the full staged and unstaged snapshot each round', async t => {
   const repo = await repository()
@@ -1652,6 +1702,25 @@ test('a co-work guest can answer its held original or its follow-up without repl
   assert.doesNotMatch(toHost.at(-1)!.text, /No discussion reply in time/)
 })
 
+test('a slow managed reviewer can join beyond ordinary invitation expiry, unless revoked or restarted', async () => {
+  const { hub, mailbox, timers, call } = meeting()
+  hub.start({ tabId: 'tab-host', title: 'Host', folder: null }, { topic: 'Test', post: 'Plan', changes: null })
+  const ordinary = mailbox.invite('K7QF', 'Guest', null).seat
+  const slow = mailbox.invite('K7QF', 'Claude Code', null, { managed: true }).seat
+  const late = mailbox.invite('K7QF', 'Codex', null, { managed: true }).seat
+  timers.advance(59 * 60_000)
+  mailbox.sweep()
+  assert.match(ordinary.closed ?? '', /expired/)
+  assert.equal(slow.closed, null)
+  const restored = new GuestMailbox(timers)
+  restored.restore(JSON.parse(mailbox.serialize()))
+  assert.equal(restored.seat(slow.id)?.closed, MANAGED_SEAT_RESTARTED)
+  assert.match(await call(slow, 'next'), /Plan/)
+  mailbox.close(late.id, 'This reviewer did not join in time.')
+  assert.match(await call(late, 'next'), /did not join in time/)
+  assert.deepEqual(hub.views()[0]!.participants.map(p => p.tabId), [slow.id])
+})
+
 test('a guest joins with its first next, reviews, pages a long patch, votes, and hears that the meeting closed', async () => {
   const { hub, mailbox, call, toHost } = meeting()
   hub.start({ tabId: 'tab-host', title: 'fix login race', folder: 'D:\\api' }, { topic: 'login', post: 'Plan v1', changes: null })
@@ -2013,6 +2082,60 @@ test('a seat the desktop made for a hidden reviewer is over after a restart; oth
   assert.equal(again.seat(managed.id)!.closed, 'The person removed this reviewer.')
 })
 
+test('a burst of MCP polls after the digest or a manual resume leaves the host able to post', async () => {
+  const { mailbox, hub, call, timers, deps } = meeting()
+  const host = mailbox.invite('', 'Claude Code', null, { kind: 'host' }).seat
+  const reviewer = mailbox.invite('K7QF', 'Codex', null).seat
+  const poll = () => call(host, 'next', { wait: 1 }, 'mcp')
+  const abortPoll = () => handleGuestRequest(mailbox, deps, host, 'next', {}, AbortSignal.abort(), 'mcp')
+  await call(host, 'start', { topic: 'race', text: 'Plan' })
+  await call(reviewer, 'next')
+  await call(reviewer, 'reply', { text: 'Finding' })
+  assert.match(await poll(), /round 1 · replies/)
+  await abortPoll()
+  assert.equal(mailbox.given(host.id)?.kind, 'digest')
+  const reminder = await poll()
+  assert.match(reminder, /reminder · from the desktop/)
+  assert.equal(await poll(), reminder)
+  timers.advance(1999)
+  assert.equal(await poll(), reminder)
+  assert.equal(hub.views()[0]!.stage, 'host')
+  timers.advance(1)
+  await abortPoll()
+  assert.equal(mailbox.given(host.id)?.kind, 'reminder')
+  await poll()
+  assert.equal(hub.views()[0]!.stage, 'paused', 'replays do not extend the two-second window')
+
+  hub.resume('K7QF')
+  timers.advance(5000) // The new window starts on handout, not enqueue.
+  const fresh = await poll()
+  assert.match(fresh, /reminder · from the desktop/)
+  assert.deepEqual(await Promise.all([poll(), poll()]), [fresh, fresh])
+  assert.equal(hub.views()[0]!.stage, 'host')
+  assert.match(await call(host, 'round', { text: 'Plan v2' }, 'mcp'), /^Sent round 2/)
+  assert.equal(mailbox.given(host.id), null)
+})
+
+test('MCP co-work hosts keep their delayed reminder retry schedule', async () => {
+  const { mailbox, hub, call, timers, deps } = meeting()
+  deps.isCoWork = id => hub.isCoWork(id)
+  const host = mailbox.invite('', 'Host', null, { kind: 'host' }).seat
+  const { id } = hub.start({ tabId: host.id, title: 'Host', folder: null }, { topic: 'work', post: 'Edit the fixture.', changes: null, coWork: true })
+  mailbox.started(host, id)
+  const attendee = mailbox.invite(id, 'Attendee', null).seat
+  await call(attendee, 'next')
+  await call(attendee, 'reply', { text: 'Done' })
+  await call(host, 'next', {}, 'mcp')
+  for (let retry = 0; retry < 2; retry++) {
+    const pending = handleGuestRequest(mailbox, deps, host, 'next', {}, undefined, 'mcp')
+    assert.equal(mailbox.given(host.id), null)
+    timers.advance(MEETING_TURN_RETRY_MS)
+    assert.match((await pending).message, /reminder · from the desktop/)
+  }
+  await call(host, 'next', { wait: 1 }, 'mcp')
+  assert.equal(hub.views()[0]!.hostBlock, 'unanswered')
+})
+
 test('GuestMailbox skips superseded host notices and stale reviewer prompts, preserves late replies and agreed notices, and never consumes items on aborted next', async () => {
   // 1. Host stale digest replaced by Remind (resume), plus round/propose-close dropping unread queued digest/reminder:
   const m = meeting()
@@ -2062,8 +2185,8 @@ test('GuestMailbox skips superseded host notices and stale reviewer prompts, pre
   const round2Digest = await m.call(host, 'next', { wait: 5 }, 'mcp')
   assert.match(round2Digest, /round 2 · replies/, 'next live call receives round 2 digest without false silence')
 
-  // Suppose a stale digest remained in `given` when the meeting paused and the user clicked Remind the host (`resume`):
   await m.call(host, 'next', { wait: 1 }, 'mcp') // reminder
+  m.timers.advance(2000)
   await m.call(host, 'next', { wait: 1 }, 'mcp') // pauses meeting
   assert.equal(m.hub.views()[0]!.stage, 'paused')
   // Seed an older digest with a stale id into `given` before `resume()` queues the fresh reminder:

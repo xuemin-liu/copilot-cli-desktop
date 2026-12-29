@@ -944,7 +944,7 @@ test('recovery refuses to overwrite changes made after interruption', async (t) 
 test('workspace mapping normalizes IDs, skips unmapped profiles, and does not restore sessions or OS integration', async (t) => {
   const { root, target } = await fixture(t)
   const workspace = join(root, 'destination-repo'); await mkdir(workspace)
-  const data = archive(fileEntry('desktop/preferences.json', 'desktop', jsonBytes({ ...DEFAULT_DESKTOP_CONFIG, worktreeTimeoutMinutes: 25, gitReadTimeoutSeconds: 40, gitFetchTimeoutSeconds: 240, launchAtLogin: true, globalShortcutEnabled: true, provider: { type: 'openai', model: 'test', baseUrl: 'SECRET' }, profiles: [{ name: 'Work', path: 'D:\\old\\work', permissionPreset: 'full-access', launch: { mode: 'autopilot' }, tabs: [{ title: 'old', lastSessionId: 'old' }] }] })))
+  const data = archive(fileEntry('desktop/preferences.json', 'desktop', jsonBytes({ ...DEFAULT_DESKTOP_CONFIG, worktreeTimeoutMinutes: 25, gitReadTimeoutSeconds: 40, gitFetchTimeoutSeconds: 240, automationRuleLimit: 12, automationDiscoverySeconds: 150, automationRetrySeconds: 40, launchAtLogin: true, globalShortcutEnabled: true, provider: { type: 'openai', model: 'test', baseUrl: 'SECRET' }, profiles: [{ name: 'Work', path: 'D:\\old\\work', permissionPreset: 'full-access', launch: { mode: 'autopilot' }, tabs: [{ title: 'old', lastSessionId: 'old' }] }] })))
   const id = 'aaaaaaaaaaaaaaaa'
   data.manifest.projects = [{ id, name: 'Work', sourcePath: 'D:\\old\\work' }]
   await applyMigrationImport(await planMigrationImport(data, target, { [id]: workspace }, choices), target)
@@ -957,6 +957,7 @@ test('workspace mapping normalizes IDs, skips unmapped profiles, and does not re
   assert.equal(config.worktreeTimeoutMinutes, 25)
   assert.equal(config.gitReadTimeoutSeconds, 40)
   assert.equal(config.gitFetchTimeoutSeconds, 240)
+  assert.deepEqual([config.automationRuleLimit, config.automationDiscoverySeconds, config.automationRetrySeconds], [12, 150, 40])
   assert.equal(config.globalShortcutEnabled, false)
   assert.equal(config.provider.baseUrl, '')
 })
@@ -977,6 +978,8 @@ test('project files require a mapping and executable project hooks require Tools
 test('invalid JSONC and dangerous keys fail without changing destination', async (t) => {
   const { target } = await fixture(t)
   assert.throws(() => portableSettings(Buffer.from('{"model":'), []), /Invalid JSON/)
+  for (const key of ['constructor', 'prototype'])
+    assert.throws(() => portableSettings(Buffer.from(`{"footer":{"${key}":{}}}`), []), /Unsupported configuration key/, key)
   const data = archive(fileEntry('copilot/settings.json', 'settings', Buffer.from('{"model":"new"}')))
   await put(join(target.copilot, 'settings.json'), '{broken')
   await assert.rejects(planMigrationImport(data, target, {}, choices), /Invalid JSON/)
@@ -1027,8 +1030,15 @@ test('unsafe Windows paths, secret-store paths and unsupported history are rejec
 })
 
 test('source and destination junctions are refused', async (t) => {
-  const { root, target } = await fixture(t)
+  const { root, source, target } = await fixture(t)
   const outside = join(root, 'outside'); await mkdir(outside)
+  const skills = join(source.copilot, 'skills'), linked = join(skills, 'demo', 'linked')
+  await put(join(skills, 'demo', 'SKILL.md'), 'demo')
+  await symlink(outside, linked, 'junction')
+  await assert.rejects(collectMigration(source, manifest(), new Set(['skills'])), /junction/, 'a link inside a skill')
+  await rm(skills, { recursive: true })
+  await symlink(outside, skills, 'junction')
+  await assert.rejects(collectMigration(source, manifest(), new Set(['skills'])), /junction/, 'the skills folder itself')
   await symlink(outside, join(target.copilot, 'skills'), 'junction')
   await assert.rejects(planMigrationImport(archive(fileEntry('copilot/skills/demo/SKILL.md', 'skills', Buffer.from('new'))), target, {}, choices), /junction/)
   assert.deepEqual(await readdir(outside), [])
@@ -1084,12 +1094,14 @@ test('the exported desktop preferences keep each workspace\'s settings for other
   t.after(() => rm(root, { recursive: true, force: true }))
   const path = join(root, 'desktop.json')
   const otherCli = { claude: { approval: 'plan', model: 'claude-sonnet-5' }, codex: { sandbox: 'read-only' } }
-  await writeDesktopConfig(path, { ...DEFAULT_DESKTOP_CONFIG, gitReadTimeoutSeconds: 33, gitFetchTimeoutSeconds: 256, profiles: [
+  await writeDesktopConfig(path, { ...DEFAULT_DESKTOP_CONFIG, gitReadTimeoutSeconds: 33, gitFetchTimeoutSeconds: 256,
+    automationRuleLimit: 40, automationDiscoverySeconds: 90, automationRetrySeconds: 30, profiles: [
     { ...normalizeDesktopConfig({ profiles: [{ path: join(root, 'a'), name: 'a' }] }).profiles[0]!, otherCli },
     normalizeDesktopConfig({ profiles: [{ path: join(root, 'b'), name: 'b' }] }).profiles[0]!,
   ] })
   const exported = jsonObject(await portableDesktop(path)) as { profiles: Array<Record<string, unknown>> } & Record<string, unknown>
   assert.deepEqual([exported.gitReadTimeoutSeconds, exported.gitFetchTimeoutSeconds], [33, 256])
+  assert.deepEqual([exported.automationRuleLimit, exported.automationDiscoverySeconds, exported.automationRetrySeconds], [40, 90, 30])
   assert.deepEqual(exported.profiles[0]!.otherCli, otherCli)
   assert.equal('otherCli' in exported.profiles[1]!, false)
 })

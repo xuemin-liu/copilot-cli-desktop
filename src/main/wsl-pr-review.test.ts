@@ -95,3 +95,30 @@ test('WSL reports an obsolete round without forwarding Desktop diagnostics', () 
   assert.equal(moved.obsolete, true)
   assert.ok(!JSON.stringify(moved).includes('private diagnostic'))
 })
+
+test('WSL forwards only checked pause fields, trusted guidance and the comment indicator', () => {
+  const privateText = 'C:/private/checkout'
+  const status = (state: string) => JSON.parse(wslPrStatus(JSON.stringify({
+    obsolete: privateText, group: { head, base, notice: privateText,
+      pause: { state, live: { head, base, extra: privateText }, blocked: privateText, advice: privateText, atLimit: true },
+      seats: [{ verdict: 'incomplete', error: privateText, explained: true }] },
+  })))
+  const paused = status('conflict')
+  assert.deepEqual(paused.group.pause.live, { head, base })
+  assert.equal(paused.group.seats[0].explained, true)
+  assert.match(paused.group.pause.advice, /merge conflict/)
+  assert.doesNotMatch(paused.group.pause.advice, /push a resolution/)
+  assert.match(paused.group.pause.nextStep, /handoff/)
+  assert.ok(!JSON.stringify(paused).includes(privateText))
+  assert.equal(status(privateText).group.pause, undefined)
+})
+
+test('WSL reports the re-review setting and a kept review with commit ids only', () => {
+  const status = (fields: object) => JSON.parse(wslPrStatus(JSON.stringify({ ...fields, group: { head, base, seats: [] } })))
+  const kept = { reviewedHead: head, reviewedBase: base, liveBase: 'c'.repeat(40) }
+  assert.equal(status({}).rereviewOnTargetAdvance, false)
+  assert.equal(status({}).retainedReview, null)
+  assert.equal(status({ rereviewOnTargetAdvance: true }).rereviewOnTargetAdvance, true)
+  assert.deepEqual(status({ retainedReview: { ...kept, folder: 'C:/private' } }).retainedReview, kept)
+  assert.equal(status({ retainedReview: { ...kept, liveBase: 'C:/private' } }).retainedReview, null)
+})

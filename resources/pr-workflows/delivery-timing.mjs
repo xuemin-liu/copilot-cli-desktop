@@ -13,6 +13,19 @@ const sha = value => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64}
 const key = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value)
 const maxBytes = 2 * 1024 * 1024
 
+// Separate from author check/CI attempts and Desktop's reviewer-slot waits. A random
+// operation ID pairs just one invocation, even if several commands run concurrently.
+const localOutcomes = ['passed', 'failed', 'launch-error', 'queue-timeout', 'timeout', 'cancelled', 'teardown-incomplete']
+function validLocal(row) {
+  if (!key(row.operation) || !['build', 'electron', 'wsl'].includes(row.kind)) return false
+  const fields = ['source', 'run', 'at', 'event', 'kind', 'operation']
+  if (row.event === 'local-queued' && typeof row.retry === 'boolean') fields.push('retry')
+  else if (row.event === 'local-start' && ['limited', 'disabled', 'bypass'].includes(row.mode)) fields.push('mode')
+  else if (row.event === 'local-end' && localOutcomes.includes(row.reason)) fields.push('reason')
+  else return false
+  return Object.keys(row).every(field => fields.includes(field))
+}
+
 // The private worktree name is generated once at launch. Switching branches
 // does not change the key. A duplicate worker key invalidates the sample.
 export function deliveryKey(name) {
@@ -21,7 +34,9 @@ export function deliveryKey(name) {
 
 export function validTiming(row) {
   const { source, run, at, event } = row ?? {}
-  if (!key(run) || !positive(at) || !(source === 'desktop' ? desktop : source === 'author' ? author : null)?.has(event)) return false
+  if (!key(run) || !positive(at)) return false
+  if (source === 'local') return validLocal(row)
+  if (!(source === 'desktop' ? desktop : source === 'author' ? author : null)?.has(event)) return false
   for (const [field, value] of Object.entries(row)) {
     if (['source', 'run', 'at', 'event'].includes(field)) continue
     if (['pr', 'round', 'attempt'].includes(field) && positive(value)) continue

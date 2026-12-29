@@ -838,6 +838,7 @@ test('the round cap pauses the meeting with the host\'s post held until the pers
   assert.equal(h.hub.views()[0]!.stage, 'paused')
   assert.equal(h.to('tab-b').length, sentBefore, 'nothing goes out while paused')
   assert.ok(h.notes.some((note) => /reached 2 rounds/.test(note)))
+  assert.throws(() => h.hub.post('tab-host', 'round', 'again', null), /Meeting K7QF.*"Allow 3 more rounds"/)
   h.hub.resume('K7QF')
   const view = h.hub.views()[0]!
   assert.equal(view.maxRounds, 5)
@@ -855,6 +856,8 @@ test('a host that does not answer is reminded once, then the meeting pauses', ()
   h.hub.turnCompleted('tab-host', h.last('tab-host'), 'Still thinking.')
   assert.equal(h.hub.views()[0]!.stage, 'paused')
   assert.equal(h.hub.views()[0]!.pauseReason, 'host-silent')
+  assert.throws(() => h.hub.post('tab-host', 'round', 'v2', null), /Meeting K7QF.*"Resume meeting"/)
+  assert.ok(h.notes.some(note => note.includes('"Resume meeting"')))
 })
 
 test('a host whose model fails after it posted its round still gets the replies to that round', () => {
@@ -1510,6 +1513,7 @@ test('a seat that replaces another mid-round gets nothing until the next round',
   const digest = h.to('tab-host').at(-1)!
   assert.equal(digest.kind, 'digest')
   // It was never asked, so it is not reported as silent: one reviewer was asked, and one replied.
+  assert.match(digest.text, /excludes 1 replacement reviewer waiting for the next round/)
   assert.doesNotMatch(digest.text, /No reply in time/)
   assert.doesNotMatch(digest.text, /review late/)
   assert.doesNotMatch(h.files.get(at('K7QF', 'round-1', 'replies.md'))!, /review late/)

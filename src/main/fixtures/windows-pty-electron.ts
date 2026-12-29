@@ -1,6 +1,5 @@
 import { app } from 'electron'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
@@ -11,6 +10,7 @@ import { killWindowsProcessTree, taskkill } from '../process-tree.js'
 import { windowsSystemExecutable } from '../resolve-copilot.js'
 import { hasWindowsPtys, stopWindowsPtys } from '../windows-pty.js'
 import { windowsProcessInventory } from '../windows-process-watchdog.js'
+import { checkFallbackTarget, FallbackCheckError, spawnFallbackTarget } from './windows-pty-fallback.js'
 
 const root = process.argv[2]!
 const node = process.argv[4]!
@@ -46,13 +46,12 @@ async function check(): Promise<void> {
   }
   // Before any successful native lookup populates the browser's job API.
   const koffi = createRequire(import.meta.url)('koffi') as typeof import('koffi').default
-  const load = koffi.load
-  const target = spawn(node, ['-e', 'setInterval(()=>{},1000)'], { windowsHide: true, stdio: 'ignore' })
-  try {
-    koffi.load = () => { throw new Error('Native library unavailable') }
-    assert.ok(await killWindowsProcessTree(target.pid!))
-    await until(() => !alive(target.pid!), 'fallback left a child running without koffi')
-  } finally { koffi.load = load; target.kill() }
+  await checkFallbackTarget({
+    start: () => spawnFallbackTarget(node),
+    koffi, killTree: killWindowsProcessTree, alive,
+    created: pid => windowsProcessInventory().get(process.pid)?.find(child => child.pid === pid)?.created,
+    confirmGone: pid => until(() => !alive(pid), 'fallback left a child running without koffi'),
+  })
   await assert.rejects(spawnNodePty(join(root, 'missing.exe'), [], options))
   const plain = await shell()
   const children = windowsProcessInventory().get(plain.helper)!
@@ -136,4 +135,7 @@ async function check(): Promise<void> {
 }
 app.setPath('userData', join(root, 'data'))
 app.disableHardwareAcceleration()
-void app.whenReady().then(check).catch(error => { report({ error: String(error.stack) }); app.exit(1) })
+void app.whenReady().then(check).catch(error => {
+  report({ error: error instanceof FallbackCheckError ? error.message : String(error.stack) })
+  app.exit(1)
+})

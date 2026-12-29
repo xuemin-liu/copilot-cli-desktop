@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import type { JSX } from 'react'
 import { createPortal } from 'react-dom'
+import type { DesktopSessionTab } from '../../main/types.js'
+import { ConversationPane } from './ConversationPane.js'
 import { GitPullRequest } from 'lucide-react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
@@ -8,6 +10,7 @@ import { SerializeAddon } from '@xterm/addon-serialize'
 import { OperationError } from './OperationError.js'
 import { errorMessage } from '../errors.js'
 import { TerminalReplay, historyLineEndings } from '../terminal-replay.js'
+import { installScrollAnchor } from '../terminal-scroll-anchor.js'
 import { VOICE_RETRY_DELAYS } from '../../main/codex-voice.js'
 import { CodexVoiceRetry } from '../codex-voice-retry.js'
 import { handleTerminalPaste, isNativePasteKey } from '../terminal-paste.js'
@@ -42,6 +45,7 @@ import {
 
 export interface TerminalPaneProps {
   tabId: string
+  conversation?: DesktopSessionTab | undefined
   active: boolean
   focused?: boolean
   retryCodexVoice?: boolean
@@ -69,7 +73,7 @@ function terminalHasText(terminal: Terminal): boolean {
   return false
 }
 
-export function TerminalPane({ tabId, active, focused = active, sessionProcessId, workspaceId, wslDistro, stopped = false, retryCodexVoice = false, onHasTextChange }: TerminalPaneProps): JSX.Element {
+export function TerminalPane({ tabId, conversation, active, focused = active, sessionProcessId, workspaceId, wslDistro, stopped = false, retryCodexVoice = false, onHasTextChange }: TerminalPaneProps): JSX.Element {
   const onHasTextChangeRef = useRef(onHasTextChange)
   onHasTextChangeRef.current = onHasTextChange
   // A stopped session cannot redraw its screen, and xterm drops the rows that no longer fit when it shrinks. So while
@@ -83,6 +87,7 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
   const terminalRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
   const clipboardRedrawRef = useRef<ClipboardRedrawRecovery | null>(null)
+  const scrollAnchorRef = useRef<ReturnType<typeof installScrollAnchor> | null>(null)
   // `pending`: the open it describes has not answered yet. Only an answered one leaves by itself.
   const [linkNotice, setLinkNotice] = useState<{ message: string; tone: 'error' | 'info'; pending?: true } | null>(null)
   const [linkPreview, setLinkPreview] = useState<string | null>(null)
@@ -195,6 +200,8 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     terminal.loadAddon(serializeAddon)
     terminal.open(container)
     fitAddon.fit()
+    const scrollAnchor = installScrollAnchor(terminal)
+    scrollAnchorRef.current = scrollAnchor
     const voice = new CodexVoiceRetry(terminal, () => {
       const current = session.current
       return current.retryCodexVoice && current.active && current.focused && !current.stopped
@@ -626,6 +633,8 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
       cursorHomeDisposable.dispose()
       eraseLineDisposable.dispose()
       copyStatusElement.remove()
+      scrollAnchor.dispose()
+      scrollAnchorRef.current = null
       terminal.dispose()
     }
     // Intentionally only re-run when the bound tab changes: this effect owns
@@ -640,6 +649,8 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     // TerminalPane. Re-arm its per-process first-copy workaround whenever the
     // process id changes (including the intermediate null starting state).
     clipboardRedrawRef.current?.rearm()
+    // The old process's reprint is not coming any more.
+    scrollAnchorRef.current?.reset()
   }, [sessionProcessId])
 
   useEffect(() => { closePull() }, [active, focused, sessionProcessId, tabId, workspaceId, wslDistro, stopped])
@@ -698,5 +709,8 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     {active && focused && pullView && <TerminalPullPreview view={pullView} wslDistro={wslDistro} onSelect={selectPull}
       onMore={loadPulls} onBack={backToPulls} onClose={() => closePull(true)} changeFocus={changePreviewFocus} />}
     <div ref={containerRef} className={`terminal-viewport${stopped ? ' terminal-viewport-stopped' : ''}`} />
+    {active && conversation && <ConversationPane
+      key={JSON.stringify([tabId, workspaceId, wslDistro, conversation.cli, sessionProcessId, conversation.lastSessionId, conversation.catalogId])}
+      tab={conversation} terminal={terminalRef} />}
   </div>
 }

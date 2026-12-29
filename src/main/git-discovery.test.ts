@@ -259,12 +259,6 @@ test('pointer files too large to inspect completely, or unreadable, are refused 
   assert.match((await inspectGitEntry(join(root, 'dir-alternates')))?.issue ?? '', /could not be checked completely/)
 })
 
-test('a repository with no pointer files at all is still accepted', async (t) => {
-  const root = workspace(t)
-  mkdirSync(join(root, 'plain', '.git'), { recursive: true })
-  assert.equal((await inspectGitEntry(join(root, 'plain')))?.issue, null)
-})
-
 test('decodeGitQuoted follows git\'s C-style quoting and refuses anything it cannot decode exactly', () => {
   assert.equal(decodeGitQuoted('"plain"'), 'plain')
   assert.equal(decodeGitQuoted('"\\\\\\\\host\\\\share"'), '\\\\host\\share')

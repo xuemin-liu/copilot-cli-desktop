@@ -100,20 +100,22 @@ import {
 import type { LinuxTransferTarget } from './main-session-transfer.js'
 import {
   broadcastState,
+  guestMailbox,
+  meetingHub,
+  readSwitch,
+  wsl,
+} from './main.js'
+import {
   deliveryError,
   deliveryJournal,
   desktopConfig,
-  guestMailbox,
   mainWindow,
-  meetingHub,
-  readSwitch,
   reopenQueue,
   setGuestsReady,
   setReopenQueue,
   setTabsState,
   tabsState,
-  wsl,
-} from './main.js'
+} from './main-variables.js'
 import {
   pendingSessionCreations,
   setPendingSessionCreations,

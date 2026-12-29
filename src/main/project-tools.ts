@@ -30,7 +30,7 @@ import { handleGitNotesHttpRequest } from './git-notes-helper.js'
 import { terminalMcpResponse } from './codex-terminal-mcp.js'
 import type { WslToolsEndpoint } from './wsl-client.js'
 import { parseSessionCommand } from './wsl-session-command.js'
-import { sessionBrowserAllowed, sessionTerminalAllowed, sessionToolsSpawnEnvironment, wslBrowserAllowed, wslSessionToolsAllowed, wslTerminalAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
+import { sessionBrowserAllowed, sessionTerminalAllowed, sessionToolsSpawnEnvironment, wslBrowserAllowed, wslGitNotesAllowed, wslSessionToolsAllowed, wslTerminalAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
 import { sessionCliLabel } from './session-cli.js'
 import { writeToBroadcastTargets } from '../../vendor/myterminal/channels.mjs'
 import MyTerminalServices from '../../vendor/myterminal/services.cjs'
@@ -84,7 +84,7 @@ interface Bridge {
   terminalMcp?: boolean
   terminalGranted?: boolean
   server: Server | null
-  wsl?: { distro: string; current(): boolean; desktop?: WslToolsEndpoint['desktop'] }
+  wsl?: { distro: string; current(): boolean; sameProcess(): boolean; desktop?: WslToolsEndpoint['desktop'] }
   token: string
   endpoint: string
   directory?: string
@@ -117,7 +117,7 @@ interface Options {
    */
   wslTerminalRoot?(profileId: string, ownerId: string | undefined, started?: string): Promise<string | undefined>
   reserveWslTerminal?(profileId: string, ownerId: string | undefined, started?: string): () => void
-  session(id: string): (SessionToolsPolicy & { workspaceProfileId: string; status: string; browserProfileId?: string; sessionCwd?: string | null; launchWorktreePath?: string; wslWorktree?: { path: string } }) | undefined
+  session(id: string): (SessionToolsPolicy & { workspaceProfileId: string; status: string; title?: string; browserProfileId?: string; sessionCwd?: string | null; launchWorktreePath?: string; wslWorktree?: { path: string } }) | undefined
   currentSession(): string | null
   currentProject?(): string | null
   activateProject?(id: string, ownerId?: string): Promise<unknown>
@@ -134,6 +134,8 @@ interface Options {
   deliverPrompt?(window: BaseWindow, profileId: string, sessionId: string, text: string, current: () => boolean): Promise<{ result: 'pasted' | 'cancelled' } | { result: 'refused'; message: string }>
   /** Ask where to save a recording, from a page window, and write it there; false when the person cancels. */
   saveRecording?(window: BaseWindow, name: string, json: string): Promise<boolean>
+  /** The helpers of this session's process stopped, because it ends or another one takes its place. */
+  bridgeStopped?(sessionId: string): void
   /** Notebook-style AI notes in the Git diff panel, shared by Host HTTP and WSL socket bridges. */
   gitNotesAction?(sessionId: string, profileId: string, ownerId: string, request: unknown): Promise<unknown>
   changed(): void
@@ -142,6 +144,7 @@ interface Options {
 
 /** Owns project tabs and browser lifetimes. Only explicit add/select restores a runtime. */
 export class ProjectToolService {
+  private snapshotSequence = 0
   private readonly global: GlobalTools
   private readonly projects = new Map<string, PanelProject>()
   private readonly groups = new Map<string, Group>()
@@ -356,13 +359,16 @@ export class ProjectToolService {
     return session.browserProfileId ?? sessionId
   }
   private bridgeAllowed(session: ReturnType<Options['session']>, bridge?: Bridge): boolean {
-    if (bridge?.wsl) return wslBrowserAllowed(session) && session?.wslDistro === bridge.wsl.distro
-      && this.options.project(bridge.profileId)?.wsl?.name === bridge.wsl.distro && bridge.wsl.current()
+    if (bridge?.wsl) return wslBrowserAllowed(session) && this.inBridgeDistro(session, bridge) && bridge.wsl.current()
     return sessionBrowserAllowed(session)
   }
-  /** In WSL only Copilot works with diff notes. A browser connection of another CLI never carries that right. */
+  private inBridgeDistro(session: ReturnType<Options['session']>, bridge: Bridge): boolean {
+    return session?.wslDistro === bridge.wsl!.distro && this.options.project(bridge.profileId)?.wsl?.name === bridge.wsl!.distro
+  }
+  /** In WSL the launched process is enough, so notes keep working in a new conversation, while `connected` ends for the other tools. */
   private gitNotesAllowed(session: ReturnType<Options['session']>, bridge?: Bridge): boolean {
-    return this.bridgeAllowed(session, bridge) && (!bridge?.wsl || wslSessionToolsAllowed(session))
+    if (bridge?.wsl) return wslGitNotesAllowed(session, bridge.terminalMcp === true) && this.inBridgeDistro(session, bridge) && bridge.wsl.sameProcess()
+    return this.bridgeAllowed(session, bridge)
   }
   private readonly broadcasts = new Set<string>()
 
@@ -409,7 +415,7 @@ export class ProjectToolService {
     const connections = [...this.bridges].flatMap(([sessionId, bridge]) => bridge.connected && sessionId === document?.sessionId
       ? [{ sessionId, profileId: bridge.profileId, pageId: bridge.pageId }] : [])
     const global: GlobalTools = document ? { browserProfileId: this.global.browserProfileId, overrides: this.global.overrides, tabs: [] } : this.global
-    return structuredClone({ global, projects, connections, ...this.launcherOptions() })
+    return this.snapshot(global, projects, connections)
   }
 
   showDocument(profileId: string, width?: number): void { this.project(profileId, width) }
@@ -574,6 +580,11 @@ export class ProjectToolService {
     if (!tab || !this.rendersTab(profileId, id, senderId)) return null
     return { ownerId: tab.ownerId, detached: tab.detached === true }
   }
+  /** A Git tab's owner, also while its panel is hidden or another window takes it over. Null once it is closed. */
+  gitTabOwner(profileId: string, id: string): { ownerId: string | undefined } | null {
+    const tab = this.projects.get(profileId)?.tabs.find(entry => entry.id === id && entry.kind === 'git')
+    return tab ? { ownerId: tab.ownerId } : null
+  }
   /** Whether an eligible live session may read a shared workspace Git tab of `profileId`. */
   canAccessSharedTab(sessionId: string, profileId: string): boolean {
     const owner = this.ownerFor(sessionId, profileId)
@@ -592,7 +603,9 @@ export class ProjectToolService {
     const bridge = this.bridges.get(sessionId)
     if (!bridge || this.stopping) return false
     const session = this.options.session(sessionId)
-    return Boolean(bridge.connected && this.ownerFor(sessionId, bridge.profileId) && session && liveSession(session.status) && this.gitNotesAllowed(session, bridge))
+    const owner = this.ownerFor(sessionId, bridge.profileId)
+    return Boolean((bridge.wsl ? owner && !this.releasing.has(owner) : bridge.connected) && owner && session && liveSession(session.status)
+      && this.gitNotesAllowed(session, bridge))
   }
   setToolWindowBounds(profileId: string, id: string, value: ToolWindowBounds): void {
     if (this.stopping) return
@@ -830,7 +843,22 @@ export class ProjectToolService {
     this.syncConnections()
     const connections: BrowserConnection[] = [...this.bridges].filter(([, bridge]) => bridge.connected)
       .map(([sessionId, bridge]) => ({ sessionId, profileId: bridge.profileId, pageId: bridge.pageId }))
-    return structuredClone({ global: this.global, projects: [...this.projects.values()].map(({ layouts: _layouts, revisions: _revisions, ...view }) => view), connections, ...this.launcherOptions() })
+    const projects = [...this.projects.values()].map(({ layouts: _layouts, revisions: _revisions, ...view }) => view)
+    return this.snapshot(this.global, projects, connections)
+  }
+  private snapshot(global: GlobalTools, projects: ProjectTools[], connections: BrowserConnection[]): ToolsState {
+    const state = structuredClone({ sequence: ++this.snapshotSequence, global, projects, connections, ...this.launcherOptions() })
+    // Match the actual page after document filtering. Neither the tab's saved owner nor the
+    // session in front identifies the caller on a shared page.
+    const markTest = (key: string, tabs: ToolTab[]): void => {
+      const test = this.groups.get(key)?.browser.testActivity
+      if (!test) return
+      const tab = tabs.find(entry => entry.kind === 'browser' && entry.pageId === test.pageId)
+      if (tab) tab.browserTest = { sessionId: test.session?.id ?? null }
+    }
+    markTest(GLOBAL_TOOLS_KEY, state.global.tabs)
+    for (const project of state.projects) markTest(project.profileId, project.tabs)
+    return state
   }
   private save(notify = true): void {
     if (this.stopping) return
@@ -929,6 +957,7 @@ export class ProjectToolService {
           const opener = project!.tabs.find(entry => entry.pageId === openerId)
           if (opener) project!.tabs.push({ id: randomUUID(), kind: 'browser', title: 'Browser', ownerId: opener.ownerId, pageId })
         },
+        testActivityChanged: () => { if (!this.stopping) this.options.changed() },
         changed: () => this.reconcile(groupKey), endpointPath: join(this.options.userData, 'unused-project-control', randomUUID()) })
       browser.setBounds(null)
       group = { browser, generation: randomUUID() }
@@ -2264,12 +2293,13 @@ export class ProjectToolService {
     } else throw new Error('Unknown terminal action')
     return { ok: true }
   }
-  private async serveTerminal(request: IncomingMessage, response: ServerResponse, profileId: string, authorize: () => void, actor: ToolActor, mcp = false): Promise<void> {
+  private async serveTerminal(request: IncomingMessage, response: ServerResponse, profileId: string, authorize: () => void, actor: ToolActor,
+    notes?: (request: unknown) => Promise<unknown>): Promise<void> {
     try {
       if (request.method !== 'POST') { response.writeHead(405); response.end(); return }
-      if (!mcp) authorize()
+      if (!notes) authorize()
       const chunks: Buffer[] = []; let size = 0
-      for await (const chunk of request) { size += chunk.length; if (size > 131072) throw new Error('Request exceeds 128 KiB'); chunks.push(Buffer.from(chunk)) }
+      for await (const chunk of request) { size += chunk.length; if (size > (notes ? 524288 : 131072)) throw new Error(`Request exceeds ${notes ? 512 : 128} KiB`); chunks.push(Buffer.from(chunk)) }
       const run = async (args: unknown) => {
         // Session changes while an HTTP body arrives must revoke the pending operation.
         authorize()
@@ -2278,8 +2308,8 @@ export class ProjectToolService {
         return result
       }
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-      const result = mcp ? await terminalMcpResponse(body, run) : await run(body)
-      if (mcp && result === undefined) { response.writeHead(204); response.end(); return }
+      const result = notes ? await terminalMcpResponse(body, run, notes) : await run(body)
+      if (notes && result === undefined) { response.writeHead(204); response.end(); return }
       response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }); response.end(JSON.stringify(result))
     } catch (error) {
       if (!response.headersSent) response.writeHead(409, { 'content-type': 'application/json', 'cache-control': 'no-store' })
@@ -2291,6 +2321,10 @@ export class ProjectToolService {
       if (!this.options.gitNotesAction) throw new Error('Git diff notes are unavailable.')
       return this.options.gitNotesAction(sessionId, profileId, ownerId, body)
     })
+  }
+  /** Whether this Codex has notes tools. Its shell cannot run the helper without asking, or at all. */
+  codexNotesTools(id: string): boolean {
+    return this.options.session(id)?.cli === 'codex' && this.bridges.get(id)?.terminalMcp === true
   }
   codexTerminalShellOnly(id: string): boolean {
     return this.bridges.get(id)?.terminalMcp === false
@@ -2381,11 +2415,12 @@ export class ProjectToolService {
     return { pageId, state: 'selected' }
   }
 
-  openWslBridge(sessionId: string, profileId: string, distro: string, current: () => boolean, desktop?: WslToolsEndpoint['desktop']): WslToolsEndpoint | undefined {
+  openWslBridge(sessionId: string, profileId: string, distro: string, current: () => boolean, sameProcess: () => boolean,
+    desktop?: WslToolsEndpoint['desktop']): WslToolsEndpoint | undefined {
     const launched = this.options.session(sessionId)
     if (this.stopping || this.bridges.has(sessionId) || !distro || !wslBrowserAllowed(launched)) return
     const bridge: Bridge = {
-      wsl: { distro, current, desktop }, terminalHelperReady: true, server: null, token: '', endpoint: '',
+      wsl: { distro, current, sameProcess, desktop }, terminalHelperReady: true, server: null, token: '', endpoint: '',
       profileId, connected: false, globalAccess: false, pageId: null, uiPageId: null, revision: 0, globalRevision: 0,
     }
     this.bridges.set(sessionId, bridge)
@@ -2407,8 +2442,20 @@ export class ProjectToolService {
     }
     const run = async (value: unknown, signal: AbortSignal, dispatch: () => void) => {
       signal.throwIfAborted()
-      const ownerId = live()
       const tool = parseSessionCommand(value)
+      if (tool.kind === 'git-notes') {
+        const ownerId = this.ownerFor(sessionId, profileId)
+        if (!wslGitNotesAllowed(this.options.session(sessionId), bridge.terminalMcp === true)) {
+          throw new Error('This WSL session cannot use Git diff notes. Codex needs its Desktop session tools. A session that can only read files has no access.')
+        }
+        if (!ownerId || this.bridges.get(sessionId) !== bridge || !this.hasGitNotesBridge(sessionId)) {
+          throw new Error('Use the original running WSL session. Restart it if disconnected.')
+        }
+        if (!this.options.gitNotesAction) throw new Error('Git diff notes are unavailable.')
+        dispatch()
+        return this.options.gitNotesAction(sessionId, profileId, ownerId, tool.request)
+      }
+      const ownerId = live()
       if (tool.kind === 'desktop') {
         if (!desktop || !wslSessionToolsAllowed(this.options.session(sessionId))) {
           throw new Error('Desktop control requires an eligible WSL Copilot session started with desktop control allowed in Settings.')
@@ -2427,12 +2474,6 @@ export class ProjectToolService {
         live()
         authorizeTerminal()
         return result
-      }
-      if (tool.kind === 'git-notes') {
-        if (!wslSessionToolsAllowed(this.options.session(sessionId))) throw new Error('In WSL, Git diff notes are available only to Copilot CLI.')
-        if (!this.options.gitNotesAction) throw new Error('Git diff notes are unavailable.')
-        dispatch()
-        return this.options.gitNotesAction(sessionId, profileId, ownerId, tool.request)
       }
       // A recording that the person added to the prompt stays readable after its pages have closed, but only to the process
       // whose prompt got it. One started in its place has the same owner and must not read it.
@@ -2504,6 +2545,7 @@ export class ProjectToolService {
     const { profileId, revision, globalRevision } = bridge
     const allowsPage = (id: number): boolean => this.bridgeAllowsPage(sessionId, profileId, id)
     return {
+      testSession: { id: sessionId, title: () => this.options.session(sessionId)?.title },
       allowsPage,
       active: () => bridge.pageId ?? 0,
       select: id => {
@@ -2542,6 +2584,15 @@ export class ProjectToolService {
       if (!constantTimeTokenEqual(request.headers.authorization ?? '', `Bearer ${token}`)) { fail(401, 'Unauthorized'); return }
       this.refreshConnections()
       const mcp = bridge.terminalMcp === true && request.url === '/terminal/mcp'
+      const authorizeNotes = (): string => {
+        this.refreshConnections()
+        const current = this.options.session(sessionId)
+        const ownerId = this.ownerFor(sessionId, profileId)
+        if (this.stopping || !ownerId || this.bridges.get(sessionId) !== bridge || !bridge.connected || !liveSession(current?.status) || !this.bridgeAllowed(current, bridge)) {
+          throw new Error('Git diff notes require a live, eligible session in its owning project.')
+        }
+        return ownerId
+      }
       if (request.url === '/terminal' || mcp) {
         const actor: ToolActor = { ownerId: this.ownerFor(sessionId, profileId), sessionId }
         void this.serveTerminal(request, response, profileId, () => {
@@ -2555,22 +2606,20 @@ export class ProjectToolService {
               : 'Terminal control requires an eligible local session with terminal access.')
           }
           if (this.bridges.get(sessionId) !== bridge || !bridge.connected) throw new Error('Terminal control requires a live session in its owning project.')
-        }, actor, mcp); return
+        }, actor, mcp ? async value => {
+          const ownerId = authorizeNotes()
+          if (!this.options.gitNotesAction) throw new Error('Git diff notes are unavailable.')
+          const result = await this.options.gitNotesAction(sessionId, profileId, ownerId, value)
+          authorizeNotes()
+          return result
+        } : undefined); return
       }
       const session = this.options.session(sessionId)
       if (!this.bridgeAllowed(session)) { fail(403, 'Browser control is unavailable to read-only, side-chat, remote, or reviewer sessions.'); return }
       if (!liveSession(session?.status)) { fail(409, 'CLI session is not running; resume it to use the browser.'); return }
       if (!bridge.connected) { fail(409, 'Browser control requires a live session in its owning project.'); return }
       if (request.url === '/git-notes') {
-        void this.serveGitNotes(request, response, sessionId, profileId, () => {
-          this.refreshConnections()
-          const current = this.options.session(sessionId)
-          const ownerId = this.ownerFor(sessionId, profileId)
-          if (this.stopping || !ownerId || this.bridges.get(sessionId) !== bridge || !bridge.connected || !liveSession(current?.status) || !this.bridgeAllowed(current, bridge)) {
-            throw new Error('Git diff notes require a live, eligible session in its owning project.')
-          }
-          return ownerId
-        })
+        void this.serveGitNotes(request, response, sessionId, profileId, authorizeNotes)
         return
       }
       // Recordings the user added to this session's prompt stay readable after the project's last browser page closes.
@@ -2669,6 +2718,7 @@ export class ProjectToolService {
     const bridge = this.bridges.get(sessionId)
     if (!bridge) return this.closingBridges.get(sessionId)
     this.bridges.delete(sessionId)
+    this.options.bridgeStopped?.(sessionId)
     const closing = this.closeBridge(bridge)
     this.closingBridges.set(sessionId, closing)
     try { await closing }

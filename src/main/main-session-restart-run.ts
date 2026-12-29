@@ -60,10 +60,8 @@ import type {
   DesktopState,
   WorkspaceProfile,
 } from './types.js'
-import {
-  browserSessionPaths,
-  protectBrowserSessionsRoot,
-} from './browser-session.js'
+import { browserSessionPaths } from './browser-session.js'
+import { protectBrowserSessionsRoot } from './browser-session-root.js'
 import type {
   PreparedStatusLineSpawn,
   StatusLineBridgeSkipReason,
@@ -139,23 +137,25 @@ import {
   broadcastState,
   buildSessionSpawnPlan,
   bundledPrWorkflows,
-  cliQuotaService,
-  copilotCapabilities,
   copilotSessionStored,
-  desktopConfig,
   meetingControl,
   meetingHub,
   meetingTabTag,
   otherCliHelp,
   otherCliLaunchResolution,
   otherCliMeetingArgs,
-  projectToolService,
   sessionFolderChecks,
-  setTabsState,
   state,
-  tabsState,
   wsl,
 } from './main.js'
+import {
+  cliQuotaService,
+  copilotCapabilities,
+  desktopConfig,
+  projectToolService,
+  setTabsState,
+  tabsState,
+} from './main-variables.js'
 import { wireSessionEvents } from './main-session-events.js'
 import {
   setFolderMissing,

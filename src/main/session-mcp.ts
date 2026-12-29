@@ -6,7 +6,8 @@ export interface McpTool {
   name: string
   description: string
   inputSchema: object
-  annotations?: { readOnlyHint: boolean }
+  /** A client such as Codex takes a missing `destructiveHint` or `openWorldHint` for true, and then asks the person or refuses. */
+  annotations?: { readOnlyHint: boolean; destructiveHint?: boolean; openWorldHint?: boolean }
 }
 
 export interface McpServer {

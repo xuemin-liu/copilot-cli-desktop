@@ -69,6 +69,7 @@ import {
   shuttingDown,
 } from './main-state.js'
 import { assertTrustedIpcSender } from './main-paths.js'
+import { readConversationView } from './main-conversation.js'
 import {
   assertSessionCommandSender,
   navigableSessionIds,
@@ -76,6 +77,7 @@ import {
   requestNewSession,
   sessionWindowId,
   snapshot,
+  syncTabState,
 } from './main-session-windows.js'
 import { wslFanOutPastes } from './main-session-launch.js'
 import {
@@ -100,15 +102,19 @@ import {
   requestReopenInMain,
 } from './main-ipc-helpers.js'
 import {
+  broadcastState,
+  sessionNavigation,
+  wsl,
+} from './main.js'
+import {
   desktopConfig,
   mainWindow,
   multipleDocuments,
-  sessionNavigation,
+  setTabsState,
   setWorktreeCleanupQueue,
   tabsState,
   worktreeCleanupQueue,
-  wsl,
-} from './main.js'
+} from './main-variables.js'
 import {
   focusedPeekTabId,
   setFocusedPeekTabId,
@@ -239,6 +245,19 @@ export function registerSessionCreateIpc(): void {
 }
 
 export function registerSessionTabIpc(): void {
+  ipcMain.handle('desktop:set-conversation-only', (event, tabId: unknown, enabled: unknown) => {
+    assertTrustedIpcSender(event)
+    if (!isSessionTabId(tabId) || !ownsSessionTerminal(event, tabId) || typeof enabled !== 'boolean') throw new Error('Invalid session view')
+    setTabsState({ ...tabsState, tabs: tabsState.tabs.map(tab => tab.id === tabId && !tab.reviewer && !tab.tempReviewer
+      ? { ...tab, conversationOnly: enabled } : tab) })
+    syncTabState()
+    broadcastState()
+  })
+  ipcMain.handle('desktop:read-conversation', (event, tabId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (!isSessionTabId(tabId) || !ownsSessionTerminal(event, tabId)) throw new Error('Invalid conversation request')
+    return readConversationView(event, tabId)
+  })
   ipcMain.handle('desktop:activate-tab', (event, tabId: unknown) => {
     assertTrustedIpcSender(event)
     if (typeof tabId !== 'string') throw new Error('Invalid session tab')

@@ -72,9 +72,9 @@ function mockProvider() {
   process.stdin.resume().once('end', () => { model.closeAllConnections(); model.close() })
 }
 
-export async function startMeetingModel(distro) {
+export async function startMeetingModel(distro, provider = mockProvider) {
   const source = await readFile(new URL('./check-model-server.mjs', import.meta.url), 'utf8')
-  const launch = wslLaunch({ ...distro, root: '/' }, 'node', ['--input-type=module', '-e', source + '\n;(' + mockProvider.toString() + ')()'])
+  const launch = wslLaunch({ ...distro, root: '/' }, 'node', ['--input-type=module', '-e', source + '\n;(' + provider.toString() + ')()'])
   const child = spawn(launch.file, launch.args, { cwd: launch.cwd, env: launch.env, windowsHide: true })
   const exited = once(child, 'exit')
   try {

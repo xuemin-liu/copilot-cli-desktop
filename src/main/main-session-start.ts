@@ -61,17 +61,19 @@ import {
 import { lastFocusedWorkspaceTab } from './main-tool-windows.js'
 import { observe } from './main-workspaces.js'
 import { coldCatalogTabs } from './main-session-catalog.js'
-import { gitDiffNotesService } from './main-git-notes.js'
+import { gitNotesStores } from './main-git-notes.js'
 import { assertMainWindowSender } from './main-file-tabs.js'
 import {
   codexStartupUpdateAbort,
+  writeAppLog,
+  wsl,
+} from './main.js'
+import {
   desktopConfig,
   projectSchedules,
   projectToolService,
   tabsState,
-  writeAppLog,
-  wsl,
-} from './main.js'
+} from './main-variables.js'
 import { reviewReservations } from './main-workflow-stores.js'
 import { applySessionCwd } from './main-fan-out.js'
 import {
@@ -163,7 +165,7 @@ export function activateWorkspace(folder: string | WslLocation, options: { gener
       unrestoredProfileTabs.delete(evicted.id)
       lastFocusedWorkspaceTab.delete(evicted.id)
       observe(projectToolService?.removeProject(evicted.id) ?? Promise.resolve(), `Could not clean up the workspace ${evicted.name}`)
-      observe(gitDiffNotesService ? gitDiffNotesService.removeWorkspace(evicted.id) : removeWorkspaceGitDiffNotes(app.getPath('userData'), evicted.id), `Could not clean up diff notes for ${evicted.name}`)
+      observe(gitNotesStores ? gitNotesStores.removeWorkspace(evicted.id) : removeWorkspaceGitDiffNotes(app.getPath('userData'), evicted.id), `Could not clean up diff notes for ${evicted.name}`)
       void writeAppLog(`The workspace ${evicted.name} (${workspaceLabel(evicted)}) was dropped to make room for ${typeof folder === 'string' ? folder : folder.root}; it had no sessions or tools.`).catch(() => {})
     },
   })
@@ -292,7 +294,10 @@ export async function confirmWslWorktree(profile: WorkspaceProfile, root: string
  * The connection for what a WSL session reads outside its terminal: the workspace's, or for a session in a worktree one
  * rooted there, after Linux has confirmed the worktree again. Never kept by a caller: a connection closes when idle.
  */
-export async function wslSessionClient(profile: WorkspaceProfile, root: string | undefined, tabId?: string): Promise<WslClient> {
+export async function wslSessionClient(profile: WorkspaceProfile, root: string | undefined, tabId?: string, passive = false): Promise<WslClient> {
+  // The passive conversation read verifies the linked worktree inside its
+  // existing worker. Even confirming it here must not start a distribution.
+  if (passive) return wsl.passive(profile.id, root)
   if (root === undefined) return wsl.forProfile(profile.id)
   if (!await confirmWslWorktree(profile, root, tabId)) throw new Error(NOT_A_PROJECT_WORKTREE + '.')
   return wsl.forSession(profile.id, root)

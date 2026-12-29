@@ -116,13 +116,19 @@ export function logArgs(options: { limit: number; skip?: number }): string[] {
   ]
 }
 
-export function commitDiffTreeArgs(oid: string, firstParent: string | null, path?: string): string[] {
+export function commitDiffTreeArgs(oid: string, firstParent: string | null, path?: string, wholeFile = false): string[] {
   const trees = firstParent ? [commitOid(firstParent), commitOid(oid)] : ['--root', commitOid(oid)]
   const args = ['diff-tree', '-r', '--no-commit-id', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', '--submodule=short']
   if (path === undefined) return [...args, '--numstat', '-z', ...trees, '--']
   assertGitArgument(path, 'path')
   // A literal pathspec also includes descendants. Exclude the directory form when a file changes into a directory or back.
-  return ['--no-literal-pathspecs', ...args, '--patch', ...trees, '--', ':(top,literal)' + path, ':(top,exclude,literal)' + path + '/']
+  return ['--no-literal-pathspecs', ...args, wholeFile ? `--unified=${WHOLE_FILE_CONTEXT}` : '--patch', ...trees, '--', ':(top,literal)' + path, ':(top,exclude,literal)' + path + '/']
+}
+
+/** The renames of a commit, with both names. The other reads of a commit list them as a deleted and an added file. */
+export function commitRenamesArgs(oid: string, firstParent: string): string[] {
+  return ['diff-tree', '-r', '--no-commit-id', '--no-ext-diff', '--no-textconv', '--no-color', '-M', '--diff-filter=R', '--name-status', '-z',
+    commitOid(firstParent), commitOid(oid), '--']
 }
 
 // ---- network ------------------------------------------------------------------------------------------------------------

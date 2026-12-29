@@ -155,6 +155,7 @@ export class PtySession extends EventEmitter {
   }
 
   get idleCopilotPrompt() { return this.screen?.idleCopilotPrompt ?? null }
+  get settledCopilotPrompt() { return this.screen?.settledCopilotPrompt ?? null }
   get emptyCopilotInput() { return this.screen?.emptyCopilotInput === true }
   get wslPasteComposer() { return this.screen?.wslPasteComposer ?? null }
   get copilotApprovalVisible() { return (this.screen ?? this.composerScreen)?.copilotApprovalVisible === true }
@@ -196,6 +197,15 @@ export class PtySession extends EventEmitter {
     // only after excluding an actual approval and verifying its receipt.
     if (confirmedReceipt) this.confirmEmptyCopilotPrompt()
     if ((this.composerScreen?.idleCopilotPrompt ?? this.idleCopilotPrompt) !== 'empty') return false
+    this.heuristicBuffer = ''
+    this.setStatus('running')
+    return true
+  }
+  /** The other CLIs replace their prompt box with a real question. An idle box that holds nothing, or only what Desktop typed,
+   * means that the wording came from the conversation. */
+  clearQuotedApproval(): boolean {
+    if (this.statusValue !== 'approval-needed' || !this.options.screenCli || this.options.screenCli === 'copilot'
+      || this.screenActivity !== 'idle') return false
     this.heuristicBuffer = ''
     this.setStatus('running')
     return true

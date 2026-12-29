@@ -292,6 +292,25 @@ test('a /command marks a panel that may be open until Esc, Ctrl+C or a confirmed
   assert.equal(draft.panelMayBeOpen, false, 'a skill the picker pasted, sent with its input')
 })
 
+test('only commands that leave the prompt box in place rule out an open panel', () => {
+  const after = (...keys: string[]) => {
+    const draft = new PromptDraft()
+    for (const key of keys) draft.note(key)
+    return draft.panelStillPossible
+  }
+  for (const command of ['/new\r', '/clear\r', '/cwd /tmp\r', '/cd /tmp/a b\r']) assert.equal(after(command), false, command)
+  assert.equal(after('/new\r', '/cwd /tmp\r', 'explain this\r'), false, 'several in a row')
+  assert.equal(after('/new\r', '\r'), false, 'an empty Enter')
+  for (const command of ['/model\r', '/cwd\r', '/new idea\r', '/newer\r', '/clear\x1b[D\r']) assert.equal(after(command), true, command)
+  assert.equal(after('/model\r', '/new\r'), true, 'the earlier panel may have taken those keys')
+  assert.equal(after('/new\r', '/model\r'), true, 'a later panel')
+  assert.equal(after('/new\r', '\x1b[A', '\r'), true, 'a recalled prompt')
+  assert.equal(after('/model\r', '\x1b', '/new\r'), false, 'Esc closed the panel')
+  const draft = new PromptDraft()
+  draft.note('/new\r')
+  assert.equal(draft.panelMayBeOpen, true, 'other senders still wait')
+})
+
 test('a plain prompt edited with the caret or Tab is not taken for a command; an edited or recalled one may be', () => {
   const draft = new PromptDraft()
   for (const key of ['f', 'i', 'x', ' ', 't', 'p', 'y', 'o', '\x1b[D', '\x1b[D', 'x', '\r']) draft.note(key)

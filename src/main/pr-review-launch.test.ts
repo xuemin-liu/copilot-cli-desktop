@@ -44,7 +44,7 @@ test('the review runs in a detached worktree of the project: nothing copied, no 
   } finally { f.cleanup() }
 })
 
-test('the worktree moves to a new head only while clean, and refuses a PR that moved during the fetch', async (t) => {
+test('the worktree moves to a new head only while clean, fetches a base that moved alone, and refuses a PR that moved during the fetch', async (t) => {
   const f = await createGitFixture(); if (!f) { t.skip('Git unavailable'); return }
   try {
     const { upstream, project, base, head } = repos(f)
@@ -59,25 +59,17 @@ test('the worktree moves to a new head only while clean, and refuses a PR that m
     rmSync(join(area.checkout, 'scratch.txt'))
     assert.equal(await refreshReviewCheckout(f.runner, area, upstream, second, 7, base), second)
     assert.equal(readFileSync(join(area.checkout, 'a.txt'), 'utf8').replace(/\r\n/g, '\n'), 'second\n')
-    writeFileSync(join(area.checkout, 'a.txt'), 'reviewer edit\n')
-    await assert.rejects(refreshReviewCheckout(f.runner, area, upstream, second, 7, base), /has changes/, 'dirty at the same head too')
-    await assert.rejects(cloneForReview(f.runner, project, upstream, await createReviewerArea(join(f.root, 'reviewers')), { head: 'not-a-sha' }, 7), /Invalid/)
-  } finally { f.cleanup() }
-})
-
-test('a base that moved while the head stayed is fetched before the reviewer is told about it', async (t) => {
-  const f = await createGitFixture(); if (!f) { t.skip('Git unavailable'); return }
-  try {
-    const { upstream, project, base, head } = repos(f, 9)
-    const area = await createReviewerArea(join(f.root, 'reviewers'))
-    await cloneForReview(f.runner, project, upstream, area, { head, base }, 9)
+    // The base moves while the head stays: it is fetched before the reviewer is told about it.
     f.plain(upstream, 'checkout', '-q', 'main', '--'); writeFileSync(join(upstream, 'c.txt'), 'base moved\n'); f.plain(upstream, 'add', '.'); f.plain(upstream, 'commit', '-qm', 'base')
     const newBase = f.plain(upstream, 'rev-parse', 'HEAD').trim()
     const has = (sha: string): boolean => { try { f.plain(project, 'cat-file', '-e', `${sha}^{commit}`); return true } catch { return false } }
     assert.equal(has(newBase), false)
-    assert.equal(await refreshReviewCheckout(f.runner, area, upstream, head, 9, newBase), head)
+    assert.equal(await refreshReviewCheckout(f.runner, area, upstream, second, 7, newBase), second)
     assert.equal(has(newBase), true, 'the new base is in the repository before the turn')
-    await assert.rejects(refreshReviewCheckout(f.runner, area, upstream, head, 9, 'e'.repeat(40)), /base commit could not be fetched/)
+    await assert.rejects(refreshReviewCheckout(f.runner, area, upstream, second, 7, 'e'.repeat(40)), /base commit could not be fetched/)
+    writeFileSync(join(area.checkout, 'a.txt'), 'reviewer edit\n')
+    await assert.rejects(refreshReviewCheckout(f.runner, area, upstream, second, 7, base), /has changes/, 'dirty at the same head too')
+    await assert.rejects(cloneForReview(f.runner, project, upstream, await createReviewerArea(join(f.root, 'reviewers')), { head: 'not-a-sha' }, 7), /Invalid/)
   } finally { f.cleanup() }
 })
 
@@ -105,7 +97,7 @@ test('a rewritten .git pointer and a planted filter in the worktree are never fo
   } finally { f.cleanup() }
 })
 
-test('removing a review takes out only its own worktree and ref; the policy reads the shared .git, never writes it', async (t) => {
+test('removing a review waits until its worktree has no changes, then takes out only that worktree and its ref; the policy reads the shared .git, never writes it', async (t) => {
   const f = await createGitFixture(); if (!f) { t.skip('Git unavailable'); return }
   try {
     const { upstream, project, base, head } = repos(f)
@@ -118,7 +110,13 @@ test('removing a review takes out only its own worktree and ref; the policy read
     const other = join(f.root, 'other-worktree')
     f.plain(project, 'worktree', 'add', '-q', '--detach', other, base)
     const listedAs = realpathSync.native(area.checkout).replace(/\\/g, '/')
-    await removeReviewerArea(area, f.runner)
+    writeFileSync(join(area.checkout, 'reviewer-notes.txt'), 'kept for the person')
+    assert.equal(await removeReviewerArea(area, f.runner), 'kept')
+    assert.ok(existsSync(join(area.checkout, 'reviewer-notes.txt')))
+    assert.equal(f.plain(project, 'rev-parse', area.ref).trim(), head)
+    assert.equal(await removeReviewerArea(area, null), 'kept', 'without Git nothing of the project is touched')
+    rmSync(join(area.checkout, 'reviewer-notes.txt'))
+    assert.equal(await removeReviewerArea(area, f.runner), 'removed')
     assert.equal(existsSync(area.root), false)
     assert.ok(!f.plain(project, 'worktree', 'list', '--porcelain').toLowerCase().includes(listedAs.toLowerCase()), 'its registration is gone')
     assert.match(f.plain(project, 'worktree', 'list'), /other-worktree/, 'another worktree stays')
@@ -365,26 +363,6 @@ test('a kept reservation records a detached removal, keeps it across a restart, 
   } finally { f.cleanup() }
 })
 
-test('a review whose worktree has changes is kept, with its ref; a clean one goes', async (t) => {
-  const f = await createGitFixture(); if (!f) { t.skip('Git unavailable'); return }
-  try {
-    const { upstream, project, base, head } = repos(f)
-    const area = await createReviewerArea(join(f.root, 'reviewers'))
-    await cloneForReview(f.runner, project, upstream, area, { head, base }, 7)
-    writeFileSync(join(area.checkout, 'reviewer-notes.txt'), 'kept for the person')
-    assert.equal(await removeReviewerArea(area, f.runner), 'kept')
-    assert.ok(existsSync(join(area.checkout, 'reviewer-notes.txt')))
-    assert.equal(f.plain(project, 'rev-parse', area.ref).trim(), head)
-    assert.equal(await removeReviewerArea(area, null), 'kept', 'without Git nothing of the project is touched')
-    rmSync(join(area.checkout, 'reviewer-notes.txt'))
-    assert.equal(await removeReviewerArea(area, f.runner), 'removed')
-    assert.equal(existsSync(area.root), false)
-    // A folder whose worktree never got made (a crash mid-start) is removed without touching the project.
-    const early = await createReviewerArea(join(f.root, 'reviewers')); early.project = project
-    assert.equal(await removeReviewerArea(early, f.runner), 'removed')
-  } finally { f.cleanup() }
-})
-
 test('a review is reserved before its folder exists; a second start of it is refused until it is released', async (t) => {
   const f = await createGitFixture(); if (!f) { t.skip('Git unavailable'); return }
   try {
@@ -616,10 +594,13 @@ test('withLocalGitWorktreeLock serializes across linked worktrees and aborts wai
     const linked = join(f.root, 'linked-wt')
     f.plain(project, 'worktree', 'add', '-q', '--detach', linked, 'HEAD')
 
+    // A caller queues on the lock soon after its rev-parse has answered, and that can take long on a busy computer.
+    let answered = 0
+    const runner = { run: async (request: Parameters<typeof f.runner.run>[0]) => { const result = await f.runner.run(request); answered++; return result } }
     const order: string[] = []
     let releaseFirst!: () => void
     const firstEntered = new Promise<void>((resolveEnter) => {
-      void withLocalGitWorktreeLock(f.runner, project, async () => {
+      void withLocalGitWorktreeLock(runner, project, async () => {
         order.push('first-start')
         resolveEnter()
         await new Promise<void>((resolveDone) => { releaseFirst = resolveDone })
@@ -629,15 +610,18 @@ test('withLocalGitWorktreeLock serializes across linked worktrees and aborts wai
     await firstEntered
 
     const abortSecond = new AbortController()
-    const secondPromise = withLocalGitWorktreeLock(f.runner, linked, async () => {
+    const secondPromise = withLocalGitWorktreeLock(runner, linked, async () => {
       order.push('second-ran')
     }, { signal: abortSecond.signal })
 
-    const thirdPromise = withLocalGitWorktreeLock(f.runner, linked, async () => {
+    const thirdPromise = withLocalGitWorktreeLock(runner, linked, async () => {
       order.push('third-start')
     })
 
-    // Give second & third a tick to queue on the same canonical --git-common-dir lock.
+    // Let second & third queue on the same canonical --git-common-dir lock.
+    const deadline = Date.now() + 30_000
+    while (answered < 3 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10))
+    assert.equal(answered, 3)
     await new Promise((r) => setTimeout(r, 50))
     abortSecond.abort()
     await assert.rejects(secondPromise, /Reviewer launch cancelled/)

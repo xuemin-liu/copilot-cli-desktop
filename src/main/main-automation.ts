@@ -60,8 +60,10 @@ import {
 } from './rule-checkout.js'
 import { scheduledProfile } from './project-schedule-policy.js'
 import { DEFAULT_CONCURRENCY } from './automation-limits.js'
+import type { ProjectBlock } from './automation-status.js'
 import {
   AutomationLaunchRefused,
+  ProjectCapacityRefused,
   type AutomationRule,
   deliveryScopeKey,
 } from './workflow-automations.js'
@@ -120,39 +122,41 @@ import { hasActiveReservedTurn } from './main-git-notes.js'
 import { quoteTrust } from './main-file-tabs.js'
 import {
   automationCloses,
-  automationError,
-  automations,
   broadcastState,
   bundledPrWorkflows,
+  getModelCatalog,
+  guestMcp,
+  meetingGitRunner,
+  meetingHub,
+  meetingOutbox,
+  meetingReviewers,
+  otherCliHelp,
+  otherCliResolution,
+  prepareIssueSkills,
+  state,
+  taskWarnings,
+  tempReviewers,
+  workflowResources,
+  wsl,
+  wslWorkflows,
+} from './main.js'
+import {
+  automationError,
+  automations,
   configWritesBlocked,
   copilotCapabilities,
   deliveryError,
   deliveryJournal,
   desktopConfig,
   followupError,
-  getModelCatalog,
-  guestMcp,
   linuxReviews,
-  meetingGitRunner,
-  meetingHub,
-  meetingOutbox,
-  meetingReviewers,
   migrationService,
-  otherCliHelp,
-  otherCliResolution,
-  prepareIssueSkills,
   projectToolService,
   prPosts,
-  state,
   tabsState,
-  taskWarnings,
-  tempReviewers,
   workflowError,
-  workflowResources,
   workflowStore,
-  wsl,
-  wslWorkflows,
-} from './main.js'
+} from './main-variables.js'
 import {
   deliveryReviewerGuard,
   launchIssueDelivery,
@@ -262,7 +266,7 @@ export function automationScope(projectId:string, delivery?:IssueDelivery, pullR
 }
 export function workflowsPaused(projectId?:string):boolean {
   if(automationError||automations?.failed)return true
-  if(automations)return automations.paused(projectId)
+  if(automations)try{return automations.paused(projectId)}catch{return true} // A failed pause read stops the controller.
   return app.isReady?.()===true&&existsSync(join(app.getPath('userData'),'workflow-automations.sqlite'))
 }
 export function interruptAutomaticProject(projectId?:string,ruleId?:string):void {
@@ -365,18 +369,42 @@ export function automaticSlots(projectId:string):Set<string|PendingAutomation> {
   return slots
 }
 
+function automaticHostBlock():ProjectBlock|undefined {
+  if(workflowError||deliveryError)return 'storage'
+  if(shuttingDown())return 'shutdown'
+}
+
+function automaticTabBlock(projectId:string):'tabs'|'saved-tabs'|undefined {
+  try { assertSavedTabCapacity(projectId) }
+  catch { return 'saved-tabs' }
+  if(regularTabCount(tabsState)>=desktopConfig.maxSessionTabs)return 'tabs'
+}
+
+export function automaticProjectBlock(projectId:string):ProjectBlock|undefined {
+  return automaticHostBlock()??automaticTabBlock(projectId)
+}
+
 export function automaticProjectReady(projectId:string,existingTab?:string):boolean {
-  if(workflowsPaused(projectId)||workflowError||deliveryError||shuttingDown())return false
+  if(workflowsPaused(projectId)||automaticHostBlock())return false
   const slots=automaticSlots(projectId)
   const limit=automations?.projectLimits(projectId).limit ?? DEFAULT_CONCURRENCY
   return (existingTab!==undefined && slots.has(existingTab)) || slots.size<limit
 }
 
+export function automaticTabRefusal(projectId:string):string|undefined {
+  const block=automaticTabBlock(projectId)
+  if (block==='saved-tabs') return 'Close a saved tab in this project and retry'
+  if (block==='tabs') return 'Close a session tab and retry'
+}
+
+export function checkAutomationCapacity(projectId:string):void {
+  if (!automaticProjectReady(projectId)) throw new ProjectCapacityRefused('Automatic work is paused or busy')
+  const refusal=automaticTabRefusal(projectId)
+  if (refusal) throw new ProjectCapacityRefused(refusal)
+}
+
 export function beginAutomaticLaunch(projectId:string):PendingAutomation {
-  if (!automaticProjectReady(projectId)) throw new AutomationLaunchRefused('Automatic work is paused or busy')
-  try { assertSavedTabCapacity(projectId) }
-  catch { throw new AutomationLaunchRefused('Close a saved tab in this project and retry') }
-  if (regularTabCount(tabsState)>=desktopConfig.maxSessionTabs) throw new AutomationLaunchRefused('Close a session tab and retry')
+  checkAutomationCapacity(projectId)
   const pending={projectId}
   pendingAutomaticLaunches.add(pending)
   broadcastState()
@@ -543,8 +571,9 @@ async function launchLinuxAutomation(project:WorkspaceProfile, rule:AutomationRu
   const { projectId, repository, delivery } = rule
   const store = workflows(), journal = deliveryJournal
   const current = () => authorized() && !shuttingDown() && !migrationService?.exclusive
-  if (!project.wsl || !store || !journal || !current() || !automaticProjectReady(projectId))
+  if (!project.wsl || !store || !journal || !current())
     throw new AutomationLaunchRefused('Open the WSL project and check automatic work.')
+  checkAutomationCapacity(projectId)
   if (delivery && delivery.cli !== 'copilot') throw new AutomationLaunchRefused('WSL issue delivery requires Copilot.')
   const verifyReviewers = delivery ? deliveryReviewerGuard(projectId, checkReviewers) : undefined
   const derive = (p:WorkspaceProfile):WorkspaceProfile => delivery ? deliveryProfile(p,delivery)
@@ -678,10 +707,11 @@ export async function launchAutomationTask(rule:AutomationRule,event:AutomationE
   const profile=desktopConfig.profiles.find(p=>p.id===rule.projectId),runner=await meetingGitRunner(context).catch(error=>{throw ruleRefused(error)})
   const versionRefusal=automaticWorkVersionRefusal(state.resolution?.version)
   if(versionRefusal)throw new AutomationLaunchRefused(versionRefusal)
-  if(!profile||profile.wsl||!runner||!authorized()||!automaticProjectReady(rule.projectId))throw new AutomationLaunchRefused('Project is unavailable for automatic work; open its settings before retrying')
+  if(!profile||profile.wsl||!runner||!authorized())throw new AutomationLaunchRefused('Project is unavailable for automatic work; open its settings before retrying')
+  checkAutomationCapacity(rule.projectId)
   const snapshot={repository:rule.repository,headRepository:rule.repository,branch:event.branch,head:event.head,base:event.head,open:true,checks:'absent' as const,feedback:[]}
   const {start}=await prepareRuleBase(profile.path,runner,gitTrustStore(),{repository:rule.repository,head:event.head,branch:event.branch},{context}).catch(error=>{throw ruleRefused(error)})
-  if(!authorized()||!automaticProjectReady(rule.projectId))throw new AutomationLaunchRefused('Automatic work was paused before creation; resume before retrying')
+  if(!authorized())throw new AutomationLaunchRefused('Automatic work was paused before creation; resume before retrying')
   if(copilotBeingReplaced)throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
   const pending=beginAutomaticLaunch(rule.projectId)
   let createdTab:string|null=null

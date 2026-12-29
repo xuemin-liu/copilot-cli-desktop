@@ -7,7 +7,11 @@ import type { GitBranchView, GitDiffView as GitDiff, GitHeadCommitView, GitEntry
 import { GIT_OPEN_CANCELLED, GIT_SUBSCRIPTION_MISSING, WSL_WRITE_UNKNOWN } from '../../main/git-types.js'
 import { composeCommitMessagePrompt, composeDiffPrompt, composeGitCursorContext, composeResolvePullPrompt, composeReviewCommentsPrompt, gitNotesWithheldMessage } from '../../main/git-prompt.js'
 import type { GitNotesWithheldReason } from '../../main/git-types.js'
-import type { GitDiffNote, GitDiffNotesChangedEvent, GitNoteAskOutcome, GitNoteQuestionTarget, GitNotesRequestOutcome } from '../../main/git-diff-notes.js'
+import type { DiffNoteSide, GitDiffNote, GitDiffNotesChangedEvent, GitNoteAskOutcome, GitNoteClearSelection, GitNoteQuestionTarget, GitNotesRequestOutcome } from '../../main/git-diff-notes.js'
+import type { GitNoteRefresh } from '../../main/git-note-refresh.js'
+import { GitNotesBar, GitNotesLimit, mergeNoteThreads } from './GitNotesBar.js'
+import { GitNotesOverview } from './GitNotesOverview.js'
+import { commitNotesRepo, displayedDiffHash, NotesOnlyButton, useNotesOnly, type AskPlace } from './GitCommitNotes.js'
 import { diffFingerprintText } from '../../main/git-diff-lines.js'
 import type { ResolvePullSituation } from '../../main/git-prompt.js'
 import { filesInTheWay } from '../../main/git-sync.js'
@@ -25,7 +29,7 @@ import type { GitSyncKind } from './GitSyncBar.js'
 import { CommentRecovery, GitDiffView, createCommentDraft, createNoteDrafts, diffChangeSignature } from './GitDiffView.js'
 import { CacheRecoveryResult, GitWorktreeList } from './GitWorktreeList.js'
 import type { WorktreeSession } from './GitWorktreeList.js'
-import type { DiffCommentAnchor, DiffCursor } from './GitDiffView.js'
+import type { DiffCommentAnchor, DiffCursor, DiffScroll } from './GitDiffView.js'
 import { anchorMovedComments, bucketKey, moveCommentBucket, orderedComments, pruneCommentBuckets, removeCommentBucket, updateCommentBucket } from '../diff-comments.js'
 import type { DiffCommentBuckets } from '../diff-comments.js'
 import { GIT_HANDOFF_LIMITS } from '../../main/tool-tabs.js'
@@ -60,7 +64,7 @@ export interface GitPanelProps {
   selectionKey?: string | undefined
   /** The session whose prompt box receives text, or null when there is none or it lives in another window. `cwd` is the folder it
    * works in; `taskBlocker` says why it cannot take a task that edits files and runs Git. */
-  promptTarget: ({ id: string; cwd?: string | null; manualOnly?: boolean; canSendLine?: boolean; gitNotesReady?: boolean; gitNotesManual?: boolean; questionUnavailable?: string | undefined } & ResolveTarget) | null
+  promptTarget: ({ id: string; cwd?: string | null; manualOnly?: boolean; canSendLine?: boolean; gitNotesReady?: boolean; gitNotesPaste?: boolean; gitNotesRefused?: boolean; questionUnavailable?: string | undefined; fixUnavailable?: string | undefined } & ResolveTarget) | null
   /** The active session's worktree folder, when it runs in one: the panel shows that worktree's repository entry. */
   sessionWorktreePath?: string | null | undefined
   /** Every session that runs in a worktree, so the worktree list can say who uses which. */
@@ -105,7 +109,7 @@ interface PullFailure {
 type Tab = 'changes' | 'turns' | 'history' | 'branches'
 interface Selection { repoId: string; path: string; staged: boolean }
 interface RepoError { repoId: string; message: string }
-type FeedbackArea = 'sync' | 'files' | 'commit' | 'branch' | 'worktree' | 'diff' | 'trust'
+type FeedbackArea = 'sync' | 'files' | 'commit' | 'branch' | 'worktree' | 'diff' | 'history' | 'trust'
 interface RepoFeedback { area: FeedbackArea; amendLost?: AmendLost; notice?: string; error?: string; warning?: string | undefined; output?: string; recovery?: GitOperationResult['cacheRecovery'] }
 type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'discard' | 'worktree' | GitSyncKind
 interface CommitAttempt {
@@ -236,6 +240,7 @@ const NOTES_PASTE_REASON: Record<Extract<GitNotesRequestOutcome, { result: 'past
 
 /** Report what became of **Add notes**, pasting the prompt when main typed nothing. `isSame` tells whether the panel still shows
  * the file and session the request was for. */
+/** `path` names what was asked about, and `action` the button for it. */
 export async function applyGitNotesRequestOutcome(
   outcome: GitNotesRequestOutcome,
   targetTitle: string,
@@ -247,22 +252,23 @@ export async function applyGitNotesRequestOutcome(
     setNotice(message: string): void
     setError(message: string): void
   },
+  action = 'Add notes',
 ): Promise<void> {
   if (outcome.result === 'refused') { actions.setError(outcome.message); return }
   const unsent = outcome.result !== 'paste' && outcome.typed ? ' What you typed meanwhile was not sent. It is shown above the terminal.' : ''
   if (outcome.result === 'changed') {
-    actions.setError(`The session or the open file changed, so the request for ${path} was not submitted. Check the prompt box of “${targetTitle}” for leftover text.${unsent}`)
+    actions.setError(`The session changed, so the request for ${path} was not submitted. Check the prompt box of “${targetTitle}” for leftover text.${unsent}`)
     return
   }
   if (outcome.result === 'paste') {
-    if (!actions.isSame()) { actions.setError(`The session or the open file changed, so nothing was sent for ${path}. Choose Add notes again.`); return }
+    if (!actions.isSame()) { actions.setError(`The session or the open file changed, so nothing was sent for ${path}. Choose ${action} again.`); return }
     if (await actions.paste(outcome.prompt)) {
       actions.setNotice(`Added the request for ${path} to the prompt box of “${targetTitle}”, because ${NOTES_PASTE_REASON[outcome.reason]}. Press Enter to send it.`)
     }
     return
   }
   actions.clearCursor()
-  if (outcome.result === 'sent') actions.setNotice(`Asked “${targetTitle}” to add AI notes for ${path}. They will appear on this diff.${unsent}`)
+  if (outcome.result === 'sent') actions.setNotice(`Asked “${targetTitle}” to add AI notes for ${path}. They will appear ${action === 'Add notes' ? 'on its diff' : 'here and on each diff'}. You can look at something else meanwhile.${unsent}`)
   else actions.setNotice(`Added the request for ${path} to the prompt box of “${targetTitle}”, but could not confirm it there. Check the terminal and press Enter to send it.${unsent}`)
 }
 
@@ -968,7 +974,11 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const previousStatus = useRef<GitRepoStatusView | null>(null)
   const [diff, setDiff] = useState<{ key: string; scope: string; value: GitDiff } | null>(null)
   const [diffFailure, setDiffFailure] = useState<{ key: string; message: string } | null>(null)
-  const [wholeFile, setWholeFile] = useState(readWholeFile)
+  const [notesOnly, setNotesOnly] = useNotesOnly()
+  const [wholeFileChosen, setWholeFile] = useState(readWholeFile)
+  // Without the code there is nothing more to show of the file.
+  const wholeFile = wholeFileChosen && !notesOnly
+  const [changeToolbar, setChangeToolbar] = useState<HTMLSpanElement | null>(null)
   const [listShare, setListShare] = useState(readListShare)
   const changesRef = useRef<HTMLDivElement>(null)
   const [cursor, setCursor] = useState<{ scope: string; diffText: string; anchor: DiffCursor; id: number; declined: boolean } | null>(null)
@@ -1045,7 +1055,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   // These outlive the diff view (including WSL resubscription). A draft belongs to its original file and side.
   const commentDraft = useMemo(createCommentDraft, [profileId, selectionKey, folder])
   const commentScope = JSON.stringify([picked?.repoId, picked?.path, picked?.staged, wholeFile])
-  const noteDrafts = useMemo(createNoteDrafts, [profileId, selectionKey, folder, picked?.repoId, picked?.path, picked?.staged, wholeFile])
+  // The picked path and side survive a released WSL subscription. Live repo and entry IDs do not.
+  const diffScroll = useMemo<DiffScroll>(() => ({ position: null }), [profileId, selectionKey, folder, commentScope, tab, overviewOpen])
+  // Every note has its own ID, so a draft waits while the person looks at another file.
+  const noteDrafts = useMemo(createNoteDrafts, [profileId, selectionKey, folder])
   const amending = amend !== null && amend.repoId === stateKey
   const amendRepo = amend && (stateKeys?.drafts ?? view?.repos)?.find(item => item.id === amend.repoId)
   const amendReady = amendRepo?.state === 'ready' && amendRepo.statusLoaded !== false
@@ -1175,14 +1188,22 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const diffReady = !!diff && diff.key === diffKey && !waitingForStatus && !diffError && !currentStatusError
   const notesKey = repo && selection ? JSON.stringify([profileId, repo.id, selection.path, selection.staged]) : null
   const [aiNotes, setAiNotes] = useState<{
-    key: string; items: GitDiffNote[]; diffKey: string; withheldReason: GitNotesWithheldReason | null
+    key: string; items: GitDiffNote[]; diff: GitDiff; diffKey: string; display: string; withheldReason: GitNotesWithheldReason | null; full?: 'file' | 'workspace' | undefined
   } | null>(null)
+  const [notesFailure, setNotesFailure] = useState<{ key: string; diffKey: string; display: string; message: string } | null>(null)
   const [notesReload, setNotesReload] = useState<{ event?: GitDiffNotesChangedEvent }>({})
   const [askedDiffs] = useState(() => new WeakMap<GitDiff, string>())
-  const currentAiNotes = notesKey && aiNotes?.key === notesKey ? aiNotes.items : []
+  const display = useMemo(() => diff ? diffFingerprintText(diff.value) : '', [diff])
+  const sameDisplay = aiNotes?.key === notesKey && aiNotes.diffKey === diff?.key && aiNotes.display === display
+  // Without the code, the notes are all there is to read. Keep them with their own diff until the next ones are here.
+  const heldNotes = notesOnly && !sameDisplay && aiNotes?.key === notesKey ? aiNotes : null
+  const currentAiNotes = sameDisplay ? aiNotes.items : heldNotes?.items ?? []
+  // A failed read settles this layout without making the notes ready for actions.
+  const failedDisplay = notesFailure?.key === notesKey && notesFailure.diffKey === diff?.key && notesFailure.display === display
   // Report the currently visible diff selection to main so the CLI's `git-notes current` knows which file is open.
   useEffect(() => {
-    if (!toolTabId || !window.copilotDesktop.gitDiffContext) return
+    // An open file of a commit reports itself.
+    if (!toolTabId || !window.copilotDesktop.gitDiffContext || tab === 'history') return
     if (active && tab === 'changes' && !showOverview && repo && selection && diffReady) {
       void window.copilotDesktop.gitDiffContext({
         profileId,
@@ -1202,13 +1223,16 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   useEffect(() => {
     if (!window.copilotDesktop.onGitNotesChanged) return
     return window.copilotDesktop.onGitNotesChanged(payload => {
-      if (payload.profileId !== profileId || payload.path !== selection?.path) return
+      if (payload.profileId !== profileId || payload.path !== selection?.path || payload.commit) return
       setNotesReload({ event: payload })
     })
   }, [profileId, selection?.path])
   useEffect(() => {
     if (!repo || !selection || !notesKey || !diffKey || !diffReady || !window.copilotDesktop.gitNotesGet) {
-      if (!notesKey) setAiNotes(null)
+      if (!notesKey) {
+        setAiNotes(null)
+        setNotesFailure(null)
+      }
       return
     }
     let stale = false
@@ -1219,16 +1243,56 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     const threadDiffHash = update && update.repoFolder === repo.folder && update.path === selection.path &&
       update.staged === selection.staged && update.threadDiffHash === askedDiffs.get(diff.value)
       ? update.threadDiffHash : undefined
-    window.copilotDesktop.gitNotesGet(profileId, repo.id, selection.path, selection.staged, wholeFile, threadDiffHash)
-      .then(result => {
-        if (!stale) setAiNotes(current => result.threadOnly && current?.key === key && current.diffKey === diffKey
-          ? { ...current, items: result.notes }
-          : { key, items: result.notes, diffKey, withheldReason: result.withheldReason })
+    const load = async (): Promise<void> => {
+      const hash = threadDiffHash ?? await displayedDiffHash(diff.value)
+      if (stale) return
+      const result = await window.copilotDesktop.gitNotesGet(profileId, repo.id, selection.path, selection.staged, wholeFile, threadDiffHash, hash)
+      if (!stale) setNotesFailure(null)
+      if (!stale) setAiNotes(current => result.threadOnly && current?.key === key && current.diffKey === diffKey && current.display === display
+        ? { ...current, items: mergeNoteThreads(current.items, result.notes), full: result.full }
+        : { key, items: result.notes, diff: diff.value, diffKey, display, withheldReason: result.withheldReason, full: result.full })
+    }
+    void load()
+      .catch((cause: unknown) => {
+        if (!stale) {
+          setNotesFailure({ key, diffKey, display, message: errorMessage(cause) })
+          setAiNotes(current => current?.key === key ? null : current)
+          setNoteJump(null)
+        }
       })
-      .catch(() => { if (!stale) setAiNotes(current => current?.key === key ? null : current) })
     return () => { stale = true }
-  }, [profileId, repo?.id, repo?.folder, selection?.path, selection?.staged, notesKey, wholeFile, diffReady, diffKey, notesReload, askedDiffs])
-  const cursorScope = JSON.stringify([repo?.id, repo?.branch, repo?.headOid, selection, wholeFile, tab, showOverview, promptTarget?.id])
+  }, [profileId, repo?.id, repo?.folder, selection?.path, selection?.staged, notesKey, wholeFile, diffReady, diffKey, display, notesReload, askedDiffs])
+  // A closed session can no longer answer. Its questions say so once another session is picked.
+  const notesSession = useRef(promptTarget?.id)
+  useEffect(() => {
+    if (notesSession.current === promptTarget?.id) return
+    notesSession.current = promptTarget?.id
+    setNotesReload({})
+  }, [promptTarget?.id])
+  const [noteJump, setNoteJump] = useState<{ key: string; note: GitDiffNote } | null>(null)
+  const notesReady = diffReady && sameDisplay
+  useLayoutEffect(() => {
+    if (!noteJump) return
+    if (!wholeFile || noteJump.key !== notesKey || !active || showOverview || tab !== 'changes' || diffError || !repo) {
+      setNoteJump(null)
+      return
+    }
+    if (!notesReady || !aiNotes) return
+    const { note } = noteJump
+    const current = aiNotes.items.find(n => n.id === note.id)
+    const card = Array.from(changesRef.current?.querySelectorAll<HTMLElement>('.git-diff-lines .git-diff-note') ?? [])
+      .find(element => element.dataset.noteId === note.id)
+    if (current && card && !current.location && !current.stale && !current.unanchored &&
+      current.anchorRevision === note.anchorRevision && current.side === note.side &&
+      current.startLine === note.startLine && current.endLine === note.endLine) {
+      card.closest('.git-diff-row')?.scrollIntoView({ block: 'start', inline: 'nearest' })
+      card.focus({ preventScroll: true })
+    } else {
+      updateFeedback(repo.id, { area: 'diff', notice: 'The original location is no longer visible. Check the saved note below.' })
+    }
+    setNoteJump(null)
+  }, [noteJump, notesKey, notesReady, aiNotes, repo, wholeFile, active, showOverview, tab, diffError, updateFeedback])
+  const cursorScope = JSON.stringify([repo?.id, repo?.branch, repo?.headOid, selection, wholeFile, notesOnly, tab, showOverview, promptTarget?.id])
   const activeCursor = !showOverview && cursor?.scope === cursorScope && diffReady && tab === 'changes'
     && cursor.diffText === diff.value.text ? cursor.anchor : null
   useLayoutEffect(() => { setCursor(null) }, [cursorScope])
@@ -1352,7 +1416,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       .catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'trust'))).finally(() => setWorking(false))
   }
 
-  const pasteContext = async (targetId: string, text: string, area: 'diff' | 'commit'): Promise<boolean> => {
+  const pasteContext = async (targetId: string, text: string, area: 'diff' | 'commit' | 'files' | 'history'): Promise<boolean> => {
     if (!repo) return false
     if (await insert(targetId, text, repo.id) === false) {
       // A detached tool window also returns false when the person cancels.
@@ -1388,29 +1452,46 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     ? (promptUnavailable ?? 'Open or resume a session in this workspace first.')
     : detached && wsl
       ? 'Return this tab to the panel to send to a WSL session.'
-      : !promptTarget.gitNotesReady
-        ? 'This session does not have an active Git notes bridge. Use a running local or WSL Copilot session.'
+      : promptTarget.gitNotesRefused
+        ? 'This Codex did not accept Desktop’s session tools, which its notes need. Update Codex or check its MCP support, then restart the session.'
+        : !promptTarget.gitNotesReady
+        ? 'This session cannot write Git notes. Use a running session that can edit files, or restart this one.'
         : undefined
 
   const [requestingNotes, setRequestingNotes] = useState(false)
   const [askingQuestion, setAskingQuestion] = useState(false)
   const questionInFlight = useRef(false)
-  const manualNotes = canUseGitNotes && !wsl && (detached || !!promptTarget?.gitNotesManual)
+  const manualNotes = canUseGitNotes && !wsl && detached
+  const canPasteNotes = canUseGitNotes && !detached && !!promptTarget?.gitNotesPaste
   const askUnavailable = gitNotesUnavailable ?? promptTarget?.questionUnavailable ??
     (!toolTabId || detached ? 'Open this file in a docked Git tab to ask inline.'
-      : promptTarget?.gitNotesManual || promptTarget?.manualOnly ? 'Switch to Copilot to ask inline.'
-        : !active || !diffReady ? 'Wait for the diff to refresh.'
-          : requestingNotes || askingQuestion ? 'A request is already being sent.' : undefined)
+      : !active || !diffReady ? 'Wait for the diff to refresh.'
+        : requestingNotes || askingQuestion ? 'A request is already being sent.' : undefined)
   const canAsk = !askUnavailable
-  const notesScope = JSON.stringify([profileId, toolTabId, repo?.id, selection?.path, selection?.staged, wholeFile, promptTarget?.id, active, tab, showOverview])
+  const commitAskUnavailable = gitNotesUnavailable ?? promptTarget?.questionUnavailable ??
+    (!toolTabId || detached ? 'Open this commit in a docked Git tab to ask inline.'
+      : requestingNotes || askingQuestion ? 'A request is already being sent.' : undefined)
+  const notesScope = JSON.stringify([profileId, toolTabId, diffKey, repo?.id, selection?.path, selection?.staged, wholeFile, promptTarget?.id, active, tab, showOverview])
   const currentNotesScope = useRef<string | null>(notesScope)
   useLayoutEffect(() => {
     currentNotesScope.current = notesScope
     return () => { currentNotesScope.current = null }
   }, [notesScope])
 
-  const requestAiNotes = (): void => {
-    if (!repo || !selection || !diffReady || !promptTarget || !canUseGitNotes || requestingNotes) return
+  const promptTargetId = useRef<string | undefined>(undefined)
+  useLayoutEffect(() => {
+    promptTargetId.current = promptTarget?.id
+    return () => { promptTargetId.current = undefined }
+  }, [promptTarget?.id])
+
+  const [reattaching, setReattaching] = useState(false)
+  const notesBusy = askingQuestion || requestingNotes || reattaching
+  const verifyUnavailable = !toolTabId || !notesReady ? 'Wait for the notes to load.'
+    : aiNotes?.withheldReason ? gitNotesWithheldMessage(aiNotes.withheldReason)
+      : diff?.value.kind !== 'text' || diff.value.truncated ? 'A verified text diff is required.' : undefined
+  const refreshUnavailable = verifyUnavailable ?? gitNotesUnavailable
+  const requestAiNotes = (refresh?: GitNoteRefresh): void => {
+    if (!repo || !selection || !diffReady || !promptTarget || !canUseGitNotes || notesBusy || (refresh && refreshUnavailable)) return
     setInterruptedAction(null)
     const owner = { id: repo.id, key: repo.relativePath }
     const { path, staged } = selection
@@ -1419,51 +1500,97 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     if (!toolTabId) { updateFeedback(owner.id, { area: 'diff', error: 'Open this repository in a Git tab to add notes.' }); return }
     updateFeedback(owner.id, { area: 'diff' })
     setRequestingNotes(true)
-    void window.copilotDesktop.gitNotesRequest({ profileId, toolTabId, repoId: owner.id, path, staged, wholeFile }, targetId)
-      .then(outcome => applyGitNotesRequestOutcome(outcome, title, path, {
+    const send = async (): Promise<void> => {
+      const request = refresh ? { ...refresh, diffHash: await displayedDiffHash(diff.value) } : undefined
+      if (currentNotesScope.current !== notesScope) return
+      const outcome = await window.copilotDesktop.gitNotesRequest({ profileId, toolTabId, repoId: owner.id, path, staged, wholeFile }, targetId, request)
+      await applyGitNotesRequestOutcome(outcome, title, path, {
         isSame: () => currentNotesScope.current === notesScope,
         paste: prompt => pasteContext(targetId, prompt, 'diff'),
         clearCursor: () => setCursor(current => current?.id === cursorId ? null : current),
         setNotice: notice => updateFeedback(owner.id, { area: 'diff', notice }),
         setError: error => updateFeedback(owner.id, { area: 'diff', error }),
-      }))
-      .catch((cause: unknown) => reportActionError(cause, owner, 'diff'))
-      .finally(() => setRequestingNotes(false))
+      })
+    }
+    void keepSubscribed(send()).catch(cause => reportActionError(cause, owner, 'diff')).finally(() => setRequestingNotes(false))
   }
 
-  const askQuestion = async (target: GitNoteQuestionTarget, question: string): Promise<boolean> => {
-    const manual = target.kind === 'note' && target.manual
-    if (!repo || !selection || !diffReady || !toolTabId || !promptTarget || !window.copilotDesktop.gitNotesAsk ||
-      questionInFlight.current || requestingNotes || !(manual ? manualNotes : canAsk)) return false
+  const explainAll = (commit?: { oid: string; subject: string }): void => {
+    if (!repo || !promptTarget || !canUseGitNotes || notesBusy) return
     const owner = { id: repo.id, key: repo.relativePath }
+    const { id: targetId, title } = promptTarget
+    const area = commit ? 'history' as const : 'files' as const
+    if (!toolTabId) { updateFeedback(owner.id, { area, error: 'Open this repository in a Git tab to add notes.' }); return }
+    updateFeedback(owner.id, { area })
+    setRequestingNotes(true)
+    const send = async (): Promise<void> => {
+      const outcome = await window.copilotDesktop.gitNotesExplainAll(profileId, commit ? commitNotesRepo(owner.id, commit.oid) : owner.id, toolTabId, targetId, commit?.subject)
+      await applyGitNotesRequestOutcome(outcome, title, commit ? `commit ${commit.oid.slice(0, 7)}` : `all changes in ${repo.name}`, {
+        // The request names its repository, so the open file does not matter.
+        isSame: () => promptTargetId.current === targetId,
+        paste: prompt => pasteContext(targetId, prompt, area),
+        clearCursor: () => undefined,
+        setNotice: notice => updateFeedback(owner.id, { area, notice }),
+        setError: error => updateFeedback(owner.id, { area, error }),
+      }, commit ? 'Explain this commit' : 'Explain all changes')
+    }
+    void keepSubscribed(send()).catch(cause => reportActionError(cause, owner, area)).finally(() => setRequestingNotes(false))
+  }
+
+  const reattachNote = async (note: GitDiffNote, side: DiffNoteSide, startLine: number, endLine: number): Promise<boolean> => {
+    if (!repo || !selection || !toolTabId || !diffReady || notesBusy || verifyUnavailable) return false
     const { path, staged } = selection
+    setReattaching(true)
+    try {
+      const diffHash = await displayedDiffHash(diff.value)
+      if (currentNotesScope.current !== notesScope) return false
+      await window.copilotDesktop.gitNotesReattach({ profileId, toolTabId, repoId: repo.id, path, staged, wholeFile }, {
+        noteId: note.id, revision: note.revision ?? 0, sourceStaged: note.sourceStaged ?? staged, side, startLine, endLine, diffHash,
+      })
+      // The successful write broadcasts a reload to every Git panel, including this one.
+      updateFeedback(repo.id, { area: 'diff', notice: 'Conversation reattached. Its previous explanation and questions are unchanged.' })
+      return true
+    } catch (cause) {
+      reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')
+      return false
+    } finally { setReattaching(false) }
+  }
+
+  /** `commit` is the open file of a commit. Without it the question is about the selected uncommitted file. */
+  const askQuestion = async (target: GitNoteQuestionTarget, question: string, commit?: AskPlace, fix = false): Promise<boolean> => {
+    const manual = target.kind === 'note' && target.manual
+    const place = commit ?? (selection && diffReady && repo ? { ...selection, repoId: repo.id, wholeFile, diff: diff.value, isSame: () => true } : null)
+    if (!repo || !place || !toolTabId || !promptTarget || !window.copilotDesktop.gitNotesAsk ||
+      questionInFlight.current || requestingNotes || !(manual ? manualNotes || canPasteNotes : commit ? !commitAskUnavailable : canAsk)) return false
+    const owner = { id: repo.id, key: repo.relativePath }
+    const area = commit ? 'history' as const : 'diff' as const
+    const { path, staged, repoId } = place
     const cursorId = cursor?.id
-    const isSame = () => currentNotesScope.current === notesScope
+    const isSame = () => currentNotesScope.current === notesScope && place.isSame()
     questionInFlight.current = true
     setAskingQuestion(true)
     setInterruptedAction(null)
-    updateFeedback(repo.id, { area: 'diff' })
+    updateFeedback(repo.id, { area })
     try {
-      const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(diffFingerprintText(diff.value)))
+      const diffHash = await displayedDiffHash(place.diff)
       if (!isSame()) return false
-      const diffHash = Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('')
-      askedDiffs.set(diff.value, diffHash)
+      if (!commit) askedDiffs.set(place.diff, diffHash)
       const outcome = await window.copilotDesktop.gitNotesAsk({
-        profileId, toolTabId, repoId: repo.id, path, staged, wholeFile, diffHash, target, tabId: promptTarget.id, question,
+        profileId, toolTabId, repoId, path, staged, wholeFile: place.wholeFile, diffHash, target, tabId: promptTarget.id, question, ...(fix && { fix }),
       })
       return await applyGitNoteAskOutcome(outcome, promptTarget.title, {
         isSame,
-        paste: prompt => !!manual && isSame() ? pasteContext(promptTarget.id, prompt, 'diff') : Promise.resolve(false),
+        paste: prompt => !!manual && isSame() ? pasteContext(promptTarget.id, prompt, area) : Promise.resolve(false),
         deleteQuestion: async questionId => {
-          if (target.kind === 'note') await window.copilotDesktop.gitNotesDeleteQuestion(profileId, repo.id, path, staged, target.noteId, questionId)
+          if (target.kind === 'note') await window.copilotDesktop.gitNotesDeleteQuestion(profileId, repoId, path, staged, target.noteId, questionId)
         },
         clearCursor: () => setCursor(current => current?.id === cursorId ? null : current),
-        setNotice: notice => updateFeedback(repo.id, { area: 'diff', notice }),
-        setError: error => updateFeedback(repo.id, { area: 'diff', error }),
-        reportError: cause => { if (isSame()) reportActionError(cause, owner, 'diff') },
+        setNotice: notice => updateFeedback(repo.id, { area, notice }),
+        setError: error => updateFeedback(repo.id, { area, error }),
+        reportError: cause => { if (isSame()) reportActionError(cause, owner, area) },
       })
     } catch (cause) {
-      if (isSame()) reportActionError(cause, owner, 'diff')
+      if (isSame()) reportActionError(cause, owner, area)
       return false
     } finally {
       questionInFlight.current = false
@@ -1473,20 +1600,22 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
 
   const deleteAiNote = (noteId: string): void => {
     if (!repo || !selection || !window.copilotDesktop.gitNotesDelete) return
-    void keepSubscribed(window.copilotDesktop.gitNotesDelete(profileId, repo.id, selection.path, selection.staged, noteId)
-      .then(() => setNotesReload({}), cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')))
+    const source = currentAiNotes.find(note => note.id === noteId)?.sourceStaged ?? selection.staged
+    void keepSubscribed(window.copilotDesktop.gitNotesDelete(profileId, repo.id, selection.path, source, noteId)
+      .then(changed => { if (!changed) setNotesReload({}) }, cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')))
   }
 
   const deleteAiNoteQuestion = (noteId: string, questionId: string): void => {
     if (!repo || !selection || !window.copilotDesktop.gitNotesDeleteQuestion) return
-    void keepSubscribed(window.copilotDesktop.gitNotesDeleteQuestion(profileId, repo.id, selection.path, selection.staged, noteId, questionId)
-      .then(() => setNotesReload({}), cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')))
+    const source = currentAiNotes.find(note => note.id === noteId)?.sourceStaged ?? selection.staged
+    void keepSubscribed(window.copilotDesktop.gitNotesDeleteQuestion(profileId, repo.id, selection.path, source, noteId, questionId)
+      .then(changed => { if (!changed) setNotesReload({}) }, cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')))
   }
 
-  const clearAiNotes = (): void => {
-    if (!repo || !selection || !window.copilotDesktop.gitNotesClear) return
-    void keepSubscribed(window.copilotDesktop.gitNotesClear(profileId, repo.id, selection.path, selection.staged)
-      .then(() => setNotesReload({}), cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')))
+  const clearAiNotes = (confirmed: GitNoteClearSelection): void => {
+    if (!repo || !selection || !window.copilotDesktop.gitNotesClear || !notesReady || notesBusy) return
+    void keepSubscribed(window.copilotDesktop.gitNotesClear(profileId, repo.id, selection.path, selection.staged, confirmed)
+      .then(changed => { if (!changed) setNotesReload({}) }, cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')))
   }
 
   const insertLineContext = async (text: string, label: string, note = ''): Promise<boolean> => {
@@ -1504,7 +1633,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
 
   const lineUnavailable = !promptTarget ? noPromptTarget
     : detached ? 'Return this Git tab to the panel to send a question.'
-    : !active || !toolTabId || !promptTarget.canSendLine ? 'Open a running Host or WSL Copilot session to send a question.'
+    : !active || !toolTabId || !promptTarget.canSendLine ? 'Open a running session on this computer or in WSL to send a question.'
     : requestingNotes || askingQuestion ? 'A request is already being sent.'
     : undefined
 
@@ -2069,6 +2198,12 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                   {feedbackAt('files')}
                   {currentStatus && merging && !conflicted && <p className="git-message" role="status">Merge in progress. Enter a commit message to finish the merge.</p>}
                   {currentStatus && !merging && currentStatus.totalEntries === 0 && <p className="git-message" role="status">Nothing to commit. The working tree is clean.</p>}
+                  {currentStatus && currentStatus.totalEntries > 0 && (
+                    <GitNotesOverview key={JSON.stringify([profileId, repo.id])} profileId={profileId} repoId={repo.id} folder={repo.folder} active={active}
+                      changeCount={currentStatus.totalEntries} refreshKey={JSON.stringify([repo.generation, repo.contentStamp, repo.headOid])}
+                      busy={notesBusy} unavailable={gitNotesUnavailable} targetTitle={promptTarget?.title} onExplain={() => explainAll()}
+                      onOpen={(path, staged) => { if (stateKey) setSelection({ repoId: stateKey, path, staged }) }} />
+                  )}
                   {currentStatus && (
                     <div className="git-files" onKeyDown={event => {
                       if (event.key === 'Escape' && pathFilter) {
@@ -2150,28 +2285,39 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                       <div className="git-diff-head">
                         <span className="git-diff-path" title={selection.path}>{selection.path}</span>
                         <span className="git-diff-side">{selection.staged ? 'staged' : 'working tree'}</span>
-                        <button type="button" className="git-diff-whole-file" aria-pressed={wholeFile} onClick={toggleWholeFile}
-                          title={wholeFile ? 'Show only the changes and the lines around them' : 'Show the whole file with the changes in place'}>
-                          Whole file
-                        </button>
-                        <button type="button" className="git-diff-open-file" onClick={openSelectedFile} title="Open this file in a File tab">Open file</button>
-                        <button type="button" className="git-diff-add-notes" disabled={!canUseGitNotes || !diffReady || requestingNotes || askingQuestion} onClick={requestAiNotes}
-                          title={canUseGitNotes ? `Ask “${promptTarget?.title}” to add AI notes explaining the changed code without editing source files` : gitNotesUnavailable}>
-                          {requestingNotes ? 'Asking…' : 'Add notes'}
-                        </button>
-                        <button type="button" className="git-diff-add-prompt" disabled={!canInsert || !diffReady} onClick={addToPrompt}
-                          title={canInsert ? `Put this diff in the prompt box of “${promptTarget?.title}”` : noPromptTarget}>
-                          Add to prompt
-                        </button>
+                        <span className="git-diff-mode">
+                          <NotesOnlyButton notesOnly={notesOnly} onChange={setNotesOnly} />
+                          {!notesOnly && <button type="button" className="git-diff-whole-file" aria-pressed={wholeFile} onClick={toggleWholeFile}
+                            title={wholeFile ? 'Show only the changes and the lines around them' : 'Show the whole file with the changes in place'}>
+                            Whole file
+                          </button>}
+                          {wholeFile && <span ref={setChangeToolbar} className="git-change-tools" />}
+                        </span>
+                        <span className="git-diff-file-actions">
+                          <button type="button" className="git-diff-open-file" onClick={openSelectedFile} title="Open this file in a File tab">Open file</button>
+                          <button type="button" className="git-diff-add-notes" disabled={!canUseGitNotes || !diffReady || notesBusy} onClick={() => requestAiNotes()}
+                            title={canUseGitNotes ? `Ask “${promptTarget?.title}” to add AI notes explaining the changed code without editing source files` : gitNotesUnavailable}>
+                            {requestingNotes ? 'Asking…' : 'Add notes'}
+                          </button>
+                          <button type="button" className="git-diff-add-prompt" disabled={!canInsert || !diffReady} onClick={addToPrompt}
+                            title={canInsert ? `Put this diff in the prompt box of “${promptTarget?.title}”` : noPromptTarget}>
+                            Add to prompt
+                          </button>
+                        </span>
                       </div>
                       {feedbackAt('diff')}
-                      {diffReady && aiNotes && aiNotes.key === notesKey && aiNotes.diffKey === diffKey && aiNotes.withheldReason && (
+                      {notesReady && aiNotes.withheldReason && (
                         <GitNotesNotice reason={aiNotes.withheldReason} wholeFile={wholeFile} />
                       )}
                       {diffError && <p className="git-message git-message-error" role="alert">{diffError}</p>}
                       {!diffError && selectedEntry === null && currentStatus?.truncated && <p className="git-message" role="status">This file is outside the displayed changes.</p>}
                       {diff && diff.scope === diffScope && (
-                        <GitDiffView key={diff.scope} diff={diff.value} cursor={activeCursor}
+                        <GitDiffView key={diff.scope} diff={heldNotes?.diff ?? diff.value} cursor={activeCursor} notesOnly={notesOnly}
+                          {...(wsl && !noteJump ? { scroll: {
+                            memory: diffScroll, display: notesOnly ? 'notes:' + display : display, active,
+                            noteLayout: sameDisplay ? 'ready' : failedDisplay || !window.copilotDesktop.gitNotesGet ? 'unavailable' : 'pending',
+                          } } : {})}
+                          {...(wholeFile ? { navigation: { toolbar: changeToolbar, ready: diffReady } } : {})}
                           {...(detached || !diffReady ? {} : { onCursor: (anchor: DiffCursor) => setCursor({ scope: cursorScope, diffText: diff.value.text, anchor, id: ++cursorSequence.current, declined: false }) })}
                           comments={{ refreshing: !diffReady, draft: commentDraft, scope: commentScope, askUnavailable,
                             onAskLine: ({ side, line, quote }, question) => keepSubscribed(askQuestion({ kind: 'line', side, line, text: quote }, question)),
@@ -2180,19 +2326,33 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                               ? { onSend: (anchor, text) => keepSubscribed(sendLine(anchor, text)) } : {}),
                             ...(canInsert ? { onAddToPrompt: addLineToPrompt } : { promptUnavailable: noPromptTarget }) }}
                           notes={{
-                            drafts: noteDrafts, items: currentAiNotes, refreshing: !diffReady, busy: askingQuestion || requestingNotes,
-                            canAsk, manual: manualNotes, askUnavailable,
-                            onAsk: (noteId, question) => keepSubscribed(askQuestion({ kind: 'note', noteId, manual: manualNotes }, question)),
+                            drafts: noteDrafts, items: currentAiNotes, refreshing: !notesReady, held: !!heldNotes, busy: notesBusy,
+                            verifyUnavailable, refreshUnavailable,
+                            ...(!wholeFile && notesKey ? { onReveal: (note: GitDiffNote) => {
+                              setNoteJump({ key: notesKey, note })
+                              setNotesOnly(false)
+                              setWholeFile(true)
+                            } } : {}),
+                            onReattach: (...args) => keepSubscribed(reattachNote(...args)),
+                            onRegenerate: note => requestAiNotes({ mode: 'regenerate', noteId: note.id, revision: note.revision ?? 0 }),
+                            canAsk, manual: manualNotes, canPaste: canPasteNotes, askUnavailable, fixUnavailable: promptTarget?.fixUnavailable,
+                            onAsk: (noteId, question, fix, paste) => keepSubscribed(askQuestion({ kind: 'note', noteId, manual: manualNotes || !!paste }, question, undefined, fix)),
                             onRetry: (noteId, questionId) => { void keepSubscribed(askQuestion({ kind: 'retry', noteId, questionId }, '')) },
                             onDeleteNote: deleteAiNote,
                             onDeleteQuestion: deleteAiNoteQuestion,
                           }} />
                       )}
+                      {!diffError && selectedEntry !== null && notesFailure && notesFailure.key === notesKey && !sameDisplay && (
+                        <p className="git-message git-message-error" role="alert">The notes could not be loaded: {notesFailure.message}{' '}
+                          <button type="button" onClick={() => { setNotesFailure(null); setNotesReload({}) }}>Try again</button></p>
+                      )}
+                      {!diffError && selectedEntry !== null && sameDisplay && aiNotes.full && (
+                        <GitNotesLimit profileId={profileId} full={aiNotes.full} onCleared={() => setNotesReload({})}
+                          onError={cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')} />
+                      )}
                       {!diffError && selectedEntry !== null && currentAiNotes.length > 0 && (
-                        <div className="git-diff-notes-bar">
-                          <span className="git-diff-notes-count">{currentAiNotes.length} {currentAiNotes.some(n => n.kind === 'question') ? 'thread' : 'AI note'}{currentAiNotes.length === 1 ? '' : 's'}</span>
-                          <button type="button" disabled={!diffReady || askingQuestion} onClick={clearAiNotes} title="Remove all notes and questions on this file">Clear notes and questions</button>
-                        </div>
+                        <GitNotesBar key={notesKey} items={currentAiNotes} disabled={!notesReady || notesBusy}
+                          refreshUnavailable={refreshUnavailable} onRefresh={() => requestAiNotes({ mode: 'uncovered' })} onClear={clearAiNotes} />
                       )}
                       {!detached && activeCursor && <p className="git-cursor-status" role="status">
                         CLI context: {activeCursor.block?.label ?? `${activeCursor.side === 'old' ? 'old line' : 'line'} ${activeCursor.line}`}. {!canInsert ? noPromptTarget : promptTarget.manualOnly
@@ -2257,7 +2417,16 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
 
               {tab === 'history' && <GitHistory key={JSON.stringify([profileId, repo.id, repo.headOid])}
                 {...(wsl ? { history, scope: JSON.stringify([selectionKey, stateKey, repo.headOid]) } : {})}
-                profileId={profileId} repoId={repo.id} headOid={repo.headOid} />}
+                profileId={profileId} repoId={repo.id} headOid={repo.headOid}
+                notes={{
+                  folder: repo.folder, toolTabId, active, busy: notesBusy, manual: manualNotes, canPaste: canPasteNotes, drafts: noteDrafts,
+                  targetTitle: promptTarget?.title, unavailable: gitNotesUnavailable, askUnavailable: commitAskUnavailable,
+                  fixUnavailable: promptTarget?.fixUnavailable,
+                  feedback: feedbackAt('history'), keepSubscribed,
+                  onExplain: (oid, subject) => explainAll({ oid, subject }),
+                  onAsk: (target, question, place, fix) => keepSubscribed(askQuestion(target, question, place, fix)),
+                  onError: cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'history'),
+                }} />}
             </>
           )}
         </div>

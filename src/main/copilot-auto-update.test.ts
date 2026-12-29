@@ -87,36 +87,7 @@ test('a malformed settings document is reported and never overwritten', async ()
   })
 })
 
-test('writeCopilotAutoUpdate preserves a symlink to an existing settings file', async (t) => {
-  await withTempDir(async (root) => {
-    const dotfiles = join(root, 'dotfiles')
-    const copilotDir = join(root, '.copilot')
-    await mkdir(dotfiles, { recursive: true })
-    await mkdir(copilotDir, { recursive: true })
-
-    const target = join(dotfiles, 'settings.json')
-    const link = join(copilotDir, 'settings.json')
-    await writeFile(target, JSON.stringify({ theme: 'dark', nested: { keep: 1 } }, null, 2), 'utf8')
-    if (!await createSymlinkOrSkip(t, target, link)) return
-
-    await writeCopilotAutoUpdate(link, false, 'prerelease')
-
-    assert.equal((await lstat(link)).isSymbolicLink(), true)
-    assert.deepEqual(JSON.parse(await readFile(target, 'utf8')), {
-      theme: 'dark',
-      nested: { keep: 1 },
-      autoUpdate: false,
-      autoUpdatesChannel: 'prerelease',
-    })
-    assert.deepEqual(await readCopilotAutoUpdate(link), {
-      enabled: false,
-      channel: 'prerelease',
-      error: null,
-    })
-  })
-})
-
-test('writeCopilotAutoUpdate follows relative and chained symlinks to an existing file', async (t) => {
+test('writeCopilotAutoUpdate follows relative and chained symlinks to an existing file and keeps them', async (t) => {
   await withTempDir(async (root) => {
     const dotfiles = join(root, 'dotfiles')
     const links = join(root, 'links')
@@ -128,18 +99,23 @@ test('writeCopilotAutoUpdate follows relative and chained symlinks to an existin
     const target = join(dotfiles, 'settings.json')
     const hop = join(links, 'copilot.json')
     const link = join(copilotDir, 'settings.json')
-    await writeFile(target, JSON.stringify({ existing: true }), 'utf8')
+    await writeFile(target, JSON.stringify({ theme: 'dark', nested: { keep: 1 } }, null, 2), 'utf8')
     if (!await createSymlinkOrSkip(t, join('..', 'dotfiles', 'settings.json'), hop)) return
     if (!await createSymlinkOrSkip(t, join('..', 'links', 'copilot.json'), link)) return
 
-    await writeCopilotAutoUpdate(link, false, 'stable')
+    await writeCopilotAutoUpdate(link, false, 'prerelease')
 
-    assert.equal((await lstat(link)).isSymbolicLink(), true)
-    assert.equal((await lstat(hop)).isSymbolicLink(), true)
+    for (const path of [link, hop]) assert.equal((await lstat(path)).isSymbolicLink(), true)
     assert.deepEqual(JSON.parse(await readFile(target, 'utf8')), {
-      existing: true,
+      theme: 'dark',
+      nested: { keep: 1 },
       autoUpdate: false,
-      autoUpdatesChannel: 'stable',
+      autoUpdatesChannel: 'prerelease',
+    })
+    assert.deepEqual(await readCopilotAutoUpdate(link), {
+      enabled: false,
+      channel: 'prerelease',
+      error: null,
     })
   })
 })

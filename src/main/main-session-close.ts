@@ -46,15 +46,17 @@ import {
 } from './main-close-summary.js'
 import { desktopSessionArchive } from './main-session-catalog.js'
 import {
-  mainWindow,
   meetingHub,
   projectTools,
-  projectToolService,
-  tabsState,
   tempReviewers,
   tieredReviews,
   wslTelemetry,
 } from './main.js'
+import {
+  mainWindow,
+  projectToolService,
+  tabsState,
+} from './main-variables.js'
 import { reviewReservations } from './main-workflow-stores.js'
 import { cancelHeldInput } from './main-tab-selection.js'
 import { queueSessionClose } from './main-session-close-queue.js'
@@ -67,6 +69,7 @@ import {
   queueTabTransition,
   tabTransitionQueue,
 } from './main-state.js'
+import { gitNotesStores } from './main-git-notes.js'
 import { noteTurn } from './main-git-runtime.js'
 import { knownReviewerSessionIds } from './main-reviewer-tasks.js'
 import { snapshot } from './main-session-windows.js'
@@ -249,6 +252,7 @@ export async function stopAllSessions(): Promise<void> {
     // A stop can return before `exit` fires, and the listeners go next.
     retireAndCleanupQuotaSpawn(tabId, true)
     noteTurn((turns) => turns.tabClosed(tabId))
+    gitNotesStores?.endSession(tabId)
     managed.session.removeAllListeners()
     managedTabs.delete(tabId)
     tabsStoppedForShutdown.add(tabId)

@@ -49,16 +49,18 @@ import {
 } from './main-session-start.js'
 import {
   broadcastState,
+  FAN_OUT_WAIT_MS,
+  meetingHub,
+  wsl,
+} from './main.js'
+import {
   copilotCapabilities,
   desktopConfig,
-  FAN_OUT_WAIT_MS,
   gitService,
-  meetingHub,
   multipleDocuments,
   setTabsState,
   tabsState,
-  wsl,
-} from './main.js'
+} from './main-variables.js'
 import {
   pendingSessionCreations,
   setPendingSessionCreations,

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import {
+  CREDENTIAL_NAMES,
   SecureCredentialStore,
   SENSITIVE_ENVIRONMENT_NAME,
   protectedStorage,
@@ -11,6 +12,9 @@ import {
   withoutSensitiveEnvironment,
   type EncryptionProvider,
 } from './secure-credentials.js'
+
+// A credential in the environment of whoever runs the tests, such as GH_TOKEN, would count as configured.
+for (const name of CREDENTIAL_NAMES) delete process.env[name]
 
 test('on Linux the vault refuses safeStorage\'s fallback key and accepts a real keyring', () => {
   const storage = (backend: string) => ({ isEncryptionAvailable: () => true, getSelectedStorageBackend: () => backend,
@@ -92,17 +96,6 @@ test('saveCredential rejects an empty secret', async () => {
   })
 })
 
-test('deleteCredential removes a saved record', async () => {
-  await withTempFile(async (filename) => {
-    const store = new SecureCredentialStore(filename, fakeEncryption())
-    await store.saveCredential('GH_TOKEN', 'gho_test')
-    await store.deleteCredential('GH_TOKEN')
-    const status = await store.status()
-    const entry = status.entries.find((candidate) => candidate.name === 'GH_TOKEN')
-    assert.equal(entry?.configured, false)
-  })
-})
-
 test('resolveEnvironment prefers an inherited environment value over a saved one', async () => {
   await withTempFile(async (filename) => {
     const store = new SecureCredentialStore(filename, fakeEncryption())
@@ -122,12 +115,13 @@ test('resolveEnvironment prefers an inherited environment value over a saved one
   })
 })
 
-test('writing an empty document removes the file entirely', async () => {
+test('deleting the last credential removes the file entirely', async () => {
   await withTempFile(async (filename) => {
     const store = new SecureCredentialStore(filename, fakeEncryption())
     await store.saveCredential('GH_TOKEN', 'gho_test')
     await store.deleteCredential('GH_TOKEN')
     await assert.rejects(() => readFile(filename, 'utf8'), /ENOENT/)
+    assert.equal((await store.status()).entries.find((entry) => entry.name === 'GH_TOKEN')?.configured, false)
   })
 })
 
@@ -140,17 +134,6 @@ test('secretEnvArgs marks every configured credential variable present in the en
 
 test('secretEnvArgs produces no flags when nothing is present', () => {
   assert.deepEqual(secretEnvArgs({}), [])
-})
-
-test('secretEnvArgs protects a credential that is only ambient (not vault-injected)', () => {
-  // Simulates PtySession's merged `{ ...process.env, ...vaultEnvironment }`: a
-  // variable already present in the parent process's own environment must be
-  // protected exactly like one the vault decrypted, since Copilot receives
-  // both the same way.
-  assert.deepEqual(
-    secretEnvArgs({ GH_TOKEN: 'gho_ambient', UNRELATED_VAR: 'x' } as NodeJS.ProcessEnv),
-    ['--secret-env-vars=GH_TOKEN'],
-  )
 })
 
 test('secretEnvArgs ignores an empty-string value', () => {

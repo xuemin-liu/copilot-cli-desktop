@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { join, resolve, sep } from 'node:path'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, relative, resolve, sep } from 'node:path'
 import test from 'node:test'
 import {
   inspectDesktopWorktree,
@@ -9,10 +10,13 @@ import {
   removalDeletesBranch,
   removalIsSafe,
   removeDesktopWorktree,
+  sameCleanupPreview,
   worktreeCleanupDecision,
   worktreeCleanupPrompt,
+  WorktreeKeptError,
   type DesktopWorktreeState,
 } from './session-worktree-cleanup.js'
+import type { RunGit } from './session-worktree-operation.js'
 import { createGitFixture, supportsNulWorktreeList, type GitFixture } from './fixtures/git-fixture.js'
 import { TRASH_NAME } from './host-path.js'
 
@@ -23,7 +27,135 @@ const WORKTREES = `${PROJECT}.worktrees`
 
 const state = (patch: Partial<DesktopWorktreeState> = {}): DesktopWorktreeState => ({
   path: join(WORKTREES, name), name, mainPath: PROJECT, branch: name, head: 'a'.repeat(40),
-  locked: false, changes: 0, uniqueCommits: 0, ...patch,
+  registration: { gitDir: join(PROJECT, '.git', 'worktrees', name), commonDir: join(PROJECT, '.git'),
+    checkoutId: '1', adminId: '2', commonId: '3' },
+  operation: 'idle', locked: false, changes: 0, uniqueCommits: 0, ...patch,
+})
+
+const result = (stdout = '') => ({ stdout: Buffer.from(stdout), stderr: '', exitCode: 0, timedOut: false,
+  cancelled: false, stdoutTruncated: false, durationMs: 0 })
+
+/** Only the pointer files and directories are real. No command can mutate these fixtures. */
+async function syntheticCheckout(t: test.TestContext, dirty = false) {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'session-cleanup-')))
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
+  const repo = join(root, 'project with spaces')
+  const path = join(repo + '.worktrees', name)
+  const common = join(repo, '.git')
+  const admin = join(common, 'worktrees', name + '1')
+  mkdirSync(path, { recursive: true })
+  mkdirSync(admin, { recursive: true })
+  writeFileSync(join(path, '.git'), 'gitdir: ' + relative(path, admin) + '\n')
+  writeFileSync(join(admin, 'gitdir'), relative(admin, join(path, '.git')) + '\n')
+  writeFileSync(join(admin, 'commondir'), '../..\n')
+  writeFileSync(join(admin, 'HEAD'), 'ref: refs/heads/' + name + '\n')
+  const record = (folder: string, branch: string) => `worktree ${folder}\0HEAD ${state().head}\0branch refs/heads/${branch}\0\0`
+  const listing = record(repo, 'main') + record(path, name)
+  const mutations: string[] = []
+  const run: RunGit = async request => {
+    if (request.kind === 'read') {
+      if (request.args[1] === 'list') return result(listing)
+      if (request.args[0] === 'status') return result(dirty ? '?? notes.txt\0' : '')
+      if (request.args[0] === 'rev-list') return result('0\n')
+    }
+    mutations.push(request.args.join(' '))
+    throw new Error('Unexpected Git command')
+  }
+  const trash = async () => { mutations.push('trash') }
+  const current = await inspectDesktopWorktree(path, run)
+  assert.ok(current)
+  assert.equal(current.operation, 'idle')
+  assert.equal(current.changes, dirty ? 1 : 0)
+  return { path, admin, common, current, mutations, run, trash, listing, record }
+}
+
+test('clean porcelain cannot override a paused operation, even after confirmation', async t => {
+  const { path, admin, common, current, run, trash, mutations } = await syntheticCheckout(t)
+  // Idle target, unrelated operation and index lock in the main checkout.
+  for (const file of ['MERGE_HEAD', 'index.lock']) writeFileSync(join(common, file), '')
+  for (const file of ['REBASE_HEAD', 'AUTO_MERGE', 'ORIG_HEAD', 'FETCH_HEAD', 'COMMIT_EDITMSG']) writeFileSync(join(admin, file), '')
+  const idle = await inspectDesktopWorktree(path, run)
+  assert.ok(idle)
+  assert.equal(worktreeCleanupDecision('safe', idle), 'remove')
+  assert.equal(worktreeCleanupDecision('ask', idle), 'ask')
+  for (const marker of ['rebase-merge', 'rebase-apply', 'sequencer', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD',
+    'BISECT_START', 'BISECT_LOG', 'index.lock', 'HEAD.lock', 'locked']) {
+    const file = join(admin, marker)
+    if (['rebase-merge', 'rebase-apply', 'sequencer'].includes(marker)) mkdirSync(file)
+    else writeFileSync(file, '')
+    const paused = await inspectDesktopWorktree(path, run)
+    assert.ok(paused)
+    assert.equal(paused.changes, 0)
+    assert.notEqual(paused.operation, 'idle', marker)
+    assert.equal(worktreeCleanupDecision('safe', paused), 'keep', marker)
+    assert.equal(worktreeCleanupDecision('ask', paused), 'keep', marker)
+    assert.equal(removalIsSafe(paused), false)
+    assert.equal(removalDeletesBranch(paused), false)
+    assert.equal(sameCleanupPreview(current, paused), false)
+    // A stale idle preview and a caller passing the paused state itself must both be refused.
+    for (const snapshot of [current, paused]) await assert.rejects(removeDesktopWorktree(snapshot, run, { trash }), WorktreeKeptError)
+    rmSync(file, { recursive: true })
+  }
+  assert.deepEqual(mutations, [])
+})
+
+test('dirty confirmation cannot authorize trash after a late lock, operation or unreadable registration', async t => {
+  const { path, admin, common, current, run, trash, mutations } = await syntheticCheckout(t, true)
+  assert.equal(worktreeCleanupDecision('safe', current), 'ask')
+  mkdirSync(join(common, 'refs', 'heads'), { recursive: true })
+  for (const lock of [join(admin, 'MERGE_HEAD'), admin + '.lock', join(common, 'packed-refs.lock'), join(common, 'config.lock'),
+    join(common, 'refs', 'heads', name + '.lock')]) {
+    writeFileSync(lock, '')
+    await assert.rejects(removeDesktopWorktree(current, run, { trash }), WorktreeKeptError)
+    rmSync(lock)
+  }
+  // A malformed backpointer leaves the checkout on disk but breaks the link Git must use.
+  writeFileSync(join(admin, 'gitdir'), path + '\n')
+  await assert.rejects(removeDesktopWorktree(current, run, { trash }), /could not verify.*git status/)
+  assert.equal(await inspectDesktopWorktree(path, run), null)
+  assert.deepEqual(mutations, [])
+})
+
+test('unknown state and failed or incomplete operation probes fail closed at preview and removal', async t => {
+  const { path, admin, current, run, trash, mutations } = await syntheticCheckout(t)
+  mkdirSync(join(admin, 'reftable'))
+  for (const probe of [async () => { throw new Error('probe failed') }, async () => ({ ...result(), exitCode: 1 }),
+    async () => ({ ...result(), stdoutTruncated: true }), async () => ({ ...result(), timedOut: true }),
+    async () => ({ ...result(), cancelled: true }), async () => result('invalid output\n')]) {
+    const broken: RunGit = request => request.args.includes('--include-root-refs') ? probe() : run(request)
+    const unknown = await inspectDesktopWorktree(path, broken)
+    assert.ok(unknown)
+    assert.equal(unknown.operation, 'unknown')
+    assert.equal(worktreeCleanupDecision('safe', unknown), 'keep')
+    assert.equal(worktreeCleanupDecision('ask', unknown), 'keep')
+    await assert.rejects(removeDesktopWorktree(current, broken, { trash }), WorktreeKeptError)
+    await assert.rejects(removeDesktopWorktree(unknown, broken, { trash }), WorktreeKeptError)
+  }
+  assert.deepEqual(mutations, [])
+})
+
+test('a changed checkout identity or newly unique commits invalidate an approved preview', () => {
+  const preview = state()
+  assert.equal(sameCleanupPreview(preview, state()), true)
+  for (const changed of [state({ uniqueCommits: 1 }), state({ registration: { ...preview.registration, adminId: 'changed' } }),
+    state({ mainPath: PROJECT + '-other' }), state({ branch: 'other' }), state({ head: '0'.repeat(40) }), state({ changes: 1 })]) {
+    assert.equal(sameCleanupPreview(preview, changed), false)
+  }
+})
+
+test('an incomplete listing, status warning or replaced HEAD cannot authorize cleanup', async t => {
+  const { path, admin, current, listing, run, trash, mutations } = await syntheticCheckout(t)
+  for (const output of [listing.slice(0, -1), listing + 'malformed\0\0']) {
+    assert.equal(await inspectDesktopWorktree(path, async () => result(output)), null)
+  }
+  const uncertain = await inspectDesktopWorktree(path, async request => request.args[0] === 'status'
+    ? { ...result(), stderr: 'unable to read a directory' } : run(request))
+  assert.ok(uncertain)
+  assert.equal(uncertain.operation, 'unknown')
+  await assert.rejects(removeDesktopWorktree(uncertain, run, { trash }), WorktreeKeptError)
+  writeFileSync(join(admin, 'HEAD'), 'ref: refs/heads/other\n')
+  await assert.rejects(removeDesktopWorktree(current, run, { trash }), WorktreeKeptError)
+  assert.deepEqual(mutations, [])
 })
 
 test('only the desktop\'s own worktree folders qualify', () => {
@@ -83,9 +215,88 @@ const branches = (fixture: GitFixture, repo: string): string[] =>
   fixture.plain(repo, 'branch', '--format=%(refname:short)').split('\n').filter(Boolean)
 const trashByDeleting = async (path: string): Promise<void> => { rmSync(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }) }
 
-test('a fresh worktree is removed with its branch, whatever the main checkout has', async t => {
+for (const layout of ['separate', 'reftable'] as const) {
+  test(`a linked checkout with ${layout} Git storage distinguishes operation refs from branch names`, async t => {
+    const fixture = await createGitFixture()
+    if (!fixture) return t.skip('Git unavailable')
+    t.after(() => fixture.cleanup())
+    const { major, minor } = fixture.git.version
+    if (layout === 'reftable' && major === 2 && minor < 46) return t.skip('This Git lacks reftable or root-ref listing')
+    const repo = join(fixture.root, 'repository')
+    mkdirSync(repo)
+    fixture.plain(repo, 'init', '-q', layout === 'reftable' ? '--ref-format=reftable' : '--separate-git-dir=' + repo + '.admin')
+    fixture.plain(repo, 'commit', '-q', '--allow-empty', '-m', 'initial')
+    const worktree = join(repo + '.worktrees', name)
+    fixture.plain(repo, 'worktree', 'add', '-q', '-b', name, worktree)
+    fixture.plain(repo, 'branch', 'CHERRY_PICK_HEAD')
+    const run: RunGit = request => fixture.runner.run(request)
+    const idle = await inspectDesktopWorktree(worktree, run)
+    assert.ok(idle)
+    assert.equal(worktreeCleanupDecision('safe', idle), 'remove')
+    for (const [ref, operation] of [['CHERRY_PICK_HEAD', 'cherry-pick'], ['REVERT_HEAD', 'revert']] as const) {
+      fixture.plain(worktree, 'update-ref', ref, 'HEAD')
+      const paused = await inspectDesktopWorktree(worktree, run)
+      assert.ok(paused)
+      assert.equal(paused.changes, 0)
+      assert.equal(paused.operation, operation)
+      assert.equal(worktreeCleanupDecision('ask', paused), 'keep')
+      fixture.plain(worktree, 'update-ref', '-d', ref)
+    }
+  })
+}
+
+test('a paused operation appearing during trash preserves the registration and reports the missing path', async t => {
+  const { current, path, admin, run, mutations } = await syntheticCheckout(t, true)
+  await assert.rejects(removeDesktopWorktree(current, run, { trash: async () => {
+    renameSync(path, path + '-trash')
+    mkdirSync(join(admin, 'rebase-apply'))
+  } }), /Git still lists the worktree.*path is missing.*Branch cleanup was skipped.*rebase or patch application/)
+  assert.deepEqual(mutations, [])
+})
+
+test('branch and config cleanup stop if Git state changes between actions', async t => {
+  for (const change of ['lock', 'replacement', 'checked out', 'unshared', 'recreated', 'config lock', 'config failed', 'none']) {
+    const { path, admin, common, current, record, trash, mutations } = await syntheticCheckout(t)
+    const writes: string[] = []
+    const run: RunGit = async ({ args, kind }) => {
+      if (kind === 'write') writes.push(args[0]!)
+      if (args[1] === 'remove') {
+        renameSync(path, path + '-removed')
+        renameSync(admin, admin + '-removed')
+        if (change === 'lock') writeFileSync(join(common, 'packed-refs.lock'), '')
+        if (change === 'replacement') mkdirSync(admin)
+        return result()
+      }
+      if (args[1] === 'list') return result(record(current.mainPath, change === 'checked out' ? name : 'main'))
+      if (args[0] === 'for-each-ref') {
+        const tip = (branch: string) => `refs/heads/${branch}\0${current.head}\0\n`
+        return result(tip(name) + (change === 'unshared' ? '' : tip('main')))
+      }
+      if (args[0] === 'update-ref') {
+        assert.deepEqual(args, ['update-ref', '--no-deref', '-d', 'refs/heads/' + name, current.head])
+        if (change === 'config lock') writeFileSync(join(common, 'config.lock'), '')
+        return result()
+      }
+      if (args[0] === 'show-ref') return { ...result(), exitCode: change === 'recreated' ? 0 : 1 }
+      if (args.includes('--get-regexp')) return result(`branch.${name}.remote\n`)
+      if (args.includes('--remove-section')) return { ...result(), exitCode: change === 'config failed' ? 1 : 0 }
+      return assert.fail('Unexpected Git command ' + args.join(' '))
+    }
+    const removed = await removeDesktopWorktree(current, run, { trash })
+    const deleted = ['recreated', 'config lock', 'config failed', 'none'].includes(change)
+    assert.equal(removed.branchDeleted, deleted, change)
+    assert.equal(!!removed.warning, change !== 'none', change)
+    assert.deepEqual(writes, !deleted ? ['worktree'] : ['config failed', 'none'].includes(change)
+      ? ['worktree', 'update-ref', 'config'] : ['worktree', 'update-ref'], change)
+    assert.deepEqual(mutations, [])
+  }
+})
+
+test('a fresh worktree is removed with its branch, whatever the main checkout has and with its ignored build output', async t => {
   await withWorktree(t, async (fixture, repo, worktree) => {
     writeFileSync(join(repo, 'unrelated.txt'), 'main checkout changes do not count\n')
+    mkdirSync(join(worktree, 'build'))
+    writeFileSync(join(worktree, 'build', 'out.js'), 'ignored files do not count either\n')
     const run = (request: Parameters<GitFixture['runner']['run']>[0]) => fixture.runner.run(request)
     const inspected = await inspectDesktopWorktree(worktree, run)
     assert.ok(inspected)
@@ -101,12 +312,22 @@ test('a fresh worktree is removed with its branch, whatever the main checkout ha
   })
 })
 
-test('ignored build output does not count as a change', async t => {
-  await withWorktree(t, async (fixture, _repo, worktree) => {
-    mkdirSync(join(worktree, 'build'))
-    writeFileSync(join(worktree, 'build', 'out.js'), 'built\n')
-    const inspected = await inspectDesktopWorktree(worktree, request => fixture.runner.run(request))
-    assert.equal(inspected?.changes, 0)
+test('a sibling worktree with a multiline lock reason does not block idle cleanup', async t => {
+  await withWorktree(t, async (fixture, repo, worktree) => {
+    if (!supportsNulWorktreeList(fixture.plain, repo)) return t.skip('Git lacks NUL-delimited worktree listings')
+    const sibling = join(fixture.root, 'other checkout')
+    fixture.plain(repo, 'worktree', 'add', '-q', '--detach', sibling, 'HEAD')
+    const reason = 'Maintenance in progress\n\nworktree on removable storage'
+    fixture.plain(repo, 'worktree', 'lock', '--reason', reason, sibling)
+
+    const run: RunGit = request => fixture.runner.run(request)
+    const inspected = await inspectDesktopWorktree(worktree, run)
+    assert.ok(inspected)
+    assert.equal(worktreeCleanupDecision('safe', inspected), 'remove')
+    const removed = await removeDesktopWorktree(inspected, run, { trash: async () => assert.fail('unexpected trash') })
+    assert.equal(removed.branchDeleted, true)
+    assert.equal(existsSync(worktree), false)
+    assert.ok(fixture.plain(repo, 'worktree', 'list', '--porcelain', '-z').includes('locked ' + reason + '\0'))
   })
 })
 
@@ -130,25 +351,7 @@ test('a branch with commits of its own is kept when its worktree is removed; a m
   })
 })
 
-test('uncommitted changes need a confirmation, and then go to the trash', async t => {
-  await withWorktree(t, async (fixture, repo, worktree) => {
-    const run = (request: Parameters<GitFixture['runner']['run']>[0]) => fixture.runner.run(request)
-    writeFileSync(join(worktree, 'a.txt'), 'changed\n')
-    writeFileSync(join(worktree, 'new.txt'), 'new\n')
-    const inspected = await inspectDesktopWorktree(worktree, run)
-    assert.ok(inspected)
-    assert.equal(inspected.changes, 2)
-    assert.equal(worktreeCleanupDecision('safe', inspected), 'ask')
-    const trashed: string[] = []
-    // Git names the folder by its real path (macOS: /private/var for /var).
-    const real = realpathSync.native(worktree)
-    await removeDesktopWorktree(inspected, run, { trash: async path => { trashed.push(path); await trashByDeleting(path) } })
-    assert.deepEqual(trashed.map(path => path.toLowerCase()), [real.toLowerCase()])
-    assert.equal(fixture.plain(repo, 'worktree', 'list', '--porcelain').includes(name), false, 'git forgot the worktree')
-  })
-})
-
-test('trashing a changed session preserves an offline worktree, its detached HEAD and its index', async t => {
+test('uncommitted changes need a confirmation and go to the trash; an offline worktree keeps its detached HEAD and its index', async t => {
   await withWorktree(t, async (fixture, repo, worktree) => {
     const sibling = join(fixture.root, 'other checkout')
     const offline = join(fixture.root, 'offline')
@@ -161,9 +364,17 @@ test('trashing a changed session preserves an offline worktree, its detached HEA
     renameSync(sibling, offline)
 
     writeFileSync(join(worktree, 'a.txt'), 'changed\n')
+    writeFileSync(join(worktree, 'new.txt'), 'new\n')
     const inspected = await inspectDesktopWorktree(worktree, request => fixture.runner.run(request))
     assert.ok(inspected)
-    const removed = await removeDesktopWorktree(inspected, request => fixture.runner.run(request), { trash: trashByDeleting })
+    assert.equal(inspected.changes, 2)
+    assert.equal(worktreeCleanupDecision('safe', inspected), 'ask')
+    const trashed: string[] = []
+    // Git names the folder by its real path (macOS: /private/var for /var).
+    const real = realpathSync.native(worktree)
+    const removed = await removeDesktopWorktree(inspected, request => fixture.runner.run(request),
+      { trash: async path => { trashed.push(path); await trashByDeleting(path) } })
+    assert.deepEqual(trashed.map(path => path.toLowerCase()), [real.toLowerCase()])
     assert.equal(removed.branchDeleted, true)
     const list = fixture.plain(repo, 'worktree', 'list', '--porcelain')
     assert.equal(list.includes(name), false)
@@ -190,16 +401,13 @@ test('a replacement directory after trash stops cleanup before Git runs', async 
   })
 })
 
-test('dirty cleanup refuses ambiguous paths before trash and propagates unexpected lstat errors', async () => {
+test('dirty cleanup refuses ambiguous paths before trash', async () => {
   const noGit = async (): Promise<never> => assert.fail('unexpected Git command')
-  for (const path of [name, join(WORKTREES, name) + sep]) {
+  for (const path of [name, join(WORKTREES, name) + sep, join(WORKTREES, name + '\0')]) {
     await assert.rejects(removeDesktopWorktree(state({ path, changes: 1 }), noGit, {
       trash: async () => assert.fail('unexpected trash'),
     }), /Invalid worktree path/)
   }
-  await assert.rejects(removeDesktopWorktree(state({ path: join(WORKTREES, name + '\0'), changes: 1 }), noGit, {
-    trash: async () => {},
-  }), { code: 'ERR_INVALID_ARG_VALUE' })
 })
 
 test('a failed remove can leave files after Git has unregistered the checkout', async t => {
@@ -228,10 +436,10 @@ test('a failed remove can leave files after Git has unregistered the checkout', 
   })
 })
 
-test('registration checks include prunable entries beyond the display limit and tolerate failed probes', async () => {
-  const current = state()
+test('registration checks include prunable entries beyond the display limit and tolerate failed probes', async t => {
+  const { current } = await syntheticCheckout(t)
   const record = (path: string) => `worktree ${path}\0HEAD ${current.head}\0prunable missing\0\0`
-  const output = record(PROJECT) + Array.from({ length: 201 }, (_, i) => record(join(WORKTREES, String(i)))).join('') + record(current.path)
+  const output = record(current.mainPath) + Array.from({ length: 201 }, (_, i) => record(join(WORKTREES, String(i)))).join('') + record(current.path)
   for (const mode of ['listed', 'truncated', 'empty', 'malformed', 'rejected']) {
     await assert.rejects(removeDesktopWorktree(current, async request => {
       if (request.args[1] === 'remove') throw new Error('original removal failure')
@@ -242,26 +450,26 @@ test('registration checks include prunable entries beyond the display limit and 
   }
 })
 
-test('if Git refuses to unregister a trashed worktree, no branch or config cleanup follows', async t => {
+test('a lock during trash stops unregister, branch and config cleanup and reports partial removal', async t => {
   await withWorktree(t, async (fixture, repo, worktree) => {
     writeFileSync(join(worktree, 'a.txt'), 'changed\n')
     const inspected = await inspectDesktopWorktree(worktree, request => fixture.runner.run(request))
     assert.ok(inspected)
-    fixture.plain(repo, 'worktree', 'lock', worktree)
     const commands: { args: readonly string[]; cwd: string; kind: string | undefined }[] = []
     const listed = supportsNulWorktreeList(fixture.plain, repo)
     await assert.rejects(removeDesktopWorktree(inspected, request => {
       commands.push({ args: request.args, cwd: request.cwd, kind: request.kind })
       return fixture.runner.run(request)
-    }, { trash: trashByDeleting }), (error: Error) => {
+    }, { trash: async path => {
+      fixture.plain(repo, 'worktree', 'lock', worktree)
+      await trashByDeleting(path)
+    } }), (error: Error) => {
       assert.match(error.message, listed ? /^Git still lists the worktree\./ : /^Git registration is unknown\./)
       assert.match(error.message, /The path is missing\. Check the .* Branch cleanup was skipped\..*Could not remove worktree/)
       return true
     })
-    assert.deepEqual(commands, [
-      { args: ['worktree', 'remove', '--', inspected.path], cwd: inspected.mainPath, kind: 'write' },
-      { args: ['worktree', 'list', '--porcelain', '-z'], cwd: inspected.mainPath, kind: 'read' },
-    ])
+    assert.ok(commands.length > 0)
+    assert.ok(commands.every(command => command.kind === 'read' && command.args[1] === 'list' && command.cwd === inspected.mainPath))
     assert.ok(branches(fixture, repo).includes(name))
   })
 })

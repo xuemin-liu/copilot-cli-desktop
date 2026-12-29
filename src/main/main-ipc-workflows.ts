@@ -69,19 +69,21 @@ import {
 import {
   automationCloses,
   broadcastState,
+  linuxProof,
+  meetingHub,
+  meetingOutbox,
+  taskWarnings,
+} from './main.js'
+import {
   deliveryError,
   deliveryJournal,
   desktopConfig,
   followups,
-  linuxProof,
   linuxReviews,
-  meetingHub,
-  meetingOutbox,
   projectSchedules,
   scheduleError,
   tabsState,
-  taskWarnings,
-} from './main.js'
+} from './main-variables.js'
 import {
   followupViews,
   openFollowups,

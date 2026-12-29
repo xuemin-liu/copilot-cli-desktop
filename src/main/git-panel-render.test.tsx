@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { CommentRecovery, GitDiffView, createCommentDraft, createNoteDrafts, diffChangeSignature, diffCommentKey, diffLineKind, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
+import { fixBlocker } from './session-task.js'
+import type { GitDiffNote } from './git-diff-notes.js'
+import { GitNotesBar, GitNotesLimit, mergeNoteThreads } from '../renderer/components/GitNotesBar.js'
+import { GitNotesOverviewView } from '../renderer/components/GitNotesOverview.js'
+import type { GitNotesOverview as GitNotesOverviewData } from './git-notes-review.js'
+import { CommentRecovery, GitDiffView, createCommentDraft, createNoteDrafts, diffChangeSignature, diffCommentKey, diffLineKind, noteRows, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
 import { GitMarkedBar, GitNotesNotice, GitPanel, RepoRow, acquireGitProjectSubscription, applyGitNoteAskOutcome, applyGitNotesRequestOutcome, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
 import { GitRepoOverview, groupOverviewRepos, overviewBranchLabel, overviewStatus } from '../renderer/components/GitRepoOverview.js'
 import { UnsentText } from '../renderer/components/UnsentInput.js'
@@ -1220,7 +1225,7 @@ test('line submissions keep one pending draft across remounts and never move an 
   assert.doesNotMatch(renderToStaticMarkup(<GitDiffView diff={changed} comments={comments} />), /<textarea/)
   assert.match(renderToStaticMarkup(<CommentRecovery draft={draft} scope="one" diff={changed} />), /My question/)
   assert.match(renderToStaticMarkup(<CommentRecovery draft={draft} scope="two" diff={value} />), /My question/)
-  assert.match(renderToStaticMarkup(<GitDiffView diff={value} comments={comments} />), /Enter to send to Copilot/)
+  assert.match(renderToStaticMarkup(<GitDiffView diff={value} comments={comments} />), /Enter to send it and read the reply in the CLI/)
   await draft.submit(async () => true)
   assert.equal(draft.read(), null)
 })
@@ -1237,12 +1242,104 @@ test('note submissions survive card replacement and only clear the version sent'
   finish(true)
   await sent
   assert.deepEqual(drafts.question('one'), { text: 'new text', sending: false })
-  assert.equal(drafts.asking(), 'one')
+  assert.deepEqual(drafts.asking(), { id: 'one', fix: false })
+  drafts.toggle('one', true)
+  assert.deepEqual(drafts.asking(), { id: 'one', fix: true }, 'the text stays when the question becomes a request for a fix')
+  assert.equal(drafts.question('one')?.text, 'new text')
   await drafts.submit('one', async () => false)
   assert.deepEqual(drafts.question('one'), { text: 'new text', sending: false, retry: true })
   await drafts.submit('one', async () => true)
   assert.equal(drafts.question('one'), undefined)
   assert.equal(drafts.asking(), null)
+})
+
+test('This is wrong is offered on a current note, and a session that only reads files says why not', () => {
+  const note = { id: 'n-11111111', side: 'new' as const, startLine: 1, endLine: 1, quote: '+const b = 2', redacted: false, body: 'Note',
+    createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', thread: [{ id: 'q-22222222', role: 'user' as const, text: 'Should be 3',
+      createdAt: '2026-01-01T00:00:00Z', status: 'answered' as const, fix: true as const }] }
+  const render = (props: object): string => renderToStaticMarkup(<GitDiffView diff={diff(['@@ -0,0 +1 @@', '+const b = 2'].join('\n'))} notes={{ items: [note], canAsk: true,
+    onAsk: async () => true, onDeleteNote: () => {}, onDeleteQuestion: () => {}, ...props }} />)
+  const button = (html: string): string => /<button[^>]*git-diff-note-wrong[^>]*>/.exec(html)![0]
+  assert.doesNotMatch(button(render({})), /disabled/)
+  assert.match(render({}), /You asked for a fix/)
+  const blocked = fixBlocker({ sessionPermissionPreset: 'read-only' })
+  assert.match(button(render({ fixUnavailable: blocked })), /disabled.*can only read files/)
+  assert.equal(fixBlocker({ sessionPermissionPreset: 'default' }), undefined)
+  assert.ok(fixBlocker({ cli: 'codex', otherCliConfig: { sandbox: 'read-only', approval: 'never' } }))
+  assert.equal(fixBlocker({ cli: 'codex', otherCliConfig: { sandbox: 'read-only', approval: 'allow-all' } }), undefined, 'that setting turns the sandbox off')
+  assert.ok(fixBlocker({ sideChat: true, sessionPermissionPreset: 'default' }))
+})
+
+test('Notes only shows the notes in the order of the code, folds the code away and keeps unexplained changes visible', () => {
+  const at = { quote: '', redacted: false, createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', thread: [] }
+  const later = { ...at, id: 'n-11111111', side: 'new' as const, startLine: 21, endLine: 21, body: 'Second note' }
+  const first = { ...at, id: 'n-22222222', side: 'new' as const, startLine: 2, endLine: 2, body: 'First note' }
+  const question = { ...at, id: 'n-33333333', kind: 'question' as const, side: 'new' as const, startLine: 41, endLine: 41, body: '' }
+  const outside = { ...at, id: 'n-44444444', side: 'new' as const, startLine: 90, endLine: 90, body: 'Elsewhere', location: 'outside' as const }
+  const text = ['@@ -1,3 +1,3 @@', ' one', '-two', '+TWO', ' three', '@@ -20,2 +20,3 @@', ' x', '+secretless', ' y', '@@ -39,2 +40,3 @@', ' z', '+asked', ' end'].join('\n')
+  const render = (items: GitDiffNote[], props: object = {}): string => renderToStaticMarkup(<GitDiffView notesOnly diff={diff(text)} notes={{ items, canAsk: true,
+    onAsk: async () => true, onDeleteNote: () => {}, onDeleteQuestion: () => {}, ...props }} />)
+  const html = render([later, first, question, outside])
+  assert.match(html, /First note.*Second note.*Question.*Not explained: Line 41.*Outside this view \(1\)/s)
+  assert.doesNotMatch(html, /git-diff-code|\+TWO|\+secretless/, 'no code before it is unfolded')
+  assert.match(html, /git-diff-note-wrong/, 'the notes keep their actions')
+  assert.doesNotMatch(html, /No note explains/)
+  const none = render([])
+  assert.match(none, /No note explains this file yet/)
+  assert.equal(none.match(/Not explained: /g)!.length, 3)
+  assert.doesNotMatch(render([], { refreshing: true }), /Not explained|No note explains/, 'nothing is claimed before the notes are loaded')
+  assert.match(render([first], { refreshing: true, held: true }), /First note.*Not explained: /s, 'what was read before stays in view')
+  const renamed = renderToStaticMarkup(<GitDiffView notesOnly diff={diff('similarity index 100%\nrename from a.ts\nrename to b.ts')} notes={{ items: [], canAsk: true,
+    onAsk: async () => true, onDeleteNote: () => {}, onDeleteQuestion: () => {} }} />)
+  assert.match(renamed, /No changed lines to explain/)
+  assert.match(renderToStaticMarkup(<GitDiffView notesOnly diff={diff(text)} />), /git-diff-code/, 'without notes the code stays')
+})
+
+test('the code under a note includes the lines that it replaced, but not the rest of a large change', () => {
+  const rows = numberDiffLines(['@@ -1,4 +1,5 @@', ' one', '-two', '-three', '\\ No newline at end of file', '+TWO', '+THREE', '+FOUR', ' five'])
+  const code = (side: 'new' | 'old', startLine: number, endLine: number): string[] => noteRows(rows, { side, startLine, endLine }).map(row => row.text)
+  assert.deepEqual(code('new', 2, 3), ['-two', '-three', '\\ No newline at end of file', '+TWO', '+THREE'])
+  assert.deepEqual(code('new', 3, 4), ['+THREE', '+FOUR'])
+  assert.deepEqual(code('new', 1, 1), [' one'])
+  assert.deepEqual(code('old', 2, 2), ['-two'])
+  assert.deepEqual(code('old', 3, 3), ['-three', '\\ No newline at end of file', '+TWO', '+THREE', '+FOUR'])
+  assert.deepEqual(code('new', 40, 41), [])
+})
+
+test('a question to a closed session and a full workspace say what the person can do', () => {
+  const note = { id: 'n-11111111', side: 'new' as const, startLine: 1, endLine: 1, quote: '+const b = 2', redacted: false, body: 'Note',
+    createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', thread: [{ id: 'q-22222222', role: 'user' as const, text: 'Why?',
+      createdAt: '2026-01-01T00:00:00Z', status: 'pending' as const, deliveryState: 'prepared' as const, diffHash: 'a'.repeat(64), sessionClosed: true as const }] }
+  const html = renderToStaticMarkup(<GitDiffView diff={diff(['@@ -0,0 +1 @@', '+const b = 2'].join('\n'))} notes={{ items: [note], canAsk: true,
+    onAsk: async () => true, onRetry: () => {}, onDeleteNote: () => {}, onDeleteQuestion: () => {} }} />)
+  assert.match(html, /session that got this question is closed/)
+  assert.doesNotMatch(html, /git-diff-note-retry/)
+  assert.match(renderToStaticMarkup(<GitNotesLimit profileId="p" full="workspace" onCleared={() => {}} onError={() => {}} />), /never removed for you.*Review conversations/)
+  assert.doesNotMatch(renderToStaticMarkup(<GitNotesLimit profileId="p" full="file" onCleared={() => {}} onError={() => {}} />), /Review conversations/)
+})
+
+test('the overview shows the summary, what is not explained and why, and opens nothing by itself', () => {
+  const file = { path: 'src/a.ts', staged: false, changes: 3, explained: 1, missing: [{ side: 'new' as const, startLine: 2, endLine: 3 }, { side: 'old' as const, startLine: 9, endLine: 9 }] }
+  const view = (overview: Partial<GitNotesOverviewData>) => renderToStaticMarkup(<GitNotesOverviewView onOpen={() => {}} onClearSummary={() => {}}
+    overview={{ repoFolder: '/w', files: [], moreFiles: 0, summary: null, ...overview }} />)
+  const html = view({ files: [file, { path: 'logo.png', staged: true, changes: 0, explained: 0, missing: [], reason: 'binary' },
+    { path: 'done.ts', staged: false, changes: 2, explained: 2, missing: [] }], moreFiles: 4,
+    summary: { text: '<b>Orders</b> are checked twice.', savedAt: '', outdated: true } })
+  assert.match(html, /&lt;b&gt;Orders&lt;\/b&gt; are checked twice\./)
+  assert.match(html, /files changed after this summary/)
+  assert.match(html, /Notes explain 3 of 5 changes/)
+  assert.match(html, /Not explained: 2 changes/)
+  assert.match(html, /src\/a\.ts<\/button> 2 of 3 not explained/)
+  assert.match(html, /logo\.png \(staged\).*Binary file/)
+  assert.match(html, /4 more changed files were not looked at/)
+  assert.doesNotMatch(html, /done\.ts/)
+  const complete = view({ files: [{ ...file, explained: 3, missing: [] }] })
+  assert.match(complete, /Notes explain all 3 changes that could be read/)
+  assert.doesNotMatch(complete, /details|summary was written/)
+  assert.equal(view({}), '')
+  const summary = (outdated: boolean | null) => view({ summary: { text: 'Done', savedAt: '', outdated } })
+  assert.match(summary(null), /may have changed after this summary/)
+  assert.doesNotMatch(summary(false), /changed after/)
 })
 
 test('GitDiffView renders AI Notes as plain text with threads, pending states, unanchored fallback, and drag-selection exclusion', () => {
@@ -1334,7 +1431,7 @@ test('a line Ask retains a failed draft, blocks duplicates and closes only when 
   const comments = { draft, scope: 'one', items: new Map<string, string>(), onChange: () => assert.fail('Ask must not save') }
   const html = renderToStaticMarkup(<GitDiffView diff={original} comments={comments} />)
   assert.match(html, /Save<\/button>.*git-diff-ask" disabled="".*Retry<\/button>.*Add to prompt/)
-  assert.match(html, /Open a docked Copilot session first/)
+  assert.match(html, /Open a docked session first/)
   const ready = renderToStaticMarkup(<GitDiffView diff={original} comments={{ ...comments, onAskLine: async () => true }} />)
   assert.match(ready, /Enter to ask inline/)
   const changed = diff('@@ -1 +1 @@\n-other\n+new')
@@ -1395,7 +1492,7 @@ test('Add notes pastes only when nothing was typed and the panel still shows the
   }
   const sent = await run({ result: 'sent' })
   assert.equal(sent[0], 'clear')
-  assert.match(sent[1]!, /^notice:Asked “Claude”.*will appear on this diff/)
+  assert.match(sent[1]!, /^notice:Asked “Claude”.*will appear on its diff/)
   const landed = await run({ result: 'pasted' })
   assert.equal(landed.length, 2)
   assert.match(landed[1]!, /^notice:.*Check the terminal and press Enter to send it\.$/)
@@ -1416,4 +1513,74 @@ test('Add notes pastes only when nothing was typed and the panel still shows the
   assert.equal(moved.length, 1)
   assert.match(moved[0]!, /^error:.*nothing was sent/)
   assert.deepEqual(await run({ result: 'refused', message: 'No' }), ['error:No'])
+})
+
+function panelNote(id: string, extra: Partial<GitDiffNote> = {}): GitDiffNote {
+  return { id, side: 'new', startLine: 1, endLine: 1, quote: '+<b>old</b>', redacted: false,
+    body: 'Explanation', createdAt: '2026-01-01', updatedAt: '2026-01-02', thread: [], ...extra }
+}
+
+test('unmatched notes are counted, collapsed and separated from reachable, missing and leftover threads', () => {
+  const items = [
+    ...Array.from({ length: 37 }, (_, i) => panelNote('changed-' + i, { location: 'changed' })),
+    panelNote('outside', { location: 'outside' }),
+    panelNote('archive', { location: 'missing' }),
+    panelNote('leftover', { location: 'unavailable', sourceStaged: false }),
+    panelNote('current', { previous: [{ body: '<script>old</script>', savedAt: '2026-01-01' }] }),
+  ]
+  const html = renderToStaticMarkup(<GitDiffView diff={diff('@@ -0,0 +1 @@\n+new')} notes={{
+    items, canAsk: true, onAsk: async () => true, onDeleteQuestion() {}, onDeleteNote() {},
+    onReveal() {}, onRegenerate() {}, onReattach: async () => true,
+  }} />)
+  assert.equal(html.match(/<details><summary>/g)?.length, 4)
+  assert.match(html, /Check location \(37\)/)
+  assert.match(html, /Outside this view \(1\)/)
+  assert.match(html, /Archive · missing code \(1\)/)
+  assert.match(html, /From the working tree \(1\)/)
+  assert.equal(html.match(/Show in Whole file/g)?.length, 1)
+  assert.equal(html.match(/>Reattach</g)?.length, 39)
+  assert.equal(html.match(/>Regenerate</g)?.length, 1)
+  assert.match(html, /Previous explanations \(1\)/)
+  assert.doesNotMatch(html, /script>|<b>old|<details open/)
+  assert.match(html, /&lt;b&gt;old&lt;\/b&gt;/)
+  const bar = renderToStaticMarkup(<GitNotesBar items={items} disabled={false} onRefresh={() => {}} onClear={() => {}} />)
+  assert.match(bar, /Refresh notes/)
+  assert.match(bar, /Clear notes and questions/)
+  assert.match(bar, /Clear working tree notes \(1\)/)
+})
+
+test('withheld non-text diffs still offer existing conversations without disclosing quotes or enabling reattachment', () => {
+  const html = renderToStaticMarkup(<GitDiffView diff={diff('', { kind: 'binary' })} notes={{
+    items: [panelNote('old', { sourceStaged: true, quote: 'hidden code' })],
+    canAsk: false, onAsk: async () => false, onDeleteQuestion() {}, onDeleteNote() {},
+    verifyUnavailable: 'Require text', onReattach: async () => true,
+  }} />)
+  assert.match(html, /Binary file/)
+  assert.match(html, /From staged changes \(1\)/)
+  assert.match(html, /disabled="" title="Require text"[^>]*>Reattach/)
+  assert.doesNotMatch(html, /hidden code/)
+})
+
+test('reply-only reads preserve current view labels and the other bucket, without carrying old labels across reattachment', () => {
+  const old = panelNote('same', { location: 'outside', anchorRevision: 1 })
+  const other = panelNote('other', { sourceStaged: false })
+  const next = panelNote('same', { anchorRevision: 1, revision: 5 })
+  assert.deepEqual(mergeNoteThreads([old, other], [next]), [{ ...next, location: 'outside' }, other])
+  const moved = { ...next, anchorRevision: 2 }
+  assert.deepEqual(mergeNoteThreads([old], [moved]), [moved])
+})
+
+test('a redacted conversation stays inline with follow-up and retry while code actions stay disabled', () => {
+  const note = panelNote('private', { redacted: true, quote: '', thread: [{
+    id: 'q-11111111', role: 'user', text: 'Why?', createdAt: '2026-01-01', status: 'pending',
+    deliveryState: 'prepared', diffHash: '1'.repeat(64),
+  }] })
+  const html = renderToStaticMarkup(<GitDiffView diff={diff('@@ -0,0 +1 @@\n+shown locally')} notes={{
+    items: [note], canAsk: true, onAsk: async () => true, onDeleteQuestion() {}, onDeleteNote() {},
+    onRetry() {}, onRegenerate() {}, verifyUnavailable: 'Code withheld',
+  }} />)
+  assert.doesNotMatch(html, /git-diff-notes-unanchored|git-note-quote/)
+  assert.match(html, /<button type="button" title="Ask a follow-up question about this line">Ask follow-up/)
+  assert.match(html, /class="git-diff-note-retry" title="Retry this question/)
+  assert.match(html, /disabled="" title="Code withheld">Regenerate/)
 })

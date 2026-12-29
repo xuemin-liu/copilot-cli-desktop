@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { automationSummary, refusalFilter } from './AutomationRuleStatus.js'
 import type { JSX } from 'react'
 import type { WorkflowTask, TaskAction, TaskArtifact } from '../../main/workflow-types.js'
 import type { DesktopSessionTab, WorkspaceProfile } from '../../main/types.js'
@@ -30,8 +31,10 @@ export function WorkflowTasks({ tasks, error, notice, followups=[],prPosts=[],de
   const linuxProjects = new Map(profiles.filter(p=>p.wsl && !p.general).map(p=>[p.id,p.name]))
   const schedules = projectSchedules.filter(row=>linuxProjects.has(row.projectId) && row.history.length)
   const rules = automation?.rules.filter(rule=>linuxProjects.has(rule.projectId)) ?? []
-  const launches = automation?.previews.filter(item=>rules.some(rule=>rule.id===item.ruleId)
-    && (item.refusal || ['uncertain','launching','started'].includes(item.state))) ?? []
+  const ruleIds = new Set(rules.map(rule=>rule.id))
+  const showRefusal = refusalFilter(rules)
+  const launches = automation?.previews.filter(item=>ruleIds.has(item.ruleId)
+    && (showRefusal(item) || ['uncertain','launching','started'].includes(item.state))) ?? []
   const hasTieredWorkspace = profiles.some(profile => !profile.general && (profile.tieredReview?.tier ?? tieredReviewDefault?.tier ?? 'existing') !== 'existing')
   if (!linuxProjects.size && !tasks.length && !error && !notice && !known.length && !hasTieredWorkspace && !tieredReviews.length) return null
   const finish = (id: string, action: TaskAction): void => {
@@ -116,8 +119,8 @@ export function WorkflowTasks({ tasks, error, notice, followups=[],prPosts=[],de
     {!!(schedules.length || rules.length) && <details>
       <summary>WSL automatic work</summary>
       {schedules.map(row=><p key={row.id}>{linuxProjects.get(row.projectId)} · {row.cli} schedule · {row.status} · {row.history[0]!.result}</p>)}
-      {rules.map(rule=><p key={rule.id}>{rule.repository} · {rule.template} · {rule.health}</p>)}
-      {launches.slice(0,10).map(item=><p key={item.id}>{item.title} · {item.state}{item.refusal && ' · '+item.refusal}</p>)}
+      {rules.map(rule=><p key={rule.id}>{rule.repository} · {rule.template} · Mode {rule.mode} · {automationSummary(rule)}</p>)}
+      {launches.slice(0,10).map(item=><p key={item.id}>{item.title} · {item.state}{item.state==='preview' && item.refusal && ' · Last attempt · '+item.refusal}</p>)}
     </details>}
     <ReviewPrForm profiles={profiles} activeProfileId={activeProfileId} defaults={tieredReviewDefault} />
     <TieredReviewResults runs={tieredReviews} />

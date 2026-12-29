@@ -70,15 +70,17 @@ import {
 import {
   automationCloses,
   buildSessionSpawnPlan,
-  copilotCapabilities,
-  desktopConfig,
-  mainWindow,
   meetingHub,
   otherCliResolution,
   state,
-  tabsState,
   wsl,
 } from './main.js'
+import {
+  copilotCapabilities,
+  desktopConfig,
+  mainWindow,
+  tabsState,
+} from './main-variables.js'
 import { startWslTab } from './main-session-spawn.js'
 import { startOtherCliTab } from './main-other-cli-spawn.js'
 import {

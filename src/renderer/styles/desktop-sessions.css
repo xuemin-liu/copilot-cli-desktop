@@ -1,0 +1,54 @@
+/* --- File tabs ---------------------------------------------------------- */
+.tool-file-host { display:flex; flex:1; min-height:0; min-width:0; }
+.tool-file-host[hidden] { display:none; }
+.workspace-folder-panel { display:flex; flex:1; flex-direction:column; min-height:0; min-width:0; background:#0d1117; color:#e6edf3; }
+.workspace-folder-panel[hidden] { display:none; }
+.desktop-sessions-panel { display:flex; flex:1; flex-direction:column; min-height:0; min-width:0; }
+.desktop-sessions-panel[hidden] { display:none; }
+.session-collections { margin:0; padding:8px 10px; min-width:0; max-height:35%; overflow:auto; border:0; border-bottom:1px solid #303640; }
+.session-collections > div, .session-collections form, .unavailable-member { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
+.session-collections > div + div { margin-top:6px; }
+.session-collections input, .session-collections select { flex:1 1 115px; }
+.session-collections p { margin:0; flex-basis:100%; overflow-wrap:anywhere; }
+.session-collections .pinned-collections { flex-wrap:nowrap; overflow:auto; }
+.pinned-collections button { flex:none; max-width:85%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.pinned-collections button[aria-pressed=true] { background:#243c60; border-color:#739edc; }
+.unavailable-member { justify-content:space-between; padding:6px 0; font-size:12px; }
+.session-membership { margin:4px 0 0 6px; max-width:calc(100% - 6px); width:120px; }
+.desktop-sessions-filters { display:grid; grid-template-columns:repeat(auto-fit,minmax(90px,1fr)); gap:6px; padding:10px; border-bottom:1px solid #303640; }
+.desktop-sessions-filters input, .desktop-sessions-filters button { grid-column:1/-1; }
+.desktop-sessions-filters button { justify-self:start; }
+.desktop-session-edit + .desktop-session-edit { margin-left:6px; }
+.transfer-notice { padding:0 10px; }
+.imported-context { max-height:35%; overflow:auto; padding:10px 12px; border-bottom:1px solid #364b70; background:#141e30; }
+.imported-context-actions { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
+.imported-context-actions strong { margin-right:auto; }
+.imported-context-actions button { padding:5px 9px; font-size:12px; }
+.imported-context p { margin:6px 0; color:#c6d4eb; }
+.imported-context pre { max-height:5.6em; overflow:auto; margin:0; padding:6px 8px; border-radius:5px; background:#0d1118; white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.4; user-select:text; }
+.unsent-input textarea { display:block; box-sizing:border-box; width:100%; padding:6px 8px; border:1px solid #364b70; border-radius:5px; background:#0d1118; color:#c6d4eb; resize:vertical; font-family:Consolas, 'Cascadia Mono', monospace; font-size:11px; }
+.imported-context [role="alert"] { color:#ffb1ac; }
+.session-transfer { padding:12px; overflow:auto; overflow-wrap:anywhere; }
+.session-transfer h3, .session-transfer p { margin:0 0 10px; }
+.session-transfer label { display:grid; gap:5px; margin:10px 0 4px; }
+.session-transfer label.transfer-confirm, .transfer-actions { display:flex; gap:6px; align-items:center; }
+.transfer-actions { flex-wrap:wrap; margin-top:12px; }
+.session-transfer textarea { width:100%; resize:vertical; }
+.session-transfer textarea, .session-transfer select,
+.session-collections input, .session-collections select, .session-membership,
+.desktop-sessions-filters input, .desktop-sessions-filters select, .desktop-session-note textarea {
+  min-width:0; padding:5px 7px; border:1px solid #414957; border-radius:5px; color:inherit; background:#0d1118; font:inherit;
+}
+.desktop-sessions-results { flex:1; min-height:0; overflow:auto; padding:0 10px; }
+.desktop-sessions-results ul { list-style:none; padding:0; margin:0; }
+.desktop-sessions-results li { padding:10px 0; border-bottom:1px solid #303640; }
+.desktop-session-row-heading { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.desktop-session-row-heading strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.desktop-session-details, .desktop-session-summary { margin:4px 0; overflow-wrap:anywhere; }
+.desktop-session-details { color:#aebacc; font-size:12px; }
+.desktop-session-edit { margin-top:4px; font-size:12px; }
+.desktop-session-note { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+.desktop-session-note label { display:grid; gap:4px; flex-basis:100%; }
+.desktop-session-note textarea { width:100%; resize:vertical; }
+.desktop-sessions-errors { color:#ffadb3; padding:0 10px; overflow-wrap:anywhere; }
+.desktop-sessions-pages { display:flex; justify-content:flex-end; gap:6px; padding:8px 0; }

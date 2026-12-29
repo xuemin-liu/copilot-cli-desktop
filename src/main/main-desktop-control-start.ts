@@ -28,9 +28,11 @@ import {
 } from './main-desktop-control.js'
 import {
   broadcastState,
-  tabsState,
   writeAppLog,
 } from './main.js'
+import {
+  tabsState,
+} from './main-variables.js'
 
 export let desktopControl: DesktopControl | LinuxDesktopControl | null = null
 export let desktopOverlay: import('./desktop-capture.js').DesktopOverlay | null = null

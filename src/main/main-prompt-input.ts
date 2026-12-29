@@ -18,8 +18,10 @@ import { sessionDialogMayBeOpen } from './main-meeting-delivery.js'
 import { quoteTrust } from './main-file-tabs.js'
 import {
   automationCloses,
-  tabsState,
 } from './main.js'
+import {
+  tabsState,
+} from './main-variables.js'
 import {
   managedTabs,
   sessionOutputSequences,
@@ -165,11 +167,11 @@ export const voiceStarts = new WeakMap<PtySession, {
 
 /** Keys for another CLI's tab, for the skills picker's view of its prompt box and trust screen. Copilot's dialog hints mean
  * nothing there. */
-export function noteOtherCliInput(tabId: string, data: string, wslApproval = false): void {
+export function noteOtherCliInput(tabId: string, data: string, approval = false): void {
   const input = otherCliInput.get(tabId)
   if (!input || managedTabs.get(tabId)?.session !== input.session) return
   // The approval owns its whole response, including free-form feedback and editing keys.
   // Keep the underlying prompt intact until the CLI leaves the approval screen.
-  if (!wslApproval) input.draft.note(data, Date.now(), false)
+  if (!approval) input.draft.note(data, Date.now(), false)
   input.trust.noteInput(data)
 }

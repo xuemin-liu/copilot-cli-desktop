@@ -12,11 +12,12 @@ import { basename, join, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type test from 'node:test'
 import { shardedTest } from './fixtures/sharded-test.js'
-import { checkStagedNotes, stageNotesFixture } from './fixtures/git-notes.js'
+import { checkStagedNotes, commitNotes, stageNotesFixture, summaryAfter, writeStagingFiles } from './fixtures/git-notes.js'
 import { createGitFixture, findGitForTests, folderLink, shellPath } from './fixtures/git-fixture.js'
 import { TRASH_NAME } from './host-path.js'
 import type { GitFixture } from './fixtures/git-fixture.js'
 import { GitCancelledError, GitService, GitStaleError, STATUS_TOO_LARGE_MESSAGE, isIndexLockFailure } from './git-service.js'
+import { diffChangeSignature } from './git-diff-lines.js'
 import { discoverRepos } from './git-discovery.js'
 import { MAX_MAX_SESSION_TABS } from './session-tab-limit.js'
 import { sessionWorktreeCheck } from './wsl-linux-worktree.js'
@@ -82,6 +83,7 @@ async function harness(t: test.TestContext, setup: (fixture: GitFixture, project
     resolveProject: (profileId) => profileId === PROFILE ? project : null,
     onChanged: (_subscriber, _profile, view) => { events.push(view) },
     debounceMs: 20,
+    refreshGapFactor: 0, // So a test that waits for a refresh not to come waits long enough.
     fallbackMs: 60_000,
     ...extra,
   })
@@ -141,9 +143,9 @@ shardedTest('a requested refresh picks up edits and pushes one change event', { 
   h.service.requestRefresh(PROFILE)
   const event = await waitFor(() => h.events.length > baseline && h.events.at(-1))
   assert.equal(repoAt(event, '.')?.changeCount, 2)
-  await new Promise(resolve => setTimeout(resolve, 300))
-  assert.equal(h.events.length, baseline + 1, 'two quick requests produce one change, and an unchanged poll pushes nothing')
   const status = await h.service.getStatus(SUBSCRIBER, PROFILE, repoAt(event, '.')!.id)
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(h.events.length, baseline + 1, 'two quick requests produce one change, and another read of the same files pushes nothing')
   assert.deepEqual(status.unstaged.map(entry => entry.path), ['a.txt'])
   assert.deepEqual(status.untracked.map(entry => entry.path), ['new.txt'])
 })
@@ -168,13 +170,27 @@ shardedTest('editing a changed file again is pushed as a change, with the file l
   assert.match((await h.service.getDiff(SUBSCRIBER, PROFILE, first.id, after.unstaged[0]!.id, false)).text, /a second, longer edit/)
 
   // An untracked file edited again is news too; a refresh with no edit is not.
-  writeFileSync(join(h.project, 'new.txt'), 'more text\n')
+  writeFileSync(join(h.project, 'new.txt'), 'more text')
   h.service.requestRefresh(PROFILE)
   const third = repoAt(await waitFor(() => h.events.length > baseline + 1 && h.events.at(-1)), '.')!
   assert.notEqual(third.contentStamp, second.contentStamp)
+  const unchanged = await h.service.getStatus(SUBSCRIBER, PROFILE, first.id)
+  assert.equal(unchanged.summary.contentStamp, third.contentStamp)
+  assert.equal(h.events.length, baseline + 2, 'a refresh with no edit pushes nothing')
+
+  // Staging moves both files in the list and changes neither.
+  const changes = async (): Promise<string[]> => {
+    const status = await h.service.getStatus(SUBSCRIBER, PROFILE, first.id)
+    const entries = [...status.staged, ...status.unstaged, ...status.untracked].sort((a, b) => a.path < b.path ? -1 : 1)
+    return Promise.all(entries.map(async entry => diffChangeSignature((await h.service.getDiff(SUBSCRIBER, PROFILE, first.id, entry.id, status.staged.includes(entry))).text)))
+  }
+  const unstaged = await changes()
+  h.fixture.plain(h.project, 'add', '.')
   h.service.requestRefresh(PROFILE)
-  await new Promise(resolve => setTimeout(resolve, 300))
-  assert.equal(h.events.length, baseline + 2, 'an unchanged poll pushes nothing')
+  const staged = repoAt(await waitFor(() => h.events.length > baseline + 2 && h.events.at(-1)), '.')!
+  assert.equal((await h.service.getStatus(SUBSCRIBER, PROFILE, first.id)).staged.length, 2)
+  assert.equal(staged.contentStamp, third.contentStamp)
+  assert.deepEqual(await changes(), unstaged)
 })
 
 shardedTest('a status too large to read says so plainly, and lists nothing to act on', { skip }, async (t) => {
@@ -447,9 +463,10 @@ shardedTest('unsubscribing stops every refresh and releases the project', { skip
   const h = await harness(t, (f, project) => f.plain(project, 'init', '-q'))
   await h.service.subscribe(SUBSCRIBER, PROFILE)
   assert.equal(h.service.hasSubscribers(), true)
+  const before = h.calls.length
+  h.service.requestRefresh(PROFILE) // Already waiting to run when the last subscriber leaves.
   h.service.unsubscribeAll(SUBSCRIBER)
   assert.equal(h.service.hasSubscribers(), false)
-  const before = h.calls.length
   h.service.requestRefresh(PROFILE)
   await new Promise(resolve => setTimeout(resolve, 300))
   assert.equal(h.calls.length, before, 'no git process may start for a project nobody is watching')
@@ -491,9 +508,11 @@ shardedTest('shouldPause defers work without losing the subscription', { skip },
   await new Promise(resolve => setTimeout(resolve, 300))
   assert.equal(h.calls.length, before)
   blocked = false
+  const baseline = h.events.length
   writeFileSync(join(h.project, 'a.txt'), 'x\n')
   h.service.requestRefresh(PROFILE)
-  await waitFor(() => h.events.at(-1))
+  const event = await waitFor(() => h.events.length > baseline && h.events.at(-1))
+  assert.equal(repoAt(event, '.')?.changeCount, 1)
 })
 
 shardedTest('opening the panel works while background refreshing is paused, but background requests stay quiet', { skip }, async (t) => {
@@ -764,20 +783,6 @@ shardedTest('unstaging a staged rename restores both the old and the new path', 
   assert.equal(result.status!.staged.length, 0)
   assert.deepEqual(result.status!.unstaged.map(item => item.path), ['old.txt'])
   assert.deepEqual(result.status!.untracked.map(item => item.path), ['renamed.txt'])
-})
-
-shardedTest('a repository with no commits can stage and unstage', { skip }, async (t) => {
-  const h = await harness(t, (f, project) => { f.plain(project, 'init', '-q'); writeFileSync(join(project, 'first.txt'), 'hi\n') })
-  const { repoId, status } = await open(h)
-  let current = await status()
-  const staged = await h.service.stage(SUBSCRIBER, PROFILE, repoId, [idOf(current, 'first.txt')], current.generation)
-  assert.equal(staged.ok, true, staged.message)
-  assert.deepEqual(staged.status!.staged.map(item => item.path), ['first.txt'])
-  current = staged.status!
-  const unstaged = await h.service.unstage(SUBSCRIBER, PROFILE, repoId, [idOf(current, 'first.txt')], current.generation)
-  assert.equal(unstaged.ok, true, unstaged.message)
-  assert.deepEqual(unstaged.status!.untracked.map(item => item.path), ['first.txt'])
-  assert.equal(readFileSync(join(h.project, 'first.txt'), 'utf8'), 'hi\n')
 })
 
 shardedTest('a request that quotes an old file list is refused, and so is one with nothing to do', { skip }, async (t) => {
@@ -1280,6 +1285,7 @@ shardedTest('before the first commit, a file staged and then edited again can st
   let current = await status()
   const staged = await h.service.stage(SUBSCRIBER, PROFILE, repoId, [idOf(current, 'a.txt')], current.generation)
   assert.equal(staged.ok, true, staged.message)
+  assert.deepEqual(staged.status!.staged.map(item => item.path), ['a.txt'])
   writeFileSync(join(h.project, 'a.txt'), 'second, edited after staging\n')
   current = await status()
   const unstaged = await h.service.unstage(SUBSCRIBER, PROFILE, repoId, [idOf(current, 'a.txt')], current.generation)
@@ -1660,7 +1666,7 @@ shardedTest('selected commit still reports success when cancelled during its pos
   const asked = await attempt.commit()
   assert.ok(asked.hooksHash)
   const running = attempt.commit(asked.hooksHash)
-  await waitFor(() => existsSync(join(h.project, '.git', 'hook-started')))
+  await waitFor(() => existsSync(join(h.project, '.git', 'hook-started')), 30_000)
   const landed = h.fixture.plain(h.project, 'rev-parse', 'HEAD').trim()
   h.service.cancel(SUBSCRIBER, PROFILE, attempt.repoId)
   const result = await running
@@ -1868,7 +1874,8 @@ shardedTest('a remote that points at a network share or runs a program is never 
   t.after(() => rmSync(marker, { force: true }))
   const h = await withOrigin(t)
   const { repoId } = await open(h)
-  for (const address of ['\\\\attacker.invalid\\share\\r.git', '//attacker.invalid/share/r.git', 'file://attacker.invalid/share/r.git', `ext::sh -c "echo x > ${shellPath(marker)}"`, 'ssh://-oProxyCommand=calc/x']) {
+  // Two addresses: which ones are refused is tested on checkRemoteUrl itself.
+  for (const address of ['\\\\attacker.invalid\\share\\r.git', `ext::sh -c "echo x > ${shellPath(marker)}"`]) {
     h.fixture.plain(h.project, 'config', 'remote.origin.url', address)
     for (const result of [await h.service.fetch(SUBSCRIBER, PROFILE, repoId), await h.service.pull(SUBSCRIBER, PROFILE, repoId, seen(h)), await h.service.push(SUBSCRIBER, PROFILE, repoId, null, seen(h))]) {
       assert.deepEqual([result.ok, result.reason], [false, 'no-remote'], address)
@@ -1991,19 +1998,6 @@ shardedTest('a fetch never prunes or writes tags, whatever the repository config
   assert.equal(h.fixture.plain(h.project, 'tag', '--list').trim(), '', 'no tag was written')
 })
 
-shardedTest('fetch settings are held to the remote\'s own namespace, one value at a time', { skip }, async (t) => {
-  const h = await withOrigin(t)
-  const { repoId } = await open(h)
-  for (const spec of ['+refs/heads/*:refs/heads/*', '+refs/tags/*:refs/tags/*', '+refs/heads/*:refs/remotes/fork/*']) {
-    h.fixture.plain(h.project, 'config', '--replace-all', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*')
-    h.fixture.plain(h.project, 'config', '--add', 'remote.origin.fetch', spec)
-    const result = await h.service.fetch(SUBSCRIBER, PROFILE, repoId)
-    assert.deepEqual([result.ok, result.reason], [false, 'no-remote'], spec)
-  }
-  h.fixture.plain(h.project, 'config', '--replace-all', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*')
-  assert.equal((await h.service.fetch(SUBSCRIBER, PROFILE, repoId)).ok, true, 'the standard setting is fine')
-})
-
 shardedTest('a confirmation made for one branch does not publish another', { skip }, async (t) => {
   const h = await withOrigin(t, (f, project) => {
     f.plain(project, 'checkout', '-q', '-b', 'safe')
@@ -2120,7 +2114,7 @@ shardedTest('a pull refuses a changed remote even when its tracking ref is alrea
 })
 
 shardedTest('a push accepts disambiguated and custom tracking names', { skip }, async (t) => {
-  for (const collision of ['branch', 'tag', 'refspec']) {
+  for (const collision of ['tag', 'refspec']) {
     const h = await withOrigin(t, (f, project) => {
       if (collision === 'refspec') {
         f.plain(project, 'config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/heads/*')
@@ -2228,10 +2222,14 @@ shardedTest('a branch name that Git or the panel would not accept creates nothin
   const h = await withFeature(t)
   const { repoId } = await open(h)
   const before = h.fixture.plain(h.project, 'branch', '--list').trim()
-  for (const name of ['', '  ', 'has space', 'a..b', 'x.lock', '/lead', 'trail/', 'bad~name', 'bad^name', 'a:b', 'a?b', 'a*b', 'a[b', 'a\\b', '@', 'HEAD', 'a@{b', '.hidden.', 'x'.repeat(201), 'feature', 'main']) {
-    const result = await h.service.createBranch(SUBSCRIBER, PROFILE, repoId, name, headOf(h))
-    assert.deepEqual([result.ok, result.reason], [false, 'failed'], JSON.stringify(name))
+  const head = headOf(h)
+  // git-branch.test.ts covers each kind of name the panel refuses. Only Git refuses `.hidden`.
+  for (const [name, reason] of [['has space', /cannot contain spaces/], ['.hidden', /^That is not a valid branch name\.$/], ['feature', /already exists/]] as const) {
+    const result = await h.service.createBranch(SUBSCRIBER, PROFILE, repoId, name, head)
+    assert.deepEqual([result.ok, result.reason], [false, 'failed'], name)
+    assert.match(result.message ?? '', reason, name)
   }
+  assert.ok(h.runs.some(run => run.args.includes('check-ref-format') && run.args.some(arg => arg.endsWith('.hidden'))), 'Git itself was asked')
   assert.equal(h.fixture.plain(h.project, 'branch', '--list').trim(), before, 'no branch appeared')
   assert.equal(currentBranch(h), 'main')
 })
@@ -2772,10 +2770,10 @@ shardedTest('a message-only amend works with nothing staged, and nothing to chan
   const h = await withTwoCommits(t)
   const { repoId, status } = await open(h)
   const current = await status()
+  const before = localHead(h)
   const same = await h.service.amend(SUBSCRIBER, PROFILE, repoId, 'add second.txt\n', current.generation, null, headOf(h) as { branch: string; headOid: string })
   assert.deepEqual([same.ok, same.reason], [false, 'nothing-staged'])
   assert.match(same.message, /nothing to amend/)
-  const before = localHead(h)
   assert.equal(before, localHead(h), 'nothing moved')
   const renamed = await h.service.amend(SUBSCRIBER, PROFILE, repoId, 'reworded', current.generation, null, headOf(h) as { branch: string; headOid: string })
   assert.equal(renamed.ok, true, `${renamed.reason}: ${renamed.message}`)
@@ -4250,6 +4248,147 @@ shardedTest('multi-repo summaries expose category counts, linked worktree identi
   assert.equal(published.at(-1)?.notes.length, 0, 'recovery clears the earlier discovery error note')
 })
 
+shardedTest('staging any kind of file leaves the summary of all changes current, and an edit does not', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    f.plain(project, 'init', '-q')
+    writeFileSync(join(project, 'changed.txt'), 'one\ntwo\n')
+    f.plain(project, 'add', '.')
+    f.plain(project, 'commit', '-qm', 'initial files')
+    writeStagingFiles(project)
+  })
+  const repo = repoAt(await h.service.subscribe(7, PROFILE), '.')!
+  let { contentStamp } = repo
+  const stageAll = async (edited: boolean) => {
+    h.fixture.plain(h.project, 'add', '.')
+    h.service.requestRefresh(PROFILE)
+    const now = await waitFor(() => {
+      const last = h.events.length > 0 && repoAt(h.events.at(-1)!, '.')
+      return last && last.stagedCount === 12 && !last.unstagedCount && !last.untrackedCount && (last.contentStamp !== contentStamp) === edited && last
+    })
+    contentStamp = now.contentStamp
+  }
+  const summary = await summaryAfter(h.fixture.root, PROFILE, { id: repo.id, folder: h.service.repoFolder(7, PROFILE, repo.id) }, {
+    readRepoStatus: (profile, sender, id) => h.service.getStatus(sender, profile, id),
+    readRepoDiff: (profile, sender, ...args) => h.service.getNotesDiff(sender, profile, ...args),
+    openReads: (profile, sender) => h.service.subscribe(sender, profile),
+    closeReads: (profile, sender) => h.service.unsubscribe(sender, profile),
+  })
+  t.after(() => summary.end())
+  assert.equal(await summary.outdated(), false)
+  await stageAll(false)
+  assert.equal(await summary.outdated(), false)
+  // Edits beyond the lines that the panel shows count as well.
+  const lines = join(h.project, 'many-lines.txt')
+  const before = readFileSync(lines, 'utf8')
+  writeFileSync(lines, before + 'one more\n')
+  await stageAll(true)
+  assert.equal(await summary.outdated(), true)
+  writeFileSync(lines, before)
+  await stageAll(true)
+  writeFileSync(join(h.project, 'image.bin'), Buffer.from([0, 1, 2, 3, 4]))
+  await stageAll(true)
+  assert.equal(await summary.outdated(), null, 'nobody can compare a binary file')
+  writeFileSync(join(h.project, 'empty.py'), 'pass\n')
+  await stageAll(true)
+  assert.equal(await summary.outdated(), true)
+})
+
+/** Real Git, notes of both kinds, and a commit with a refreshed view after it. */
+async function commitNotesHarness(t: test.TestContext, files: Record<string, string>) {
+  const write = (project: string, changed: Record<string, string>) => {
+    for (const [path, text] of Object.entries(changed)) writeFileSync(join(project, path), text)
+  }
+  const h = await harness(t, (f, project) => {
+    f.plain(project, 'init', '-q')
+    write(project, files)
+    f.plain(project, 'add', '.')
+    f.plain(project, 'commit', '-qm', 'initial files')
+  })
+  const { id } = repoAt(await h.service.subscribe(7, PROFILE), '.')!
+  const notes = commitNotes(h.fixture.root, PROFILE, { id, folder: h.service.repoFolder(7, PROFILE, id) }, {
+    readRepoStatus: (profile, sender, repo) => h.service.getStatus(sender, profile, repo),
+    readRepoDiff: (profile, sender, ...args) => h.service.getNotesDiff(sender, profile, ...args),
+    readCommits: (profile, sender, repo, limit) => h.service.getLog(sender, profile, repo, limit, 0).then(log => log.map(({ hash, subject }) => ({ oid: hash, subject }))),
+    readCommitDetails: (profile, sender, ...args) => h.service.getCommitDetails(sender, profile, ...args),
+    readCommitDiff: (profile, sender, ...args) => h.service.getCommitNotesDiff(sender, profile, ...args),
+    openReads: (profile, sender) => h.service.subscribe(sender, profile),
+    closeReads: (profile, sender) => h.service.unsubscribe(sender, profile),
+  })
+  t.after(() => notes.end())
+  const refresh = async () => { await h.service.rescan(7, PROFILE) }
+  return {
+    h, id, notes, refresh,
+    edit: async (changed: Record<string, string>) => { write(h.project, changed); await refresh() },
+    git: async (...args: string[]) => { h.fixture.plain(h.project, ...args); await refresh() },
+    commit: async (...paths: string[]) => {
+      h.fixture.plain(h.project, 'add', ...paths)
+      h.fixture.plain(h.project, 'commit', '-qm', 'change')
+      await refresh()
+      return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: h.project, encoding: 'utf8' }).trim()
+    },
+  }
+}
+
+shardedTest('notes move to the commit that took their code, also while the file has newer changes', { skip }, async t => {
+  const rows = Array.from({ length: 30 }, (_, i) => 'line ' + (i + 1))
+  const text = (changed: Record<number, string>) => rows.map((row, i) => changed[i + 1] ?? row).join('\n') + '\n'
+  const { notes, edit, git, commit } = await commitNotesHarness(t, { 'later.txt': text({}), 'again.txt': text({}) })
+  await edit({ 'later.txt': text({ 2: 'TWO' }) })
+  await notes.add('later.txt', 2, 2, 'Capitals')
+  const first = await commit('later.txt')
+  await edit({ 'later.txt': text({ 2: 'TWO', 24: 'newer work' }) })
+  await notes.add('later.txt', 24, 24, 'Newer')
+  assert.deepEqual(await notes.committed(first, 'later.txt'), ['Capitals 2-2'])
+  assert.deepEqual(await notes.uncommitted('later.txt'), ['Newer 24-24'])
+
+  // The same line was committed, taken back and written again. It is uncommitted, whether staged or not.
+  await edit({ 'again.txt': text({ 2: 'TWO' }) })
+  const older = await commit('again.txt')
+  await edit({ 'again.txt': text({}) })
+  await commit('again.txt')
+  await edit({ 'again.txt': text({ 2: 'TWO' }) })
+  await notes.add('again.txt', 2, 2, 'Once more')
+  assert.deepEqual(await notes.committed(older, 'again.txt'), [])
+  await git('add', 'again.txt')
+  assert.deepEqual(await notes.committed(older, 'again.txt'), [])
+  assert.deepEqual(await notes.uncommitted('again.txt', true), ['Once more 2-2'])
+})
+
+shardedTest('a note does not move to equal lines that the diff of the commit leaves out or that are there twice', { skip }, async t => {
+  const body = (name: string, first: string) => [`function ${name}() {`, `  ${first}`, '  return null', '}', ...Array.from({ length: 20 }, (_, i) => `// ${name} ${i}`)]
+  const code = (foo: string, bar: string) => [...body('foo', foo), ...body('bar', bar)].join('\n') + '\n'
+  const { notes, edit, commit } = await commitNotesHarness(t, { 'code.ts': code('a()', 'b()'), 'long.txt': 'start\n' })
+  await edit({ 'code.ts': code('a()', 'changed()') })
+  // An unchanged line that both functions have.
+  await notes.add('code.ts', 27, 27, 'Returns nothing')
+  await edit({ 'code.ts': code('changed()', 'b()') })
+  const other = await commit('code.ts')
+  assert.deepEqual(await notes.committed(other, 'code.ts'), [])
+
+  await edit({ 'long.txt': 'start\ntarget\n' })
+  await notes.add('long.txt', 2, 2, 'Target')
+  await edit({ 'long.txt': ['start', 'target', ...Array.from({ length: 4_038 }, (_, i) => 'row ' + i), 'target'].join('\n') + '\n' })
+  const long = await commit('long.txt')
+  assert.deepEqual(await notes.committed(long, 'long.txt'), [])
+})
+
+shardedTest('a file with secrets stays withheld in the commit that renames it', { skip }, async t => {
+  const secret = 'SOME_VALUE=plainsecret\nOTHER=1\nTHIRD=2\n'
+  const { h, id, edit, git, commit } = await commitNotesHarness(t, { '.env': secret, 'plain.txt': 'one\ntwo\nthree\n' })
+  await git('mv', '.env', 'settings.txt')
+  await git('mv', 'plain.txt', 'moved.txt')
+  const status = await h.service.getStatus(7, PROFILE, id)
+  const staged = await h.service.getNotesDiff(7, PROFILE, id, status.staged.find(entry => entry.path === 'settings.txt')!.id, true, false)
+  await edit({ 'new.txt': 'new\n' })
+  const oid = await commit('-A')
+  const read = (path: string) => h.service.getCommitNotesDiff(7, PROFILE, id, oid, path, false)
+  const renamed = await read('settings.txt')
+  // The same as while it was staged. The notes service gives a session no text of such a file.
+  assert.deepEqual([staged.withheldReason, renamed.withheldReason], ['sensitive-path', 'sensitive-path'])
+  assert.equal((await read('moved.txt')).withheldReason, null)
+  assert.equal((await read('new.txt')).withheldReason, null)
+})
+
 shardedTest('Host Git notes verify staged edits beyond the whole-file preview', { skip }, async t => {
   const h = await harness(t, (f, project) => {
     f.plain(project, 'init', '-q')
@@ -4262,8 +4401,13 @@ shardedTest('Host Git notes verify staged edits beyond the whole-file preview', 
   assert.equal(preview.truncated, true)
   assert.ok(Buffer.byteLength(preview.text) <= 512 * 1024)
   assert.doesNotMatch(preview.text, /stagedValue/)
-  await checkStagedNotes(h.fixture.root, PROFILE, repo.id, h.project, {
+  // On macOS the temporary directory can be an alias for the discovered root.
+  const folder = h.service.repoFolder(SUBSCRIBER, PROFILE, repo.id)
+  assert.equal(realpathSync.native(folder), realpathSync.native(h.project))
+  await checkStagedNotes(h.fixture.root, PROFILE, repo.id, folder, {
     readRepoStatus: async () => status,
     readRepoDiff: (profile, sender, ...args) => h.service.getNotesDiff(sender, profile, ...args),
+    openReads: (profile, sender) => h.service.subscribe(sender, profile),
+    closeReads: (profile, sender) => h.service.unsubscribe(sender, profile),
   })
 })

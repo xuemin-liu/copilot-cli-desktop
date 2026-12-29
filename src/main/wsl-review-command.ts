@@ -9,6 +9,7 @@ import { EVIDENCE_RULE, MAX_MEETING_REPLY_CHARS, VOTE_EVIDENCE_RULE } from './me
 import type { LinuxReviewTurn } from './wsl-protocol.js'
 import { buildOtherCliLaunchArgs } from './agent-cli-settings.js'
 import { withCopilotPathAdditions } from './resolve-copilot.js'
+import { nestedCopilotRecord } from './session-transfer.js'
 
 export interface ReviewCommand {
   cli: ReviewerEntry['cli']
@@ -18,6 +19,10 @@ export interface ReviewCommand {
 }
 
 const failure = 'Linux reviewer failed. Check CLI version, sign-in and model in this distribution, then Retry.'
+const incompleteInput = 'Could not deliver the complete review input to Linux Copilot. Check the CLI version and Retry.'
+const outputLimit = 2 * 1024 * 1024
+const toolLimit = 16 * 1024 * 1024
+const excessOutput = 'Linux reviewer failed because output exceeded the size limit. Retry with a smaller review.'
 
 /** Private pipes, never a terminal or a meeting helper. Require both a successful
  * stdin flush and process completion. Stop the entire Linux process group. */
@@ -25,31 +30,66 @@ async function execute(command: ReviewCommand, cwd: string, input: string, signa
   signal.throwIfAborted()
   return new Promise<{ out: string; err: string }>((resolve, reject) => {
     const child = spawn(command.program, command.args, { cwd, env: command.env, detached: true, stdio: 'pipe' })
-    let failed = false, flushed = false, size = 0
+    let error = '', flushed = false, size = 0
+    const copilot = command.cli === 'copilot' && input ? copilotEvents(input) : undefined
     const out: Buffer[] = [], err: Buffer[] = []
     const kill = () => {
       if (!child.pid) return
-      try { process.kill(-child.pid, 'SIGKILL') } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') failed = true
+      try { process.kill(-child.pid, 'SIGKILL') } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code !== 'ESRCH') error ||= failure
       }
     }
-    const stop = () => { failed = true; kill() }
+    const stop = () => { error ||= failure; kill() }
     const collect = (target: Buffer[]) => (chunk: Buffer) => {
       size += chunk.length
-      if (size > 2 * 1024 * 1024) stop()
-      else target.push(chunk)
+      // Bound the raw pipes even if the child never terminates a JSON line.
+      if (size > (copilot?.limit ?? outputLimit)) {
+        error ||= excessOutput
+        stop()
+      } else if (!copilot) target.push(chunk)
     }
     child.stdout.on('data', collect(out))
     child.stderr.on('data', collect(err))
+    if (copilot) {
+      // JSONL uses LF. readline would also split valid strings at U+2028
+      // and U+2029. Decode only complete records so UTF-8 can span chunks.
+      const parts: Buffer[] = []
+      const readLine = () => {
+        // Never forward a parser's excerpt of the private review.
+        try { error = copilot.read(Buffer.concat(parts)) ?? '' } catch { error = failure }
+        parts.length = 0
+        if (error) stop()
+      }
+      child.stdout.on('error', stop)
+      child.stdout.on('data', (chunk: Buffer) => {
+        let start = 0
+        while (!error && start < chunk.length) {
+          const end = chunk.indexOf(0x0a, start)
+          if (end < 0) { parts.push(chunk.subarray(start)); break }
+          parts.push(chunk.subarray(start, end))
+          readLine()
+          start = end + 1
+        }
+      })
+      child.stdout.once('end', () => { if (!error && parts.length) readLine() })
+    }
     child.once('error', stop)
     child.once('exit', kill)
     signal.addEventListener('abort', stop, { once: true })
     child.once('close', code => {
       signal.removeEventListener('abort', stop)
-      if (code !== 0 || failed || !flushed || signal.aborted) reject(new Error(failure))
-      else resolve({ out: Buffer.concat(out).toString('utf8'), err: Buffer.concat(err).toString('utf8') })
+      if (signal.aborted) reject(new Error(signal.reason?.name === 'TimeoutError' ? 'Linux reviewer command timed out.' : 'Linux reviewer stopped.'))
+      else if (code !== 0 || error || !flushed) reject(new Error(error || failure))
+      else if (copilot) {
+        const result = copilot.finish(size)
+        if (result.error) reject(new Error(result.error))
+        else resolve({ out: result.reply, err: '' })
+      } else resolve({ out: Buffer.concat(out).toString('utf8'), err: Buffer.concat(err).toString('utf8') })
     })
-    child.stdin.on('error', stop)
+    child.stdin.on('error', () => {
+      if (copilot) error ||= incompleteInput
+      stop()
+    })
     child.stdin.end(input, () => { flushed = child.stdin.writableFinished })
   })
 }
@@ -58,9 +98,11 @@ export function reviewArgs(entry: ReviewerEntry, postsOnly = false): string[] {
   const { cli, model } = entry
   const effort = entry.reasoningEffort === 'default' ? '' : entry.reasoningEffort
   if (model && /^-|[\x00-\x1f]/.test(model)) throw new Error('Invalid Linux reviewer model.')
+  // Piped stdin is the prompt. An explicit --prompt makes Copilot 1.0.129
+  // ignore it. --silent also mixes tool commentary into READ and PR replies.
   if (cli === 'copilot') return [
     '--no-auto-update', '--no-custom-instructions', '--disable-builtin-mcps', '--available-tools=view,glob,grep',
-    '--silent', '--prompt', 'Review the private input on stdin. Follow its response format exactly.',
+    '--sync-session=off', '--stream=off', '--output-format', 'json',
     ...(model ? ['--model', model] : []), ...(effort ? ['--reasoning-effort', effort] : []),
   ]
   const selection = buildOtherCliLaunchArgs(cli, { model: model ?? '', reasoningEffort: effort ?? '' })
@@ -101,8 +143,40 @@ export async function linuxReviewCommand(entry: ReviewerEntry, signal: AbortSign
   return { ...command, args: [...resolved.prefixArgs, ...args] }
 }
 
-function answer(cli: ReviewCommand['cli'], out: string): unknown {
-  if (cli === 'copilot') return out
+/** Consume Copilot JSONL as it arrives. A view can echo the entire file twice.
+ * Discard those events and charge them separately from answers and diagnostics. */
+function copilotEvents(prompt: string) {
+  const echoBytes = Buffer.byteLength(JSON.stringify(prompt)) - 2
+  let echoes = 0, tools = 0
+  let reply: unknown
+  let completed = false
+  function read(line: Buffer) {
+    const event = JSON.parse(line.toString('utf8'))
+    if (completed || typeof event.type !== 'string' || event.type === 'session.error') return failure
+    if (nestedCopilotRecord(event) || event.isSidechain || event.data?.isSidechain || event.detachedFromSpawningParentSessionId) return
+    if (event.type === 'user.message') {
+      if (echoes || event.data?.content !== prompt) return incompleteInput
+      const transformed = event.data.transformedContent
+      echoes = typeof transformed === 'string' && transformed.includes(prompt) ? 2 : 1
+    } else if (event.type === 'tool.execution_complete' && echoes) {
+      tools += line.length
+      if (tools > toolLimit) return excessOutput
+    } else if (event.type === 'assistant.message' && echoes) {
+      reply = event.data?.toolRequests?.length ? undefined : event.data?.content
+    } else if (event.type === 'result') {
+      completed = event.exitCode === 0
+      if (!completed) return failure
+    }
+  }
+  function finish(size: number) {
+    if (!echoes) return { error: incompleteInput } as const
+    if (size > outputLimit + echoes * echoBytes + tools) return { error: excessOutput } as const
+    return { reply: completed && typeof reply === 'string' ? reply : '' } as const
+  }
+  return { limit: outputLimit + 2 * echoBytes + toolLimit, read, finish }
+}
+
+function answer(cli: Exclude<ReviewCommand['cli'], 'copilot'>, out: string): unknown {
   if (cli === 'claude') {
     const result = JSON.parse(out)
     if (result.type === 'result' && result.subtype === 'success' && result.is_error === false && result.num_turns === 1) return result.result
@@ -155,22 +229,48 @@ export function linuxReviewPrompt(turn: LinuxReviewTurn, receipt: string): strin
       ...(turn.hostHead ? ['The host HEAD has moved. Your checkout and READ remain at context.head. Report that you cannot verify the new commit.'] : []),
       'Use source evidence. You cannot execute checks. Read the topic and earlier posts in transcript and compare patches by round. Report missing context.',
     ] : []),
-    task, 'Return your answer as plain text. Append the receipt below the data on a separate final line.',
+    task, 'Return your answer as plain text. Copy the final Receipt line exactly on its own line after your answer. Do not repeat the input.',
     JSON.stringify(turn), 'Receipt: ' + receipt,
   ].join('\n')
 }
 
-export async function runLinuxReview(command: ReviewCommand, cwd: string, turn: LinuxReviewTurn, signal: AbortSignal): Promise<string> {
+export function linuxReviewReply(text: unknown, receipt: string, prompt: string): string {
+  const answer = typeof text === 'string' ? text.trimEnd() : ''
+  const end = answer.lastIndexOf('\n')
+  const line = answer.slice(end + 1)
+  const labelled = line === 'Receipt: ' + receipt
+  const reply = answer.slice(0, end).trim()
+  // Copying the input would also copy the correctly labelled final line.
+  const dataEnd = prompt.lastIndexOf('\n')
+  const data = prompt.slice(prompt.lastIndexOf('\n', dataEnd - 1) + 1, dataEnd)
+  if (end < 0 || (!labelled && line !== receipt) || reply.includes(receipt) || reply.endsWith(data)) {
+    throw new Error('Incomplete Linux reviewer response. Could not verify the final receipt. Retry for a fresh round.')
+  }
+  if (!reply || reply.length > MAX_MEETING_REPLY_CHARS) throw new Error('Invalid Linux reviewer reply length. Retry the review.')
+  return reply
+}
+
+export async function runLinuxReview(command: ReviewCommand, cwd: string, turn: LinuxReviewTurn, signal: AbortSignal, deadline?: number): Promise<string> {
   const receipt = 'END-' + randomUUID()
   const prompt = linuxReviewPrompt(turn, receipt)
   const input = command.cli === 'antigravity' ? JSON.stringify({ event: 'user', message: { content: prompt } }) + '\n' : prompt
-  const { out } = await execute(command, cwd, input, AbortSignal.any([signal, AbortSignal.timeout(600_000)]))
-  let text: unknown
-  try { text = answer(command.cli, out) } catch { throw new Error(failure) }
-  if (typeof text !== 'string' || !text.trimEnd().endsWith('\n' + receipt)) {
-    throw new Error('Incomplete Linux reviewer response. Check the model context limit and Retry for a fresh round.')
+  // A meeting already has a deadline shared with its Git checks and READ
+  // steps. PRs and chats retain a separate ten-minute timeout per invocation.
+  const limit = deadline === undefined ? AbortSignal.any([signal, AbortSignal.timeout(600_000)]) : signal
+  if (deadline !== undefined && command.cli === 'antigravity') {
+    // Keep the CLI watchdog outside the worker deadline for a precise error.
+    const args = [...command.args]
+    const index = args.indexOf('--print-timeout')
+    if (index >= 0) args[index + 1] = Math.max(0, Math.ceil((deadline - performance.now()) / 1000)) + 30 + 's'
+    command = { ...command, args }
   }
-  const reply = text.trimEnd().slice(0, -receipt.length).trim()
-  if (!reply || reply.length > MAX_MEETING_REPLY_CHARS) throw new Error('Invalid Linux reviewer reply length. Retry the review.')
-  return reply
+  const output = await execute(command, cwd, input, limit)
+  let text: unknown
+  try {
+    text = command.cli === 'copilot' ? output.out : answer(command.cli, output.out)
+  } catch {
+    // Never forward provider output or a JSON parser's excerpt of private data.
+    throw new Error(failure)
+  }
+  return linuxReviewReply(text, receipt, prompt)
 }

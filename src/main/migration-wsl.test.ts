@@ -76,7 +76,8 @@ test('Desktop ZIPs and inventory include only portable WSL definitions, never pr
 })
 
 test('same-machine restore and another distribution verify twice, keep host journals local, and respect permission opt-in', async t => {
-  for (const destination of [source, other, replacement]) for (const allowPermissions of [false, true]) {
+  // The destination and the permission choice do not affect each other.
+  for (const [destination, allowPermissions] of [[source, false], [other, false], [replacement, false], [source, true]] as const) {
     const { root, file, zip, service, read } = await fixture(t)
     const src = join(root, 'src.json')
     await writeDesktopConfig(src, saved())

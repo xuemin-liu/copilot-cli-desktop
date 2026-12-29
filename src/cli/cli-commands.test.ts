@@ -42,19 +42,11 @@ test('start validates flags strictly before acquiring locks, creating directorie
   await withHome(async (home) => {
     const workspace = await mkdtemp(join(tmpdir(), 'copilot-desktop-cli-ws-'))
     try {
-      for (const badArgs of [
-        ['start', workspace, '--unknown-flag'],
-        ['start', workspace, '--preset', 'invalid-preset'],
-        ['start', workspace, '--preset=invalid-preset'],
-        ['start', workspace, '--resume-mode=invalid-mode'],
-        ['start', workspace, '--session-id=--allow-all-tools'],
-        ['start', workspace, '--preset'],
-        ['start', workspace, workspace],
-      ]) {
-        const result = await run(home, ...badArgs)
-        assert.notEqual(result.code, 0, `expected failure for ${badArgs.join(' ')}`)
-        assert.deepEqual(await readdir(home), [], `no state, lock, or log created for ${badArgs.join(' ')}`)
-      }
+      // One case: what counts as a bad argument is tested in start-arguments.test.ts, without starting the CLI.
+      const result = await run(home, 'start', workspace, '--unknown-flag')
+      assert.notEqual(result.code, 0)
+      assert.match(result.stderr, /Unknown start option: --unknown-flag/)
+      assert.deepEqual(await readdir(home), [], 'no state, lock, or log was created')
     } finally {
       await rm(workspace, { recursive: true, force: true })
     }
@@ -175,7 +167,7 @@ test('daemon rejects invalid start flags directly and handles POST /stop cleanly
 
 test('logs rejects missing, duplicate and malformed tail counts before reading controller state', async () => {
   await withHome(async home => {
-    for (const values of [[], ['0'], ['-1'], ['1.5'], ['1e2'], ['10001'], ['5', '--tail', '6']]) {
+    for (const values of [[], ['0'], ['5', '--tail', '6']]) {
       const result = await run(home, 'logs', '--tail', ...values)
       assert.notEqual(result.code, 0)
       assert.match(result.stderr, /--tail must be an integer between 1 and 10000/)

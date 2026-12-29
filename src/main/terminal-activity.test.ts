@@ -927,8 +927,18 @@ test('history Enter before the first recovered classification still waits for a 
 })
 
 test('history Enter during a queued resize keeps the recovered prompt guarded', async t => {
+  // A wider screen can already report 'submitted' before the redrawn prompt is sampled.
+  const waitForSample = async (screen: TerminalActivity) => {
+    const deadline = performance.now() + 5_000
+    while (!screen['disposed'] && (screen['writing'] || screen['queue'].length || screen['timer'] || screen['sampleDue'])) {
+      if (performance.now() >= deadline) assert.fail(`Timed out waiting for a terminal sample (${screen.diagnostic})`)
+      await delay(10)
+    }
+  }
+
   for (const size of [{ cols: 72, rows: 24 }, { cols: 100, rows: 24 }, { cols: 80, rows: 30 }]) {
-    const screen = new TerminalActivity('codex', tooWide, () => {})
+    const changes: (ScreenActivity | null)[] = []
+    const screen = new TerminalActivity('codex', tooWide, () => { changes.push(screen.activity) })
     t.after(() => screen.dispose())
     screen.resize(normal)
     const prompt = redraw + emptyBox.join('\r\n') + '\x1b[2;3H'
@@ -936,15 +946,25 @@ test('history Enter during a queued resize keeps the recovered prompt guarded', 
     await expectState(screen, 'idle')
     screen.input('\x1b[A')
     screen.output('\x1b[2;1H› run tests')
-    await delay(150)
+    await waitForSample(screen)
+    assert.equal(screen.diagnostic, 'idle')
     assert.equal(screen.activity, 'idle')
+    assert.equal(screen.currentRows()?.[1]?.trim(), '› run tests')
+
+    const start = changes.length
     screen.output('\x1b[?25h')
     screen.resize(size)
+    assert.equal(screen.diagnostic, 'updating')
+    assert.equal(screen.activity, null)
+    assert.equal(screen['pendingResizes'], 1)
     screen.input('\r')
     screen.output(prompt)
-    await delay(150)
+    await waitForSample(screen)
     assert.equal(screen.diagnostic, 'submitted')
+    assert.equal(screen.activity, null)
     assert.equal(screen.composer, null)
+    assert.deepEqual(changes.slice(start), [null])
+
     screen.output(redraw + working + '\r\n' + ready)
     await expectState(screen, 'working')
   }
@@ -1542,6 +1562,10 @@ test('after an Enter the old empty box is not trusted, except after a known loca
     [['/usage', '\r'], 'empty'],
     [['/usage', '\r', '\x1b'], 'empty'],
     [['/clear', '\r'], 'empty'],
+    [['/new', '\r'], 'empty'],
+    [['/cwd /tmp', '\r'], 'empty'],
+    [['/new idea', '\r'], undefined],
+    [['/cwdx /tmp', '\r'], undefined],
     [['/usagee', '\x7f', '\r'], 'empty'],
     [['explain this', '\r'], undefined],
     [['/review-pr 42', '\r'], undefined],
@@ -1565,6 +1589,24 @@ test('after an Enter the old empty box is not trusted, except after a known loca
     screen.output(idle)
     await expectState(screen, 'idle')
     assert.deepEqual(screen.composer, { state: 'empty' }, 'the turn was seen, then ended')
+  }
+})
+
+test('a Copilot prompt after a known local command counts as settled only once its new frame is idle', async t => {
+  const idle = boxFrame(['❯'], ' ← open sidebar · Interactive · Manual Approval · / commands')
+  for (const [command, state] of [['/new', 'empty'], ['/clear', 'empty'], ['/cwd /tmp', 'empty'], ['explain this', null]] as const) {
+    const screen = await shownIn(t, 'copilot', idle)
+    await expectState(screen, 'idle')
+    assert.equal(screen.settledCopilotPrompt, 'empty')
+    for (const char of command + '\r') screen.input(char)
+    assert.equal(screen.settledCopilotPrompt, null, command + ': nothing drawn since')
+    screen.output(idle)
+    await delay(150)
+    assert.equal(screen.settledCopilotPrompt, state, command)
+    assert.equal(screen.idleCopilotPrompt, null, 'other senders still wait')
+    screen.output(boxFrame(['❯'], ' Working · esc to interrupt'))
+    await expectState(screen, 'working')
+    assert.equal(screen.settledCopilotPrompt, null)
   }
 })
 
@@ -1643,6 +1685,32 @@ test('Claude ConPTY rules keep the prompt and footer apart through a turn, with 
   }
 })
 
+test('a Claude turn is seen on an alternate screen that got narrower, as when the Git panel opens', async t => {
+  for (const clear of ['\x1b[2J', '']) {
+    const screen = new TerminalActivity('claude', { cols: 137, rows: 24 }, () => {})
+    t.after(() => screen.dispose())
+    // ConPTY lets a full rule wrap into the next row and clears the end of every row.
+    const frame = (above: string[], footer: string) => {
+      const bar = '─'.repeat(cols)
+      const rows = Array.from({ length: 24 - 4 }, (_, i) => above[i] ?? '')
+      return clear + '\x1b[H' + rows.map(row => row + '\x1b[K\r\n').join('') + bar + '❯\u00a0\x1b[K\r\n' + bar + footer + '\x1b[K\x1b[22;3H'
+    }
+    let cols = 137
+    screen.output('\x1b[?1049h' + frame([], '  ⏸ manual mode on · ? for shortcuts · ← for agents'))
+    await expectState(screen, 'idle')
+    cols = 81
+    screen.resize({ cols, rows: 24 })
+    screen.output(frame([], '  ⏸ manual mode on · ? for shortcuts · ← for agents'))
+    await expectState(screen, 'idle')
+    screen.input('question\r')
+    screen.output(frame(['❯ question', '· Hatching…'], '  ⏸ manual mode on · esc to interrupt · ← for agents'))
+    await expectState(screen, 'working')
+    screen.output(frame(['❯ question', '● done', '✻ Worked for 1s · done 9:51 PM'], '  ⏸ manual mode on · ? for shortcuts'))
+    await expectState(screen, 'idle')
+    assert.equal(screen.composer?.state, 'empty')
+  }
+})
+
 test('Claude names a session in a narrow pane without leading dashes, also below a full-width row', async t => {
   const cols = 60
   const bar = '─'.repeat(cols)
@@ -1700,6 +1768,53 @@ test('the last first-column marker above the box decides whether Claude is worki
     for (const later of ['● done', '❯ next question', '✻ Worked for 15s · done 1:38 PM · 1 shell still running']) {
       assert.equal(classify([row, later]), 'idle', later)
     }
+  }
+})
+
+// Claude Code 2.1.358 puts the queued prompt and hint above the progress row.
+const claudeQueued = '  ⎿  Queued · ctrl+x ctrl+s to send now'
+const claudeQueuedNarrow = '  ctrl+x ctrl+s to send now'
+
+test('a queued Claude prompt confirms reduced-motion progress before the timer appears', () => {
+  const draft = box('❯ my draft', claudeModeLine)
+  const progress = '● Billowing…'
+  for (const hint of [claudeQueued, claudeQueuedNarrow]) {
+    const queue = ['❯ first', '❯ second', hint]
+    assert.equal(classifyScreen('claude', [...queue, progress, ...draft]), 'working')
+    assert.equal(classifyScreen('claude', [...queue, '● Billowing… (16s)', ...draft]), 'working')
+    assert.equal(classifyScreen('claude', [...queue, '✢ Processing…', ...draft]), 'working')
+    // Neither a hint alone nor an older queue turns a later reply into progress.
+    for (const above of [
+      [hint], ['  ❯ example', hint], ['❯ explain ' + hint], ['❯ second', hint + ' later'],
+      [...queue, '● done'], [...queue, '❯ next question'], [...queue, '✻ Worked for 15s'],
+    ]) {
+      assert.equal(classifyScreen('claude', [...above, progress, ...draft]), null, above.join('\n'))
+    }
+    for (const later of ['● done', '❯ next question', '✻ Worked for 15s', '∷ Interrupted']) {
+      assert.equal(classifyScreen('claude', [...queue, later, ...draft]), 'idle', later)
+    }
+  }
+})
+
+test('Claude ConPTY keeps a queued turn working through a draft and releases the composer after completion', async t => {
+  for (const [cols, hint] of [[136, claudeQueued], [40, claudeQueued], [32, claudeQueuedNarrow]] as const) {
+    const bar = '─'.repeat(cols)
+    const screen = new TerminalActivity('claude', { cols, rows: 35 }, () => {})
+    t.after(() => screen.dispose())
+    // ConPTY can wrap directly from the padded last line of a queued prompt into its hint.
+    const queued = cols === 136 ? '❯ second' : '❯ second\r\n' + '  continued'.padEnd(cols)
+    const queue = '❯ first\r\n' + queued.padEnd(cols) + hint.padEnd(cols)
+    const draft = bar + '❯\u00a0draft\r\n' + bar + '  ⏵⏵ auto mode on'
+    screen.output(redraw + queue + '\r\n● Inferring…\r\n' + draft)
+    for (let i = 0; i < 100 && !screen.currentRows(); i++) await delay(1)
+    assert.ok(screen.currentRows())
+    assert.equal(screen.activity, null)
+    assert.equal(screen.composer, null)
+    await expectState(screen, 'working')
+    assert.equal(screen.composer, null)
+    screen.output(redraw + '❯ second\r\n● done\r\n✻ Worked for 12s\r\n' + draft)
+    await expectState(screen, 'idle')
+    assert.partialDeepStrictEqual(screen.composer, { state: 'text', text: 'draft' })
   }
 })
 

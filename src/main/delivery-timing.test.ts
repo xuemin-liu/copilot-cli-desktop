@@ -145,6 +145,7 @@ test('synthetic cohorts separate queue, cleanup and abandoned waits, union overl
   assert.equal(before.measuredUnionMs.median, 145)
   assert.equal(before.ciReruns.median, 1)
   assert.equal(before.observedTimeoutRate, 1)
+  assert.equal(before.localChecks.build.timeoutRate, null)
   assert.equal(after.elapsedMs.n, 1)
   assert.equal(after.withoutMerge, 1)
   assert.equal(after.missingOrInvalid, 1)
@@ -157,4 +158,45 @@ test('synthetic cohorts separate queue, cleanup and abandoned waits, union overl
   gap.push({ ...second, at: 300, event: 'pr-start' }, { ...second, at: 330, event: 'pr-settled' })
   assert.deepEqual(report(study, gap).groups[0].phasesMs.pr, { n: 1, median: 30, p95: 30 })
   assert.throws(() => report(study, [...rows, { ...row, token: 'excluded' }]), /Invalid timing data/)
+})
+
+test('local observations distinguish attempts, retries, queue timeouts and bypass from reviewer waits', async () => {
+  const { report } = await import(pathToFileURL(resolve('scripts/report-delivery-timing.mjs')).href)
+  const study = { kind: 'synthetic', groups: [
+    { size: 'small', workers: 2, variant: 'candidate', from: 1, until: 3_600_001, keys: [run] },
+  ] }
+  const mark = (operation: string, at: number, event: string, fields: object) =>
+    ({ source: 'local', run, operation: deliveryKey(operation), at, event, kind: 'build', ...fields })
+  const queued = (op: string, at: number, retry = false) => mark(op, at, 'local-queued', { retry })
+  const start = (op: string, at: number, mode: string) => mark(op, at, 'local-start', { mode })
+  const end = (op: string, at: number, reason: string) => mark(op, at, 'local-end', { reason })
+  const events = [
+    row, { ...row, event: 'plan-wait', at: 101 }, { ...row, event: 'plan-start', at: 111 },
+    queued('first', 120), start('first', 130, 'limited'), end('first', 190, 'failed'),
+    queued('second', 135), end('second', 175, 'queue-timeout'),
+    queued('retry', 200, true), start('retry', 230, 'limited'), end('retry', 270, 'passed'),
+    queued('new-round', 300), start('new-round', 300, 'bypass'), end('new-round', 400, 'passed'),
+    queued('lost', 410), end('no-start', 450, 'passed'),
+    { ...row, event: 'pr-start', at: 500, pr: 1, round: 1, head, base },
+    { source: 'author', event: 'merged', run, at: 600, pr: 1, head },
+    queued('later', 700),
+  ]
+  const [group] = report(study, events).groups
+  const { build, wsl } = group.localChecks
+  assert.equal(group.observedTimeoutRate, 1)
+  assert.equal(group.phasesMs.wait.median, 10)
+  assert.equal(group.incompleteWaits, 0)
+  assert.equal(group.ciReruns.n, 0)
+  assert.equal(group.elapsedMs.median, 500)
+  assert.equal(build.attempts, 5)
+  assert.equal(build.incomplete, 2)
+  assert.deepEqual(build.modes, { limited: 2, disabled: 0, bypass: 1 })
+  assert.deepEqual(build.waitMs, { n: 4, median: 20, p95: 40 })
+  assert.deepEqual(build.durationMs, { n: 3, median: 60, p95: 100 })
+  assert.equal(build.retryRate, 1 / 5)
+  assert.equal(build.timeoutRate, 1 / 5)
+  assert.equal(wsl.retryRate, null)
+  assert.equal(validTiming({ ...queued('first', 140), argv: ['secret'] }), false)
+  assert.equal(validTiming(start('first', 140, 'arbitrary')), false)
+  assert.equal(validTiming(end('first', 140, '/tmp/secret')), false)
 })

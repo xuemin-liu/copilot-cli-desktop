@@ -81,6 +81,8 @@ Use the verification depth in the launch brief. The standalone default is **Veri
 
 ## 4. Assess an exact revision
 
+For the optional local limits pilot, check `local-check.mjs status` with Node from the installed `COPILOT_DESKTOP_PR_TOOLS` when available. Only in participating sessions with shell access, wrap each eligible command independently as `node "<tools>/local-check.mjs" build -- npm run build`, then `electron -- node <check-script>` or `wsl -- node <check-script> <distribution>` with the same launcher. Split compound scripts into their required steps. Never wrap AI work, reviewer waits or CI. Keep existing trust, environment and validation rules. Follow one background job through completion without launching duplicates. Queue time consumes the round budget. Exit 75 with `Command not started` means incomplete validation. Report timeouts or unthrottled fallback. Never reuse another session’s results.
+
 1. Record the PR's open/closed state, source repository/branch, exact full `head` SHA, and actual `base` branch/SHA (never assume `main`), plus the current watermark of reviews, inline comments/threads, and conversation comments before starting your review.
    - Read the exact source and target branch tips in their verified repositories before reviewing and again before posting. PR metadata such as `pull.base.sha` may lag. Use the current target branch tip for `Reviewed base`, never the merge base. In a Desktop-managed seat, if either branch or tip changes, report that to the host and stop your turn. Do not switch revisions or submit an approval for a different pair.
 2. For an eligible revision, use or create an isolated detached worktree without touching the user's checkout:

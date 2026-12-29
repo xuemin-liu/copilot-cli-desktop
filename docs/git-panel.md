@@ -20,8 +20,20 @@ Each Git view retains its repository selection, commit draft, and diff selection
   starts or finishes working), when the window regains focus, and every 20 seconds as a fallback. **↻** rescans the folder.
 - **Diff.** Select a file to see its diff, coloured by line. Untracked files are shown as all-added. Binary files, folders
   and very large files show a notice instead of content. **Whole file** in the diff header switches between the changes
-  with a few lines around them and the whole file with its changes in place; the choice is remembered. The panel still
-  shows at most 4,000 lines.
+  with a few lines around them and the whole file with its changes in place. The panel remembers your choice.
+- **Notes only.** Choose **Notes only** in the diff header, or above the diff of a file in a commit, to read the AI notes without
+  the code. They follow the order of the code, and **Code** under a note unfolds the lines that it explains. A change without a note
+  is listed as **Not explained**. Asking, **This is wrong** and the other note actions work as usual. The choice stays for every file
+  and repository. To comment on a line, or to ask about code without a note, switch **Notes only** off again.
+- **Whole file navigation.** Use **Previous change** and **Next change** beside the toggle to cycle through blocks of
+  edits. A replacement counts as one change. The count follows you as you scroll. When no edit is in view, the
+  counter shows the total. Next jumps to the first edit below and Previous to the last one above, wrapping at the ends.
+  The bar beside the scrollbar marks additions in green, deletions in red and replacements in blue. Click a marker
+  to jump, or click it again to cycle through nearby changes that share a marker. With the bar focused, use Up, Down,
+  Home or End to navigate and Enter or Space to return to the selected change. Navigation works for staged and
+  unstaged diffs in both docked and detached Git panels. Only displayed, numbered changes count. The panel shows
+  at most 4,000 lines. If all edits fall outside the displayed portion, or a combined conflict diff has no numbered
+  lines, the navigation controls stay hidden.
 - **Keyboard and path filter.** Left and Right switch repository views. In Changes, filter by any part of a path, including the old name of a renamed file. Down from the filter opens the first match. Up, Down, Home and End move through files. Hold Ctrl (Cmd on macOS) to move focus without changing the selection, then release the modifier and press Space to toggle a file or Shift+Space to select a range in its group. Escape from the filter or a file clears the filter and returns focus to search. Group actions apply to the files shown in that group.
 - **History.** Select a commit to see its message and changed files, then select a file for its read-only patch. Merge commits show changes against their first parent. At a shallow boundary, the message stays available and the panel identifies the parent needed to show changes. The latest commits, 50 at a time. Every page starts from the same commit. When the panel detects a new branch tip, History reloads from that tip. If fetching more ancestry changes the order of an existing page in a shallow clone, History restarts at the first page. **Load more** waits for the page in flight, so a double click never lists a
   commit twice or skips one.
@@ -303,24 +315,30 @@ an idle Linux Copilot prompt on screen before attaching a line. During a turn, o
 command, Enter goes through unchanged. Use **Add to prompt** beside the selected line to paste the excerpt manually
 when the CLI is ready. Other WSL CLIs always use that manual action. All eligible WSL sessions can paste diffs,
 comments and commit-message requests for review. Unattended automatic tasks remain unavailable in WSL. **Ask**,
-**Confirm & Send** and **Add notes** can send directly to an idle, empty Copilot prompt in a docked WSL session.
+**Confirm & Send**, **This is wrong**, **Add notes** and **Explain all changes** send directly to an idle, empty prompt
+of every CLI in a docked WSL session.
 
 - **Add to prompt** puts the selected diff in the prompt box of the active session. Nothing is sent: review it and press
   Enter. The text is kept under 11,000 characters and says how many lines were left out. With **Whole file** on, it still
   adds the changes with their usual context, not the whole file.
 - **Ask about one line.** Select **+** beside an added, deleted or context line, type your question and choose **Ask** or press Enter.
   Shift+Enter or Alt+Enter starts a new line. Esc cancels the edit.
-  Desktop sends the question with the file, line number and nearby code to the active Copilot session. It uses the old
+  Desktop sends the question with the file, line number and nearby code to the active session, whichever CLI it runs. It uses the old
   number for a deletion. You can also open **✎** and ask without changing the saved comment. The question and answer
   appear under that line, in an existing matching thread if there is one. Choose **Ask follow-up** to continue or
   **Remove** to delete the thread. Desktop keeps these conversations in its app data, outside your repository.
-  If a running Copilot session has no Git notes helper, **Ask** is disabled. When the shortcut says to read the
+  If a running session has no Git notes helper, **Ask** is disabled. When the shortcut says to read the
   reply in the CLI, Enter sends there directly. That shortcut does not create an inline conversation.
-- **If Ask cannot send.** Use a docked Git panel with a running local or WSL Copilot session. Desktop checks the
+- **If Ask cannot send.** Use a docked Git panel with a running session on this computer or in WSL. Desktop checks the
   displayed diff and waits for the paste to appear in an idle, empty prompt before pressing Enter. If the prompt is
   busy or already contains text, your draft stays in the editor for **Retry**. If the diff changes, copy the draft
   and select the line again. If the panel says **Submission unconfirmed**, check the CLI prompt before retrying.
   A copy may already be there. Retry uses the original question so a late answer can still reach it.
+- **After a WSL slash command.** Let the command finish and close any open menu. If Desktop can see an empty
+  prompt but is unsure which conversation is active, **Ask** checks the running Linux session again. If the
+  check fails, review the reason in the Git panel, return to the original conversation and choose **Retry**.
+  Desktop never repeats the question automatically. The app log records which checks failed without including
+  your question, notes, code or terminal text.
 - **Review a question before sending.** Choose **Add to prompt** in the line editor to save a comment and put it with
   the selected code in the CLI prompt. Press Enter there to send. **Add comments to prompt** includes this comment
   again along with the others saved for the file.
@@ -352,30 +370,97 @@ comments and commit-message requests for review. Unattended automatic tasks rema
 
 For notebook-style code review without cluttering source files with excessive comments, Desktop's Git diff panel lets
 an eligible CLI session attach explanatory **AI Notes** directly to changed lines or small code blocks, stored outside
-your repository under Desktop's app data.
+your repository under Desktop's app data. By default, Desktop asks the CLI to write in plain English. It asks for new
+and refreshed notes to explain why the code matters first, and for replies to answer your question before giving reasons.
 
 - **Add notes from the CLI or diff header.** Open a file in the Git diff panel and either ask the CLI (for example,
-  *“add notes to the current file”*) or click **Add notes** in the diff header. The CLI inspects the open diff via
-  `COPILOT_DESKTOP_GIT_NOTES_HELPER` (`current`), adds focused notes for each distinct changed hunk or logical block
-  (up to 50 notes per `add` call, splitting larger diffs across additional calls), skips code ranges that already have an
-  anchored AI note, and leaves source files untouched. Line questions can coexist with AI notes on the same code.
+  *“add notes to the current file”*) or click **Add notes** in the diff header. The CLI inspects the diff via
+  `COPILOT_DESKTOP_GIT_NOTES_HELPER` (`list` with the ID of your request, or `current`), adds focused notes for each
+  distinct changed hunk or logical block (up to 50 notes per `add` call, splitting larger diffs across additional calls),
+  skips code ranges that already have a current AI note, and leaves source files untouched. Line questions can coexist with AI notes on the same code.
+- **Explain all changes.** Choose **Explain all changes** above the file list, or ask in the chat, for example *“explain all my
+  uncommitted changes in the Git panel”*. No file has to be open. The session writes a short summary and notes for each file, staged and
+  unstaged. **What changed** then shows the summary and how many changes the notes explain. One change is one unbroken run of
+  added and deleted lines. **Not explained** lists the rest by file, also binary, withheld and too large files with the reason. Click a
+  file to open it. The count comes from Desktop, not from the session. If the files change later, the summary says so. Staging alone does not count
+  as a change, except for a renamed file, one that also has unstaged changes, or a new text file that Git treats as binary or that is
+  close to the size limit of 512 KB. An edited binary or too large file, or one past the
+  limit, is only seen by its size and time, so the summary then says that the files may have changed.
+  From the chat, a session that runs in a linked worktree starts with that worktree. One request covers up to 300 files. With
+  more than 50 changed files, choose **Check files** to count them.
+- **Explain a commit.** In **History**, select a commit. It has its own **What changed** with a summary, a count and **Explain this
+  commit**. You can also ask in the chat, for example *“explain the last commit in the Git panel”*. The chat can reach the last 10 commits of the
+  repository that the session works in, and the button any commit. Open a file of the commit to read its notes on the diff and to ask about them.
+  - Notes written before the commit move to it, with their conversations, when you open the commit in **History** or a session opens it. A
+    note moves only if the commit contains its lines in exactly one place, no other note of the commit covers them, and they are no longer
+    uncommitted, staged or not. In a file whose changes are longer than 4,000 lines this cannot be told. Others stay under **Changes**.
+    The summary of the uncommitted changes does not move, because it can describe more than one commit.
+  - Notes belong to one commit ID. An amended or rebased commit starts without the notes of the old one.
+  - Each commit has its own notes limits. With more than 200 explained commits in a workspace, those untouched for the longest time lose their
+    notes, but never one with a conversation or one that you opened since Desktop started.
+- **Long diffs are read in pages.** The session is told how many pages there are and can only add notes to pages it has read.
+- **Written for reading without the code.** Each note is asked to say in plain words what behaves differently now, what
+  could break or who is affected, and which test or command was run with its result, or “Not tested”. The session that
+  made the change knows this best. Another session can only report what it can see.
+- **Look at something else meanwhile.** A request stays on the file, side and view you clicked. You can open another file,
+  switch session, hide the Git panel or close its tab, also in WSL, and the notes are still saved for that file. The
+  request ends when the session ends, when the workspace is removed or its WSL setup changes, or after 30 minutes without use.
 - **Add notes sends the request for you.** The session writes the notes, so the request appears in its terminal like any
-  prompt, and its usual approvals apply. In a docked panel Desktop types it and presses Enter by itself, for Copilot on this
-  computer and in WSL, and for Claude Code, Codex and Antigravity on this computer. It does so only when the session is idle
+  prompt, and its usual approvals apply. In a docked panel Desktop types it and presses Enter by itself, for Copilot, Claude Code,
+  Codex and Antigravity, on this computer and in WSL. It does so only when the session is idle
   with an empty prompt box, and only after it sees the request in that box. Otherwise the request is left in the prompt box
   and a message says why: the session is busy, the box already has text, the prompt could not be recognized, or the Git tab is
-  in its own window. Press Enter to send it. If you switch file or session meanwhile, nothing is submitted.
+  in its own window. Press Enter to send it. If you switch session before Desktop presses Enter, nothing is submitted.
   Keys you type during this moment are passed on after the request, or shown above the terminal to copy if it could not be confirmed.
+- **Find a conversation after an edit.** A note stays with its code when Desktop can verify the original lines or
+  find a single exact match. Other conversations appear in collapsed groups below the diff. Expand a group to
+  scroll through it separately. **Outside this view** offers **Show in Whole file** when Desktop can verify the
+  original location. This jump leaves your saved view preference and any draft follow-up intact.
+- **Reattach a conversation.** Expand **Check location** for changed or ambiguous code, or **Archive · missing code**
+  for ranges that could no longer be found. Choose **Reattach**, select new or deleted lines, enter the first and last
+  line numbers and check the preview. **Confirm reattachment** keeps the explanation and conversation together.
+  After staging or unstaging, look for a group labelled with the previous side if a thread could not move with its code.
+- **Outdated explanations are replaced.** When the explained code changed, a new note for those lines takes the old one's
+  place and keeps the old text under **Previous explanations** (up to five). A note with a question, or whose code moved elsewhere,
+  is never replaced. Reattach that one yourself.
+- **Refresh notes** asks the session to explain uncovered additions and deletions. Current notes and possible matches are skipped.
+  To update one explanation, reattach it first if needed, then choose **Regenerate** on the inline note. Questions
+  and answers stay in place. **Previous explanations** holds up to five earlier versions. At that limit Desktop
+  disables regeneration to keep every version. The same terminal checks apply as for **Add notes**. Start a new
+  refresh if the diff changes or 30 minutes pass.
+- **Clear notes and questions** asks you to confirm the count for the current side, including hidden conversations,
+  archived notes and earlier explanations. The separate clear button for the previous side affects only that group.
 - **Ask follow-up questions inline.** Click **Ask** or **Ask follow-up** on an AI Note, type your question and press
   Enter or choose **Confirm & Send**. Ctrl+Enter (Cmd+Enter on Mac) also confirms. Shift+Enter or Alt+Enter starts
-  a new line. Esc cancels the question. The same checks apply as for a line question. For other local CLIs and
-  detached local Git windows, the AI Note editor offers **Add to prompt** for manual submission.
+  a new line. Esc cancels the question. The same checks apply as for a line question. **Add to prompt** is offered in
+  detached local Git windows, and beside **Confirm & Send** for Claude Code, Codex and Antigravity. Use it if Desktop cannot
+  recognize the prompt box of a newer version.
+- **Say what is wrong.** Choose **This is wrong** on an AI Note or a question, write what should happen instead, and choose **Ask for a fix**.
+  The session checks your point, changes the code only if you are right, runs the tests that cover it and answers on the note. It is told not to
+  commit or stage. The note then moves to the changed lines with a new explanation, and the earlier one stays under **Previous explanations**.
+  Desktop only moves a note to lines that the current diff shows. If the answer names no such lines, the conversation stays readable below the diff.
+  - This works for every CLI on this computer and in WSL.
+  - A session that can only read files refuses, such as a **Restricted** one, one started in plan mode, a side chat or a reviewer.
+    Desktop does not see a mode that you change inside the CLI.
+  - On a commit, the fix is made in your current files. The commit and its note stay as they are.
+- **Keep a draft.** A follow-up you have typed stays on its note while you look at other files.
 - **Waiting for a reply.** A sent question stays pending until the CLI calls the Git notes helper’s `reply` command
   with the thread and question IDs. A reply printed only in the terminal cannot update the panel. If the helper fails,
-  you can ask the same session to retry the helper call or remove the pending question.
-- **Host and WSL workspaces.** Supported for eligible Host CLI sessions (Copilot, Claude Code, Codex, Antigravity) and
-  native WSL Copilot sessions (via the WSL session tools socket relay). Detached Git windows stay disabled for WSL
-  sessions.
+  you can ask the same session to retry the helper call or remove the pending question. If that session's tab is closed,
+  the question says so. Remove it and ask again.
+- **New conversations in WSL.** **Add notes** and **Ask** keep working in the same tab after `/new`, `/clear` or `/cwd`. Browser,
+  terminal and desktop tools still need the original conversation there.
+- **When the limit is reached.** A workspace holds 500 notes and a file 100. A new note then takes the place of the oldest AI
+  note without a conversation in another file. Conversations are never removed for you. If only those are left, the panel
+  says so, and **Review conversations** shows them by file, where you can clear them.
+- **Only you remove a conversation.** The CLI can delete its own explanations when asked, but not a note with questions.
+- **Host and WSL workspaces.** Supported for eligible sessions of Copilot, Claude Code, Codex and Antigravity on this computer
+  and in WSL, where the CLI must be a Linux version. Detached Git windows stay disabled for WSL sessions.
+  - Codex in WSL and on Windows uses its own notes tools, because it blocks the shell helper or asks before each use. If Codex
+    did not accept them when it started, the panel says so in WSL, and on Windows Codex falls back to the helper. Update Codex
+    or check its MCP support, then restart the session. Deleting a note needs your approval.
+  - Notes do not work in WSL with Claude Code’s shell sandbox (`/sandbox`) or Antigravity’s `--sandbox` option, or in a
+    session that started in plan mode or with a read-only sandbox.
 - **Privacy and safety.** Notes never modify source files. Sensitive paths (`.env*`, `*.pem`, `*.key`, etc.) and
   multiline private keys (classified independently across old and new file streams) are withheld/redacted from diff
   excerpts, stored quotes, note text, and prompts. All note content is rendered as plain text.
@@ -387,7 +472,8 @@ your repository under Desktop's app data.
 - **When code is withheld.** The panel explains why. The helper's `current` result has `diff: null` and a
   `withheldReason` such as `whole-file-truncated` or `snapshot-mismatch`. Only a sensitive path sets `sensitive`.
   A display, verification or annotated-output limit sets `truncated`. Never guess missing anchors. Previously
-  redacted notes have no saved quote, so they cannot follow moved code by matching its text.
+  redacted notes have no saved quote. They stay on their original lines while those lines remain visible and
+  redacted. Desktop can compare a masked quote in place, but it never uses one to move a conversation automatically.
 - **Retry verification.** If Git could not read the file or the two reads disagree, choose **Rescan repositories**
   (↻) to retry even if the file has not changed. A staged copy and its modified source can share line numbers.
   In that case the helper reports `ambiguous-lines` because a note could point to either file.
@@ -435,6 +521,14 @@ folder. Then:
   too when every commit on it is also on another local or remote-tracking branch and keeping it otherwise; after a
   confirmation when it has changes, moving the folder to the Recycle Bin. A locked worktree, an existing worktree
   the session was started in, and one another open tab runs in or was started in are left alone.
+- On Windows, macOS and Linux, a clean file list can still hide a paused rebase, patch application, merge,
+  cherry-pick, revert or bisect. Desktop checks the session worktree's own Git metadata and relevant shared
+  locks, including after a confirmation or a wait for cleanup. If an operation appears unfinished or the
+  check is inconclusive, Desktop skips removal. Run `git status` in the indicated worktree and decide whether
+  to finish or abort the operation. Stop other programs writing to the checkout before closing it.
+  Those programs can still change Git state between a check and removal. If cleanup stops after a move
+  to the Trash or Recycle Bin, check the reported registration and restore the folder to its original
+  location before resuming work.
 
 A worktree shares the main repository's settings and hooks but is reviewed on its own: if the
 repository's config names programs, the worktree asks for the same review before it is read.
@@ -542,9 +636,16 @@ error and is never opened. This is checked again before every command, not only 
 - `pnpm git:check` runs the real main process and the real bridge against throwaway repositories.
 - `pnpm git-panel:check` renders the real panel in Electron against a real service and saves screenshots under
   `test-results/git-panel/`.
+- After building, `node scripts/git-panel-check.mjs --refresh-notes` checks long threads, independent scrolling,
+  view changes, reattachment, regeneration and selective clearing with a simulated CLI response.
 - After building, run `node scripts/git-panel-app-check.mjs --questions` for local Copilot or
   `node scripts/wsl-workspace-check.mjs Rocky10 --git-questions` for WSL Copilot. Both checks use a local model fixture
   and the real reply helper for added, deleted and context lines and a follow-up. Replace `Rocky10` with your distribution.
+  The WSL check also resumes a conversation and asks again after a slash command. Use a CLI without background
+  workflow polling, such as Copilot CLI 1.0.129, for that regression check.
+- On Windows, `node scripts/wsl-cli-notes-check.mjs Rocky10 claude` checks **Ask**, **Add notes**, **Explain all changes** and
+  **This is wrong** with the installed Linux Claude Code, and `… codex on-request` or `… codex never` with Codex. Use `Windows`
+  instead of the distribution for the CLI on this computer. Only the model is a stand-in.
 - On Windows, `node scripts/wsl-workspace-check.mjs Rocky10 --git-prompts` checks cursor context and **Add to prompt**
   with Linux Copilot and a local model fixture.
 - `pnpm git-panel-app:check` starts the whole app with a real Copilot CLI session and checks the header button,

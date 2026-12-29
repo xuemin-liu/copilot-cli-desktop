@@ -4,6 +4,8 @@ export interface TextViewer {
   highlight(text: string, language: string | null): string[]
   /** Markdown as sanitized HTML: no scripts, forms, styles or frames; pictures carry `data-file-src` and no `src`. */
   markdown(text: string): string
+  /** No HTML, files or remote resources. Links require deliberate activation. */
+  conversation(text: string): string
   /** A Jupyter notebook (the text of an .ipynb file) as sanitized HTML: Markdown cells rendered, code colored, saved text
    * and picture outputs shown. HTML and script outputs are never shown. Throws when the text is not a notebook or the
    * result would be too large. */

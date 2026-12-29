@@ -1,4 +1,5 @@
 import type { DeliveryTarget } from './deliver-pr.js'
+import { normalizeMeetingRoundTimeoutMinutes } from './meeting-settings.js'
 import type { TerminalPullDiscovery, TerminalPullPage, TerminalPullPreview } from './terminal-pr-preview-types.js'
 import type { ForgePullEvidenceSnapshot } from './pr-forge-evidence.js'
 import type { PrVerificationMode } from './pr-verification.js'
@@ -55,9 +56,21 @@ export interface PullCheck {
   pin: CodePin
   snapshot: ForgePullEvidenceSnapshot
   inspection?: Awaited<ReturnType<typeof import('./pr-review-launch.js').inspectReviewCommitAgentConfigs>>
+  /** Present when the live target is not the requested base, or the last accepted tip was already past it. */
+  advance?: import('./pr-review-retention.js').TargetAdvance
 }
 
 export const MAX_LINUX_REVIEW_STEPS = 12
+
+/** One limit across all source reads. The hub times out first so it can report
+ * missing replies. Retain the old ten-minute window for short rounds, then
+ * allow one minute for a late reply and one more for the worker to respond. */
+export function linuxMeetingBudget(request: Extract<WslRequest, { op: 'reviewer-turn' }>) {
+  if (request.turn.mode !== undefined && request.turn.mode !== 'meeting') return null
+  const roundMinutes = normalizeMeetingRoundTimeoutMinutes(request.roundTimeoutMinutes)
+  const workerMs = (Math.max(10, roundMinutes) + 1) * 60_000
+  return { workerMs, hostMs: workerMs + 60_000 }
+}
 
 export interface LinuxReviewTurn {
   hostHead?: string
@@ -259,6 +272,8 @@ export type WslRequest =
   | { op: 'profile-check'; worktrees: string[] }
   | { op: 'tools'; cli: SessionCli; sessionId: string | null; bundle: WslToolBundle; launchId?: string }
   | { op: 'desktop-current' }
+  /** One explicit inline Ask. No prompt, watcher, nonce or delivery recovery. */
+  | { op: 'git-question-readiness' }
   | { op: 'meeting'; launchId?: string; sessionId: string | null; cli: SessionCli }
   | { op: 'meeting-changes'; localReview?: LocalReview }
   | { op: 'local-pin'; local: LocalReview }
@@ -269,10 +284,10 @@ export type WslRequest =
   | { op: 'reviewer-open'; pin: LinuxReviewPin; local: LocalReview; reviewer: ReviewerEntry }
   | { op: 'reviewer-open'; code: CodePin | null; reviewer: ReviewerEntry; hostHead?: string }
   | { op: 'code-pin'; target?: DeliveryTarget; beforePush?: CodePin }
-  | { op: 'pull-check'; pull: LinuxPull; inspect?: boolean; metadata?: boolean; handoff?: boolean }
+  | { op: 'pull-check'; pull: LinuxPull; inspect?: boolean; metadata?: boolean; handoff?: boolean; advancedFrom?: string; checkMerge?: boolean }
   | { op: 'workflow-pull-check'; pull: LinuxPull }
   | { op: 'pull-publish'; pull: LinuxPull; actor: string; body: string }
-  | { op: 'reviewer-turn'; turn: LinuxReviewTurn }
+  | { op: 'reviewer-turn'; turn: LinuxReviewTurn; roundTimeoutMinutes?: number }
   | { op: 'reviewer-close' }
   | { op: 'review-revision'; deliveryBranch?: string; meeting?: boolean }
   | { op: 'clis' }
@@ -281,6 +296,7 @@ export type WslRequest =
   | { op: 'usage'; cursor: import('./wsl-usage.js').UsageCursor | null }
   | { op: 'quota'; cli: 'copilot' | 'codex'; check?: string }
   | { op: 'session-title'; source: LinuxSwitchSource }
+  | { op: 'conversation-view'; source: LinuxSwitchSource; project: string }
   | { op: 'antigravity-fork'; sourceId: string; launchId: string }
   | { op: 'session-folder' }
   | { op: 'session-export'; source: LinuxSwitchSource }
@@ -343,6 +359,7 @@ interface Responses {
   'profile-check': WslProfileCheck
   tools: WslToolFolder
   'desktop-current': WslDesktopProof
+  'git-question-readiness': Pick<WslPromptStatus, 'identity' | 'idle'> | 'partial' | 'more' | null
   meeting: string
   'prompt-status': WslPromptStatus | 'partial' | 'more' | null
   'meeting-changes': string
@@ -369,6 +386,7 @@ interface Responses {
   usage: import('./wsl-usage.js').UsagePage | null
   quota: import('./wsl-linux-quota.js').LinuxQuota | null
   'session-title': string | null
+  'conversation-view': import('./conversation-view.js').ConversationView
   'antigravity-fork': string
   'session-export': SessionTransfer | null
   'transfer-ready': boolean
@@ -415,7 +433,7 @@ export const trustActions: readonly TrustAction[] = ['isTrusted', 'trust', 'areI
 export const wslGitWrites = new Set(['stage', 'unstage', 'commit', 'commit-selected', 'discard', 'sync', 'branch', 'amend'])
 export const wslTurnReads = new Set(['turns', 'turn-files', 'turn-diff'])
 export const wslGitCommands = new Set([...wslGitWrites, ...wslTurnReads, 'open', 'close', 'rescan', 'trust', 'status', 'diff', 'notes-diff', 'branches', 'worktrees',
-  'head-commit', 'log', 'log-page', 'commit-details', 'commit-diff', 'cancel'])
+  'head-commit', 'log', 'log-page', 'commit-details', 'commit-diff', 'commit-notes-diff', 'cancel'])
 
 /**
  * As many session worktrees as one workspace's Git panel follows: one for every session tab that can be open, so none

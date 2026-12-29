@@ -71,6 +71,22 @@ async function setup() {
       return store.rules()[0]!
     } }
 }
+test('an opened PR observation write failure cannot be mistaken for an offline source',async()=>fixture(async h=>{
+  const {DatabaseSync}=await import('node:sqlite')
+  await h.rule()
+  const db=new DatabaseSync(join(h.dir,'rules.sqlite'))
+  try{
+    db.exec("CREATE TRIGGER broken BEFORE INSERT ON observations BEGIN SELECT RAISE(ABORT,'private details'); END")
+    h.open(1)
+    await h.tick()
+    assert.deepEqual(h.store.polling(),{stopped:'Automation storage',reason:'Desktop could not read, verify or save automation records.',lastPoll:null,retries:[],pauseSaved:false})
+    assert.deepEqual(h.started,[])
+    db.exec('DROP TRIGGER broken')
+    h.reopen();await h.tick();await h.tick()
+    assert.deepEqual(h.started,[key(1)])
+  }finally{db.close()}
+}))
+
 const key = (number: number) => `github/owner/repo/pull/${number}`
 
 test('only pull requests opened after activation by an allowed author start, once each', async () => fixture(async h => {
@@ -127,6 +143,31 @@ test('a manual PR review reports a slot lost during revalidation without consumi
   h.host.api = api
   h.host.ready = () => true
   await h.store.startPreview(preview.id)
+  assert.deepEqual(h.started, [key(1)])
+}))
+
+test('a queued pull that becomes a draft waits for discovery with a two-minute floor', async () => fixture(async h => {
+  await h.rule()
+  h.host.ready = () => false
+  const pull = h.open(1)
+  await h.tick()
+  h.host.ready = () => true
+  pull.draft = true
+  await h.tick(1)
+  const since = h.host.now!()
+  const due = () => h.store.previewViews(h.store.views())[0]?.nextRetryAt
+  h.store.setSchedule({ automationRuleLimit:20, automationDiscoverySeconds:600, automationRetrySeconds:30 })
+  assert.equal(due(), since + 600_000)
+  const reads = h.reads()
+  await h.tick(120_000)
+  assert.equal(h.reads(), reads)
+  h.store.setSchedule({ automationRuleLimit:20, automationDiscoverySeconds:60, automationRetrySeconds:600 })
+  await h.tick(1)
+  assert.equal(due(), since + 240_001)
+  pull.draft = false
+  await h.tick(60_000)
+  assert.equal(h.started.length, 0)
+  await h.tick(60_000)
   assert.deepEqual(h.started, [key(1)])
 }))
 
@@ -452,6 +493,8 @@ test('a poll queued behind a failed PR recheck respects the new source retry tim
   release()
   await Promise.all([first, poll])
   assert.equal(calls, 1, 'the queued poll makes no new request during backoff')
+  // A source outage at the final recheck must not inherit a longer transient launch delay.
+  h.store.setSchedule({ automationRuleLimit:20, automationDiscoverySeconds:60, automationRetrySeconds:3600 })
   assert.equal(h.store.rules()[0]!.health, 'source unavailable')
   h.host.api = api
   h.host.launch = launch
@@ -599,7 +642,12 @@ test('a queued pull request that becomes a draft keeps its place and is not read
   await h.tick()
   h.host.ready = () => true
   pull.draft = true
+  let published = h.store.views()[0]!.status!
+  h.host.changed = () => { published = h.store.views()[0]!.status! }
   await h.store.tick()
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.deepEqual(published.queue[0]?.reasons, ['draft'])
+  assert.equal(published.queue[0]?.retryAt, h.host.now!() + 120_000)
   const reads = h.reads()
   await h.store.tick(); await h.store.tick()
   assert.equal(h.reads(), reads, 'waiting costs no GitHub request')
@@ -608,6 +656,9 @@ test('a queued pull request that becomes a draft keeps its place and is not read
   pull.draft = false
   await h.tick()
   assert.deepEqual(h.started, [key(1)])
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.deepEqual(published.queue, [])
+  assert.deepEqual(published.launching, [])
 }))
 
 test('a queued pull request closed before its start goes stale and does not start when it reopens', async () => fixture(async h => {

@@ -164,6 +164,94 @@ test('main tagging waits for all CI platforms and only runs on opted-in main pus
   assert.doesNotMatch(JSON.stringify(release.steps), /pnpm install|download-artifact/)
 })
 
+test('CI runs every part of the unit tests on every system, and everything else once per system', async () => {
+  const ci = load(await readFile('.github/workflows/ci.yml', 'utf8')) as {
+    jobs: { test: {
+      strategy: { matrix: { include: { os: string; shard: number; shards: number }[] } }
+      steps: { name?: string; uses?: string; if?: string; run?: string }[]
+    } }
+  }
+  const { strategy, steps } = ci.jobs.test
+  const { include } = strategy.matrix
+  assert.deepEqual([...new Set(include.map(entry => entry.os))].sort(), ['macos-latest', 'ubuntu-latest', 'windows-latest'])
+  for (const { os } of include) {
+    const entries = include.filter(entry => entry.os === os)
+    assert.deepEqual(entries.map(entry => `${entry.shard}/${entry.shards}`), entries.map((_, index) => `${index + 1}/${entries.length}`), os)
+  }
+
+  const everyPart = steps.filter(step => step.name && !step.if?.includes('matrix.shard == matrix.shards'))
+  assert.deepEqual(everyPart.map(step => step.name), ['Enable pinned pnpm', 'Install dependencies', 'Build', 'Unit tests'])
+  assert.ok(everyPart.every(step => step.if === undefined))
+  // The same command as `pnpm test`, with the part before the file pattern: Node ignores it after the pattern.
+  const { scripts } = JSON.parse(await readFile('package.json', 'utf8')) as { scripts: Record<string, string> }
+  const [build, once, all] = scripts.test!.split(' && ')
+  assert.deepEqual([build, once], ['npm run build', 'npm run test:scripts'])
+  assert.equal(everyPart.at(-1)!.run, all!.replace(' --test ', ' --test --test-shard=${{ matrix.shard }}/${{ matrix.shards }} '))
+  assert.equal(steps.find(step => step.name === 'Script tests')?.run, 'corepack pnpm test:scripts')
+})
+
+test('GUI pilots report raw outcomes only on the final Windows and Linux shards and stay advisory', async () => {
+  type Step = ReleaseStep & {
+    name?: string
+    id?: string
+    run?: string
+    env?: Record<string, string>
+    'continue-on-error'?: boolean
+    'timeout-minutes'?: number
+  }
+  const ci = load(await readFile('.github/workflows/ci.yml', 'utf8')) as {
+    jobs: { test: { env: Record<string, string>; steps: Step[] } }
+  }
+  const { steps, env } = ci.jobs.test
+  const timer = steps.findIndex(step => step.id === 'pilot_timer')
+  assert.ok(timer >= 0)
+  const [start, links, gui, report, upload, pack] = steps.slice(timer)
+  assert.ok(start && links && gui && report && upload && pack)
+  const both = "(runner.os == 'Windows' || runner.os == 'Linux') && matrix.shard == matrix.shards"
+  assert.equal(start.if, both)
+  assert.match(start.run!, /GITHUB_OUTPUT.*start=.*Date\.now/)
+  assert.equal(links.id, 'links')
+  assert.equal(links.if, "runner.os == 'Windows' && matrix.shard == matrix.shards")
+  assert.equal(links.run, 'corepack pnpm links:check')
+  assert.equal(gui.id, 'parallel_gui')
+  assert.equal(gui.if, "runner.os == 'Linux' && matrix.shard == matrix.shards")
+  assert.match(env.GUI_CLI_VERSION!, /^\d+\.\d+\.\d+$/)
+  assert.ok(gui.run!.includes('"@github/copilot@$GUI_CLI_VERSION"'))
+  assert.match(gui.run!, /tool-window-check\.mjs --desktop-control/)
+  assert.equal(pack.name, 'Package (unsigned)')
+  for (const step of [start, links, gui, report, upload]) {
+    assert.ok(step.name)
+    assert.equal(step['continue-on-error'], true, step.name)
+    assert.equal(step['timeout-minutes'], step === links || step === gui ? 5 : 1, step.name)
+    assert.ok(!step.run?.includes('${{'))
+  }
+  for (const step of steps.filter(s => s.uses)) assert.match(step.uses!, /@[a-f0-9]{40}$/)
+  assert.equal(steps.find(s => s.uses?.startsWith('actions/checkout@'))?.id, 'checkout')
+  assert.equal(steps.find(s => s.uses?.startsWith('actions/setup-node@'))?.id, 'node')
+  assert.equal(report.id, 'pilot_report')
+  assert.equal(report.if, `always() && ${both} && steps.checkout.outcome == 'success' && steps.node.outcome == 'success'`)
+  assert.equal(report.run, 'node scripts/gui-pilot-report.mjs')
+  assert.deepEqual(report.env, {
+    LINKS_OUTCOME: '${{ steps.links.outcome }}',
+    PARALLEL_GUI_OUTCOME: '${{ steps.parallel_gui.outcome }}',
+    PILOT_START: '${{ steps.pilot_timer.outputs.start }}',
+    JOB_STATUS: '${{ job.status }}',
+    PR_HEAD_SHA: '${{ github.event.pull_request.head.sha }}',
+  })
+  const release = await releaseJobs('release.yml')
+  const pin = release.build!.steps!.find(step => actionName(step) === 'actions/upload-artifact')!.uses
+  assert.equal(upload.uses, pin)
+  assert.equal(upload.if, `always() && ${both} && steps.pilot_report.outcome == 'success'`)
+  assert.deepEqual(upload.with, {
+    name: 'gui-pilot-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}',
+    path: '${{ runner.temp }}/gui-pilot.json',
+    'if-no-files-found': 'error',
+    'retention-days': 21,
+  })
+  const manifest = JSON.parse(await readFile('package.json', 'utf8'))
+  assert.ok(manifest.scripts['test:scripts'].includes('scripts/gui-pilot-report.test.mjs'))
+})
+
 test('automatic publication is confined to pushed tags or exact CI dispatches and follows the verified builds', async () => {
   type Job = {
     needs: string

@@ -461,6 +461,9 @@ test('Linux desktop prompts require the launch PID, its sole lock and the exact 
   assert.equal(await tools.probe({ ...gitProbe, fresh: false }), null)
   assert.equal(await tools.probe({ ...gitProbe, nonce: message }), null)
   assert.equal(await tools.probe({ ...gitProbe, recover: true }), null)
+  assert.equal(await relay.gitQuestionReadiness(), null, 'Git readiness is restricted to the tools connection')
+  assert.deepEqual(await tools.gitQuestionReadiness(), { identity: verified.identity, idle: false },
+    'a Git question sees only the current history and activity')
   const checked = await tools.probe(gitProbe)
   assert.ok(checked && checked !== 'partial' && checked !== 'more' && checked.manualMatch && !checked.idle)
   const refuseOtherCommands = async () => {
@@ -602,6 +605,34 @@ test('Linux sh helper requires the bound caller and private socket, forwards no 
       assert.equal(refused.rejected, true)
       assert.match(refused.message, /enter \/cwd /)
     } finally { await tools.close() }
+    // Notes follow the process into a new conversation and another folder. Nothing else does, nor does another process.
+    const received: unknown[] = []
+    const notes = new LinuxSessionRelay(home, id, value => {
+      const { id, request } = value as { id: number; request: unknown }
+      received.push(request)
+      notes.answer(id, { ok: true, message: 'Received' })
+    }, 'copilot', { program: '', browserGuide: '' })
+    const notesFolder = await notes.open()
+    const caller = spawn('sleep', ['30'])
+    try {
+      await once(caller, 'spawn')
+      await writeFile(join(notesFolder, 'pid'), String(process.pid))
+      const { secret } = JSON.parse(await readFile(join(notesFolder, 'state.json'), 'utf8'))
+      const gitNotes = { kind: 'git-notes', request: { action: 'current' } }
+      const send = async (change: object) => JSON.parse(await exchange(join(notesFolder, 'socket'),
+        { secret, pid: caller.pid, sessionId: randomUUID(), args: [], tool: gitNotes, ...change }))
+      assert.equal((await send({})).ok, true)
+      assert.deepEqual(received, [{ tool: gitNotes, caller: 'process' }])
+      for (const change of [
+        { secret: 'x' }, { pid: process.ppid }, { pid: process.pid }, { pid: undefined },
+        { tool: { kind: 'terminal', request: { action: 'list' } } }, { tool: { kind: 'browser', command: 'tabs', args: [] } },
+        { tool: { kind: 'desktop', command: 'windows', args: [] } }, { tool: { kind: 'terminal', request: { action: 'list' } }, caller: 'process' },
+      ]) assert.equal((await send(change)).ok, false, JSON.stringify(change))
+      assert.equal(received.length, 1)
+    } finally {
+      caller.kill()
+      await notes.close()
+    }
     await rm(join(dir, 'workspace.yaml'))
     await rename(file, file + '.old')
     await writeFile(file, start + ask())

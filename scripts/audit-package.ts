@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
-import { listPackage } from '@electron/asar'
+import { extractFile, listPackage } from '@electron/asar'
 import { FuseState, FuseV1Options, getCurrentFuseWire } from '@electron/fuses'
 
 /**
@@ -25,7 +25,8 @@ const resourcesRoot = macApp ? join(unpackedRoot, 'Contents', 'Resources') : joi
 const asarPath = join(resourcesRoot, 'app.asar')
 const unpackedAsarRoot = join(resourcesRoot, 'app.asar.unpacked')
 
-const prTools = ['delivery-timing.mjs', 'local-review.mjs', 'local-review-snapshot.mjs', 'pr-forge.mjs', 'pr-seat-receipt.mjs', 'pr-poll.mjs', 'pr-revision.mjs', 'pr-approve.mjs', 'pr-verify.mjs']
+const prTools = ['delivery-timing.mjs', 'local-check.mjs', 'local-check-queue.mjs', 'local-review.mjs', 'local-review-snapshot.mjs',
+  'pr-forge.mjs', 'pr-seat-receipt.mjs', 'pr-poll.mjs', 'pr-revision.mjs', 'pr-approve.mjs', 'pr-verify.mjs']
 const skills = ['fix-pr', 'review-pr', 'review-and-fix-pr', 'review-meeting', 'review-and-fix-local', 'host-meeting', 'co-work', 'deliver-pr', 'work-issue', 'report-desktop-issue', 'create-desktop-skill-pack']
 for (const file of [...prTools, ...skills.map(name => `skills/${name}/SKILL.md`)]) {
   if (!existsSync(join(resourcesRoot, 'pr-workflows', file))) throw new Error('Packaged workflow resource missing: ' + file)
@@ -91,6 +92,24 @@ for (const name of ['wsl-worker', 'wsl-tool-helper']) {
   if (!archiveEntries.some(entry => entry.replaceAll('\\', '/') === `/dist/src/main/${name}.bundle.mjs`)) {
     throw new Error('Packaged application is missing ' + name)
   }
+}
+// Every window loads one of these. Each is bundled from src/preload/ and src/bridge/, whose unbundled output stays out.
+for (const name of ['preload', 'settings-preload']) {
+  if (!archiveEntries.some(entry => entry.replaceAll('\\', '/') === `/dist/src/preload/${name}.cjs`)) {
+    throw new Error('Packaged application is missing the preload script ' + name)
+  }
+}
+const unbundled = archiveEntries.map(entry => entry.replaceAll('\\', '/')).filter(entry => /^\/dist\/src\/bridge\/./.test(entry) || (/^\/dist\/src\/preload\/./.test(entry) && !entry.endsWith('.cjs')))
+if (unbundled.length > 0) throw new Error(`Packaged archive contains unbundled preload files: ${unbundled.join(', ')}`)
+// The app loads one styles.css, which the build puts together from src/renderer/styles/. The parts stay out, and a
+// styles.css that still names a part would leave the rules of that part out of the app without any error.
+const styleParts = archiveEntries.map(entry => entry.replaceAll('\\', '/')).filter(entry => /^\/dist\/src\/renderer\/styles(?:\/|$)/.test(entry))
+if (styleParts.length > 0) throw new Error(`Packaged archive contains the parts of styles.css: ${styleParts.join(', ')}`)
+if (!archiveEntries.some(entry => entry.replaceAll('\\', '/') === '/dist/src/renderer/styles.css')) {
+  throw new Error('Packaged application is missing styles.css')
+}
+if (/@import[^;\n]*\/styles\//.test(extractFile(asarPath, join('dist', 'src', 'renderer', 'styles.css')).toString('utf8'))) {
+  throw new Error('Packaged styles.css names a part of src/renderer/styles/ instead of holding its rules')
 }
 if (!archiveEntries.some(entry => entry.replaceAll('\\', '/').endsWith('/@xterm/headless/lib-headless/xterm-headless.js'))) {
   throw new Error('Packaged application is missing the main process terminal parser')

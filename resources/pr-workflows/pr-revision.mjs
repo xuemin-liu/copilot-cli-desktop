@@ -12,6 +12,19 @@ function branchName(ref) {
   return ref
 }
 
+// Whether the forge says the PR merges cleanly: true, false, or null while it is unknown. Its answer can still describe
+// a merge it tested against an older base, so callers that need the live pair must check that pair themselves.
+export function forgeMergeable(forge, pull) {
+  if (forge === 'gitlab') {
+    const { merge_status: status, detailed_merge_status: detail, has_conflicts: conflicts } = pull
+    if (conflicts === true || status === 'cannot_be_merged' || detail === 'conflict') return false
+    return status === 'can_be_merged' && !['need_rebase', 'checking', 'unchecked', 'preparing'].includes(detail) ? true : null
+  }
+  if (pull.mergeable === true) return true
+  // Gitea also answers false while it is still checking, after an error and for a draft. Gitee does not say what it means.
+  return forge === 'github' && pull.mergeable === false ? false : null
+}
+
 export async function readLiveRevision({ forge, repoPath, prNumber }, pull, get) {
   const gitlab = forge === 'gitlab'
   const project = encodeURIComponent(repoPath)
@@ -61,6 +74,6 @@ export async function readLiveRevision({ forge, repoPath, prNumber }, pull, get)
   // GitLab stores a separate, potentially older diff version. Its source branch wins too.
   if (!gitlab && head !== commit(pull.head.sha)) throw new Error('PR closed or changed. The PR head and source branch disagree. Refresh and retry.')
   // GitLab's diff_refs.base_sha is the merge base, not a target-tip observation.
-  const reportedBase = gitlab ? '' : commit(pull.base?.sha)
-  return { head, base, headRef, baseRef, reportedBase }
+  const reportedBase = gitlab ? '' : commit(current.base?.sha)
+  return { head, base, headRef, baseRef, reportedBase, mergeable: forgeMergeable(forge, current) }
 }

@@ -83,7 +83,7 @@ async function check(BrowserWindow, directory) {
         toolWindowState: async () => null, getState: () => firstFails(state),
         getTabSnapshot: async () => ({ data: '', sequence: 0 }), resizeTab: async () => {},
         reportSidebarView: async () => {}, setFocusedPeekTab: async () => {},
-        toolsState: async () => ({ global: { browserProfileId: 'default', overrides: 'shared', tabs: [] }, projects: [], connections: [] }), listSessionClis: async () => [],
+        toolsState: async () => ({ sequence: 1, global: { browserProfileId: 'default', overrides: 'shared', tabs: [] }, projects: [], connections: [] }), listSessionClis: async () => [],
         previewAgentSwitch: async () => ({
           token: 'token', title: 'Example', folder: '/project',
           transfer: { cli: 'claude', version: 1, partial: false, text: 'Notes' },

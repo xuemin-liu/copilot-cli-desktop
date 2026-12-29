@@ -34,6 +34,8 @@ import {
   type SessionCli,
 } from './session-cli.js'
 import type { TempReviewerSeat } from './pr-temp-reviewers.js'
+import { ReviewMoved } from './pr-review-revision.js'
+import { refreshReviewPause } from './main-review-pause.js'
 import { isValidSessionId } from './session-id.js'
 import type { DesktopState } from './types.js'
 import {
@@ -80,18 +82,20 @@ import { assertRunWindow } from './main-meeting-windows.js'
 import {
   broadcastState,
   deliveryTiming,
-  desktopConfig,
-  followups,
   getModelCatalog,
-  linuxReviews,
   meetingGitRunner,
   meetingReviewers,
-  prPosts,
   readReviewEvidence,
   tempReviewers,
   tieredReviews,
   wsl,
 } from './main.js'
+import {
+  desktopConfig,
+  followups,
+  linuxReviews,
+  prPosts,
+} from './main-variables.js'
 import { openAutomations } from './main-automation-launch.js'
 import { cleanupTempReviewerAreaOnly } from './main-reviewer-seats.js'
 
@@ -104,7 +108,7 @@ export function registerReviewIpc(): void {
     return readReviewEvidence(id, head)
   })
 
-  ipcMain.handle('desktop:temp-reviewer-action', async (event, groupId: unknown, action: unknown, payload?: unknown): Promise<DesktopState> => {
+  ipcMain.handle('desktop:temp-reviewer-action', async (event, groupId: unknown, action: unknown, payload?: unknown, expectedRound?: unknown): Promise<DesktopState> => {
     assertTrustedIpcSender(event)
     if (typeof groupId !== 'string' || !isValidSessionId(groupId)) throw new Error('Unknown temporary review group')
     const meetingGroup = meetingReviewers.group(groupId)
@@ -131,6 +135,14 @@ export function registerReviewIpc(): void {
       broadcastState()
       return snapshot(windowId)
     }
+    // A click from a superseded strip must not restart or remove a seat in its successor.
+    if (action === 'check-revision' || action === 'dismiss' || action === 'retry') {
+      if (expectedRound !== undefined && expectedRound !== group.round) return snapshot(windowId)
+      if (group.obsolete || action === 'check-revision') {
+        void refreshReviewPause(group, action === 'check-revision')
+        return snapshot(windowId)
+      }
+    }
     if (action === 'dismiss') {
       if (typeof payload !== 'string') throw new Error('Invalid reviewer seat')
       const { removed } = tempReviewers.dismissSeat(groupId, payload)
@@ -154,8 +166,14 @@ export function registerReviewIpc(): void {
       if (group.stage === 'starting' || !group.consentGranted) throw new Error('This run is still starting its reviewers. Retry once it has.')
       if (group.refs || group.deliveryTarget) {
         const { generation, lifecycle } = previous
-        await requireCurrentReview(group)
-        if (group.round !== retryRound || group.stage !== 'active' || !group.consentGranted
+        try {
+          await requireCurrentReview(group)
+        } catch (error) {
+          if (error instanceof ReviewMoved || group.obsolete || group.round !== retryRound) return snapshot(windowId)
+          throw error
+        }
+        if (group.obsolete || group.round !== retryRound) return snapshot(windowId)
+        if (group.stage !== 'active' || !group.consentGranted
           || group.requiredSeats.get(payload) !== previous || previous.generation !== generation || previous.lifecycle !== lifecycle) {
           throw new Error('Reviewer status changed while checking the PR. Read the latest status before retrying.')
         }
@@ -382,7 +400,7 @@ export function registerAutomationIpc(): void {
   ipcMain.handle('desktop:automation-pause',async(event,paused:unknown,projectId:unknown):Promise<void>=>{
     assertTrustedIpcSender(event)
     if(typeof paused!=='boolean'||(projectId!==undefined&&(typeof projectId!=='string'||!desktopConfig.profiles.some(p=>p.id===projectId))))throw new Error('Invalid pause control')
-    const request=++automaticPauseRequest,controller=openAutomations(),project=projectId as string|undefined
+    const request=++automaticPauseRequest,controller=openAutomations(paused),project=projectId as string|undefined
     if(paused)followups?.hold(project)
     else await followups?.rebaseline(project)
     if(request!==automaticPauseRequest)throw new Error('Pause changed while resuming; try again')

@@ -94,14 +94,10 @@ import {
 import {
   automationCloses,
   broadcastState,
-  deliveryError,
-  deliveryJournal,
   followUpConfirmations,
-  followups,
   guestDeps,
   guestMailbox,
   guestMcp,
-  mainWindow,
   meetingGitRunner,
   meetingHub,
   meetingOutbox,
@@ -109,17 +105,23 @@ import {
   meetingStartFailures,
   meetingTabTag,
   meetingWrites,
-  multipleDocuments,
   NATIVE_LOCAL_REVIEW,
   nativeHosts,
+  taskWarnings,
+  tempReviewers,
+  writeAppLog,
+} from './main.js'
+import {
+  deliveryError,
+  deliveryJournal,
+  followups,
+  mainWindow,
+  multipleDocuments,
   prPosts,
   prPostsError,
   tabsState,
-  taskWarnings,
-  tempReviewers,
   workflowError,
-  writeAppLog,
-} from './main.js'
+} from './main-variables.js'
 import {
   deliveryViews,
   startPrLoopFromChat,
@@ -727,7 +729,7 @@ async function runMeetingCommand(tabId: string, command: Exclude<MeetingCommand,
         if (action === 'status') {
           const group = tempReviewers.latestForHost(tabId)
           if (!group) return { ok: false, message: 'No temporary PR reviewers have been started for this session.' }
-          const settled = tempReviewers.settledStateKey(group)
+          const settled = tempReviewers.waitStateKey(group)
           if (settled !== null) group.lastObservedHostSettledKey = settled
           return { ok: true, message: tempGroupStatusPayload(group) }
         }
@@ -1046,7 +1048,8 @@ export function meetingStatus(partyId: string): string {
     ? `round ${view.round}, ${view.vote ? 'a close vote ' : ''}past the limit of ${view.maxRounds}`
     : `round ${view.round} of at most ${view.maxRounds}`
   const stage = view.coWork && view.stage === 'reviewing' && !view.vote ? (view.discussing ? 'discussion' : 'working') : view.stage
-  return `${view.coWork ? 'Co-work meeting' : 'Meeting'} ${view.id}: you are the ${current!.role}; ${rounds}, ${stage}${view.vote ? ' (vote)' : ''}; ${view.participants.length} ${view.coWork ? 'attendee(s)' : 'reviewer(s)'}. ${meetingWaitingOn(view, partyId)}`
+  const waiting = meetingWaitingOn(view, partyId, meetingReviewers.forMeeting(view.id))
+  return `${view.coWork ? 'Co-work meeting' : 'Meeting'} ${view.id}: you are the ${current!.role}; ${rounds}, ${stage}${view.vote ? ' (vote)' : ''}; ${view.participants.length} ${view.coWork ? 'attendee(s)' : 'reviewer(s)'}. ${waiting}`
 }
 
 function joinMeetingFromPrompt(tabId: string, request: NonNullable<ReturnType<typeof joinRequest>>, usage: MeetingTurnReader['usage']): void {

@@ -36,15 +36,17 @@ import {
 import { reviewerAreaBase } from './main-reviewer-tasks.js'
 import { withSessionWorktree } from './main-session-close.js'
 import {
-  desktopConfig,
   gitResolvers,
+} from './main.js'
+import {
+  desktopConfig,
   gitService,
   gitServiceStopped,
   mainWindow,
   projectToolService,
   setGitService,
   tabsState,
-} from './main.js'
+} from './main-variables.js'
 
 export function gitServiceInstance(): GitService | null {
   if (gitServiceStopped || shuttingDown()) return null

@@ -5,18 +5,76 @@ and allowed actor identities. Local and WSL Git projects support all three trigg
 
 - **New issue assigned to my GitHub account** accepts assignment events from explicitly named GitHub users/bots.
   The issue must currently be open and assigned to the authenticated account. Editing its title or body does not count as a new assignment.
-  Polls read only currently open assigned issues (up to thirty) and each candidate's own events, avoiding repository-wide history.
+  Polls read only currently open assigned issues and each candidate's own events, avoiding repository-wide history.
+  Any number of issues can be assigned to you. See [Long lists of assigned issues](#long-lists-of-assigned-issues).
 - **Failed default-branch CI check** accepts current failed/timed-out check runs from explicitly named GitHub app slugs.
   App IDs and user IDs are distinct. The newest run for an app/check name supersedes older runs. Legacy commit statuses
   are supported by task follow-ups, but are not a rule-created investigation source in this release.
 - **New pull request opened** accepts pull requests opened by explicitly named GitHub users/bots, including from forks.
   See [Pull request reviews](#pull-request-reviews).
 
+## Reading a rule’s status
+
+**Mode** is the setting you chose. **Status** explains what Desktop can do now. For example, an Automatic
+rule can have a free project worker and still be waiting for reviewers. **Workers** counts the project's
+occupied slots. **Shared reviewers** counts seats in use across Desktop and shows how many this delivery
+needs together. Another delivery can be checking its launch before it opens a meeting. These checks
+can delay your group without adding to the number of occupied reviewer seats.
+Project availability and settings reflect the most recent discovery or launch check. Opening the
+panel does not access a project folder. Every launch still checks the current folder and settings.
+
+**Last successful poll for this revision** records the last time Desktop checked the whole source and
+finished processing it for this version of the rule. Checking an individual issue, taking a new baseline and running out of
+history space do not advance that time. When more than 30 issues are assigned to you, it advances once every listed issue has been
+checked, which can take several polls. Older records and new rule versions show **None recorded** until
+the first complete poll. If a WSL distribution is stopped, start it again to let the next poll reach GitHub.
+
+Expand **pending** to see the order Desktop checks automatic items within the rule. A later item can
+pass one that is waiting. Across issue delivery rules, older eligible items have priority when their
+reviewer groups fit. The count includes previews that need your input, listed separately. Launches in
+progress and uncertain launches have their own entries. Select an item to find it in **Preview history**.
+
+**Next check eligible** is the earliest time for another automatic check, in your local time. Desktop
+waits for all applicable delays, including a shared GitHub cooldown, source backoff, a draft or
+refused launch retry and the UTC daily reset. Changing the [schedule](#rule-limits-and-scheduling)
+updates the applicable times. If work also needs an action or free capacity, the item shows what it needs. A check can
+happen later and always revalidates the source before starting. Manual Start can recheck sooner but
+still requires the usual permissions, worker and reviewer capacity and daily budget.
+For manual work, **Last attempt** retains a refusal such as a checkout error across restarts.
+Capacity warnings clear when the worker, tab or reviewer seats become available.
+
+Restarting Desktop clears temporary backoff and retry timers. The daily budget, poll record and
+uncertain launch reservations persist. **Go to inspection** takes you to the
+[issue recovery controls](#recovering-an-uncertain-issue-launch) without starting an inspection or retry.
+For other uncertain work, **View guidance** takes you to the steps for checking existing sessions.
+
+## Long lists of assigned issues
+
+A poll reads the assignment events of at most 30 issues, so one long list cannot use up the GitHub quota or hold up other rules.
+With 30 or fewer open assigned issues, every poll checks all of them. With more, the rule works through the list:
+
+- New issues and issues that changed come first and get up to 20 of the 30 reads. An assignment updates its issue, so a new
+  one is normally read by the next poll.
+- The other reads go to the issues that waited longest, so busy issues cannot keep quiet ones waiting forever.
+- Once an issue has been checked, it is read again when it changes. Unchanged issues are also rechecked, at most ten per poll.
+- The rule status shows the progress, for example **Checked 60 of 95 assigned issues in this pass**.
+
+GitHub lists 100 issues and pull requests per page. A poll reads the first page and up to four more. With 500 or more rows the
+other pages take turns, and the status shows that more remain. An issue that moves between pages meanwhile is found in the next pass.
+
+Issues that were not read yet are never treated as closed, unassigned or already handled. A failed poll saves nothing it read.
+If one issue cannot be read, the rule tries it last from then on, and the others continue. With 30 or fewer issues, such an
+issue fails each poll until it can be read. Restarting Desktop starts a new pass without starting any issue twice.
+
+Creating a rule or changing its mode records the 30 most recently updated issues. Later polls record the rest as existing work
+without starting them. If this computer's clock is ahead of GitHub's, an assignment made right after that can be missed.
+
 ## Pausing assignment rules
 
 **Pause project** and **Pause all automatic work** stop new starts and keep pending issue previews and the record
 of assignments already seen, even if you restart Desktop. When neither pause applies, **Resume** lets the next
-successful poll pick up eligible assignments made during the pause. A failed read leaves the work for a later poll.
+successful poll pick up eligible assignments made during the pause. With more than 30 assigned issues, catching up can take
+several polls. A failed read leaves the work for a later poll.
 The same behavior applies to issue investigations and **Fix issue with deliver-pr**.
 
 **Preview** waits for you to select a preview. **Automatic** can start pending work and missed assignments as slots
@@ -57,7 +115,7 @@ worktree, and one fetch and one push URL that both match the rule. If Desktop ha
 `origin/<default branch>` is an alias for another branch, it refuses to start, because the fetch would change that branch. So
 such a project can start until the default branch moves on. Desktop also refuses if a partial clone lacks files of the commit.
 So a partial clone with a sparse checkout cannot be used, because files outside its folders are missing.
-A refused start is refunded and the preview shows the reason. In Automatic, most refusals retry after two minutes.
+A refused start is refunded and the preview shows the reason. In Automatic, transient refusals retry after the configured delay.
 
 **Waiting for reviewers.** Before preparing a local or WSL issue delivery, Desktop checks whether the entire
 workspace reviewer group fits in the shared pool used by meetings and pull request reviews. Each group also
@@ -76,6 +134,70 @@ capacity again and requires the full group.
 the repository requires up-to-date branches, the session merges the default branch into its own branch, resolves the conflict,
 tests again and returns to review. It never rebases or force-pushes. If the right resolution is unclear, or the default
 branch's history was rewritten, it stops and asks you. These are instructions in the **deliver-pr** skill.
+
+## Rule limits and scheduling
+
+In **Settings → Automation & Review**, enter whole numbers. **Reset automation schedule** restores
+these three defaults without changing Git timeouts, daily starts, or project and reviewer capacity.
+
+| Setting | Default | Allowed | Effect |
+| --- | ---: | ---: | --- |
+| Rule limit across all projects | 20 | 1–100 | Counts all saved rules, including Off rules. Lowering it leaves every existing rule active in its chosen mode and editable. You can add a rule when the count is below the limit. |
+| Discovery interval | 120 seconds | 60–3,600 seconds | Minimum time from the start of one poll to the next for a rule. |
+| Transient launch retry delay | 120 seconds | 30–3,600 seconds | Minimum wait after a temporary refusal before creation. Each retry checks the source again. |
+
+A saved change applies without restarting Desktop. Missing or invalid preferences get their individual
+defaults on upgrade. A change during a poll keeps that poll in flight. The next check uses the new
+interval measured from the original poll start or refusal. The panel shows the earliest discovery
+and retry checks, not a promised launch time. Desktop checks for due work every ten seconds.
+A slow source or other rules in the current pass can add delay. Local discovery runs one rule at a time.
+Up to five WSL rules can check their sources concurrently.
+
+Freeing a project worker, tab or reviewer seat can wake eligible work sooner. Capacity changes never
+override a pause, a daily limit, a source failure, or a pending transient retry. A queued PR that becomes
+a draft waits at least 120 seconds or the discovery interval, whichever is longer, before another launch
+check. A source failure backs off for 2 to 30 minutes per rule. A GitHub rate-limit response also
+pauses automatic rule reads for five minutes across Desktop's shared polling budget, including WSL.
+The later deadline applies. User-requested baseline reads (including mode changes and Resume),
+manual starts and already reserved safety checks may still read GitHub. Resume and mode changes
+do not start a stopped WSL distribution. Rule requests count toward Desktop's shared budget.
+Above 2,400 requests in the last hour, PR loops check every 30 seconds instead of 20, and Linux
+review monitoring skips alternate passes.
+Worker completion and tab closure keep their own intervals. Restarting restores preferences, pauses,
+observations and ownership. In-memory polling and retry clocks start fresh. **Uncertain** launches
+always require manual recovery.
+
+A rule with a long list of assigned issues uses more of the quota. At the default interval, a first pass takes up to about
+36 requests per poll for a local rule with fewer than 100 rows and about 113 for a WSL rule with 100 to 199. Afterwards, quiet
+issues cost about 16 and 53 per poll, or 480 and 1,590 per hour. A list of 500 rows or more adds up to six more page reads per poll.
+
+### Choosing intervals
+
+Run `node scripts/automation-schedule-benchmark.mjs` after `pnpm build` to reproduce this one-hour
+simulation. It runs the scheduler with a fake clock, one-page GitHub responses, zero network delay and
+no throttling. Setup reads are excluded. Each rule watches a different repository. In the busy cases,
+one automatic rule receives assignments one second after the initial poll. Every launch is refused
+before creation. The other rules stay idle. The WSL estimates include account checks around each
+request and were calculated from the same request trace, without running a Linux distribution.
+
+| Rules | New assignments | Local requests at 120 s / 120 s | Local requests at 60 s / 30 s | Estimated WSL requests at 120 s / 120 s | Estimated WSL requests at 60 s / 30 s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 5 | 0 | 750 | 1,500 | 2,100 | 4,200 |
+| 20 | 0 | 3,000 | 6,000 | 8,400 | 16,800 |
+| 100 | 0 | 15,000 | 30,000 | 42,000 | 84,000 |
+| 20 | 1 | 3,188 | 6,724 | 8,935 | 18,854 |
+| 20 | 5 | 3,912 | 9,588 | 10,991 | 26,974 |
+
+Faster settings cut the simulated discovery wait from 119 to 59 seconds and the retry wait from
+120 to 30 seconds. With five blocked previews, attempts rose from 145 to 590. The faster pair exceeded
+both targets for changing the defaults, 4,000 idle local requests per hour at 20 rules and at most
+25% extra traffic with repeated refusals. Both intervals therefore default to 120 seconds.
+
+The rule limit controls how many rules you can save. It cannot guarantee that every rule fits your
+GitHub quota. For example, with 5,000 requests available per hour, even 20 idle WSL assignment rules
+on one account can use more than that at the default interval. Increase discovery to 300 seconds for
+about 3,360 requests per hour in that example. Leave room for pagination, changing issues, retries,
+PR reviews and other clients using the same account.
 
 ## Git checkout timeouts
 
@@ -115,8 +237,8 @@ Choose **New pull request opened** to start one review of each new pull request 
 List one to ten author logins, then pick a CLI, model and reasoning effort. The project can be local or in WSL.
 Rules are set up in this panel, not from chat.
 
-**What starts one.** Desktop reads the open pull requests of a github.com repository every two minutes while it runs, so a
-review starts up to about two minutes after a pull request opens. Pull requests already open when you save the rule, change
+**What starts one.** Desktop reads open pull requests at the configured discovery interval (two minutes by default).
+The next eligible poll can discover a new pull request. Pull requests already open when you save the rule, change
 its mode or resume automatic work are skipped. A draft waits until it is ready for review; one that was already a draft
 at that moment is skipped for good. A pull request closed before its review started goes stale, and does not start on
 reopening. If it was closed and reopened between two reads, Desktop cannot tell, and it may still start. Each pull request
@@ -145,7 +267,7 @@ to it, and then refuses to start an unattended review with them. In WSL it also 
 needs you, the preview says what to fix and waits: nothing was created, the start is refunded, and Desktop does not try
 again by itself. Fix it and select **Start PR review**. When the fix is in the rule or its project's settings, save the
 rule. That starts a new baseline, so review this pull request by running **review-pr** with its URL in a CLI tab (a Linux
-tab for a WSL project). Work that only waits for a slot or a tab retries every two minutes. Resuming after a pause
+tab for a WSL project). Freeing a slot or tab can wake waiting work. Resuming after a pause
 starts a new baseline too: pull requests already open by then are skipped, so run **review-pr** yourself for one you still
 want reviewed. A pull request that Desktop sees close or become a draft while its worktree is made does not start either,
 and shows as Uncertain with its worktree name.
@@ -280,15 +402,44 @@ Off rules collect nothing. Desktop must remain running (tray is supported).
 A durable source owner prevents overlapping rules or revisions from launching the same issue/check twice, including
 after restart. An interrupted launch becomes **Uncertain** and never retries automatically. On the initial launch,
 a verified refusal before creating a session or checkout releases the owner and refunds the start. The preview
-shows a redacted reason and automatic retries wait two minutes except when waiting for reviewers as described
-above. Other failures keep the owner and its charge.
+shows a redacted reason. Temporary refusals use the [configured retry delay](#rule-limits-and-scheduling).
+Capacity waits can end earlier. Other failures keep the owner and its charge.
 Source owner keys survive preview deletion. Desktop keeps one latest observation per source for each rule's
 current baseline. These small records grow with distinct sources on disk. A new baseline replaces the rule's
-observations. Desktop accepts up to five rules and keeps up to 1,000 previews per project. It prunes ordinary
+observations. Desktop accepts 20 rules by default and keeps up to 1,000 previews per project. It prunes ordinary
 history after 30 days or sooner when space is needed. Stale previews are pruned first at capacity.
 Pending and uncertain work is protected. If no record
-can be pruned safely, intake waits for space. GitHub reads are paginated and bounded; polling is every two minutes with
-backoff up to thirty minutes after failures. Store/source errors appear in the panel and disable affected automatic work.
+can be pruned safely, intake waits for space. GitHub reads are paginated and bounded. Discovery defaults to every
+two minutes with backoff up to thirty minutes after failures.
+
+### When polling fails
+
+Open **Automation** to see what failed. The retry and stopped messages show the last scheduled source
+read saved **this session**. A source failure shows the affected rule's time. A scheduler failure shows
+the latest time across all rules. These times reset on restart and can include a scheduled baseline or
+a read that filled history. Each rule separately keeps its [last complete poll](#reading-a-rules-status)
+across restarts. Checking for free slots does not count as a poll.
+
+**Retry pending** means Desktop can keep checking other rules. A failed GitHub read delays that rule.
+The [discovery interval and shared GitHub rate limit](#rule-limits-and-scheduling) can delay the next
+poll further. The transient launch retry setting applies to launch refusals only.
+Checking delivery sessions and cleaning up completed sessions each have their own retry time. Their delays
+start at two minutes and double up to thirty minutes. A failed worker release keeps its slot occupied
+until a later check can verify and save the release. Pause still applies when a retry is due.
+
+**Polling stopped** means Desktop could not verify storage or ownership, or encountered an unexpected
+scheduler error. Automatic work, including schedules and follow-ups, is held. Existing sessions can
+still be running.
+
+1. If available, use **Keep paused after restart** to save a global pause before recovery. Check for
+   confirmation. If the pause cannot be saved, the previous settings still apply on restart.
+2. Quit Desktop completely, including the tray. Check free disk space, file permissions and locks.
+   Do not delete `workflow-automations.sqlite` or its companion files. Losing ownership history can
+   start the same work twice. For a damaged database, seek help restoring a verified backup and
+   reconcile any work started since that backup before allowing automatic launches.
+3. Restart Desktop. It checks SQLite integrity, ownership, rules, limits and pauses before polling.
+   If verification fails, polling stays stopped. Pending assignments keep their original history.
+   Interrupted starts become **Uncertain**. Inspect them before considering a manual retry.
 
 ### Recovering an uncertain issue launch
 

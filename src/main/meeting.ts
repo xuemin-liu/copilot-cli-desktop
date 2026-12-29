@@ -24,7 +24,7 @@ import {
   type MeetingReplyView,
   type MeetingVote,
 } from './meeting-messages.js'
-import type { GuestContact } from './meeting-contact.js'
+import { meetingResumeGuidance, type GuestContact } from './meeting-contact.js'
 import { MAX_MEETING_MAX_ROUNDS } from './meeting-settings.js'
 import { minorDeferralActive } from './review-deferral.js'
 import type { MeetingUsage } from './meeting-turns.js'
@@ -125,6 +125,8 @@ export interface MeetingView {
 export interface MeetingDelivery { meetingId: string; round: number; kind: MeetingDeliveryKind; text: string; id?:string; recovered?:true
   /** Trusted meeting policy, independent of the host's post. */
   deferral?: true
+  /** Captured when Desktop queues a managed Linux review, before the worker reads the material. */
+  roundTimeoutMinutes?: number
   /** It goes in again after a turn that gave no answer; `superseded` tells if that is still wanted when it is typed. */
   again?:true }
 
@@ -652,7 +654,7 @@ export class MeetingHub {
     const post = bound(text, MAX_MEETING_POST_CHARS)
     if (!post.trim()) throw new MeetingError('Pass -File with what to post.')
     if (meeting.stage === 'reviewing') throw new MeetingError('The reviewers have not all answered yet. End your turn; their replies arrive as your next message.')
-    if (meeting.stage === 'paused') throw new MeetingError('The meeting is paused; the person decides whether it continues.')
+    if (meeting.stage === 'paused') throw new MeetingError(`The meeting is paused. ${meetingResumeGuidance(meeting)}`)
     if (meeting.stage === 'waiting') {
       if (kind === 'propose-close') throw new MeetingError('Nobody has joined yet, so there is nobody to agree.')
       // The close vote deferral let past the round limit, that everyone left: a review post in its place would be a
@@ -1467,7 +1469,9 @@ export class MeetingHub {
     meeting.remindedHost = false
     meeting.hostRetries = 0
     meeting.hostBlock = null
-    this.send(meeting, meeting.host.tabId, 'digest', digestMessage({ id: meeting.id, round: meeting.round, vote: meeting.vote, folder: meeting.folder, replies, late, discussion, deferral: this.deferralActive(meeting), coWork: meeting.coWork, workspace: meeting.host.folder }))
+    this.send(meeting, meeting.host.tabId, 'digest', digestMessage({ id: meeting.id, round: meeting.round, vote: meeting.vote,
+      folder: meeting.folder, replies, late, discussion, replacements: meeting.skipping.size,
+      deferral: this.deferralActive(meeting), coWork: meeting.coWork, workspace: meeting.host.folder }))
     if (meeting.coWork) this.watchCoWorkHost(meeting)
     this.changed(meeting)
   }
@@ -1554,8 +1558,8 @@ export class MeetingHub {
     meeting.stage = 'paused'
     meeting.pauseReason = reason
     this.effects.notify(meeting.id, reason === 'round-limit'
-      ? `Meeting ${meeting.id} reached ${meeting.maxRounds} rounds. Allow ${MEETING_EXTRA_ROUNDS} more, or end it.`
-      : `Meeting ${meeting.id} is paused: its host did not answer the round.`)
+      ? `Meeting ${meeting.id} reached ${meeting.maxRounds} rounds. ${meetingResumeGuidance(meeting)}`
+      : `Meeting ${meeting.id} is paused: its host did not answer the round. ${meetingResumeGuidance(meeting)}`)
     this.changed(meeting)
   }
 

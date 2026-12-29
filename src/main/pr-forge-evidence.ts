@@ -42,6 +42,8 @@ export interface ForgePullEvidenceSnapshot {
   base: string
   /** PR metadata for diagnostics only. It can lag the live target branch indefinitely. */
   reportedBase?: string
+  /** The forge's own answer, which can lag the live base. Null or missing: not known. */
+  mergeable?: boolean | null
   sameRepo: boolean
   actorId: string | number | null
   actorLogin: string | null
@@ -954,7 +956,7 @@ export async function fetchForgePullEvidence(options: {
       merged: Boolean(pullRaw.merged),
       head: tips?.head ?? String(headObj.sha ?? '').toLowerCase(),
       base: tips?.base ?? String(baseObj.sha ?? '').toLowerCase(),
-      ...(tips && { reportedBase: tips.reportedBase }),
+      ...(tips && { reportedBase: tips.reportedBase, mergeable: tips.mergeable }),
       sameRepo: Number.isSafeInteger(baseObj.repo?.id) && baseObj.repo?.id === headObj.repo?.id,
       actorId: meRaw?.id ?? null,
       actorLogin: meRaw?.login ?? null,
@@ -999,7 +1001,7 @@ export async function fetchForgePullEvidence(options: {
       merged,
       head: tips?.head ?? String(head.sha ?? '').toLowerCase(),
       base: tips?.base ?? String(base.sha ?? '').toLowerCase(),
-      ...(tips && { reportedBase: tips.reportedBase }),
+      ...(tips && { reportedBase: tips.reportedBase, mergeable: tips.mergeable }),
       sameRepo: Number.isSafeInteger(base.repo?.id) && base.repo?.id === head.repo?.id,
       actorId: meRaw?.id ?? null,
       actorLogin: meRaw?.login ?? null,
@@ -1092,7 +1094,7 @@ export async function fetchForgePullEvidence(options: {
       merged: Boolean(pullRaw.merged),
       head: tips?.head ?? String(headObj.sha ?? '').toLowerCase(),
       base: tips?.base ?? String(baseObj.sha ?? '').toLowerCase(),
-      ...(tips && { reportedBase: tips.reportedBase }),
+      ...(tips && { reportedBase: tips.reportedBase, mergeable: tips.mergeable }),
       sameRepo: Number.isSafeInteger(baseObj.repo?.id) && baseObj.repo?.id === headObj.repo?.id,
       actorId: meRaw?.id ?? null,
       actorLogin: meRaw?.login ?? null,
@@ -1136,6 +1138,7 @@ export async function fetchForgePullEvidence(options: {
     merged: mrState === 'merged',
     head: tips?.head ?? String(diffRefs.head_sha ?? mrRaw.sha ?? '').toLowerCase(),
     base: tips?.base ?? String(diffRefs.base_sha ?? '').toLowerCase(),
+    ...(tips && { mergeable: tips.mergeable }),
     sameRepo: Number.isSafeInteger(mrRaw.target_project_id) && mrRaw.target_project_id === mrRaw.source_project_id,
     actorId: meRaw?.id ?? null,
     actorLogin: meRaw?.username ?? null,
@@ -1181,6 +1184,26 @@ export function isItemExplicitApproval(item: ForgeEvidenceItem, head: string, ba
   if (!headMatch || headMatch[1]!.toLowerCase() !== head.toLowerCase()) return false
   if (baseMovedInGroup && (!baseMatch || baseMatch[1]!.toLowerCase() !== base.toLowerCase())) return false
   return true
+}
+
+/** A reviewer may explain why they stopped without submitting a verdict. Only expose the fact of the post. */
+export function hasReviewExplanation(
+  snapshot: ForgePullEvidenceSnapshot, round: { head: string; base: string; marker: string },
+  seat: { tag: string; roundStartedAt: number },
+): boolean {
+  return snapshot.items.some(item => {
+    if (item.kind !== 'issue' && !(item.kind === 'review' && item.state === 'COMMENTED')) return false
+    if (item.createdAtMs === null || item.createdAtMs < Math.floor(seat.roundStartedAt / 1000) * 1000
+      || (item.commitId !== null && item.commitId !== round.head)) return false
+    if (snapshot.actorId !== null && item.userId !== null
+      ? String(item.userId) !== String(snapshot.actorId)
+      : !snapshot.actorLogin || item.user.toLowerCase() !== snapshot.actorLogin.toLowerCase()) return false
+    const lines = item.body.split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('>'))
+    if (!lines.includes(seat.tag) || lines[0]?.startsWith(round.marker.trim()) || hasAffirmativeFindingLabel(item.body)
+      || /^(?:Approved at\b|Review complete with findings\b)/i.test(lines[0] ?? '')) return false
+    const commits = lines.join('\n').toLowerCase().match(/\b(?:[a-f0-9]{40}|[a-f0-9]{64})\b/g)
+    return !!commits?.includes(round.head) && commits.includes(round.base)
+  })
 }
 
 export function verifySeatOutcomeFromSnapshot(options: {

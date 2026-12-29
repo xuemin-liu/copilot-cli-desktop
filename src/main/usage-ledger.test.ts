@@ -131,6 +131,7 @@ test('corruption restores a verified backup and preserves original damaged files
   try {
     assert.equal(recovered.report('2026-09').totals.input, 50)
     assert.match(recovered.report('2026-09').warnings.join(' '), /Recovered usage/)
+    assert.doesNotMatch(recovered.report('2026-09').warnings.join(' '), /backup refresh/, 'the backup attempts of the damaged file are not carried over')
     assert.ok(readdirSync(join(path, '..')).some((file) => file.includes('.corrupt-')))
   } finally { recovered.close() }
 }))
@@ -236,14 +237,7 @@ test('known fork shutdowns do not add inherited usage and partial tail lines are
   assert.ok(!ledger.report('2026-08').warnings.some((warning) => warning.includes('could not be imported')))
 }))
 
-test('backup rotation keeps the promised daily and monthly retention', () => fixture(async ({ ledger }) => {
-  for (let index = 0; index < 40; index++) ledger.backup(true, new Date(Date.UTC(2026, 0, index + 1)))
-  assert.equal(readdirSync(ledger.backupDirectory).filter((file) => file.startsWith('daily-')).length, 30)
-  for (let index = 0; index < 15; index++) ledger.backup(true, new Date(Date.UTC(2026, index, 1)))
-  assert.equal(readdirSync(ledger.backupDirectory).filter((file) => file.startsWith('monthly-')).length, 12)
-}))
-
-test('retention ignores daily and monthly prefixes in ancestor directory names', () => fixture(async ({ root }) => {
+test('backups keep the promised 30 daily and 12 monthly copies, whatever the folders above them are called', () => fixture(async ({ root }) => {
   const nested = new UsageLedger(join(root, 'daily-build', 'monthly-data', 'usage.sqlite'))
   try {
     for (let index = 0; index < 40; index++) nested.backup(true, new Date(Date.UTC(2026, 0, index + 1)))
@@ -456,17 +450,6 @@ test('locked retention files do not mark fresh backups stale or cause repeated c
   } finally { t.mock.restoreAll(); syncBuiltinESMExports() }
   ledger.backup(true, now)
   assert.equal(readdirSync(ledger.backupDirectory).filter((file) => file.startsWith('daily-')).length, 30)
-}))
-
-test('recovering a backup does not inherit the original ledger backup attempt state', () => fixture(async ({ ledger, path, home, request }) => {
-  request(); await ledger.collect(home); ledger.backup(true); ledger.close()
-  writeFileSync(path, 'corrupt original')
-  const recovered = new UsageLedger(path)
-  try {
-    assert.equal(recovered.report('2026-09').totals.input, 50)
-    assert.match(recovered.report('2026-09').warnings.join(' '), /Recovered usage/)
-    assert.doesNotMatch(recovered.report('2026-09').warnings.join(' '), /backup refresh/)
-  } finally { recovered.close() }
 }))
 
 test('locked restore-copy cleanup does not mask the merge or skip its backup', async (t) => fixture(async ({ ledger, home, request, root }) => {

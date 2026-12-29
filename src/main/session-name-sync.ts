@@ -98,6 +98,8 @@ const MAX_UNRECORDED = 32
 /** A prompt's text as typed and as the session records it, compared whole: line endings and surrounding space aside. */
 const recordedText = (text: string): string => text.replace(/\r\n?/g, '\n').trim()
 
+/** Copilot commands that change the session and leave the prompt box in place. Anything else may open a panel. */
+const KEEPS_PROMPT = /^\/(?:new|clear|(?:cwd|cd)\s+\S.*)$/
 // Built-in controls that can complete without a root user message. Keep skills,
 // agent prompts and commands that start a new conversation out of this set.
 const PANEL_COMMANDS = new Set([
@@ -199,6 +201,8 @@ export class PromptDraft {
    * person confirming that the prompt is showing.
    */
   private panelOpen = false
+  /** `panelOpen` was set only by commands known to leave the prompt box in place. */
+  private panelRuledOut = false
   /** The first key typed into the empty box since the last Enter: `/` or something else; `unknown` after a recall, or a `/`
    * typed after the caret moved (it may have gone to the start). Survives caret moves, which leave `contextText` unknown. */
   private lineStart: 'none' | 'slash' | 'other' | 'unknown' = 'none'
@@ -313,6 +317,7 @@ export class PromptDraft {
           this.resumePending = 'explicit'
         } else this.resumePending ??= 'possible'
       }
+      this.panelRuledOut = !this.panelStillPossible && (!mayBeCommand || (sentText !== null && KEEPS_PROMPT.test(sentText)))
       if (last === '\x03') { this.promptConfirmed(); submission = null }
       else if (mayBeCommand) this.panelOpen = true
       // Anything else leaves a panel as it was: an Enter, or text and an Enter, may have gone to the panel itself.
@@ -431,6 +436,10 @@ export class PromptDraft {
   /** A `/command` (or text not known that may have been one) went in that may have opened a panel that has the keys, and no
    * Esc or Ctrl+C has gone in since. */
   get panelMayBeOpen(): boolean { return this.panelOpen }
+
+  /** The same, unless every command since the prompt was last known to be showing is one that never opens a panel. For a caller
+   * that also sees the empty prompt box on the screen. */
+  get panelStillPossible(): boolean { return this.panelOpen && !this.panelRuledOut }
 
   /** The person confirmed the CLI's prompt is showing, so no panel is open. */
   promptConfirmed(): void { this.panelOpen = false; this.sessionPanel = false; this.selectionOutput = undefined }

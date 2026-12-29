@@ -66,23 +66,25 @@ import { syncWorkspaceState } from './main-session-windows.js'
 import { stopAllSessions } from './main-session-close.js'
 import {
   broadcastState,
-  cliQuotaService,
-  configWriteQueue,
-  desktopConfig,
-  explicitQuitRequested,
   getModelCatalog,
   measureLocalStorage,
   persistConfig,
-  projectToolService,
-  quittingAllSessions,
   RELEASES_URL,
-  setExplicitQuitRequested,
-  updateController,
-  usageService,
   writeAppLog,
   wsl,
   wslTelemetry,
 } from './main.js'
+import {
+  cliQuotaService,
+  configWriteQueue,
+  desktopConfig,
+  explicitQuitRequested,
+  projectToolService,
+  quittingAllSessions,
+  setExplicitQuitRequested,
+  updateController,
+  usageService,
+} from './main-variables.js'
 import { recoverUpdateAttempt } from './main-startup.js'
 import { dismissClosePromptForUpdate } from './main-window-close.js'
 import { removeWorkspace } from './main-workspace-switch.js'

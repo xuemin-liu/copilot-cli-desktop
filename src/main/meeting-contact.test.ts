@@ -74,6 +74,15 @@ test('one notice per quiet spell, and another only after the seat was heard from
   assert.deepEqual(notices.take([hostStall!, reviewerStall!]), [hostStall], 'a new spell of the host')
 })
 
+test('a hidden reviewer leaving is different from startup or a recorded reply', () => {
+  const empty = meeting({ stage: 'waiting', participants: [] })
+  assert.match(meetingWaitingOn(empty, HOST, { stage: 'starting' }), /reviewers to start/)
+  assert.match(meetingWaitingOn(empty, HOST, { stage: 'active' }), /No reviewers are currently.*status/)
+  const pending = meeting({ stage: 'reviewing', waitingFor: [REVIEWER],
+    participants: [{ tabId: REVIEWER, title: 'Gemini', role: null, replied: false }] })
+  assert.equal(meetingWaitingOn(pending, HOST, { stage: 'active' }), 'Replies recorded so far: 0. Waiting for Gemini.')
+})
+
 test('whom the meeting waits for, in the words of the party asking', () => {
   assert.equal(meetingWaitingOn(meeting({ stage: 'waiting', participants: [] }), HOST), 'Nobody has joined yet.')
   assert.equal(meetingWaitingOn(meeting(), REVIEWER), 'Waiting for the host, Codex (guest).')
@@ -83,4 +92,7 @@ test('whom the meeting waits for, in the words of the party asking', () => {
   assert.equal(meetingWaitingOn(reviewing, REVIEWER), 'Waiting for review tab.', 'not for itself')
   assert.equal(meetingWaitingOn(meeting({ stage: 'reviewing', waitingFor: [REVIEWER] }), REVIEWER), 'Waiting for the round to finish.')
   assert.equal(meetingWaitingOn(meeting({ stage: 'paused', pauseReason: 'round-limit' }), REVIEWER), 'The meeting is paused; the person decides whether it goes on.')
+  assert.match(meetingWaitingOn(meeting({ stage: 'paused', pauseReason: 'host-silent' }), HOST), /Meeting K7QF.*"Resume meeting"/)
+  assert.match(meetingWaitingOn(meeting({ stage: 'paused', pauseReason: 'round-limit' }), HOST), /Meeting K7QF.*"Allow 3 more rounds"/)
+  assert.match(meetingWaitingOn(meeting({ stage: 'paused', coWork: true }), HOST), /Co-work K7QF.*"Resume meeting"/)
 })

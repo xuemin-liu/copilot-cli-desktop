@@ -1,6 +1,7 @@
 // Optional: node scripts/wsl-cli-tools-check.mjs <distribution> [check...], after a build. Checks the way from Codex, Claude Code and
 // Antigravity in a real distribution to Desktop: the launch script, the private relay, the shell helpers and, with the
 // installed Codex, its MCP server. No CLI gets a prompt and no model is called. Desktop's own checks are answered by a stub.
+// Set WSL_CHECK_TOOLS to the absolute path of a Linux bin folder whose codex should be used.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
@@ -17,7 +18,7 @@ const helper = await readFile(new URL('../dist/src/main/wsl-tool-helper.bundle.m
 const PNG = Buffer.from('89504e470d0a1a0a', 'hex').toString('base64')
 
 const launch = (root, command, args, dir) => {
-  const { file, args: argv, cwd, env } = wslLaunch({ ...distro, root }, command, args, { sessionDir: dir })
+  const { file, args: argv, cwd, env } = wslLaunch({ ...distro, root }, command, args, { sessionDir: dir, directories: process.env.WSL_CHECK_TOOLS ? [process.env.WSL_CHECK_TOOLS] : [] })
   return spawn(file, argv, { cwd, env, windowsHide: true, timeout: 60_000 })
 }
 const output = async child => {
@@ -46,6 +47,7 @@ function desktop() {
       if (this.hold) { await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true })); cancelled(); return { ok: false, message: '' } }
       if (tool.command === 'screenshot') return { ok: true, message: JSON.stringify({ pageId: 1, imageBase64: PNG }) }
       if (tool.kind === 'terminal' && tool.request.action === 'write') return { ok: false, message: 'Ask the user to click Allow terminal', rejected: true }
+      if (tool.kind === 'git-notes') return { ok: true, message: JSON.stringify({ open: false, notes: [] }) }
       return { ok: true, message: JSON.stringify(tool.kind === 'terminal' ? [{ id: 'pane' }] : { tabs: [{ id: 1 }] }) }
     },
     close() {},
@@ -55,7 +57,7 @@ function desktop() {
 async function tools(root, cli, terminal, codex) {
   const host = desktop()
   const client = new WslClient('tools', { ...distro, root }, { relay: host })
-  const folder = await client.call({ op: 'tools', cli, sessionId: null, bundle: { program: helper, browserGuide: 'the guide', terminal, ...(codex ? { codex } : {}) } })
+  const folder = await client.call({ op: 'tools', cli, sessionId: null, bundle: { program: helper, browserGuide: 'the guide', gitNotesGuide: 'the notes guide', terminal, ...(codex ? { codex } : {}) } })
   return { host, client, folder }
 }
 
@@ -64,24 +66,31 @@ const shell = `
 const { spawnSync } = require('node:child_process')
 const run = (kind, ...args) => { const r = spawnSync('sh', [process.env['COPILOT_DESKTOP_' + kind + '_HELPER'] ?? '/missing', ...args], { encoding: 'utf8' }); return { code: r.status, text: (r.stdout + r.stderr).trim() } }
 const own = Object.keys(process.env).filter(key => /^COPILOT_(DESKTOP_|CUSTOM_)/.test(key)).sort()
-console.log(JSON.stringify({ own, tabs: run('BROWSER', 'tabs'), list: run('TERMINAL', 'list') }))`
+console.log(JSON.stringify({ own, tabs: run('BROWSER', 'tabs'), list: run('TERMINAL', 'list'), notes: run('GIT_NOTES', 'current') }))`
 
 async function checkShell(root, cli, terminal) {
   const { host, client, folder } = await tools(root, cli, terminal)
   try {
     const { code, stdout, stderr } = await output(launch(root, 'node', ['-e', shell], folder.dir))
     assert.equal(code, 0, stderr)
-    const { own, tabs, list } = JSON.parse(stdout)
+    const { own, tabs, list, notes } = JSON.parse(stdout)
     const variables = kind => ['GUIDE', 'HELPER', 'STATE'].map(suffix => `COPILOT_DESKTOP_${kind}_${suffix}`)
-    assert.deepEqual(own, [...variables('BROWSER'), ...(terminal ? variables('TERMINAL') : [])])
+    // Codex runs its shell commands in a sandbox, so it gets tools for the notes instead.
+    const shellNotes = cli !== 'codex'
+    assert.deepEqual(own, [...variables('BROWSER'), ...(shellNotes ? variables('GIT_NOTES') : []), ...(terminal ? variables('TERMINAL') : [])])
+    assert.equal(notes.code === 0, shellNotes)
+    if (shellNotes) assert.deepEqual(JSON.parse(notes.text), { open: false, notes: [] })
     assert.deepEqual([tabs.code, JSON.parse(tabs.text)], [0, { tabs: [{ id: 1 }] }])
     assert.equal(list.code === 0, terminal)
-    assert.deepEqual(host.requests.map(tool => tool.kind), ['browser', ...(terminal ? ['terminal'] : [])])
+    assert.deepEqual(host.requests.map(tool => tool.kind), ['browser', ...(terminal ? ['terminal'] : []), ...(shellNotes ? ['git-notes'] : [])])
     // Another process of the same Linux user knows the folder, but does not descend from this launch.
-    const foreign = await output(launch(root, 'sh', [folder.dir + '/browser.sh', 'tabs']))
-    assert.notEqual(foreign.code, 0)
-    assert.match(foreign.stderr, /original live WSL session/)
-    assert.equal(host.requests.length, terminal ? 2 : 1)
+    const before = host.requests.length
+    for (const command of [['/browser.sh', 'tabs'], ...(shellNotes ? [['/git-notes.sh', 'current']] : [])]) {
+      const foreign = await output(launch(root, 'sh', [folder.dir + command[0], command[1]]))
+      assert.notEqual(foreign.code, 0)
+      assert.match(foreign.stderr, /original live WSL session/)
+    }
+    assert.equal(host.requests.length, before)
   } finally { client.close() }
   console.log(`${cli}: shell helpers reach Desktop${terminal ? ', with terminals' : ', without terminals'}; a foreign process is refused`)
 }
@@ -118,7 +127,8 @@ async function checkCodex(root) {
       child.stdin.write(JSON.stringify({ method: 'initialized' }) + '\n')
       const { data } = await ask('mcpServerStatus/list', {})
       assert.deepEqual(Object.keys(data.find(entry => entry.name === server)?.tools ?? {}).sort(),
-        ['session_browser_control', 'session_browser_inspect', 'session_browser_test', 'session_terminal'])
+        ['session_browser_control', 'session_browser_inspect', 'session_browser_test', 'session_git_notes_delete', 'session_git_notes_read',
+          'session_git_notes_write', 'session_terminal'])
       const { thread } = await ask('thread/start', { cwd: root, ephemeral: true })
       const call = async (tool, args) => {
         const { content, isError } = await ask('mcpServer/tool/call', { threadId: thread.id, server, tool, arguments: args })
@@ -132,11 +142,13 @@ async function checkCodex(root) {
       assert.deepEqual(JSON.parse(text(await call('session_terminal', { action: 'list' }))), [{ id: 'pane' }])
       const refused = await call('session_terminal', { action: 'write', id: 'pane', text: 'pwd\r' })
       assert.deepEqual([refused.isError, text(refused)], [true, 'Ask the user to click Allow terminal'])
-      assert.deepEqual(host.requests.map(tool => tool.command ?? tool.request.action), ['tabs', 'screenshot', 'list', 'write'])
+      assert.deepEqual(JSON.parse(text(await call('session_git_notes_read', { action: 'current' }))), { open: false, notes: [] })
+      assert.match(text(await call('session_git_notes_read', { action: 'guide' })), /the notes guide$/)
+      assert.deepEqual(host.requests.map(tool => tool.command ?? tool.request.action), ['tabs', 'screenshot', 'list', 'write', 'current'])
       console.log('codex: its own MCP client lists and calls the session tools')
       host.hold = true
       void call('session_browser_inspect', { command: 'tabs' }).catch(() => {})
-      while (host.requests.length < 5) await new Promise(resolve => setTimeout(resolve, 50))
+      while (host.requests.length < 6) await new Promise(resolve => setTimeout(resolve, 50))
       child.kill()
       await linux(`for (const pid of require('node:fs').readdirSync('/proc').filter(name => /^\\d+$/.test(name))) {
         try { if (require('node:fs').readFileSync('/proc/' + pid + '/cmdline', 'utf8').split('\\0').includes('app-server')

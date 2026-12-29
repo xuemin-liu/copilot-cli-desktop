@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { ChildProcess, spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { setImmediate as turn, setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { checkFallbackTarget, FallbackCheckError, spawnFallbackTarget } from './fixtures/windows-pty-fallback.js'
 import { PtySession } from './pty-session.js'
 import { observeReviewerPty } from './reviewer-slots.js'
 import { spawnWindowsPty, type PtyEvent, type PtyRequest } from './windows-pty.js'
@@ -153,6 +154,80 @@ test('a tree stop waits for helper exit, including after loss, and credits follo
 })
 
 const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true } catch { return false } }
+
+test('fallback requires a live child signal and restores the native loader before inspecting or reaping', async t => {
+  for (const mode of ['missing', 'exited', 'silent', 'refused', 'cached', 'threw', 'success']) {
+    await t.test(mode, async t => {
+      const load = () => { throw new Error('unexpected real lookup') }
+      const koffi = { load }
+      let child: ChildProcess | undefined
+      let attempts = 0, inspections = 0, confirmations = 0
+      t.after(() => { if (child?.pid && child.exitCode === null && child.signalCode === null) child.kill() })
+      const result = checkFallbackTarget({
+        start() {
+          const script = mode === 'exited' ? 'process.exit(3)' : mode === 'silent'
+            ? "process.send('wrong'); setTimeout(() => {}, 60000)" : undefined
+          const file = mode === 'missing' ? join(tmpdir(), 'missing-private-command-' + process.pid, 'node') : process.execPath
+          return child = spawnFallbackTarget(file, script)
+        },
+        koffi, alive, readinessMs: mode === 'silent' ? 500 : 20_000,
+        async killTree(pid) {
+          attempts++
+          assert.equal(pid, child!.pid)
+          assert.notEqual(koffi.load, load)
+          if (mode !== 'cached') assert.throws(koffi.load, /unavailable/)
+          if (mode === 'threw') throw new Error('private-command')
+          if (mode === 'refused') return false
+          if (mode === 'success') child!.kill()
+          return true
+        },
+        created() {
+          if (koffi.load === load) inspections++
+          return 116444736000000000n
+        },
+        async confirmGone(pid) {
+          assert.equal(koffi.load, load)
+          assert.equal(alive(pid), false)
+          confirmations++
+        },
+      })
+      const reason = new Map([
+        ['missing', /spawn failed ENOENT/], ['exited', /exited before readiness/], ['silent', /readiness timeout/],
+        ['refused', /returned false .*"alive":true.*"calls":1,"createdOffsetMs":-/],
+        ['cached', /native lookup not exercised/], ['threw', /fallback threw/],
+      ]).get(mode)
+      if (reason) await assert.rejects(result, error => {
+        assert.ok(error instanceof FallbackCheckError)
+        assert.match(error.message, reason)
+        assert.doesNotMatch(error.message, /private-command|cleanup unconfirmed/)
+        return true
+      })
+      else await result
+      assert.equal(attempts, ['missing', 'exited', 'silent'].includes(mode) ? 0 : 1)
+      assert.equal(inspections, ['refused', 'cached', 'threw'].includes(mode) ? 1 : 0)
+      assert.equal(confirmations, mode === 'success' ? 1 : 0)
+      assert.equal(koffi.load, load)
+      if (child?.pid) assert.ok(child.exitCode !== null || child.signalCode !== null)
+    })
+  }
+})
+
+test('fallback preserves both the original failure and an unconfirmed cleanup', async () => {
+  const load = () => { throw new Error('unexpected real lookup') }
+  const koffi = { load }
+  let restored = false
+  const child = Object.assign(new ChildProcess(), {
+    pid: 42, kill: () => { restored = koffi.load === load; return false },
+  })
+  await assert.rejects(checkFallbackTarget({
+    start() { queueMicrotask(() => child.emit('message', 'ready')); return child },
+    koffi, cleanupMs: 10, alive: () => true, created: () => { throw new Error('private-command') },
+    async killTree() { assert.throws(koffi.load, /unavailable/); return false },
+    async confirmGone() { assert.fail('unexpected exit') },
+  }), /fallback returned false .*cleanup unconfirmed/)
+  assert.ok(restored)
+})
+
 for (const mode of ['normal', 'crash'] as const) test('real Windows Electron PTY ownership: ' + mode,
   { skip: process.platform !== 'win32', timeout: 180_000 }, async t => {
     const root = await mkdtemp(join(tmpdir(), 'desktop-pty-'))

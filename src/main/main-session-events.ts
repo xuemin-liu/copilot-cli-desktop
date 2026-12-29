@@ -102,32 +102,36 @@ import {
 } from './main-session-names.js'
 import {
   endDesktopSends,
+  firstConversations,
   wslPromptRecovery,
 } from './main-desktop-sends.js'
 import {
-  activityBroadcastTimer,
   automationCloses,
-  automations,
   broadcastState,
-  cliQuotaService,
-  desktopConfig,
   followUpConfirmations,
   gitResolvers,
-  gitService,
   meetingHub,
   meetingOutbox,
   nativeHosts,
-  projectToolService,
   sessionLogs,
-  setActivityBroadcastTimer,
-  setTabsState,
-  tabsState,
   taskWarnings,
   tempReviewers,
-  usageService,
   writeAppLog,
   wslTelemetry,
 } from './main.js'
+import {
+  activityBroadcastMs,
+  activityBroadcastTimer,
+  automations,
+  cliQuotaService,
+  desktopConfig,
+  gitService,
+  projectToolService,
+  setActivityBroadcastTimer,
+  setTabsState,
+  tabsState,
+  usageService,
+} from './main-variables.js'
 import { applySessionCwd } from './main-fan-out.js'
 import {
   cancelGeneratedRename,
@@ -152,7 +156,7 @@ export function scheduleActivityBroadcast(): void {
     if (shuttingDown()) return
     syncTabState()
     broadcastState()
-  }, 1_000))
+  }, activityBroadcastMs))
 }
 
 /** Wires a session's lifecycle events to tab state for the given tab id.
@@ -347,7 +351,11 @@ export function wireSessionEvents(id: string, session: PtySession, awaitingResum
     if (!wiredTab?.cli && desktopConfig.pendingCopilotImports?.length) switchRecipients.add(id)
     if (isForkSessionId(sessionId)) {
       awaitingResumeId = false
-      const draft = otherCliInput.get(id)?.draft ?? promptDrafts.get(id)
+      const other = otherCliInput.get(id)?.draft
+      const draft = other ?? promptDrafts.get(id)
+      // A conversation that the person resumed is another one, not the start of this one.
+      if (other && !other.awaitingConversation && !firstConversations.has(session)
+        && tabsState.tabs.find(candidate => candidate.id === id)?.lastSessionId === null) firstConversations.set(session, sessionId)
       draft?.conversationIdentified()
     }
     const previous = tabsState.tabs.find(candidate => candidate.id === id)?.lastSessionId
