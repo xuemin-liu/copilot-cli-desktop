@@ -1227,7 +1227,6 @@ export class GitDiffNotesService {
     noteId: string, fixed: GitNoteFixed, now: string): Promise<StoredBucket> {
     const { profileId, senderId, repoId, repoFolder, path } = at
     const again = ' Or send the reply without fixed.'
-    if (this.deps.commit) throw new Error('A note on a commit stays there. Send the reply without fixed.')
     const status = await this.deps.readRepoStatus(profileId, senderId, repoId)
     // A fix is in the working tree, unless the session staged it.
     const staged = !findEntryOnSide(status, path, false)
@@ -2236,7 +2235,7 @@ export class GitDiffNotesService {
       const replyText = maskAndClean(request.text, MAX_NOTE_REPLY_CHARS)
       if (!replyText) throw new Error('Reply text cannot be empty.')
       const { fixed } = request
-      const reader = fixed && this.reads.hold(profileId)
+      const reader = fixed && !this.deps.commit ? this.reads.hold(profileId) : undefined
       return this.enqueue(profileId, async () => {
         const data = await this.loadWorkspace(profileId)
         let matchedBucket: StoredBucket | null = null
@@ -2274,8 +2273,13 @@ export class GitDiffNotesService {
         }
         const now = new Date().toISOString()
         const from = { repoFolder: matchedBucket.repoFolder, path: matchedBucket.path, staged: matchedBucket.staged }
-        if (fixed && reader) {
+        if (fixed) {
           if (!targetQuestion.fix) throw new Error('Only the answer to a fix request can use fixed. Send the reply without it.')
+          if (!reader) throw new Error('A note on a commit stays there. Send the reply without fixed.')
+          // Another question was written for the code and the place that the note has now. A quick answer can arrive while its own request still counts as being sent.
+          if (matchedNote.thread.some(m => m !== targetQuestion && this.sending.has(m.id))) {
+            throw new Error('Another question on this note is still being sent. Send the same reply again in a few seconds.')
+          }
           matchedBucket = await reader.read(from.repoFolder, (senderId, repoId) =>
             this.moveToFix(data, { profileId, senderId, repoId, ...from }, request.noteId, fixed, now))
           // Reading Git can find the note under another copy of it.

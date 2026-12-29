@@ -2183,6 +2183,38 @@ test('a fix of a staged change moves the conversation to the new uncommitted lin
   assert.equal(fx.held.size, 0, 'no Git read stays open')
 })
 
+test('a fix does not move a note while another question about it is still being sent', async t => {
+  const fx = await notebook(t)
+  const text = additions('one', 'two')
+  fx.setWorkingExists(false)
+  fx.setStagedDiff(text)
+  fx.select(true)
+  const note = (await fx.add(2)).added[0]!
+  const ask = (question: string, fix?: true) => fx.service.createQuestionFromUi({ ...fx.askInput(), staged: true, diffHash: displayedHash(text),
+    target: { kind: 'note', noteId: note.id }, question, ...(fix && { fix }) })
+  const asked = await ask('Wrong', true)
+  await fx.service.markQuestionSubmitted(PROFILE, '/repo/demo', appPath, true, note.id, asked.questionId)
+  asked.release()
+  const next = await ask('And why?')
+  fx.setWorkingExists(true)
+  fx.setDiff(['@@ -1,2 +1,2 @@', ' one', '-two', '+TWO'].join('\n'))
+  const reply = () => fx.cli({ action: 'reply', noteId: note.id, questionId: asked.questionId, text: 'Fixed.', fixed: { startLine: 2, endLine: 2, body: 'Now two.' } })
+  await assert.rejects(reply(), /still being sent/)
+  assert.equal(next.pending(), true, 'the question goes on to the note that it was written for')
+  next.release()
+  await reply()
+  assert.equal((await fx.read(false)).notes.find(n => n.id === note.id)!.startLine, 2)
+
+  // The answer to a request can arrive before Desktop has seen that the request was taken.
+  fx.setWorkingExists(true)
+  fx.select(false)
+  const quick = await fx.service.createQuestionFromUi({ ...fx.askInput(), diffHash: displayedHash(['@@ -1,2 +1,2 @@', ' one', '-two', '+TWO'].join('\n')),
+    target: { kind: 'note', noteId: note.id }, question: 'Still wrong', fix: true })
+  await fx.cli({ action: 'reply', noteId: note.id, questionId: quick.questionId, text: 'Fixed.', fixed: { startLine: 2, endLine: 2, body: 'Two again.' } })
+  quick.release()
+  assert.equal(fx.held.size, 0)
+})
+
 test('a file at its notes limit still says so after it was staged', async t => {
   const fx = await notebook(t)
   const text = additions(...Array.from({ length: 100 }, (_, i) => 'line ' + i))

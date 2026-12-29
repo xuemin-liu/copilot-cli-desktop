@@ -206,9 +206,13 @@ test('a reply reaches a note of a commit, also after a restart', async t => {
   const [note] = await fx.committed()
   const file = join(gitCommitNotesFolder(fx.userData, PROFILE), OID + '.json')
   const stored = JSON.parse(await readFile(file, 'utf8')) as { buckets: Record<string, { notes: { thread: unknown[] }[] }> }
-  Object.values(stored.buckets)[0]!.notes[0]!.thread.push({ id: 'q-0123456789abcdef', role: 'user', text: 'Why?', createdAt: new Date().toISOString(), status: 'pending', targetSessionId: 'session-a', deliveryState: 'submitted' })
+  Object.values(stored.buckets)[0]!.notes[0]!.thread.push({ id: 'q-0123456789abcdef', role: 'user', text: 'Why?', createdAt: new Date().toISOString(), status: 'pending', targetSessionId: 'session-a', deliveryState: 'submitted', fix: true })
   await writeFile(file, JSON.stringify(stored))
+  // The commit can have been explained from a worktree that is gone. Its notes never move, so nothing is read for that answer.
+  fx.deps.openReads = async () => { throw Error('No Git read is needed') }
   const restarted = fx.start()
+  await assert.rejects(restarted.ask({ action: 'reply', noteId: note!.id, questionId: 'q-0123456789abcdef', text: 'Fixed.', fixed: { startLine: 1, endLine: 1, body: 'x' } }),
+    /A note on a commit stays there/)
   await restarted.ask({ action: 'reply', noteId: note!.id, questionId: 'q-0123456789abcdef', text: 'Easier to read.' })
   assert.match(await readFile(file, 'utf8'), /Easier to read\./)
   await assert.rejects(restarted.ask({ action: 'reply', noteId: 'n-0123456789abcdef', questionId: 'q-0123456789abcdef', text: 'x' }))
