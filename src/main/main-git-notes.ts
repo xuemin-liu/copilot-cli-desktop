@@ -291,7 +291,8 @@ export function gitNotesReadiness(
       const usable = activeOwner && sameRecipient && !turnRunning && !trustBlocked && !transitioning && !reservedTurn
       const settled = usable && !pasted && composer?.state === 'empty' && draft?.quiet() === true && !heldInput.has(tabId)
         && Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) >= MEETING_SETTLE_MS
-      // Enter on a recalled prompt can have been a /resume. This empty prompt box and the unchanged conversation show that it was not.
+      // Enter on a recalled prompt can have been a /resume. An empty prompt box shows that its picker is gone. These CLIs report no
+      // new ID after their first one, so the request then goes to the conversation on screen. A typed /resume still blocks.
       if (!pasted) recallSettled = settled && !draft?.explicitResumePending
       if (settled || (usable && pasted && pasteLanded(composer, pasted))) session.clearQuotedApproval()
     }
