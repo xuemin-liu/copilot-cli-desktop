@@ -390,6 +390,8 @@ export async function checkDiffQuestions(win, tabId, { commitAll, commands = [],
     area.dispatchEvent(new Event('input', { bubbles: true }))
   })()`)
   await wait(`!!${moved}.querySelector('.git-diff-note-ask-form button:first-child:enabled')`, 'Ask on the commit')
+  // The CLI redraws its Git status after the commit. Asked during that, Desktop offers Retry.
+  await waitForIdle()
   await ui(`${moved}.querySelector('.git-diff-note-ask-form button:first-child').click()`)
   await wait(`${moved}?.textContent.includes('answer-ask-commit')`, 'inline answer on the commit')
   console.log('A question about a note of the commit is answered inline')
