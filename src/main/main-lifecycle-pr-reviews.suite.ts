@@ -30,6 +30,7 @@ import {
   type Harness,
 } from './main-lifecycle.harness.suite.js'
 import {
+  checkoutGate,
   configure,
   localReviewBranches,
   pause,
@@ -631,6 +632,8 @@ async function retentionFixture(h: Harness, directory: string) {
   const clean = await commit('one.txt', 'one')
   const cleaner = await commit('two.txt', 'two')
   const conflict = await commit('shared.txt', 'conflict')
+  const resolved = git('commit-tree', head + '^{tree}', '-p', head, '-p', conflict, '-m', 'resolve conflict')
+  const reverted = git('commit-tree', cleaner + '^{tree}', '-p', conflict, '-m', 'revert conflicting edit')
   git('checkout', '-qb', 'unrelated', base)
   const rewritten = await commit('three.txt', 'three')
   const newHead = git('commit-tree', head + '^{tree}', '-p', head, '-m', 'same tree')
@@ -665,12 +668,12 @@ async function retentionFixture(h: Harness, directory: string) {
   const helpers = h.concurrentReviewerHelpersForTest()
   const view = async (id: string) => (await h.request('desktop:get-state')).tempReviewerGroups?.find(group => group.id === id)
   let ids = 100
-  const approved = async () => {
-    at({ head, base, baseRef: 'main', mergeable: true, state: 'open', merged: false, down: false, items: [], onPull: null })
-    const { groupId } = await h.setupTempReviewerForTest({ profileId: profile.id, projectPath: repo, commit: head, base })
+  const approved = async (reviewedBase = base) => {
+    at({ head, base: reviewedBase, baseRef: 'main', mergeable: true, state: 'open', merged: false, down: false, items: [], onPull: null })
+    const { groupId } = await h.setupTempReviewerForTest({ profileId: profile.id, projectPath: repo, commit: head, base: reviewedBase })
     const posted = new Date(Date.now() + 1000).toISOString()
     live.items = [{ id: ++ids, user: { id: 77, login: 'author' }, created_at: posted, updated_at: posted,
-      body: 'Approved at ' + head + '\n[Claude Code]\nReviewed base: ' + base }]
+      body: 'Approved at ' + head + '\n[Claude Code]\nReviewed base: ' + reviewedBase }]
     helpers.reviewerOutcome(groupId, 'approved')
     const finish = async () => {
       const result = await helpers.finishTempGroup(groupId)
@@ -680,8 +683,8 @@ async function retentionFixture(h: Harness, directory: string) {
       const result = await finish()
       assert.ok(result.ok, result.message)
       assert.equal(result.status.done, true)
-      assert.equal(result.status.group.base, base, 'the reviewed base is never replaced')
-      assert.deepEqual(result.status.retainedReview, liveBase && { reviewedHead: head, reviewedBase: base, liveBase })
+      assert.equal(result.status.group.base, reviewedBase, 'the reviewed base is never replaced')
+      assert.deepEqual(result.status.retainedReview, liveBase && { reviewedHead: head, reviewedBase, liveBase })
       return result.status
     }
     const refused = async (message: RegExp) => {
@@ -693,8 +696,255 @@ async function retentionFixture(h: Harness, directory: string) {
     return { groupId, finish, kept, refused, view: () => view(groupId) }
   }
   const setting = (rereviewOnTargetAdvance: boolean) => h.requestSettings('desktop-settings:update-preferences', { rereviewOnTargetAdvance })
-  return { head, base, clean, cleaner, conflict, rewritten, newHead, live, at, approved, setting, helpers }
+  return { repo, profile, view, head, base, clean, cleaner, conflict, resolved, reverted, rewritten, newHead, live, at, approved, setting, helpers }
 }
+
+// These checks launch several real Git processes in sequence. Under concurrent Windows builds even a single
+// process can take seconds. Return as soon as the observed state matches, with a bound for a stuck check.
+const REVIEW_GIT_WAIT_MS = 60_000
+
+test('a target move interrupts both reviewers and a resolution racing round requests advances exactly once', async () => fixture(async (h, directory) => {
+  const f = await retentionFixture(h, directory)
+  const { groupId, seatId } = await h.setupTempReviewerForTest({
+    profileId: f.profile.id, projectPath: f.repo, commit: f.head, base: f.base, secondApproved: true,
+  })
+  const view = () => f.view(groupId)
+  const action = (name: string) => h.request('desktop:temp-reviewer-action', groupId, name, seatId, 1)
+  const advance = () => f.helpers.advanceTempRound(groupId, f.resolved, f.conflict)
+  f.at({ base: f.conflict, mergeable: null })
+  await f.helpers.reconcileIdleSeat(groupId, seatId)
+  const conflict = await waitFor(view, g => g?.pause?.state === 'conflict', 'exact merge despite unknown forge status', REVIEW_GIT_WAIT_MS)
+  assert.equal(conflict?.pause?.waitingForSeats, false)
+  assert.equal(conflict?.seats[1]?.verdict, 'approved')
+  assert.ok(conflict?.seats.every(s => !s.needsAttention))
+  const tag = conflict!.seats[0]!.tag
+  f.live.items = [{ id: 200, user: { id: 77, login: 'author' }, created_at: new Date().toISOString(),
+    body: `Review stopped. This is not a verdict.\n${tag}\nAssigned base ${f.base}, head ${f.head}.` }]
+  await action('check-revision')
+  await waitFor(view, g => !!g?.seats[0]?.explained, 'late explanatory comment', REVIEW_GIT_WAIT_MS)
+  await action('retry')
+  await action('dismiss')
+  assert.equal((await view())?.seats.length, 2)
+  const blocked = await f.helpers.advanceTempRound(groupId, f.head, f.conflict)
+  assert.equal(blocked.ok, false)
+  assert.match(blocked.message, /push a resolution/)
+  assert.equal((await view())?.round, 1)
+
+  f.at({ head: f.resolved, mergeable: null })
+  const [_, left, right] = await Promise.all([action('check-revision'), advance(), advance()])
+  assert.equal([left, right].filter(result => result.ok).length, 1, JSON.stringify([left, right]))
+  const status = JSON.parse((left.ok ? left : right).message)
+  assert.equal(status.group.pause, undefined)
+  assert.equal(status.obsolete, undefined)
+  assert.equal(status.group.round, 2)
+  assert.equal(status.group.head, f.resolved)
+  assert.equal(status.group.base, f.conflict)
+  assert.equal(status.allApprovedCurrentHead, false)
+  assert.equal(status.allSeatsSettledForRound, false)
+  assert.deepEqual(status.expectedReviewerTags, conflict!.seats.map(s => s.tag))
+  await action('dismiss') // The click was sent by round one, but arrived after the handover.
+  await waitFor(view, g => !!g && g.seats.length === 2 && g.seats.every(s => s.checkedOut === f.resolved),
+    'both independent checkouts at the resolution', REVIEW_GIT_WAIT_MS)
+  await f.helpers.settleTempRound(groupId)
+  assert.match((await advance()).message, /No new round started.*different summary/)
+  assert.equal((await view())?.round, 2)
+  assert.equal((await view())?.pause, undefined)
+  await f.helpers.finishTempGroup(groupId, 'stopped')
+}))
+
+test('a stale Retry pauses instead of failing, then a second target move can clear the conflict without a push', async () => fixture(async (h, directory) => {
+  const f = await retentionFixture(h, directory)
+  const run = await f.approved()
+  f.at({ base: f.conflict, mergeable: true })
+  await h.request('desktop:temp-reviewer-action', run.groupId, 'retry', 'claude')
+  await waitFor(run.view, g => g?.pause?.state === 'conflict', 'verified conflict on stale Retry', REVIEW_GIT_WAIT_MS)
+  assert.equal((await run.view())?.seats[0]?.verdict, 'approved')
+  f.at({ base: f.reverted, mergeable: false })
+  await h.request('desktop:temp-reviewer-action', run.groupId, 'check-revision')
+  await waitFor(run.view, g => g?.pause?.state === 'clean', 'target itself cleared the conflict', REVIEW_GIT_WAIT_MS)
+  const advanced = await f.helpers.advanceTempRound(run.groupId, f.head, f.reverted)
+  assert.ok(advanced.ok, advanced.message)
+  assert.equal(JSON.parse(advanced.message).allApprovedCurrentHead, false)
+  await f.helpers.finishTempGroup(run.groupId, 'stopped')
+}))
+
+test('Check again during a stale merge check coalesces clicks into one fresh read after the last automatic retry', async () => fixture(async (h, directory) => {
+  const f = await retentionFixture(h, directory)
+  const reviewer = await f.approved()
+  const runner = (await h.meetingGitRunner())!
+  const run = runner.run.bind(runner)
+  const hold = checkoutGate()
+  let checks = 0
+  let holdNext = false
+  let heldAt = 0
+  runner.run = async options => {
+    const result = await run(options)
+    if (options.args[0] !== 'merge-tree') return result
+    checks++
+    if (holdNext && !heldAt) {
+      heldAt = checks
+      await hold.wait
+    }
+    return result
+  }
+  const check = () => h.request('desktop:temp-reviewer-action', reviewer.groupId, 'check-revision')
+  // Drive the bounded checks without sleeping for the retry delays.
+  try {
+    for (const base of [f.clean, f.cleaner, f.conflict]) {
+      f.at({ base })
+      if (base === f.clean) await h.request('desktop:temp-reviewer-action', reviewer.groupId, 'retry', 'claude')
+      else await check()
+      await waitFor(reviewer.view, g => g?.pause?.live?.base === base && g.pause.state === (base === f.conflict ? 'conflict' : 'clean'),
+        'check the current target', REVIEW_GIT_WAIT_MS)
+    }
+    holdNext = true
+    await check()
+    await waitFor(() => heldAt, Boolean, 'hold the last merge check', REVIEW_GIT_WAIT_MS)
+    assert.ok(heldAt >= 4)
+    f.at({ head: f.resolved })
+    await Promise.all([check(), check(), check()])
+    assert.equal(checks, heldAt, 'manual checks wait for the in-flight read')
+  } finally {
+    hold.release()
+  }
+  const clean = await waitFor(reviewer.view, g => g?.pause?.state === 'clean' && g.pause.live?.head === f.resolved,
+    'check the resolution after the stale read', REVIEW_GIT_WAIT_MS)
+  assert.equal(checks, heldAt + 1)
+  assert.equal(clean?.round, 1, 'a recheck cannot start a round')
+  await f.helpers.finishTempGroup(reviewer.groupId, 'stopped')
+}))
+
+test('a missing target or unknown merge stays unverified and an older Git cannot clear a proven conflict', async () => fixture(async (h, directory) => {
+  const f = await retentionFixture(h, directory)
+  const reviewer = await f.approved()
+  const runner = (await h.meetingGitRunner())!
+  const run = runner.run.bind(runner)
+  let missing = true
+  let mergeExit: number | null = 128
+  runner.run = async options => {
+    const result = await run(options)
+    if (missing && options.args[0] === 'cat-file' && options.args[2] === f.conflict + '^{commit}') return { ...result, exitCode: 1 }
+    if (options.args[0] === 'merge-tree' && mergeExit !== null) return { ...result, exitCode: mergeExit }
+    return result
+  }
+  f.at({ base: f.conflict, mergeable: false })
+  const check = async (state: string) => {
+    await h.request('desktop:temp-reviewer-action', reviewer.groupId, 'check-revision')
+    await waitFor(reviewer.view, g => g?.pause?.state === state, 'expected pause ' + state, REVIEW_GIT_WAIT_MS)
+  }
+  await h.request('desktop:temp-reviewer-action', reviewer.groupId, 'retry', 'claude')
+  await check('missing')
+  missing = false
+  await check('unverified')
+  const advance = () => f.helpers.advanceTempRound(reviewer.groupId, f.live.head, f.live.base)
+  assert.equal((await advance()).ok, false)
+  assert.equal((await reviewer.view())?.round, 1)
+  mergeExit = null
+  await check('conflict')
+  f.at({ head: f.resolved })
+  mergeExit = 129
+  await check('old-git')
+  const refused = await advance()
+  assert.equal(refused.ok, false)
+  assert.match(refused.message, /Git 2\.38/)
+  assert.equal((await reviewer.view())?.round, 1)
+  await f.helpers.finishTempGroup(reviewer.groupId, 'stopped')
+
+  const fresh = await f.approved()
+  f.at({ base: f.clean })
+  const allowed = await f.helpers.advanceTempRound(fresh.groupId, f.head, f.clean)
+  assert.ok(allowed.ok, allowed.message)
+  assert.match(JSON.parse(allowed.message).group.notice, /could not check the merge/)
+  await f.helpers.finishTempGroup(fresh.groupId, 'stopped')
+}))
+
+test('a head-only change does not add a merge requirement to a normal new round', async () => fixture(async (h, directory) => {
+  const f = await retentionFixture(h, directory)
+  const { groupId } = await h.setupTempReviewerForTest({
+    profileId: f.profile.id, projectPath: f.repo, commit: f.head, base: f.conflict,
+  })
+  f.helpers.reviewerOutcome(groupId, 'approved')
+  f.at({ head: f.newHead, base: f.conflict, mergeable: false })
+  const result = await f.helpers.advanceTempRound(groupId, f.newHead, f.conflict)
+  assert.ok(result.ok, result.message)
+  assert.equal(JSON.parse(result.message).group.round, 2)
+  await f.helpers.finishTempGroup(groupId, 'stopped')
+}))
+
+test('only explicit supersession can skip a running seat and it still checks the live merge and blocks approval', async () => fixture(async (h, directory) => {
+  const f = await retentionFixture(h, directory)
+  for (const starting of [false, true]) {
+    f.at({ head: f.head, base: f.base })
+    const { groupId, seatId } = await h.setupTempReviewerForTest({
+      profileId: f.profile.id, projectPath: f.repo, commit: f.head, base: f.base, starting,
+    })
+    const advance = (force = false) => f.helpers.advanceTempRound(groupId, f.live.head, f.live.base, { force })
+    if (starting) f.at({ base: f.clean })
+    else {
+      f.at({ base: f.conflict })
+      const conflict = await advance(true)
+      assert.equal(conflict.ok, false)
+      assert.match(conflict.message, /push a resolution/)
+      f.at({ head: f.resolved })
+    }
+    assert.equal((await advance()).ok, false, 'normal advance waits for settlement')
+    assert.equal((await f.view(groupId))?.round, 1)
+    const forced = await advance(true)
+    assert.ok(forced.ok, forced.message)
+    const status = JSON.parse(forced.message)
+    assert.equal(status.group.round, 2)
+    assert.deepEqual(status.skippedSeatsForHead, [seatId])
+    assert.equal(status.allApprovedCurrentHead, false)
+    await f.helpers.finishTempGroup(groupId, 'stopped')
+  }
+}))
+
+test('a second move during admission refuses the old pair, and a rewrite requires a restart', async () => fixture(async (h, directory) => {
+  const f = await retentionFixture(h, directory)
+  const run = await f.approved()
+  f.at({ base: f.clean })
+  f.helpers.onNextForgeRead(async () => f.at({ base: f.conflict }))
+  const changed = await f.helpers.advanceTempRound(run.groupId, f.head, f.clean)
+  assert.equal(changed.ok, false)
+  await waitFor(run.view, g => g?.pause?.state === 'conflict' && g.pause.live?.base === f.conflict, 'second target move', REVIEW_GIT_WAIT_MS)
+  assert.equal((await run.view())?.round, 1)
+  await f.helpers.finishTempGroup(run.groupId, 'stopped')
+
+  const { groupId } = await h.setupTempReviewerForTest({ profileId: f.profile.id, projectPath: f.repo, commit: f.head, base: f.clean })
+  f.helpers.reviewerOutcome(groupId, 'approved')
+  f.at({ base: f.rewritten })
+  const rewritten = await f.helpers.advanceTempRound(groupId, f.head, f.rewritten)
+  assert.equal(rewritten.ok, false)
+  assert.match(rewritten.message, /rewritten.*Stop this run.*ask the person.*new review/)
+  assert.equal((await f.view(groupId))?.pause?.state, 'rewritten')
+  const notice = (await f.view(groupId))?.notice ?? ''
+  assert.match(notice, /pr_reviewers_finish.*stopped/)
+  assert.doesNotMatch(notice, /advance the whole group|record the round-limit handoff/)
+  f.at({ base: f.cleaner })
+  assert.match((await f.helpers.advanceTempRound(groupId, f.head, f.cleaner)).message, /Stop this run/)
+  assert.equal((await f.view(groupId))?.round, 1)
+  await f.helpers.finishTempGroup(groupId, 'stopped')
+}))
+
+test('an active finish distinguishes a verified conflict from a closed or retargeted PR', async () => fixture(async (h, directory) => {
+  const f = await retentionFixture(h, directory)
+  for (const [change, state, reason] of [
+    [{ base: f.conflict }, 'conflict', /conflicts with/],
+    [{ baseRef: 'release' }, 'retargeted', /target branch changed/],
+    [{ state: 'closed' }, 'closed', /no longer open/],
+  ] as const) {
+    const run = await f.approved()
+    f.at(change)
+    await run.refused(reason)
+    assert.equal((await run.view())?.pause?.state, state)
+    await f.helpers.finishTempGroup(run.groupId, 'stopped')
+  }
+  const run = await f.approved(f.clean)
+  f.at({ base: f.rewritten })
+  await run.refused(/rewritten.*stopped/)
+  assert.doesNotMatch((await run.view())?.notice ?? '', /advance the whole group/)
+  await f.helpers.finishTempGroup(run.groupId, 'stopped')
+}))
 
 test('a completed review is kept while the target only advances cleanly, and rechecked before each merge', async () => fixture(async (h, directory) => {
   const f = await retentionFixture(h, directory)
@@ -845,6 +1095,20 @@ test('a WSL launch rechecks its own finished review and never another one', asyn
   assert.match((await ask({ action: 'finish' })).message, /conflicts with it/, 'a conflict is final')
 
   await start()
+  live.base = conflict
+  const blocked = await ask({ action: 'round', head, base: conflict, text: 'Target advanced' })
+  assert.equal(blocked.ok, false)
+  assert.match(blocked.message, /push a resolution/)
+  const paused = await ask({ action: 'status' })
+  assert.equal(paused.status.group.pause.state, 'conflict')
+  assert.equal(paused.status.group.round, 1)
+  live.base = clean
+  live.mergeable = null
+  const resumed = await ask({ action: 'round', head, base: clean, text: 'Target conflict cleared' })
+  assert.ok(resumed.ok, resumed.message)
+  assert.equal(resumed.status.group.pause, undefined)
+  assert.equal(resumed.status.group.round, 2)
+  assert.equal(resumed.status.allApprovedCurrentHead, false)
   assert.ok((await ask({ action: 'stop' })).ok)
   assert.equal((await ask({ action: 'finish' })).ok, false, 'a stopped review cannot become an approval')
 }))

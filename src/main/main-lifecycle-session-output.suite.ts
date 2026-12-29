@@ -10,6 +10,7 @@ import { configure } from './main-lifecycle.helpers.suite.js'
 
 test('activity in several sessions is shown by one broadcast a second, not one for each session', async (t) => fixture(async (harness, directory) => {
   configure(harness, directory)
+  harness.realActivityDelay()
   const tabs: string[] = []
   for (let index = 0; index < 5; index++) tabs.push((await harness.createMain()).activeTabId!)
   t.mock.timers.enable({ apis: ['setTimeout'] })

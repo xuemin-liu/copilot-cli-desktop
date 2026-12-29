@@ -148,6 +148,10 @@ export function setCopilotResources(value: typeof copilotResources): typeof copi
 export let tabsState: TabsState = EMPTY_TABS_STATE
 export function setTabsState(value: typeof tabsState): typeof tabsState { return tabsState = value }
 
+/** How long an activity change may wait for the next broadcast: see `scheduleActivityBroadcast`. Only tests change it. */
+export let activityBroadcastMs = 1_000
+export function setActivityBroadcastMs(value: number): number { return activityBroadcastMs = value }
+
 /** The one pending activity broadcast, for every tab: see `scheduleActivityBroadcast`. */
 export let activityBroadcastTimer: NodeJS.Timeout | null = null
 export function setActivityBroadcastTimer(value: typeof activityBroadcastTimer): typeof activityBroadcastTimer { return activityBroadcastTimer = value }

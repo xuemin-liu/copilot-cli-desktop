@@ -15,7 +15,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 class FakePty extends EventEmitter implements PtyLike {
-  pid = 4242
+  // No process: on Windows stop() ends the real process tree of any other id, and an invented one can be the user's.
+  pid = 0
   written: string[] = []
   killed: string[] = []
   resized: Array<[number, number]> = []
@@ -498,16 +499,19 @@ test('stop waits for permission drain after the PTY has already exited', async (
 
 test('start() transitions to running and spawns with the given file/args/cwd', async () => {
   const pty = new FakePty()
+  pty.pid = 4242 // Reported only: this test never stops the session.
+  const spawned: unknown[] = []
   const session = new PtySession({
     file: 'copilot',
     args: ['--resume', 'abc'],
     cwd: 'C:\\work',
-    spawnPty: fakeSpawnPty(pty),
+    spawnPty: (file, args, options) => { spawned.push([file, args, options.cwd]); return pty },
   })
   assert.equal(session.status, 'starting')
   await session.start()
   assert.equal(session.status, 'running')
   assert.equal(session.processId, 4242)
+  assert.deepEqual(spawned, [['copilot', ['--resume', 'abc'], 'C:\\work']])
 })
 
 test('approval-heuristic output flips status to approval-needed, and write() clears it', async () => {
@@ -702,7 +706,7 @@ test('output history is bounded by bytes, not just line count', async () => {
   // bounded line buffer (capped at MAX_OUTPUT_LINES) instead of growing a
   // single pendingLine string without limit.
   for (let i = 0; i < 600; i += 1) pty.emit('data', 'b'.repeat(8_000))
-  assert.ok(session.recentOutput.length <= 500)
+  assert.equal(session.recentOutput.length, 500)
 })
 
 test('live log tails include the unfinished prompt without changing completed output', async () => {
@@ -772,8 +776,20 @@ test('stop() kills the process and does not report a crash for the expected exit
   const statuses: string[] = []
   session.on('status', (status: string) => statuses.push(status))
   await session.stop()
+  assert.deepEqual(pty.killed, ['SIGTERM'])
   assert.ok(statuses.includes('stopping'))
   assert.ok(!statuses.includes('crashed'))
+})
+
+test('stop() kills the terminal itself when Windows has no process tree to end', { skip: process.platform !== 'win32', timeout: 10_000 }, async (t) => {
+  // The later forced kill looks the same, so its timer never runs: without the fallback this test reaches its time limit.
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const pty = new FakePty()
+  pty.pid = 1 // Refused before any system call, so no process of this computer is ever looked up.
+  const session = new PtySession({ file: 'copilot', args: [], cwd: 'C:\\work', spawnPty: fakeSpawnPty(pty) })
+  await session.start()
+  await session.stop()
+  assert.deepEqual(pty.killed, ['default'])
 })
 
 test('a trusted constructor session id is never replaced by banner discovery', async () => {

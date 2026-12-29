@@ -292,7 +292,7 @@ test('a corrupt trust file is treated as empty, not as trust', async (t) => {
   mkdirSync(folder, { recursive: true })
   t.after(() => fixture?.cleanup())
   const file = join(folder, 'git-trust.json')
-  writeFileSync(file, '{"version":1,"repos":{"c:\\\\work\\\\repo":"not-a-hash"}}')
+  writeFileSync(file, JSON.stringify({ version: 1, repos: { [pathKey(REPO)]: 'not-a-hash' } }))
   assert.equal(await new GitTrustStore(file).isTrusted(REPO, 'not-a-hash'), false)
   writeFileSync(file, 'not json')
   assert.equal(await new GitTrustStore(file).isTrusted(REPO, 'a'.repeat(64)), false)

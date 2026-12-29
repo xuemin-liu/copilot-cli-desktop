@@ -18,7 +18,8 @@ export interface TargetAdvance {
  * a fresh review. `retry`: nothing was proven either way. The text holds only fixed wording and commit ids, so a WSL guest may see it.
  */
 export class RetentionRefused extends Error {
-  constructor(message: string, readonly needs: 'review' | 'setting' | 'retry') { super(message) }
+  constructor(message: string, readonly needs: 'review' | 'setting' | 'retry',
+    readonly causeOfMove?: { state: 'conflict' | 'rewritten'; live: ReviewPair }) { super(message) }
 }
 
 /**
@@ -47,7 +48,8 @@ export function requireCleanAdvance(advance: TargetAdvance | undefined, from: st
   switch (advance?.ancestry) {
     case 'ancestor': break
     case 'rewritten':
-      throw new RetentionRefused(`The target branch history was rewritten: ${live.base} does not contain ${from}.`, 'review')
+      throw new RetentionRefused(`The target branch history was rewritten: ${live.base} does not contain ${from}.`, 'review',
+        { state: 'rewritten', live })
     case 'missing':
       throw new RetentionRefused(`${target}, but these commits are not all in this checkout. Fetch both PR branches from origin.`, 'retry')
     default:
@@ -56,7 +58,7 @@ export function requireCleanAdvance(advance: TargetAdvance | undefined, from: st
   switch (advance.merge) {
     case 'clean': return
     case 'conflict':
-      throw new RetentionRefused(`${target}, and head ${live.head} now conflicts with it.`, 'review')
+      throw new RetentionRefused(`${target}, and head ${live.head} now conflicts with it.`, 'review', { state: 'conflict', live })
     case 'old-git':
       throw new RetentionRefused(`${target}. Checking that it merges cleanly needs Git 2.38 or later. Update Git, or review the live revision again.`, 'retry')
     default:

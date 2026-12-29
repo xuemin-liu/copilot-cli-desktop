@@ -34,7 +34,7 @@ test('readLatestCodexRolloutSeed walks reverse dates by mtime and reads >64 KiB 
         },
       },
     })
-    await writeFile(older, `${tokenLine}\n`)
+    await writeFile(older, `${tokenLine.replace('"used_percent":42', '"used_percent":10')}\n`)
     // Put tokenLine BEFORE an 80 KiB trailing record so a 64 KiB tail would miss it,
     // verifying our 512 KiB chunked reader drops partial leading lines and still finds it.
     await writeFile(newer, `${tokenLine}\n${bigPadding}\n`)
