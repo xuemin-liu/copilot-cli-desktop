@@ -3,7 +3,14 @@
 import assert from 'node:assert/strict'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { GitCommitNotes } from '../dist/src/main/git-commit-notes.js'
 import { GitDiffNotesService, gitDiffNotesStorePath } from '../dist/src/main/git-diff-notes.js'
+
+function notesTarget(repo) {
+  const target = /^([^@]+)(?:@([0-9a-f]{40}|[0-9a-f]{64}))?$/.exec(repo)
+  assert.ok(target, 'expected a repository ID or repository ID with a commit')
+  return { repoId: target[1], oid: target[2] ?? null }
+}
 
 async function seed(directory, profileId, repoFolder) {
   const createdAt = new Date().toISOString()
@@ -31,7 +38,7 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
   // file once, so exercising each button doesn't launch another set of Git subprocesses.
   let status
   const views = new Map()
-  const notes = new GitDiffNotesService({
+  const deps = {
     userData: directory,
     resolveTab: () => ({ ownerId: 'tab-1', detached: false }),
     canAccessSharedTab: () => true,
@@ -47,24 +54,49 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
       return views.get(whole)
     },
     onChanged: payload => window.webContents.send('desktop:git-notes-changed', payload),
-  })
+    readCommitDetails: (profile, sender, ...args) => service.getCommitDetails(sender, profile, ...args),
+    readCommitDiff: (profile, sender, ...args) => service.getCommitNotesDiff(sender, profile, ...args),
+  }
+  const notes = new GitDiffNotesService(deps)
+  const commits = new GitCommitNotes(deps, notes)
   // A slow read of all changes, so a click that waits for the pause between reads would show.
   const overview = { reads: 0, summary: { text: 'Names are in capitals.', savedAt: '', outdated: false }, reason: 'not-checked' }
-  ipcMain.handle('desktop:git-notes-overview', async () => {
+  ipcMain.handle('desktop:git-notes-overview', async (_event, _profile, repo) => {
+    if (notesTarget(repo).oid) return { repoFolder: '', files: [], moreFiles: 0, summary: null }
     overview.reads++
     const { summary, reason } = overview
     await new Promise(resolve => setTimeout(resolve, 3000))
     return { repoFolder: '', files: reason ? [{ path: 'b.txt', staged: true, changes: 0, explained: 0, missing: [], reason }] : [], moreFiles: 0, summary }
   })
   ipcMain.handle('desktop:git-notes-clear-summary', () => { overview.summary = null })
-  let seeded, held = null
-  ipcMain.handle('desktop:git-diff-context', (event, ...args) => notes.reportDiffContext(event.sender.id, ...args))
-  ipcMain.handle('desktop:git-notes-get', async (event, profile, repo, ...args) => {
-    seeded ??= seed(directory, profileId, service.repoFolder(event.sender.id, profile, repo))
+  let seeded, held = null, commitRead
+  const readErrors = []
+  ipcMain.handle('desktop:git-diff-context', (event, report, clearTarget) => {
+    if (report === null) return commits.reportDiffContext(event.sender.id, null, clearTarget, null)
+    const { repoId, oid } = notesTarget(report.repoId)
+    commits.reportDiffContext(event.sender.id, { ...report, repoId }, report, oid)
+  })
+  const readNotes = async (event, profile, repo, ...args) => {
+    const sender = event.sender.id
+    const { repoId, oid } = notesTarget(repo)
+    if (oid) {
+      const [path, , , threadHash, displayedHash] = args
+      const reader = threadHash === undefined
+        ? await commits.prepare(profile, sender, repoId, oid, path)
+        : commits.at(profile, oid)
+      const file = await reader.getFileNotes(profile, sender, repoId, ...args)
+      commitRead = { repoId, oid, displayedHash, file }
+      return file
+    }
+    seeded ??= seed(directory, profileId, service.repoFolder(sender, profile, repoId))
     await seeded
     if (held) { held.waiting = true; await held.promise }
-    return notes.getFileNotes(profile, event.sender.id, repo, ...args)
-  })
+    return notes.getFileNotes(profile, sender, repoId, ...args)
+  }
+  ipcMain.handle('desktop:git-notes-get', (...args) => readNotes(...args).catch(error => {
+    readErrors.push(error)
+    throw error
+  }))
   ipcMain.handle('desktop:git-notes-reattach', (event, ...args) => notes.reattachFromUi(event.sender.id, ...args))
   ipcMain.handle('desktop:git-notes-clear', (event, profile, ...args) => notes.clearFileNotesFromUi(profile, event.sender.id, ...args))
   ipcMain.handle('desktop:git-notes-conversations', (_event, profile) => notes.listConversations(profile))
@@ -290,12 +322,27 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
     await until('!!document.querySelector(".git-log-subject")', 'the history')
     await click('.git-log-subject')
     await until('!!document.querySelector(".git-commit-file")', 'the files of the commit')
-    await click('.git-commit-file')
+    await clickByText('.git-commit-file', 'a.txt')
     await until('document.querySelector(".git-commit-details .git-diff-notes-only")?.ariaPressed === "true"', 'only the notes in a commit')
+    await until('!!document.querySelector(".git-commit-details .git-reading .git-diff-notice, .git-commit-details .git-message-error, .git-commit-details .git-diff-note")', 'commit notes loaded')
+    assert.equal(await ui('document.querySelector(".git-commit-details .git-message-error")?.innerText'), undefined)
+    assert.ok(commitRead, 'the commit requested its own notes')
+    const { repoId, summary } = await status
+    assert.equal(commitRead.repoId, repoId)
+    assert.equal(commitRead.oid, summary.headOid)
+    assert.match(commitRead.displayedHash, /^[0-9a-f]{64}$/)
+    assert.deepEqual(commitRead.file, { repoFolder, path: 'a.txt', staged: false, withheldReason: null, notes: [] })
+    assert.equal(await ui('document.querySelector(".git-commit-details .git-message, .git-commit-details .git-diff-note")?.innerText'), undefined)
+    assert.equal(await ui('document.querySelector(".git-commit-details .git-reading .git-diff-notice").innerText'), 'No note explains this file yet.')
+    assert.equal(await ui('document.querySelectorAll(".git-commit-details .git-reading .git-reading-missing").length'), 1)
     await click('.git-commit-details .git-diff-notes-only')
-    await until('document.querySelector(".git-commit-details .git-diff-notes-only")?.ariaPressed === "false"', 'the code in the commit')
+    await until(`document.querySelector(".git-commit-details .git-diff-notes-only")?.ariaPressed === "false" &&
+      !!document.querySelector(".git-commit-details .git-diff-lines") && !document.querySelector(".git-commit-details .git-reading")`, 'the code in the commit')
     await ui('[...document.querySelectorAll(".git-panel [role=tab]")].find(node => /changes/i.test(node.textContent)).click()')
     await until(`!!document.querySelector('.git-diff-area .git-diff-lines ${thread}') && !document.querySelector('.git-reading')`, 'the code is back in Changes')
+    assert.equal(await messages(), 20)
+    assert.equal(await ui('document.querySelectorAll(".git-diff-area .git-diff-note").length'), 39)
+    assert.equal(await ui('document.querySelector(".git-diff-comment-input")?.value'), 'Keep this draft')
     window.setContentSize(460, 900)
     await until('innerHeight === 900', 'height restored')
 
@@ -320,6 +367,7 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
     await clickByText('.git-notes-limit details[open] button', 'Confirm clear')
     await until('!document.querySelector(".git-notes-limit")', 'the message goes away once there is room')
     assert.equal(await messages(), 20, 'the open file keeps its conversation')
+    assert.deepEqual(readErrors, [], 'all file notes requests succeeded')
     return sizes
   }
 }
