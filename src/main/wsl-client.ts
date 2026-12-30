@@ -650,6 +650,9 @@ export class WslClient {
     const passive = passiveFileRead(request)
     if ((passive || request.op === 'usage' || request.op === 'quota' || request.op === 'session-name') && (!this.started || this.expired.size >= MAX_EXPIRED - 4)) throw this.disconnected()
     if (request.op === 'cli-version' && (!this.started || !this.liveSessions.size || this.expired.size >= MAX_EXPIRED - 4)) throw this.disconnected()
+    // A live session's limits are checked on a timer. Auto asks the same and may start the connection for it, so only
+    // the last expired slots are kept from it: a worker that stopped answering must not lose its channel to these checks.
+    if (request.op === 'limits' && this.expired.size >= MAX_EXPIRED - 4) throw this.disconnected()
     if (request.op === 'pull-publish' && !authorizePublish) throw new Error('Missing reviewer publication authorization.')
     if (request.op === 'worktree-cleanup' && !beforeSend) throw new Error('Missing worktree reservation.')
     const subscription = request.op === 'git' && request.args[0] === this.profileId

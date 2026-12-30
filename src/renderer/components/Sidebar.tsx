@@ -518,6 +518,7 @@ export function Sidebar({
           refreshing={linux?.refreshing ?? cliQuotas?.refreshing[tabCli] === true}
           nowMs={now}
           compact
+          linux={!!linux}
           onRefresh={onRefreshCliQuota ? () => onRefreshCliQuota(tabCli, linux?.guid) : undefined}
         />
       </div>
