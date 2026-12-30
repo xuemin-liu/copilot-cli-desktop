@@ -211,7 +211,7 @@ test('a dropped line ending in the same text as a repeated block does not add a 
   assert.equal(findScrollAnchor(['changed copy', ...copies], anchor).row, 45)
 })
 
-test('a full buffer with only a partial match keeps searching until the output settles', async t => {
+test('a tentative match stays on its copy while a full buffer keeps streaming', async t => {
   const clock = manualFrames()
   const { term, write, view, settle } = setup(t, { clock, scrollback: 70 })
   const rows = Array.from({ length: 100 }, (_, index) => index < 10 ? line(index) : 'copy')
@@ -219,15 +219,79 @@ test('a full buffer with only a partial match keeps searching until the output s
   term.scrollToLine(45)
   // The new start matches, but the text before the first visible key changed.
   rows.shift()
-  rows[7] = line(9) + ' changed'.repeat(6)
+  rows[8] = line(9) + ' changed'.repeat(6)
   rows.push('copy')
   await write(CLEAR + rows.join('\r\n'))
   clock.advance()
-  await write('\r\ncopy')
-  assert.equal(clock.pending.size, 1)
+  assert.equal(view().top, 45)
+  for (let added = 1; added <= 4; added += 1) {
+    await write('\r\ncopy')
+    clock.advance()
+    assert.equal(view().top, 45 - added)
+  }
   await settle()
   assert.equal(clock.pending.size, 0)
-  assert.equal(view().top, 45)
+  assert.equal(view().top, 41)
+})
+
+test('a change above a repeated run still lets its start identify the visible copy', () => {
+  const rows = Array.from({ length: 400 }, (_, i) => i >= 120 && i < 240 ? toolRow(i) : line(i))
+  const anchor = scrollAnchor(rows, 180, 30)
+  rows[60] = 'updated header'
+  const found = findScrollAnchor([...rows, ...rows.slice(0, 32)], anchor)
+  assert.equal(found.row, 180)
+  assert.ok(found.verified)
+})
+
+test('a shorter prompt keeps a repeated key with an unchanged unique start', () => {
+  const rows = Array.from({ length: 400 }, (_, i) => i >= 120 && i < 240 ? toolRow(i) : line(i))
+  const anchor = scrollAnchor([...rows, 'Working on task step 3 of 5 elapsed 42s press Esc to cancel'], 180, 30)
+  const found = findScrollAnchor([...rows, '> '], anchor)
+  assert.equal(found.row, 180)
+  assert.ok(found.verified)
+})
+
+for (const top of [0, 40, 630]) {
+  test(`streaming after a full reprint holds the reader at ${top} or the oldest text left`, async t => {
+    const clock = manualFrames()
+    const { term, write, view, first, settle } = setup(t, { clock })
+    const rows = Array.from({ length: 1200 }, (_, i) => label(i) + (i >= 700 && i < 1000 ? toolRow(i) : line(i)))
+    await write(rows.join('\r\n'))
+    term.scrollToLine(top)
+    const original = first()
+    if (top === 0) rows.push(line(1200)) // The first visible row is already gone by the first scan.
+    else rows[top + 169] += ' updated' // The row just before the view changed.
+    await write(CLEAR + rows.join('\r\n'))
+    clock.advance()
+    assert.equal(view().top, top)
+    for (let added = 0; added < 120; added += 4) {
+      await write('\r\n' + lines(4, 1201 + added))
+      clock.advance()
+      assert.equal(view().top, Math.max(0, top - added - 4))
+    }
+    await settle()
+    assert.equal(view().top, Math.max(0, top - 120))
+    if (top === 630) assert.equal(first(), original)
+  })
+}
+
+test('after widening, a matching row still on the live screen waits for more output', async t => {
+  const clock = manualFrames()
+  const { term, write, first } = setup(t, { clock, scrollback: 300, cols: 60 })
+  const rows = Array.from({ length: 350 }, (_, index) => line(index) + ' extra characters for a wrapped line')
+  await write(rows.join('\r\n'))
+  const buffer = term.buffer.active
+  let top = 0
+  while (top < buffer.length && !buffer.getLine(top)?.translateToString(true).startsWith('line 285 ')) top += 1
+  term.scrollToLine(top)
+  assert.match(first(), /^line 285 /)
+  term.resize(120, 30)
+  clock.advance()
+  await write(CLEAR + rows.slice(0, 300).join('\r\n'))
+  clock.advance()
+  await write('\r\n' + rows.slice(300).join('\r\n'))
+  clock.advance()
+  assert.match(first(), /^line 285 /)
 })
 
 test('several clears in a row keep the first place, also with a resize during the reprint', async t => {
