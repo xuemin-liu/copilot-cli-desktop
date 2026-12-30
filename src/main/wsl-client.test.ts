@@ -130,6 +130,7 @@ test('file polling and embedded images cannot start a worker or keep it awake', 
   await assert.rejects(cold.call(poll))
   await assert.rejects(cold.call({ op: 'session-title', automaticProject: '/project',
     source: { cli: 'claude', id: 'session', launchId: 'launch' } }))
+  await assert.rejects(cold.call({ op: 'session-summary', project: '/project', source: { cli: 'codex', id: 'session', launchId: 'launch' } }))
   await assert.rejects(cold.call({ op: 'file-worktree', workspace: '/project' }))
   await assert.rejects(cold.call({ op: 'file-asset', path: 'notes.md', href: 'logo.png' }))
   assert.equal(cold.started, false)
@@ -146,6 +147,25 @@ test('file polling and embedded images cannot start a worker or keep it awake', 
   t.mock.timers.tick(1_000)
   await assert.rejects(slow)
   assert.equal(client.closed, true)
+})
+
+test('a close summary read gives up alone after 30 seconds and leaves the session its connection', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, flush } = await connected(t)
+  const release = client.retainSession(() => assert.fail('the session keeps its connection'))
+  let failed: unknown
+  const read = client.call({ op: 'session-summary', project: '/project', source: { cli: 'codex', id: 'session', launchId: 'launch' } })
+    .catch(error => { failed = error })
+  await flush()
+  t.mock.timers.tick(29_999)
+  await flush()
+  assert.equal(failed, undefined)
+  t.mock.timers.tick(1)
+  await read
+  assert.match(String(failed), /did not answer in time/)
+  assert.equal(client.closed, false)
+  assert.equal(client.started, true)
+  release()
 })
 
 test('a WSL email is delivered to the host parser as the original bytes', async t => {

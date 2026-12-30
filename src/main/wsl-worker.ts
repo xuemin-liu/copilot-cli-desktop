@@ -33,7 +33,7 @@ import { GitRunner } from './git-runner.js'
 import { inspectLinuxTools, linuxCliVersion, resolveLinuxGit, verifyLinuxToolDirectories } from './wsl-linux-tools.js'
 import { wslToolDirectories, WslToolDirectoryError } from './wsl-tools.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
-import { linuxClis, LinuxDiscoveries, linuxRemoteSession, linuxSession, linuxSessionExport, linuxSessionTitle, resolveCli } from './wsl-linux-session.js'
+import { linuxClis, LinuxDiscoveries, linuxRemoteSession, linuxSession, linuxSessionExport, linuxSessionSummary, linuxSessionTitle, resolveCli } from './wsl-linux-session.js'
 import { linuxConversationView, linuxSessionName, linuxTransferReady } from './wsl-linux-conversation.js'
 import { linuxSideFork, linuxSideSession } from './wsl-linux-side-chat.js'
 import { LinuxAttachments } from './wsl-linux-attachments.js'
@@ -440,6 +440,12 @@ async function handle(request: WslRequest, id: number, checkout?: CheckoutContex
       const data = await linuxSessionExport(root, request.source).catch(() => { throw new Error('Could not verify the Linux conversation.') })
       await verifyRoot()
       return data
+    }
+    case 'session-summary': {
+      const summary = await linuxSessionSummary(root, request.source, request.project)
+        .catch(() => { throw new Error('Could not verify Linux session history.') })
+      await verifyRoot()
+      return summary
     }
     case 'session-title': {
       const title = await linuxSessionTitle(root, request.source, request.automaticProject)

@@ -19,6 +19,7 @@ import {
 } from './session-title.js'
 import {
   type CloseSummaryPreview,
+  type CloseSummaryResult,
   generateCloseSummary,
   generateSessionTitle,
 } from './session-close-summary.js'
@@ -29,6 +30,7 @@ import { isForkSessionId } from './copilot-rpc.js'
 import {
   catalogNativeKey,
   isCatalogTab,
+  normalizeSessionSummary,
 } from './desktop-session-catalog.js'
 import type { SessionCatalogCache } from './session-catalog.js'
 import {
@@ -99,6 +101,15 @@ export function desktopCatalogId(tab: Pick<RestoredTab, 'catalogId'>): string {
   return tab.catalogId ??= randomUUID()
 }
 
+/** What a WSL summary was read for. Linux proved the owner while the CLI ran; afterwards only this is compared. */
+interface WslSummaryTarget {
+  profileId: string
+  location: string
+  worktree: string | undefined
+  launchId: string
+  cli: RestoredTab['cli']
+}
+
 interface CloseSummaryTarget {
   tabId: string
   catalogId: string
@@ -107,6 +118,7 @@ interface CloseSummaryTarget {
   session: PtySession
   noteRevision: number | undefined
   catalogNoteRevision: number | undefined
+  wsl?: WslSummaryTarget
 }
 
 export const CLOSE_SUMMARY_SAVE_FAILED = 'The session closed, but its summary could not be saved.'
@@ -193,6 +205,23 @@ export async function verifyDiscoveredCloseSummary(
   return owns
 }
 
+/**
+ * The WSL form of the check below. It is local: it never asks Linux again and does not need a running CLI, so a
+ * session that exits while the close dialog is open keeps the summary that was read from it.
+ */
+function matchesWslCloseSummary(request: Omit<CloseSummaryTarget, 'noteRevision' | 'catalogNoteRevision'>): boolean {
+  const { session, sessionId, wsl: target } = request
+  const tab = tabsState.tabs.find(tab => tab.id === request.tabId)
+  const location = tab && desktopConfig.profiles.find(profile => profile.id === tab.workspaceProfileId)?.wsl
+  return !!tab && !!target && !!location && managedTabs.get(tab.id)?.session === session && tab.catalogId === request.catalogId
+    && isCatalogTab(tab, knownReviewerSessionIds) && !tab.invalidWslWorktree
+    && session.lastSessionId === sessionId && tab.lastSessionId === sessionId && tab.cli === target.cli
+    && wslLaunchIds.get(session) === target.launchId
+    && tab.workspaceProfileId === target.profileId && location.name === tab.wslDistro && wslKey(location) === target.location
+    && tab.wslWorktree?.path === target.worktree
+    && catalogNativeKey({ ...tab, lastSessionId: sessionId }, location) === request.nativeKey
+}
+
 export async function matchesCloseSummarySession(
   request: Omit<CloseSummaryTarget, 'noteRevision' | 'catalogNoteRevision'>,
   signal?: AbortSignal,
@@ -200,6 +229,11 @@ export async function matchesCloseSummarySession(
 ): Promise<boolean> {
   const { session, sessionId } = request
   const tab = tabsState.tabs.find(tab => tab.id === request.tabId)
+  if (request.wsl) {
+    const matches = matchesWslCloseSummary(request)
+    if (!matches) onReason?.('session-changed')
+    return matches
+  }
   if (!tab || managedTabs.get(tab.id)?.session !== session || tab.catalogId !== request.catalogId) {
     onReason?.('session-changed')
     return false
@@ -441,6 +475,37 @@ async function requestHistoryTitle(tabId: string, source: { event: IpcMainInvoke
   }
 }
 
+/** Settles with `work`, or rejects as soon as `signal` aborts. A WSL call cannot be cancelled, so its late answer is dropped. */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  work.catch(() => {})
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(new Error('Cancelled'))
+    if (signal.aborted) return stop()
+    signal.addEventListener('abort', stop, { once: true })
+    void work.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop))
+  })
+}
+
+/**
+ * The offline summary of a WSL session, read by its own Linux worker. Closing never connects to Linux or starts a
+ * distribution: without a live connection there is no summary.
+ */
+async function linuxCloseSummary(target: CloseSummaryTarget & { wsl: WslSummaryTarget }, signal: AbortSignal): Promise<CloseSummaryResult | null> {
+  const { profileId, worktree, launchId, cli } = target.wsl
+  const location = desktopConfig.profiles.find(profile => profile.id === profileId)?.wsl
+  const client = wsl.existingSession(profileId, worktree)
+  const connected = () => !!location && !!client && client.started && wsl.existingSession(profileId, worktree) === client
+    && client.target.guid === location.guid && client.target.name === location.name && client.target.root === (worktree ?? location.root)
+  if (!location || !client || !connected()) return null
+  const text = await untilAborted(client.call({ op: 'session-summary',
+    source: { cli: cli ?? 'copilot', id: target.sessionId, launchId }, project: location.root }), signal)
+  if (!connected() || typeof text !== 'string') return null
+  // The worker is not trusted with what Desktop stores: the same limits as a summary the person types.
+  let summary: string
+  try { summary = normalizeSessionSummary(text) } catch { return null }
+  return summary ? { text: summary, source: 'local' } : null
+}
+
 export async function prepareCloseSummary(sender: CloseSummarySender, tabId: string, requestId: string): Promise<CloseSummaryPreview | null> {
   cancelCloseSummaryForSender(sender)
   if (sender.isDestroyed() || shuttingDown()) return null
@@ -449,7 +514,12 @@ export async function prepareCloseSummary(sender: CloseSummarySender, tabId: str
   const session = managedTabs.get(tabId)?.session
   const launch = session?.closeSummaryLaunch
   const cli = tab.cli ?? 'copilot'
-  if (tab.wslDistro || !session || !launch || !isCatalogTab(tab, knownReviewerSessionIds) || ambiguousCloseSummarySessions.has(session)
+  // A WSL session has no host launch. Its summary is read in Linux, for the launch that is running there.
+  const location = tab.wslDistro ? desktopConfig.profiles.find(profile => profile.id === tab.workspaceProfileId)?.wsl : undefined
+  const launchId = session && wslLaunchIds.get(session)
+  const linux: WslSummaryTarget | undefined = location && location.name === tab.wslDistro && launchId && session?.acceptsInput && !tab.invalidWslWorktree
+    ? { profileId: tab.workspaceProfileId, location: wslKey(location), worktree: tab.wslWorktree?.path, launchId, cli: tab.cli } : undefined
+  if (!session || (tab.wslDistro ? !linux : !launch) || !isCatalogTab(tab, knownReviewerSessionIds) || ambiguousCloseSummarySessions.has(session)
     || configWritesBlocked) {
     const reason = session && ambiguousCloseSummarySessions.has(session) ? 'ownership-unverified:ambiguous' : 'not-eligible'
     void writeAppLog(`Close summary unavailable (${cli}): ${reason}`).catch(() => {})
@@ -467,19 +537,22 @@ export async function prepareCloseSummary(sender: CloseSummarySender, tabId: str
   }
   try {
     if (session.lastSessionId === null && (tab.cli === 'codex' || tab.cli === 'antigravity')) {
-      await session.refreshDiscoveredSessionId(signal)
+      // In WSL this asks the Linux worker, which can take longer to give up than the dialog waits.
+      await untilAborted(session.refreshDiscoveredSessionId(signal), signal)
     }
     if (timeout.aborted && !request.controller.signal.aborted) { reportUnavailable('timeout'); return null }
     if (isSuppressed()) return null
     const sessionId = session.lastSessionId
     if (managedTabs.get(tabId)?.session !== session) { reportUnavailable('session-changed'); return null }
     if (!isForkSessionId(sessionId)) { reportUnavailable('no-session-id'); return null }
-    const nativeKey = catalogNativeKey({ ...tab, lastSessionId: sessionId })
+    const nativeKey = catalogNativeKey({ ...tab, lastSessionId: sessionId }, linux && location)
     if (!nativeKey) { reportUnavailable('not-eligible'); return null }
     const catalogId = desktopCatalogId(tab)
+    // The note revisions are read before the first await, so a summary the person saves meanwhile wins.
     const target: CloseSummaryTarget = {
       tabId, catalogId, nativeKey, sessionId, session,
       noteRevision: summaryNoteRevisions.get(nativeKey), catalogNoteRevision: summaryNoteRevisions.get(catalogId),
+      ...(linux ? { wsl: linux } : {}),
     }
     const archive = desktopSessionArchive()
     const inherited = archive.closed.find(row => closedNativeKey(row) === nativeKey)
@@ -490,7 +563,8 @@ export async function prepareCloseSummary(sender: CloseSummarySender, tabId: str
       return null
     }
     signal.throwIfAborted()
-    const summary = await generateCloseSummary(cli, sessionId, launch, signal)
+    const summary = target.wsl ? await linuxCloseSummary({ ...target, wsl: target.wsl }, signal)
+      : await generateCloseSummary(cli, sessionId, launch!, signal)
     if (timeout.aborted && !request.controller.signal.aborted) { reportUnavailable('timeout'); return null }
     if (isSuppressed()) return null
     if (!summary) { reportUnavailable('empty-or-unsupported'); return null }

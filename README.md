@@ -1485,7 +1485,9 @@ in Windows projects use their own shell settings.
   before retrying. Desktop won't substitute another folder, distribution or conversation. History covers tabs
   tracked by Desktop, excluding sessions closed before this feature or started outside Desktop. You can add and
   edit summaries in Sessions. To start with a copy of selected text, [transfer a session](#transfer-a-session).
-  Automatic close summaries remain unavailable in WSL.
+  When you close a running WSL session, Desktop offers a summary for it: the first request and the latest reply,
+  read from that conversation's Linux history. No model is asked, for any of the four CLIs. A session whose CLI has
+  already exited, or whose Linux connection has ended, is closed without one. Closing never reconnects.
 - **[Chat and meetings](#joining-meetings-from-wsl)** are available in shell-enabled sessions.
 - **[Side chats](#side-chats-in-wsl)** fork a Copilot CLI, Claude Code or Codex session into a restricted pane in the same distribution.
 - **WSL terminal** is the default shell in the Linux workspace or linked worktree. Choose **Windows PowerShell**

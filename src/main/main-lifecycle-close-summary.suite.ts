@@ -17,6 +17,7 @@ import {
 import {
   CODEX_FORK,
   configure,
+  configureWsl,
   previewSwitch,
   SOURCE,
   titleGate,
@@ -657,4 +658,166 @@ test('mainWindow reload cancels its close summary and destroyed document summary
     ),
     'destroyed session window surfaces summary write failure directly to the launcher alert channel',
   )
+}))
+
+type Preview = import('./session-close-summary.js').CloseSummaryPreview
+const SESSIONS = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+
+/** A WSL workspace whose worker answers `session-summary` with `reply`. Nothing here runs wsl.exe. */
+function wslSummaries(h: Harness, reply: (request: import('./wsl-protocol.js').WslRequest, root?: string) => unknown) {
+  const profile = configureWsl(h)
+  h.createTestWindow()
+  const state = { connected: true, opens: 0, requests: [] as { request: unknown; root: string | undefined }[] }
+  h.stubWsl((_id, raw, root) => {
+    const request = raw as import('./wsl-protocol.js').WslRequest
+    if (request.op === 'session-name') return { value: null, stamp: 10, ageMs: 10, idle: null }
+    if (request.op !== 'session-summary') return undefined
+    state.requests.push({ request, root })
+    return reply(request, root)
+  }, path => path, () => state.connected, { opened: () => { state.opens++ } })
+  const rows = async () => (await h.request('desktop:list-desktop-sessions', SESSIONS) as DesktopSessionsPage).rows
+  const prepare = (tabId: string, key: string) => h.request('desktop:prepare-close-summary', tabId, key) as Promise<Preview | null>
+  return { profile, state, rows, prepare }
+}
+
+for (const cli of ['copilot', 'claude', 'codex', 'antigravity'] as const) {
+  test('a WSL ' + cli + ' close summary is read by the live Linux worker and saved on a confirmed close', async () => fixture(async h => {
+    const { profile, state, rows, prepare } = wslSummaries(h, () => 'Fix login redirects · Latest reply — Redirects now keep the query.')
+    const tabId = await h.createWslCli(profile.id, cli)
+    const tab = (await h.request('desktop:get-state') as DesktopState).tabs.find(item => item.id === tabId)!
+    const preview = await prepare(tabId, SOURCE)
+    assert.deepEqual({ text: preview?.text, source: preview?.source },
+      { text: 'Fix login redirects · Latest reply — Redirects now keep the query.', source: 'local' })
+    const sent = state.requests[0]!.request as { source: { launchId: string } }
+    assert.ok(sent.source.launchId)
+    assert.deepEqual(state.requests, [{ root: undefined, request: { op: 'session-summary', project: profile.wsl!.root,
+      source: { cli, id: tab.lastSessionId, launchId: sent.source.launchId } } }])
+    assert.equal(state.opens, 0, 'closing never opens a Linux connection')
+    assert.equal((await rows())[0]?.summary, '')
+    await h.request('desktop:close-tab', tabId, preview!.token)
+    const [closed] = await rows()
+    assert.deepEqual({ status: closed?.status, summary: closed?.summary }, { status: 'closed', summary: preview!.text })
+  }))
+}
+
+test('a WSL close summary keeps a note the person saved after the preview, and survives a CLI that exits first', async () => fixture(async h => {
+  const { profile, rows, prepare } = wslSummaries(h, () => 'Linux summary')
+  const edited = await h.createWslCopilot(profile.id)
+  const first = (await prepare(edited, SOURCE))!
+  await h.request('desktop:save-session-summary', (await rows()).find(row => row.status === 'running')!.id, 'Typed by the person')
+  await h.request('desktop:close-tab', edited, first.token)
+  assert.deepEqual((await rows()).map(row => [row.status, row.summary]), [['closed', 'Typed by the person']])
+
+  const exited = await h.createWslCli(profile.id, 'codex')
+  const second = (await prepare(exited, FORK))!
+  assert.equal(second.text, 'Linux summary')
+  h.spawns.at(-1)!.emitExit()
+  await h.request('desktop:close-tab', exited, second.token)
+  const closed = (await rows()).find(row => row.cli === 'codex')
+  assert.deepEqual({ status: closed?.status, summary: closed?.summary }, { status: 'closed', summary: 'Linux summary' })
+}))
+
+test('a fresh WSL Codex close summary ends with the dialog while Linux is still looking for its conversation', async t => fixture(async h => {
+  const profile = configureWsl(h)
+  h.createTestWindow()
+  let summaries = 0
+  h.stubWsl((_id, raw) => {
+    const request = raw as import('./wsl-protocol.js').WslRequest
+    if (request.op === 'launch') return { program: '/bin/codex', args: [], sessionId: null, version: '1.0.105', warning: null }
+    if (request.op === 'session-summary') summaries++
+    return undefined
+  }, path => path)
+  h.startableWsl(true)
+  const tab = (await h.request('desktop:create-tab', 'new', profile.id, null, { cli: 'codex' })).tabs[0]!
+  assert.equal(tab.lastSessionId, null)
+  // Linux does not answer which conversation this launch started until the end of the test.
+  const lookup = titleGate<void>()
+  h.holdDiscovery(tab.id, lookup.promise)
+  const prepare = (key: string) => h.request('desktop:prepare-close-summary', tab.id, key) as Promise<Preview | null>
+  const outcome = (work: Promise<Preview | null>) => Promise.race([work, new Promise<'still waiting'>(done => setTimeout(done, 2_000, 'still waiting'))])
+  try {
+    const cancelled = prepare(SOURCE)
+    await new Promise(done => setTimeout(done, 50))
+    await h.request('desktop:cancel-close-summary', SOURCE)
+    assert.equal(await outcome(cancelled), null, 'Cancel ends the request')
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal)
+    const mockedTimeout = t.mock.method(AbortSignal, 'timeout', (ms: number) => realTimeout(ms === 30_000 ? 50 : ms))
+    try { assert.equal(await outcome(prepare(FORK)), null, 'the 30 second limit ends the request') } finally { mockedTimeout.mock.restore() }
+    assert.equal(summaries, 0)
+  } finally { lookup.resolve() }
+  await h.request('desktop:close-tab', tab.id)
+}))
+
+test('a WSL close summary in a linked worktree uses that worktree\'s own connection', async () => fixture(async h => {
+  const { profile, state, prepare, rows } = wslSummaries(h, () => 'Worktree summary')
+  const worktree = { path: '/home/u/repo.worktrees/task', name: 'task', branch: 'task' }
+  const tabId = await h.createWslCli(profile.id, 'claude', undefined, worktree)
+  const preview = (await prepare(tabId, SOURCE))!
+  assert.equal(state.requests[0]!.root, worktree.path)
+  assert.equal((state.requests[0]!.request as { project: string }).project, profile.wsl!.root)
+  h.invalidateWslWorktree(tabId)
+  assert.equal(await prepare(tabId, FORK), null, 'a tab whose worktree is no longer verified has nothing to save to')
+  await h.request('desktop:close-tab', tabId, preview.token)
+  assert.notEqual((await rows())[0]?.summary, 'Worktree summary')
+}))
+
+test('a WSL close summary needs a live connection, a running CLI and an answer Desktop can store', async t => fixture(async h => {
+  let reply: unknown = 'Linux summary'
+  let during = () => {}
+  const { profile, state, prepare, rows } = wslSummaries(h, () => { during(); return reply })
+  const tabId = await h.createWslCopilot(profile.id)
+  const none = async (key: string, message: string) => {
+    const before = state.requests.length
+    assert.equal(await prepare(tabId, key), null, message)
+    return state.requests.length - before
+  }
+
+  state.connected = false
+  assert.equal(await none(SOURCE, 'a disconnected worker gives no summary'), 0)
+  assert.equal(state.opens, 0, 'and is not reconnected')
+  state.connected = true
+
+  for (const bad of ['x'.repeat(281), '', ' \n ', null, 7, { text: 'Linux summary' }]) {
+    reply = bad
+    assert.equal(await none(FORK, 'rejects ' + JSON.stringify(bad)), 1)
+  }
+  reply = 'Linux summary'
+
+  // The worker lost its connection while it was reading.
+  during = () => { state.connected = false }
+  assert.equal(await none(SOURCE, 'an answer from a connection that ended is not used'), 1)
+  state.connected = true
+
+  // The conversation changed while Linux was reading the earlier one.
+  const original = (await h.request('desktop:get-state') as DesktopState).tabs[0]!.lastSessionId!
+  during = () => h.updateSessionId(tabId, CODEX_FORK)
+  assert.equal(await none(FORK, 'a summary of an earlier conversation is not shown'), 1)
+  h.updateSessionId(tabId, original)
+  during = () => {}
+
+  // A request that never settles ends with Cancel, and with the 30 second limit.
+  reply = new Promise(() => {})
+  const asked = state.requests.length
+  const cancelled = prepare(tabId, SOURCE)
+  await waitFor(async () => state.requests.length, count => count === asked + 1, 'the pending Linux read')
+  await h.request('desktop:cancel-close-summary', SOURCE)
+  assert.equal(await cancelled, null)
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal)
+  const mockedTimeout = t.mock.method(AbortSignal, 'timeout', (ms: number) => realTimeout(ms === 30_000 ? 50 : ms))
+  try { assert.equal(await prepare(tabId, FORK), null) } finally { mockedTimeout.mock.restore() }
+
+  // None of that cost the session its summary.
+  reply = 'Linux summary'
+  const preview = (await prepare(tabId, SOURCE))!
+  // A token for an earlier conversation saves nothing.
+  h.updateSessionId(tabId, CODEX_FORK)
+  await h.request('desktop:close-tab', tabId, preview.token)
+  assert.deepEqual((await rows()).map(row => row.summary), [''])
+
+  // The CLI has already exited: there is no live launch to verify in Linux.
+  const stopped = await h.createWslCli(profile.id, 'antigravity')
+  h.spawns.at(-1)!.emitExit()
+  const before = state.requests.length
+  assert.equal(await prepare(stopped, FORK), null)
+  assert.equal(state.requests.length, before)
 }))

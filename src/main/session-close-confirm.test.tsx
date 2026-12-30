@@ -333,6 +333,21 @@ test('CloseSessionDialog renders modal semantics, pending state, and inline erro
   assert.match(errorHtml, /role="alert">Could not stop session</)
 })
 
+test('CloseSessionDialog promises model quota only where a model is asked', () => {
+  const progress = (extra: Partial<DesktopSessionTab>) => renderToStaticMarkup(
+    <CloseSessionDialog tab={makeTab('t1', 'Feature work', extra)} pending={false} error={null} showSummary summary={undefined}
+      onCancel={() => {}} onConfirm={() => {}} />)
+  assert.match(progress({}), /Generating a summary\. This may use model quota\./)
+  assert.match(progress({ cli: 'claude' }), /with this session’s model\. This may use model quota\./)
+  assert.match(progress({ cli: 'codex' }), /Generating a local summary\./)
+  // In WSL every CLI's summary is read from its Linux history.
+  for (const cli of [undefined, 'claude', 'codex', 'antigravity'] as const) {
+    const html = progress({ wslDistro: 'Ubuntu', ...(cli ? { cli } : {}) })
+    assert.match(html, /Generating a local summary\./)
+    assert.doesNotMatch(html, /quota/)
+  }
+})
+
 test('Sidebar, SessionWorkspace and SessionWindow render close controls and session headers', async () => {
   const tab = makeTab('tab-main', 'Main session')
   const side = makeTab('tab-side', 'Side chat', { sideChat: true, sideParentTabId: 'tab-main' })

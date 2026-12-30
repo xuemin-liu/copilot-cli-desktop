@@ -189,6 +189,32 @@ export async function startToolsModel(distro, reply) {
   } catch (e) { child.kill(); throw e }
 }
 
+/**
+ * Closes the Linux Copilot tab from its close button. The dialog shows a summary that the Linux worker read from the
+ * conversation's own history, and confirming stores it with the closed session. No model is asked for it.
+ */
+async function checkCloseSummary({ ipc, ui, until, click, capture, tab }) {
+  const sessions = async status => (await ipc('listDesktopSessions', { text: '', workspaceId: null, cli: null, status, offset: 0 })).rows
+  // This check's own Desktop data holds one conversation: the tab about to close.
+  const [open, ...others] = await sessions('open')
+  assert.deepEqual([open?.summary, open?.cli, others.length], ['', 'copilot', 0])
+  await click(`.session-pane-visible button[data-close-session-id="${tab.id}"]`)
+  const text = () => ui("document.querySelector('.close-session-dialog .close-session-summary')?.innerText ?? ''")
+  const shown = await until(async () => { const value = await text(); return /Local summary|unavailable/.test(value) && value }, 'close summary in the dialog', 40000)
+  await capture('close-summary')
+  assert.match(shown, /^Local summary/, 'Linux returned no summary: ' + shown)
+  const summary = await ui("document.querySelector('.close-session-dialog .close-session-summary p')?.textContent ?? ''")
+  // The first request of this conversation, from the first launch, and the reply to the last one.
+  assert.match(summary, /^Run ls -A in the main pane of my Desktop session terminal/)
+  assert.match(summary, / · Latest reply — \S/)
+  assert.ok(summary.length <= 280)
+  await click('.close-session-dialog .danger-button:enabled')
+  await until(async () => !(await ipc('getState')).tabs.some(item => item.id === tab.id), 'closed Linux Copilot tab')
+  const closed = await until(async () => (await sessions('closed')).find(row => row.id === open.id), 'closed session record')
+  assert.equal(closed.summary, summary)
+  console.log('Verified the close summary of the Linux Copilot session was read in Linux and saved:', JSON.stringify(summary))
+}
+
 export async function checkSessionTools({ win, ipc, ui, until, phase, click, id, live, name, linux, temporary, processes, capture }) {
   const { webContents } = await import('electron')
   const site = createServer((_req, res) => {
@@ -321,6 +347,7 @@ export async function checkSessionTools({ win, ipc, ui, until, phase, click, id,
       await ipc('toolTerminal', id, { action: 'close', id: terminal.id })
       const project = (await ipc('toolsState')).projects.find(p => p.profileId === id)
       await ipc('toolsAction', id, { type: 'close', id: project.tabs.find(t => t.pageId === page.id).id })
+      if (step === 'restore') await checkCloseSummary({ ipc, ui, until, click, capture, tab })
     }
   } finally { site.closeAllConnections(); site.close() }
 }

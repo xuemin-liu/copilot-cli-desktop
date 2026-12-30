@@ -52,7 +52,7 @@ export class WslReviewerCleanupError extends Error {}
 const READ_OPS: ReadonlySet<WslRequest['op']> = new Set([
   'desktop-current', 'prompt-status', 'git-question-readiness', 'packs', 'plugins', 'browse', 'profile-check',
   'list', 'open', 'read', 'file-proof', 'file-worktree', 'file-asset', 'quote-source', 'reveal-size',
-  'clis', 'limits', 'session-title', 'session-folder', 'connect', 'session-export', 'transfer-ready', 'session-name', 'conversation-view',
+  'clis', 'limits', 'session-title', 'session-summary', 'session-folder', 'connect', 'session-export', 'transfer-ready', 'session-name', 'conversation-view',
   'switch-read', 'fan-out-base', 'fan-out-inspect',
   'worktrees', 'worktree-prepare', 'worktree-evidence', 'worktree-preview', 'session-worktrees',
   'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'workflow-pull-check',
@@ -63,7 +63,7 @@ const READ_GIT = new Set([...wslTurnReads, 'status', 'diff', 'notes-diff', 'log'
 
 /** These reads must neither start a distribution nor extend an otherwise idle connection. */
 function passiveFileRead(request: WslRequest): boolean {
-  return (request.op === 'session-title' && request.automaticProject !== undefined)
+  return (request.op === 'session-title' && request.automaticProject !== undefined) || request.op === 'session-summary'
     || request.op === 'conversation-view' || request.op === 'file-worktree' || request.op === 'file-asset' || (request.op === 'read' && request.poll === true)
 }
 
@@ -609,6 +609,8 @@ export class WslClient {
       : request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000
       : request.op === 'tier-run' || request.op === 'tier-prepare' || request.op === 'reviewer-turn' || request.op === 'reviewer-open' ? 660_000
       : request.op === 'usage' || request.op === 'session-name' || request.op === 'conversation-view' ? 3000 : request.op === 'quota' ? 25_000
+      // The close dialog gives up after the same 30 seconds.
+      : request.op === 'session-summary' ? 30_000
       // Linux stops the CLI itself after LIMIT_CHECK_MS, and can first need a while to find it.
       : request.op === 'limits' ? LIMIT_CHECK_MS + 20_000
       : request.op === 'change-plugin' ? 240_000
