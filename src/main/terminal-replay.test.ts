@@ -18,6 +18,17 @@ test('snapshot and output racing across a window move render each byte once', ()
   assert.deepEqual(live, ['next reply', 'final reply'])
 })
 
+test('resumed output crosses an unload gap in a kept pane and follows an empty snapshot in a new one', () => {
+  for (const sequence of [4, 7]) {
+    const live: string[] = []
+    const replay = new TerminalReplay(() => {}, data => live.push(data))
+    replay.restore({ data: '', sequence })
+    replay.push({ data: 'resumed', sequence: 8 })
+    replay.push({ data: 'late', sequence: 7 })
+    assert.deepEqual(live, ['resumed'])
+  }
+})
+
 test('empty snapshots release pending live output and ignore repeated restore', () => {
   const output: string[] = []
   const replay = new TerminalReplay(data => output.push(data), data => output.push(data))

@@ -48,6 +48,8 @@ interface ManagedTab {
 }
 
 export const managedTabs = new Map<string, ManagedTab>()
+// An explicit Unload freezes the mounted terminal. Resume reuses the tab ID with a new PTY.
+export const unloadingSessions = new WeakSet<PtySession>()
 // An unloaded profile is not an empty profile. Keep saved entries until their
 // replacement process starts successfully, including across failed attempts.
 export const profilesWithSessionTabs = new Set<string>()

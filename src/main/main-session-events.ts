@@ -76,6 +76,7 @@ import {
   sessionCwdGenerations,
   sessionOutputSequences,
   shuttingDown,
+  unloadingSessions,
 } from './main-state.js'
 import {
   noteTurn,
@@ -356,6 +357,7 @@ export function wireSessionEvents(id: string, session: PtySession, options: { aw
     if (!awaitingResumeId && !switchRecipients.has(id)) {
       observe(sessionLogs.write(id, chunk), 'Could not write session log')
     }
+    if (unloadingSessions.has(session)) return
     const window = terminalWindow(id)
     if (window && !window.isDestroyed()) window.webContents.send('desktop:tab-output', { tabId: id, data: chunk, sequence })
   })

@@ -437,7 +437,8 @@ export interface Harness {
   blockBrowserDispose(work: Promise<void>, started: () => void): void
   request<T = DesktopState>(name: string, ...args: unknown[]): Promise<T>
   cleanup(): Promise<void>
-  spawns: { pid?: number; args: string[]; cwd: string; env: NodeJS.ProcessEnv; cols: number; rows: number; worktreeTimeoutMinutes?: number; worktreeStart?: string; stopped: boolean; written: string[]; resized: number[][]; emitData(data: string): void; emitExit(exitCode?: number): void }[]
+  readSessionLog(tabId: string): Promise<string>
+  spawns: { pid?: number; args: string[]; cwd: string; env: NodeJS.ProcessEnv; cols: number; rows: number; worktreeTimeoutMinutes?: number; worktreeStart?: string; stopped: boolean; onKill?(): void; written: string[]; resized: number[][]; emitData(data: string): void; emitExit(exitCode?: number): void }[]
 }
 
 // Compile once per test process. Each fixture still imports its own copy from a
@@ -649,7 +650,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           const record = { args, cwd: options.cwd, env: options.env, cols: options.cols, rows: options.rows, worktreeTimeoutMinutes: options.worktreeTimeoutMinutes, worktreeStart: options.worktreeStart, stopped: false, written: [], resized: [], emitExit(exitCode = 0) { for (const fn of exits) fn({ exitCode }); }, emitData(data) { for (const fn of dataListeners) fn(data); } };
           spawns.push(record);
           return { get pid() { return record.pid }, onData(fn) { dataListeners.add(fn); }, onExit(fn) { exits.add(fn); if (args.includes('--fixture-early-exit')) fn({ exitCode: 1 }); }, write(data) { record.written.push(data); }, resize(cols, rows) { record.resized.push([cols, rows]); },
-            kill() { record.stopped = true; for (const fn of exits) fn({ exitCode: 0 }); } };
+            kill() { record.stopped = true; record.onKill?.(); record.emitExit(); } };
         }
       `,
       // The real one starts Windows PowerShell for every fixture. browser-session.test.ts checks the permissions it sets.
@@ -1163,6 +1164,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const original = discovery.check.bind(discovery)
             discovery.check = async (...args) => { await wait; return original(...args) }
           },
+          async readSessionLog(tabId) { await sessionLogs.settled(tabId); return readFile(sessionLogPath(tabId), 'utf8'); },
           blockSessionStop(tabId,work,started) { const session=managedTabs.get(tabId).session; const original=session.stop.bind(session);session.stop=async()=>{started();await work;return original()}; },
           mockOtherCliForQuotaRestart({ holdQuotaSetup, onQuotaSetupEntered }) {
             otherCliLaunchResolution = async () => ({ kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '2.1.0', error: null, pathAdditions: [] });
