@@ -30,6 +30,44 @@ It requires an empty idle prompt and verified shutdown under Node in a disposabl
 packaged Windows helper separately. The controller lifecycle runs in `cli-commands.test.ts` against a
 local fixture. `cli:smoke` neither starts a controller nor checks its liveness.
 
+## Check the revision before merging
+
+Look for **CI summary** on the push for a same-repository branch, or the pull
+request for a fork. Manual runs also get this summary. It checks all seven test
+jobs for that run, attempt and head. A failed summary can turn CI red even if all
+seven jobs passed, for example when the [jobs API](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt)
+is unavailable. Inspect the jobs before retrying. Automatic tagging still depends
+directly on the test matrix. A red summary alone will not stop a release.
+
+For a same-repository PR, also read **Merge lockfile check**. It checks the merged
+package inputs with the pinned pnpm. A cold runner needs registry metadata even
+though the check installs no dependencies. The job reports the actual base, PR head
+and merge commit. A [PR event](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)
+can predate new commits on the base branch. Even a rerun can see a stale merge ref.
+
+Before merging, fetch the current base and head. Match the head and compare the
+reported base with the live base. If the base moved, compare `package.json`,
+`pnpm-lock.yaml`, `pnpm-workspace.yaml` and `patches/` between those two bases.
+If any changed or the result is uncertain, verify the current combination again.
+A fresh run showing the right parents works. For a local check of a trusted change,
+set `base` and `head` to the two verified commit IDs and run in Bash from the
+repository root with Git, tar, Node 24 and Corepack available.
+
+```bash
+(
+  set -euo pipefail
+  tree=$(git merge-tree --write-tree "$base" "$head")
+  scratch=$(mktemp -d)
+  echo "Checking $tree in $scratch"
+  git archive "$tree" -- package.json pnpm-lock.yaml pnpm-workspace.yaml patches | tar -x -C "$scratch"
+  cd "$scratch"
+  corepack pnpm install --lockfile-only --frozen-lockfile --ignore-scripts
+)
+```
+
+Resolve any conflict or failed check before merging. Remove the temporary copy
+afterward. Recheck the live refs before submitting the merge.
+
 ## Packaged launch
 
 Check the commit, runner architecture, package path and raw step result. A missing
