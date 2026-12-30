@@ -128,6 +128,8 @@ test('file polling and embedded images cannot start a worker or keep it awake', 
   t.after(() => cold.close())
   const poll = { op: 'read', path: 'notes.md', known: 'r1', poll: true } as const
   await assert.rejects(cold.call(poll))
+  await assert.rejects(cold.call({ op: 'session-title', automaticProject: '/project',
+    source: { cli: 'claude', id: 'session', launchId: 'launch' } }))
   await assert.rejects(cold.call({ op: 'file-worktree', workspace: '/project' }))
   await assert.rejects(cold.call({ op: 'file-asset', path: 'notes.md', href: 'logo.png' }))
   assert.equal(cold.started, false)

@@ -316,7 +316,8 @@ export async function startWslWorktreeSession(event: IpcMainInvokeEvent, source:
   // Both are spent: the session is told its folder, and takes no other worktree choice.
   const { worktree: _made, worktreePath, ...rest } = choices
   return wslWorktreeSession(source, title, worktreePath === undefined ? { purpose: 'session' } : { path: worktreePath }, {
-    check: () => assertMainWindowSender(event), derive: profile => profile, options: () => ({ ...dialogChoices(rest), ...(files ? { wslFiles: files } : {}) }),
+    check: () => assertMainWindowSender(event), derive: profile => profile,
+    options: () => ({ ...dialogChoices(rest), nameFromHistory: !title, ...(files ? { wslFiles: files } : {}) }),
   })
 }
 

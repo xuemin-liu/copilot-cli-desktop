@@ -4,8 +4,21 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { SessionTitleButton } from '../renderer/components/SessionTitleButton.js'
 import type { DesktopSessionTab } from './types.js'
 import { nameSyncAction, renameCommand } from './session-name-sync.js'
-import { localSessionTitle, modelSessionTitle, validSessionTitle } from './session-title.js'
+import { automaticSessionTitle, localSessionTitle, modelSessionTitle, validSessionTitle } from './session-title.js'
 import { TitleCandidates } from './session-title-ranker.js'
+
+test('automatic titles defer greetings and weak fragments without changing the explicit wand', () => {
+  for (const request of [
+    'Hi', 'hello there', 'good morning', 'what can you do?', 'hello, are you working?', 'hey, how are you?',
+    'looks good', 'got it', '你好', '好的', '谢谢', 'look into why', 'have bug where', 'take a look at this screenshot', '[REDACTED] /private/path',
+  ]) assert.equal(automaticSessionTitle({ request }), null, request)
+  assert.equal(localSessionTitle('hello there'), 'there')
+  assert.equal(automaticSessionTitle({ request: 'can you look into why the login page redirects twice?' }), 'login page redirects')
+  assert.equal(automaticSessionTitle({ request: 'I have a bug where the terminal loses focus' }), 'terminal loses focus')
+  assert.equal(automaticSessionTitle({ request: 'hello there', candidates: ['hello there', 'Fix login redirects'] }), 'Fix login redirects')
+  assert.equal(automaticSessionTitle({ request: '修复登录问题' }), '修复登录问题')
+  assert.equal(automaticSessionTitle({ request: 'Fix the login redirect loop' }), 'Fix login redirect')
+})
 
 test('local session names skip introductions, commands and private tokens', () => {
   for (const [input, expected] of [

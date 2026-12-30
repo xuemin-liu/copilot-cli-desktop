@@ -1138,11 +1138,11 @@ export function completeMeetingTurn(tabId: string, delivery: MeetingDelivery, re
 }
 
 /** The session went idle: a prompt the desktop typed (if that is what it answered) is done. */
-export function onMeetingIdle(tabId: string): void {
+export function onMeetingIdle(tabId: string): CompletedTurn | null {
   const turn = meetingReaders.get(tabId)?.finish() ?? null
   settleDesktopSend(tabId, turn, managedTabs.get(tabId)?.session.sessionBindingPending === true)
   if (turn && !turn.desktop && !turn.failure && turn.reply.trim()) { sessionAnswers.set(tabId, { text: turn.reply, at: Date.now() }); broadcastState() }
-  if (managedTabs.get(tabId)?.session.sessionBindingPending) return
+  if (managedTabs.get(tabId)?.session.sessionBindingPending) return turn
   const delivery = meetingOutbox.turnEnded(tabId)
   // A closed meeting is never asked again: its agreed close's turn, however it ended, was the follow-up's only chance.
   followUpConfirmations.wakeEnded(tabId, delivery)
@@ -1161,6 +1161,7 @@ export function onMeetingIdle(tabId: string): void {
   const takenOver = meetingTurnsTakenOver.get(tabId)
   if (takenOver) { meetingTurnsTakenOver.delete(tabId); meetingHub.askAgain(tabId, takenOver) }
   scheduleMeetingPump(0)
+  return turn
 }
 
 export function forgetMeetingSession(tabId: string): void {

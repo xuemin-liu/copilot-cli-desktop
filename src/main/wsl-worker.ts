@@ -442,7 +442,8 @@ async function handle(request: WslRequest, id: number, checkout?: CheckoutContex
       return data
     }
     case 'session-title': {
-      const title = await linuxSessionTitle(root, request.source).catch(() => { throw new Error('Could not verify Linux session history.') })
+      const title = await linuxSessionTitle(root, request.source, request.automaticProject)
+        .catch(() => { throw new Error('Could not verify Linux session history.') })
       await verifyRoot()
       return title
     }

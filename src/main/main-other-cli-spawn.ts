@@ -142,7 +142,7 @@ export async function startOtherCliTab(
   cli: OtherCli,
   titleOverride: string | null,
   worktreeRoot: string | null,
-  options: { scheduledSpawn?: typeof spawnNodePty; issueDelivery?: true; privateOverrides?: boolean; authorizeAutomatic?: () => boolean; side?: OtherCliSideChatStart; antigravityFork?: true; newWorktree?: true; checkSwitch?: (cwd: string) => Promise<void> },
+  options: { nameFromHistory?: boolean; scheduledSpawn?: typeof spawnNodePty; issueDelivery?: true; privateOverrides?: boolean; authorizeAutomatic?: () => boolean; side?: OtherCliSideChatStart; antigravityFork?: true; newWorktree?: true; checkSwitch?: (cwd: string) => Promise<void> },
   onCreated: ((tabId: string, session: PtySession) => void) | null,
   continuation: string | null = null,
 ): Promise<DesktopState> {
@@ -328,7 +328,10 @@ export async function startOtherCliTab(
   syncTabState()
   broadcastState()
   refreshMenus()
-  wireSessionEvents(id, session)
+  wireSessionEvents(id, session, {
+    nameFromHistory: !!options.nameFromHistory && !titleOverride && !continuation && !side
+      && !options.scheduledSpawn && !options.authorizeAutomatic && !options.issueDelivery && !options.checkSwitch,
+  })
   openDocument(id, !options.scheduledSpawn)
   reportOtherCliFolder(id, session, cwd)
 

@@ -190,9 +190,15 @@ handle, only input/output/resize events.
   private per-session log capture under the app's user-data directory. Logs
   rotate at 5 MiB; launch directories are limited to 7 days and the latest 20.
 - Native session tabs (Ctrl+T new, Ctrl+W close) bound to one pty session
-  each. A new session can be named first; left empty, Copilot names it from
-  the first prompt and the tab follows that name (until then it shows the
-  project's name, greyed out in the dialog). **Start in** picks where that one
+  each. Enter a name in **New session** or leave it blank. A fresh tab starts
+  with the project or CLI name. After a useful request finishes, Desktop can
+  name the tab once from local chat history, with no extra model call. For
+  Copilot, the tab follows Copilot's own name whenever available. Automatic
+  titles never type into the terminal. If Desktop misses a quick turn or
+  can't verify the history, it waits for a later turn. Restarting ends the
+  attempt. This applies to new interactive sessions on the host and in WSL.
+  Automation, schedules, workspace startup tabs and resumed sessions are excluded.
+  **Start in** picks where that one
   session runs: the project folder, **A new Git worktree** (its own worktree
   and branch; the dialog previews the name, and the choice starts from the
   project setting), or one of the repository's existing linked worktrees,

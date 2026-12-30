@@ -162,6 +162,7 @@ export interface Harness {
   refreshCodexCatalog(): Promise<unknown>
   configure(config: DesktopConfig, capabilities: CopilotCapabilities): void
   createMain(): Promise<DesktopState>
+  createUnnamedAutomation(): Promise<DesktopState>
   /** `worktree`: the tab runs in that Linux worktree, as one Linux has just confirmed. */
   createWslCopilot(profileId: string, intent?: WslReviewIntent, worktree?: { path: string; name: string; branch: string | null }, browserProfileId?: string): Promise<string>
   createWslCli(profileId: string, cli: SessionCli, intent?: WslReviewIntent, worktree?: { path: string; name: string; branch: string | null }): Promise<string>
@@ -307,7 +308,7 @@ export interface Harness {
   meetingWrite(meetingId:string,path:string,text:string):Promise<boolean>
   holdMeetingWrite(predicate:(path:string)=>boolean,work:()=>Promise<void>,started?:()=>void):void
   flushMeetingWrites(meetingId:string):Promise<void>
-  setCloseSummaryGenerator(generate: (signal: AbortSignal, cli: string, id: string) => Promise<import('./session-close-summary.js').CloseSummaryResult | null>): void
+  setCloseSummaryGenerator(generate: (signal: AbortSignal, cli: string, id: string, automatic?: boolean) => Promise<import('./session-close-summary.js').CloseSummaryResult | null>): void
   ownedCloseSummarySessions(): Set<string>
   closeSummaryOwnerReasons(): Map<string, string>
   setCloseSummaryOwnershipHook(hook: ((id: string, signal?: AbortSignal) => Promise<boolean> | boolean) | null): void
@@ -773,7 +774,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       './session-close-summary.js': `
         let generate = async () => null;
         export function setCloseSummaryGenerator(fn) { generate = fn; }
-        export async function generateSessionTitle(cli, id, launch, signal) { return (await generate(signal, cli, id))?.text ?? null; }
+        export async function generateSessionTitle(cli, id, launch, signal, automatic) { return (await generate(signal, cli, id, automatic))?.text ?? null; }
         export function generateCloseSummary(_cli, _id, _launch, signal) { return generate(signal, _cli, _id); }
       `,
       './resolve-copilot.js': `
@@ -1266,13 +1267,18 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             deliveryJournal ?? setDeliveryJournal(new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite')));
             state.resolution = { kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '1.0.82', error: null, pathAdditions: ['C:/Program Files/nodejs'] }; syncWorkspaceState(); },
           createMain: () => createSessionTab(),
+          createUnnamedAutomation: () => createSessionTab(undefined, 'new', null, [], null, null, { authorizeAutomatic: () => true }),
           stubWsl(call, browse, connected = () => true, { existing = connected, opened = () => {} } = {}) {
             const rootOf = id => desktopConfig.profiles.find(profile => profile.id === id)?.wsl?.root;
             wsl.forProfile = id => ({ open: async () => opened(), call: async (request, beforeSend) => { beforeSend?.(); return call(id, request); } });
             wsl.forSession = (id, root) => ({ open: async () => opened(), call: async (request, beforeSend) => { beforeSend?.(); return call(id, request, root == null || root === rootOf(id) ? undefined : root); } });
+            const clients = new Map();
             wsl.existingSession = (id, root) => {
               const target = desktopConfig.profiles.find(profile => profile.id === id)?.wsl;
-              return existing() && target ? { ...wsl.forSession(id, root), started: true, target: { ...target, root: root ?? target.root } } : undefined;
+              const key = JSON.stringify([id, root, target]);
+              if (!existing() || !target) { clients.delete(key); return; }
+              if (!clients.has(key)) clients.set(key, { ...wsl.forSession(id, root), started: true, target: { ...target, root: root ?? target.root } });
+              return clients.get(key);
             };
             wsl.passive = async (id, root) => {
               if (!connected()) throw new Error('WSL disconnected');

@@ -11,7 +11,7 @@ import { windowsSystemExecutable, withCopilotPathAdditions } from './resolve-cop
 import { copilotSessionRoot } from './session-fork.js'
 import { secretEnvArgs } from './secure-credentials.js'
 import type { SessionCli } from './session-cli.js'
-import { localSessionTitle, modelSessionTitle, TITLE_INSTRUCTION } from './session-title.js'
+import { automaticSessionTitle, localSessionTitle, modelSessionTitle, TITLE_INSTRUCTION } from './session-title.js'
 import { readTieredProviderResult, runProviderCli } from './tiered-review-provider.js'
 
 import {
@@ -245,9 +245,10 @@ async function summarizeWithClaude(launch: CloseSummaryLaunch, args: string[], d
   }, signal)
 }
 
-export async function generateSessionTitle(cli: SessionCli, sessionId: string, launch: CloseSummaryLaunch, signal: AbortSignal): Promise<string | null> {
+export async function generateSessionTitle(cli: SessionCli, sessionId: string, launch: CloseSummaryLaunch, signal: AbortSignal, automatic = false): Promise<string | null> {
   if (!isForkSessionId(sessionId)) return null
   const context = await readTitleContext(cli, sessionId, launch.env, signal)
+  if (automatic) return context ? automaticSessionTitle(context.local) : null
   const goal = context?.local.request
   if (!context || !goal) return null
   const fallback = localSessionTitle(goal)

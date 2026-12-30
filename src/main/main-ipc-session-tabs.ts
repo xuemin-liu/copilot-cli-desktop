@@ -184,7 +184,10 @@ export function registerSessionCreateIpc(): void {
       if (override !== 'new') throw new Error('A WSL worktree session is always a new session.')
       return startWslWorktreeSession(event, profile, sessionTitle, choices)
     }
-    return createSessionTab(withSessionChoices(profile ?? null, choices), override, null, [], null, sessionTitle, dialogChoices(choices))
+    return createSessionTab(withSessionChoices(profile ?? null, choices), override, null, [], null, sessionTitle, {
+      ...dialogChoices(choices),
+      nameFromHistory: !sessionTitle && (override === null || override === 'new'),
+    })
   })
   ipcMain.handle('desktop:list-session-clis', (event, profileId: unknown) => {
     assertTrustedIpcSender(event)

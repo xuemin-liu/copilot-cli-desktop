@@ -53,8 +53,25 @@ export function withoutTitleGreeting(text: string): string {
   return text.replace(/^(?:(?:thanks|thank you|looks good|sounds good|got it|great|okay|ok|谢谢|好的)\s*[,，]\s*)+/iu, '')
 }
 
+// A one-off automatic name should wait through small talk and generic fragments. Keep the
+// explicit wand permissive. A single unspaced phrase can be a full task in e.g. Chinese.
+const smallTalk = /^(?:hi(?: there)?|hello(?: there)?|hey(?: there)?|good (?:morning|afternoon|evening)|looks good|sounds good|got it|thank you|你好|您好|早上好|谢谢|好的|明白了)[\s.!?。！？]*$/iu
+const generic = /^(?:there|what|when|where|why|who|which|are|am|was|were|have|has|had|into|at|about|if|look|take|get|got|do|does|did|go|ahead|that|these|those|some|working|doing|good|morning|again|still|just|also)$/i
+
+export function automaticSessionTitle(local: { request?: string; candidates?: string[] }): string | null {
+  // A greeting can outrank a later short request. Try the remaining redacted requests newest first.
+  for (const excerpt of [local.request, ...(local.candidates ?? []).slice().reverse()]) {
+    if (!excerpt || smallTalk.test(excerpt.split('\n', 1)[0]!.trim())) continue
+    const task = excerpt.replace(/^(?:i |we )?(?:have |found )?(?:a |an )?(?:bug|problem|issue) where\s+/i, '')
+    const title = localSessionTitle(task, true)
+    if (!title) continue
+    if (title.includes(' ') || /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/u.test(title)) return title
+  }
+  return null
+}
+
 /** Input is a redacted user excerpt, never terminal output, tool results or the reply. */
-export function localSessionTitle(excerpt: string): string | null {
+export function localSessionTitle(excerpt: string, automatic = false): string | null {
   const words: string[] = []
   // Keep greetings in the excerpt for ranking. For display, drop them and
   // take the first three content words, including short references. A later
@@ -64,7 +81,7 @@ export function localSessionTitle(excerpt: string): string | null {
     const reference = /^#\d{1,6}[.,!?]?$/.test(token)
     if (unsafe.test(token) || (/^[$#-]/.test(token) && !reference)) continue
     const word = token.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}+#]+$/gu, '')
-    if (!word || filler.test(word)) continue
+    if (!word || filler.test(word) || (automatic && generic.test(word))) continue
     words.push(word)
     if (words.length === 3) break
   }
