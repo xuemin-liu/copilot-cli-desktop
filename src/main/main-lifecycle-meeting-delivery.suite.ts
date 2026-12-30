@@ -14,6 +14,7 @@ import { shardedTest as test } from './fixtures/sharded-test.js'
 import {
   fixture,
   FORK,
+  type Harness,
 } from './main-lifecycle.harness.suite.js'
 import {
   configure,
@@ -188,7 +189,42 @@ for(const kind of ['post','add-dir'] as const)test(`a journal decode failure blo
   await h.request('desktop:write-tab',tab,'manual input');assert.equal(spawn.written.at(-1),'manual input')
 }))
 
-test('retrying an uncertain meeting digest from Handoffs re-enqueues and delivers it after an aborted send', async () => fixture(async (h, directory) => {
+const addDir = (chunk: string) => chunk.startsWith('/add-dir ')
+
+// A scheduled pump can deliver before the triggering call returns or retry after an explicit pump.
+// Take offsets before the trigger and keep the same offset for the command and the following message.
+function meetingWrites(h: Harness, meetingId: string) {
+  const paste = (phase: string, body: string) => (chunk: string) =>
+    chunk.startsWith(`\x1b[200~[meeting ${meetingId} · ${phase} · from the desktop]\n`) &&
+    chunk.includes(body) && chunk.endsWith('\x1b[201~')
+
+  const waitForDeferredPaste = async (
+    written: string[], from: number, label: string, matches: (chunk: string) => boolean,
+  ): Promise<number> => {
+    const index = await waitFor(() => written.findIndex((chunk, i) => i >= from && matches(chunk)), i => i >= 0, label)
+    assert.equal(written.length, index + 1, `${label} waits for Enter`)
+    return index
+  }
+
+  const waitForSubmission = async (
+    written: string[], from: number, label: string, matches: (chunk: string) => boolean, enter: 'timer' | 'deferred',
+  ): Promise<string> => {
+    if (enter === 'deferred') {
+      const index = await waitForDeferredPaste(written, from, label, matches)
+      h.flushTaskEnter()
+      assert.deepEqual(written.slice(index + 1), ['\r'], `${label} gets one Enter`)
+      return written[index]!
+    }
+    const index = await waitFor(() => written.findIndex((chunk, i) => i >= from && matches(chunk)),
+      i => i >= 0 && written.length > i + 1, label)
+    assert.equal(written[index + 1], '\r', `${label} gets its own Enter`)
+    return written[index]!
+  }
+
+  return { paste, waitForDeferredPaste, waitForSubmission }
+}
+
+async function interruptFirstDigest(h: Harness, directory: string) {
   const { profile } = configure(h, directory)
   profile.defaultResumeMode = 'new'
   const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
@@ -206,8 +242,10 @@ test('retrying an uncertain meeting digest from Handoffs re-enqueues and deliver
   await writeFile(join(dirname(sessionPath(hostSessionId)), 'inuse.7700.lock'), '')
   h.configureBinding(hostId, 7700, [7700])
   await h.refreshRecords(hostId)
+  const beforeStart = hostSpawn.written.length
   assert.equal((await h.meetingCommand(hostId, 'start', hostSessionId, 'Initial plan')).ok, true)
   const meetingId = (await h.request('desktop:get-state')).meetings![0]!.id
+  const { paste, waitForDeferredPaste, waitForSubmission } = meetingWrites(h, meetingId)
   await appendFile(sessionPath(hostSessionId),
     line('assistant.turn_start', { turnId: 'host-1' }) +
     line('assistant.message', { interactionId: 'host-start', phase: 'final_answer', content: `Meeting ${meetingId} is open.` }) +
@@ -215,8 +253,8 @@ test('retrying an uncertain meeting digest from Handoffs re-enqueues and deliver
   await h.refreshRecords(hostId)
   hostSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
   await passTime(1600)
-  // Let the host's /add-dir setup command settle (200 ms Enter + 2 s quiet window).
   await h.pumpMeetingDelivery()
+  await waitForSubmission(hostSpawn.written, beforeStart, 'host /add-dir', addDir, 'timer')
   await passTime(2300)
 
   const reviewer = await h.request('desktop:create-tab', 'new', profile.id)
@@ -227,6 +265,7 @@ test('retrying an uncertain meeting digest from Handoffs re-enqueues and deliver
   await writeFile(join(dirname(sessionPath(reviewerSessionId)), 'inuse.7701.lock'), '')
   h.configureBinding(reviewerId, 7701, [7701])
   await h.refreshRecords(reviewerId)
+  const beforeJoin = reviewerSpawn.written.length
   assert.equal((await h.meetingCommand(reviewerId, 'join', reviewerSessionId)).ok, true)
   await appendFile(sessionPath(reviewerSessionId),
     line('assistant.turn_start', { turnId: 'rev-join-1' }) +
@@ -236,10 +275,12 @@ test('retrying an uncertain meeting digest from Handoffs re-enqueues and deliver
   reviewerSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
   await passTime(1600)
   await h.pumpMeetingDelivery()
+  await waitForSubmission(reviewerSpawn.written, beforeJoin, 'reviewer /add-dir', addDir, 'timer')
   await passTime(2300)
   await h.pumpMeetingDelivery()
-  await pause(350)
-  assert.ok(reviewerSpawn.written.some(chunk => chunk.includes('Initial plan')), 'reviewer received round 1 post')
+  await waitForSubmission(reviewerSpawn.written, beforeJoin, 'reviewer received round 1 post',
+    paste('round 1', 'Initial plan'), 'timer')
+
   // Defer Enter before the reviewer finishes so the automatic pump of the host digest pauses before Enter.
   h.deferTaskEnter()
   const beforeAttempt = hostSpawn.written.length
@@ -253,10 +294,22 @@ test('retrying an uncertain meeting digest from Handoffs re-enqueues and deliver
 
   // First attempt to deliver the round-1 digest to the host aborts before Enter, leaving it uncertain.
   await h.pumpMeetingDelivery()
-  assert.ok(hostSpawn.written.slice(beforeAttempt).some(chunk => chunk.includes('Four agreed findings.')))
+  const digest = await waitForDeferredPaste(hostSpawn.written, beforeAttempt, 'round 1 digest reaches the host',
+    paste('round 1 · replies', 'Four agreed findings.'))
+  const reviewerWrites = reviewerSpawn.written.length
   h.makeBindingUnreadable(hostId)
   await h.refreshRecords(hostId)
+  assert.equal(hostSpawn.written.length, digest + 1, 'digest stays pending until the deferred Enter runs')
   h.flushTaskEnter()
+  assert.deepEqual(hostSpawn.written.slice(digest + 1), ['\x03'], 'uncertain digest was cancelled before Enter')
+  assert.equal(reviewerSpawn.written.length, reviewerWrites, 'the abort writes nothing to the reviewer')
+
+  return { hostId, hostSessionId, hostSpawn, reviewerId, reviewerSessionId, reviewerSpawn, meetingId,
+    line, sessionPath, paste, waitForSubmission }
+}
+
+test('retrying an uncertain meeting digest from Handoffs re-enqueues and delivers it after an aborted send', async () => fixture(async (h, directory) => {
+  const { hostId, hostSessionId, hostSpawn, meetingId, paste, waitForSubmission } = await interruptFirstDigest(h, directory)
   const uncertain = (await h.request('desktop:get-state')).workflowDeliveries?.find(d => d.scope === `meeting/${meetingId}` && d.sessionId === hostSessionId)
   assert.equal(uncertain?.state, 'uncertain')
 
@@ -268,89 +321,29 @@ test('retrying an uncertain meeting digest from Handoffs re-enqueues and deliver
   const beforeRetry = hostSpawn.written.length
   await h.request('desktop:delivery-action', uncertain!.id, 'retry')
   await h.pumpMeetingDelivery()
-  assert.ok(hostSpawn.written.slice(beforeRetry).some(chunk => chunk.includes('Four agreed findings.')), 'Send again re-enqueues and pastes the digest')
-  h.flushTaskEnter()
+  await waitForSubmission(hostSpawn.written, beforeRetry, 'Send again re-enqueues and submits the digest',
+    paste('round 1 · replies', 'Four agreed findings.'), 'deferred')
   assert.equal((await h.request('desktop:get-state')).workflowDeliveries?.find(d => d.id === uncertain!.id)?.state, 'submitted')
 }))
 
 test('host manually proposing to close after an uncertain digest clears the block so the closing vote result reaches the host', async () => fixture(async (h, directory) => {
-  const { profile } = configure(h, directory)
-  profile.defaultResumeMode = 'new'
-  const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
-  const sessionPath = (id: string) => join(directory, 'session-state', id, 'events.jsonl')
-  const writeSession = async (id: string, events = ''): Promise<void> => {
-    await mkdir(dirname(sessionPath(id)), { recursive: true })
-    await writeFile(sessionPath(id), line('session.start', { sessionId: id, startTime: new Date().toISOString() }) + events)
-  }
-
-  const host = await h.createMain()
-  const hostId = host.activeTabId!
-  const hostSessionId = host.tabs.find(tab => tab.id === hostId)!.lastSessionId!
-  const hostSpawn = h.spawns[0]!
-  await writeSession(hostSessionId, line('user.message', { content: 'Start a review meeting', interactionId: 'host-start' }))
-  await writeFile(join(dirname(sessionPath(hostSessionId)), 'inuse.7700.lock'), '')
-  h.configureBinding(hostId, 7700, [7700])
-  await h.refreshRecords(hostId)
-  assert.equal((await h.meetingCommand(hostId, 'start', hostSessionId, 'Initial plan')).ok, true)
-  const meetingId = (await h.request('desktop:get-state')).meetings![0]!.id
-  await appendFile(sessionPath(hostSessionId),
-    line('assistant.turn_start', { turnId: 'host-1' }) +
-    line('assistant.message', { interactionId: 'host-start', phase: 'final_answer', content: `Meeting ${meetingId} is open.` }) +
-    line('assistant.turn_end', { turnId: 'host-1' }))
-  await h.refreshRecords(hostId)
-  hostSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
-  await passTime(1600)
-  await h.pumpMeetingDelivery()
-  await passTime(2300)
-
-  const reviewer = await h.request('desktop:create-tab', 'new', profile.id)
-  const reviewerId = reviewer.activeTabId!
-  const reviewerSessionId = reviewer.tabs.find(tab => tab.id === reviewerId)!.lastSessionId!
-  const reviewerSpawn = h.spawns[1]!
-  await writeSession(reviewerSessionId, line('user.message', { content: `join meeting ${meetingId}`, interactionId: 'rev-join' }))
-  await writeFile(join(dirname(sessionPath(reviewerSessionId)), 'inuse.7701.lock'), '')
-  h.configureBinding(reviewerId, 7701, [7701])
-  await h.refreshRecords(reviewerId)
-  assert.equal((await h.meetingCommand(reviewerId, 'join', reviewerSessionId)).ok, true)
-  await appendFile(sessionPath(reviewerSessionId),
-    line('assistant.turn_start', { turnId: 'rev-join-1' }) +
-    line('assistant.message', { interactionId: 'rev-join', phase: 'final_answer', content: 'Joined.' }) +
-    line('assistant.turn_end', { turnId: 'rev-join-1' }))
-  await h.refreshRecords(reviewerId)
-  reviewerSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
-  await passTime(1600)
-  await h.pumpMeetingDelivery()
-  await passTime(2300)
-  await h.pumpMeetingDelivery()
-  await pause(350)
-  assert.ok(reviewerSpawn.written.some(chunk => chunk.includes('Initial plan')), 'reviewer received round 1 post')
-  h.deferTaskEnter()
-  await appendFile(sessionPath(reviewerSessionId),
-    line('user.message', { content: `[meeting ${meetingId} · round 1 · from the desktop]\nReview`, interactionId: 'rev-r1' }) +
-    line('assistant.turn_start', { turnId: 'rev-r1' }) +
-    line('assistant.message', { interactionId: 'rev-r1', phase: 'final_answer', content: 'Four agreed findings.' }) +
-    line('assistant.turn_end', { turnId: 'rev-r1' }))
-  await h.refreshRecords(reviewerId)
-  assert.equal((await h.request('desktop:get-state')).meetings![0]!.stage, 'host', 'meeting moved to host stage')
-
-  // Round-1 digest fails to reach host and becomes uncertain.
-  await h.pumpMeetingDelivery()
-  h.makeBindingUnreadable(hostId)
-  await h.refreshRecords(hostId)
-  h.flushTaskEnter()
+  const { hostId, hostSessionId, hostSpawn, reviewerId, reviewerSessionId, reviewerSpawn, meetingId,
+    line, sessionPath, paste, waitForSubmission } = await interruptFirstDigest(h, directory)
   const stale = (await h.request('desktop:get-state')).workflowDeliveries?.find(d => d.scope === `meeting/${meetingId}` && d.sessionId === hostSessionId)
   assert.equal(stale?.state, 'uncertain')
 
   // Host manually retrieves the reply and sends the four agreed findings for a closing vote.
   h.configureBinding(hostId, 7700, [7700])
   await h.refreshRecords(hostId)
+  const beforeVote = reviewerSpawn.written.length
   assert.equal((await h.meetingCommand(hostId, 'propose-close', hostSessionId, 'Four agreed findings')).ok, true)
   assert.equal((await h.request('desktop:get-state')).workflowDeliveries?.find(d => d.id === stale!.id)?.state, 'cancelled', 'resolved round-1 digest stops blocking the host')
 
   // Reviewer votes AGREE on round 2; the closing agreed message must reach the host tab automatically.
   await passTime(2100)
   await h.pumpMeetingDelivery()
-  h.flushTaskEnter()
+  await waitForSubmission(reviewerSpawn.written, beforeVote, 'reviewer receives the closing vote',
+    paste('round 2 · vote', 'Four agreed findings'), 'deferred')
   const beforeClose = hostSpawn.written.length
   await appendFile(sessionPath(reviewerSessionId),
     line('user.message', { content: `[meeting ${meetingId} · round 2 · vote · from the desktop]\nVote`, interactionId: 'rev-r2' }) +
@@ -362,8 +355,8 @@ test('host manually proposing to close after an uncertain digest clears the bloc
   hostSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
   await passTime(2100)
   await h.pumpMeetingDelivery()
-  assert.ok(hostSpawn.written.slice(beforeClose).some(chunk => chunk.includes('All 1 reviewers agreed.')), 'closing vote result reaches the host automatically')
-  h.flushTaskEnter()
+  await waitForSubmission(hostSpawn.written, beforeClose, 'closing vote result reaches the host automatically',
+    paste('closed', 'All 1 reviewers agreed.'), 'deferred')
 }))
 
 for (const [label, request, outcome] of [
@@ -399,32 +392,10 @@ for (const [label, request, outcome] of [
     await writeFile(join(dirname(sessionPath(hostSessionId)), 'inuse.7700.lock'), '')
     h.configureBinding(hostId, 7700, [7700])
     await h.refreshRecords(hostId)
-    // A scheduled pump can deliver before the command returns or retry after an explicit pump.
-    // Start watching before each trigger and only reply once that particular message was submitted.
-    const waitForSubmission = async (
-      written: string[], from: number, label: string, matches: (chunk: string) => boolean, enter: 'timer' | 'deferred',
-    ): Promise<string> => {
-      const { index } = await waitFor(() => ({
-        index: written.findIndex((chunk, i) => i >= from && matches(chunk)),
-        count: written.length,
-      }), ({ index, count }) => index >= 0 && (enter === 'deferred' || count > index + 1), label)
-      if (enter === 'deferred') {
-        assert.equal(written.length, index + 1, `${label} waits for Enter`)
-        h.flushTaskEnter()
-        assert.deepEqual(written.slice(index + 1), ['\r'], `${label} gets one Enter`)
-      } else {
-        assert.equal(written[index + 1], '\r', `${label} gets its own Enter`)
-      }
-      return written[index]!
-    }
-    const addDir = (chunk: string) => chunk.startsWith('/add-dir ')
-
     const beforeStart = hostSpawn.written.length
     assert.equal((await h.meetingCommand(hostId, 'start', hostSessionId, 'Initial plan')).ok, true)
     const meetingId = (await h.request('desktop:get-state')).meetings![0]!.id
-    const paste = (phase: string, body: string) => (chunk: string) =>
-      chunk.startsWith(`\x1b[200~[meeting ${meetingId} · ${phase} · from the desktop]\n`) &&
-      chunk.includes(body) && chunk.endsWith('\x1b[201~')
+    const { paste, waitForSubmission } = meetingWrites(h, meetingId)
     await appendFile(sessionPath(hostSessionId),
       line('assistant.turn_start', { turnId: 'host-1' }) +
       line('assistant.message', { interactionId: 'host-start', phase: 'final_answer', content: `Meeting ${meetingId} is open.` }) +
@@ -677,69 +648,7 @@ test('a live conversation turn clears uncertain command state so dialog-like ass
 for (const repair of [false, true]) test('manual host post waits for durable snapshot before cancelling prior digest and preserves recovery ' +
   (repair ? 'after a successful retry' : 'across restart if snapshot write fails'), async () => fixture(async (h, directory) => {
   h.meetingWriteTime(0)
-  const { profile } = configure(h, directory)
-  profile.defaultResumeMode = 'new'
-  const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
-  const sessionPath = (id: string) => join(directory, 'session-state', id, 'events.jsonl')
-  const writeSession = async (id: string, events = ''): Promise<void> => {
-    await mkdir(dirname(sessionPath(id)), { recursive: true })
-    await writeFile(sessionPath(id), line('session.start', { sessionId: id, startTime: new Date().toISOString() }) + events)
-  }
-
-  const host = await h.createMain()
-  const hostId = host.activeTabId!
-  const hostSessionId = host.tabs.find(tab => tab.id === hostId)!.lastSessionId!
-  const hostSpawn = h.spawns[0]!
-  await writeSession(hostSessionId, line('user.message', { content: 'Start a review meeting', interactionId: 'host-start' }))
-  await writeFile(join(dirname(sessionPath(hostSessionId)), 'inuse.7700.lock'), '')
-  h.configureBinding(hostId, 7700, [7700])
-  await h.refreshRecords(hostId)
-  assert.equal((await h.meetingCommand(hostId, 'start', hostSessionId, 'Initial plan')).ok, true)
-  const meetingId = (await h.request('desktop:get-state')).meetings![0]!.id
-  await appendFile(sessionPath(hostSessionId),
-    line('assistant.turn_start', { turnId: 'host-1' }) +
-    line('assistant.message', { interactionId: 'host-start', phase: 'final_answer', content: `Meeting ${meetingId} is open.` }) +
-    line('assistant.turn_end', { turnId: 'host-1' }))
-  await h.refreshRecords(hostId)
-  hostSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
-  await passTime(1600)
-  await h.pumpMeetingDelivery()
-  await passTime(2300)
-
-  const reviewer = await h.request('desktop:create-tab', 'new', profile.id)
-  const reviewerId = reviewer.activeTabId!
-  const reviewerSessionId = reviewer.tabs.find(tab => tab.id === reviewerId)!.lastSessionId!
-  const reviewerSpawn = h.spawns[1]!
-  await writeSession(reviewerSessionId, line('user.message', { content: `join meeting ${meetingId}`, interactionId: 'rev-join' }))
-  await writeFile(join(dirname(sessionPath(reviewerSessionId)), 'inuse.7701.lock'), '')
-  h.configureBinding(reviewerId, 7701, [7701])
-  await h.refreshRecords(reviewerId)
-  assert.equal((await h.meetingCommand(reviewerId, 'join', reviewerSessionId)).ok, true)
-  await appendFile(sessionPath(reviewerSessionId),
-    line('assistant.turn_start', { turnId: 'rev-join-1' }) +
-    line('assistant.message', { interactionId: 'rev-join', phase: 'final_answer', content: 'Joined.' }) +
-    line('assistant.turn_end', { turnId: 'rev-join-1' }))
-  await h.refreshRecords(reviewerId)
-  reviewerSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
-  await passTime(1600)
-  await h.pumpMeetingDelivery()
-  await passTime(2300)
-  await h.pumpMeetingDelivery()
-  await pause(350)
-  assert.ok(reviewerSpawn.written.some(chunk => chunk.includes('Initial plan')), 'reviewer received round 1 post')
-
-  // Round-1 digest fails to reach host and becomes uncertain; ensure the round-1 snapshot is on disk.
-  h.deferTaskEnter()
-  await appendFile(sessionPath(reviewerSessionId),
-    line('user.message', { content: `[meeting ${meetingId} · round 1 · from the desktop]\nReview`, interactionId: 'rev-r1' }) +
-    line('assistant.turn_start', { turnId: 'rev-r1' }) +
-    line('assistant.message', { interactionId: 'rev-r1', phase: 'final_answer', content: 'Four agreed findings.' }) +
-    line('assistant.turn_end', { turnId: 'rev-r1' }))
-  await h.refreshRecords(reviewerId)
-  await h.pumpMeetingDelivery()
-  h.makeBindingUnreadable(hostId)
-  await h.refreshRecords(hostId)
-  h.flushTaskEnter()
+  const { hostId, hostSessionId, reviewerSessionId, meetingId } = await interruptFirstDigest(h, directory)
   await h.flushMeetingWrites(meetingId)
   const stale = (await h.request('desktop:get-state')).workflowDeliveries?.find(d => d.scope === `meeting/${meetingId}` && d.sessionId === hostSessionId)
   assert.equal(stale?.state, 'uncertain')
@@ -974,6 +883,8 @@ test('restoring a meeting whose new-round snapshot landed before journal settlem
   await waitFor(async () => h.spawns.length, n => n === 2, 'both restored tabs started')
   const hostSpawn = h.spawns[0]!
   const reviewerSpawn = h.spawns[1]!
+  const { paste, waitForSubmission } = meetingWrites(h, meetingId)
+  const beforeHost = hostSpawn.written.length
   h.configureBinding(hostTab.id, 7700, [7700])
   h.configureBinding(reviewerTab.id, 7701, [7701])
   await h.refreshRecords(hostTab.id)
@@ -983,13 +894,20 @@ test('restoring a meeting whose new-round snapshot landed before journal settlem
   await passTime(1600)
   // Pump /add-dir for the unblocked host tab, then unblock FORK's unrelated handoff so FORK receives /add-dir and its round-2 vote.
   await h.pumpMeetingDelivery()
+  await waitForSubmission(hostSpawn.written, beforeHost, 'restored host /add-dir', addDir, 'timer')
   await passTime(2300)
+  assert.equal((await h.request('desktop:get-state')).workflowDeliveries?.find(d => d.id === otherMeetingRowId)?.state, 'uncertain')
+  assert.match(h.meetingBlockReason(reviewerTab.id) ?? '', /earlier message.*Handoffs/)
+  assert.deepEqual(reviewerSpawn.written, [], 'the unrelated handoff still blocks the reviewer')
+
+  const beforeDiscard = reviewerSpawn.written.length
   await h.request('desktop:delivery-action', otherMeetingRowId, 'discard')
   await h.pumpMeetingDelivery()
+  await waitForSubmission(reviewerSpawn.written, beforeDiscard, 'restored reviewer /add-dir', addDir, 'timer')
   await passTime(2300)
   await h.pumpMeetingDelivery()
-  await pause(350)
-  assert.ok(reviewerSpawn.written.some(chunk => chunk.includes('Four agreed findings')), 'reviewer received restored round-2 vote')
+  await waitForSubmission(reviewerSpawn.written, beforeDiscard, 'reviewer received restored round-2 vote',
+    paste('round 2 · vote', 'Four agreed findings'), 'timer')
 
   const beforeClose = hostSpawn.written.length
   await appendFile(sessionPath(FORK),
@@ -999,7 +917,8 @@ test('restoring a meeting whose new-round snapshot landed before journal settlem
     line('assistant.turn_end', { turnId: 'rev-r2' }))
   await h.refreshRecords(reviewerTab.id)
   await h.pumpMeetingDelivery()
-  assert.ok(hostSpawn.written.slice(beforeClose).some(chunk => chunk.includes('All 1 reviewers agreed.')), 'closing agreed message reaches host automatically without being blocked by superseded round-1 digest')
+  await waitForSubmission(hostSpawn.written, beforeClose, 'closing agreed message is no longer blocked by the old digest',
+    paste('closed', 'All 1 reviewers agreed.'), 'timer')
 }))
 
 test('an overlapping pumpMeetingOutbox call coalesces and delivers work queued while the first pass is awaiting prepareMeetingDelivery', async () => fixture(async (h, directory) => {
