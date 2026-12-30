@@ -245,7 +245,9 @@ handle, only input/output/resize events.
 - **Paste screenshots with Ctrl+V** while Copilot's prompt is ready. Text uses
   xterm's normal paste handling; image-only paste invokes Copilot's native Alt+V
   attachment shortcut. Alt+V also reaches Copilot directly. A clipboard containing
-  both text and an image pastes the text; use Alt+V to attach its image. Pasting
+  both text and an image pastes the text; use Alt+V to attach its image. In a WSL
+  tab the Linux CLI reads the image from the Windows clipboard itself; Antigravity
+  asks for `wl-clipboard` in the distribution. Pasting
   adds to the draft without submitting it. Text pastes are limited to 1,000,000
   characters; image storage is handled by the CLI.
 - A tray icon: closing the window hides it and keeps sessions running; the
@@ -1507,17 +1509,20 @@ in Windows projects use their own shell settings.
   (`%USERPROFILE%\\.copilot\\skills` by default). Review the distribution and files before you confirm.
   Restart the tab, then run `copilot skill list` in a Linux terminal to check discovery and enablement.
   A successful copy alone cannot guarantee the CLI will use a particular rule.
-- **Copilot CLI with shell access** can [inspect and test a Browser tab](docs/browser-debug.md#copilot-in-a-native-wsl-workspace)
-  and [send commands to a WSL terminal](docs/workspace-terminals.md#copilot-in-a-native-wsl-workspace). Open the tool in
-  the same session and ask Copilot to use it. Select **WSL · distribution** to check availability. Restart the session
-  after updating Desktop. Read-only sessions and other WSL CLIs do not receive these two helpers.
+- **Copilot, Codex, Claude Code and Antigravity** can [inspect and test a Browser tab](docs/browser-debug.md#native-wsl-workspaces)
+  and [send commands to a WSL terminal](docs/workspace-terminals.md#native-wsl-workspaces). Open the tool in
+  the same session and ask the CLI to use it. Select **WSL · distribution** to check availability. Restart the session
+  after updating Desktop. Read-only and plan-mode sessions, remote sessions, side chats and reviewers do not receive these
+  two helpers. The terminal helper also needs Desktop **Allow all** for Claude Code and Antigravity, and **Allow all** or
+  **Allow terminal** for Codex.
   After `/cwd`, these helpers and the meeting helper work in subfolders of the same repository. Elsewhere they ask you to
   return with `/cwd` or restart the tab.
 - **[Windows desktop control](docs/desktop-control.md#copilot-in-wsl)** is off by default. Enable it in Settings
   and restart a WSL Copilot session with shell access. Check the distribution, session, action and target in
   the Windows prompt. WSL sessions can use approved application windows only. Press Ctrl+Alt+Shift+X to stop.
-- **Meetings** can be hosted or joined from a shell-enabled session. [Reviewers](#joining-meetings-from-wsl)
-  run on Windows. Git and forge commands in the foreground use your Linux account and sign-in.
+- **Meetings** can be hosted or joined from a shell-enabled session. [Reviewers](#reviewing-code-and-prs-from-wsl)
+  run in the session's distribution, in private Linux checkouts. Git and forge commands in the foreground use your Linux
+  account and sign-in.
 - **Worktrees.** In the new-session dialog, set **Start in** to **A new Git worktree**. Desktop creates the worktree
   and a branch of the same name with Linux Git, in `<repository>.worktrees` next to the main checkout. The session
   starts there as a tab of the same workspace, as it does for a project on this computer, and its tab shows the

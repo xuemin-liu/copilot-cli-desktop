@@ -54,12 +54,27 @@ function CertificateWarning({ warning, popup, banner, answer }: { warning: Brows
   </section>
 }
 
-const SCREENSHOT_IN_WSL = 'Screenshots cannot be attached to a WSL session. Ask the CLI to take one with its browser helper.'
+const MASKED = ' (form fields, credential-marked elements, frames and canvases are masked)'
+const WL_CLIPBOARD = ' Antigravity asks for wl-clipboard in the distribution to read it.'
+
+/** The session whose prompt takes the screenshot. A Linux CLI reads the Windows clipboard itself after Alt+V, so for
+ * WSL the wording says what Desktop sent and never that the image arrived. */
+export interface ScreenshotTarget { wsl: boolean; antigravity: boolean }
+
+export function screenshotTitle(target: ScreenshotTarget): string {
+  const title = 'Attach a screenshot of the page to the prompt (form fields, credentials, frames and canvases are masked)'
+  return target.wsl ? title + '. The Linux CLI reads it from the Windows clipboard.' + (target.antigravity ? WL_CLIPBOARD : '') : title
+}
+
+export function screenshotNotice(target: ScreenshotTarget, redacted: boolean): string {
+  const masked = redacted ? MASKED : ''
+  return target.wsl
+    ? `Screenshot placed on the Windows clipboard and Alt+V sent${masked}. Wait until the image appears in the prompt, then press Enter.${target.antigravity ? WL_CLIPBOARD : ''}`
+    : `Screenshot placed on the clipboard and attached with Alt+V${masked}. Review the prompt, then press Enter.`
+}
 
 export function deliverBrowserPrompt(options: {
   independent: boolean
-  /** A WSL session cannot read the Windows clipboard, so an image never reaches its prompt. */
-  textOnly?: boolean
   currentTarget: string | null
   /** The session in front when the person asked, for content that arrives later. It goes to no other. */
   requestedTarget?: string | null | undefined
@@ -75,7 +90,6 @@ export function deliverBrowserPrompt(options: {
   if (options.independent && options.requestedTarget !== undefined && options.requestedTarget !== options.currentTarget) {
     return { ok: false, error: 'The session in front changed before this was ready. Nothing was added. Try again.' }
   }
-  if (options.textOnly && 'image' in options.detail) return { ok: false, error: SCREENSHOT_IN_WSL }
   const destination = options.independent ? options.currentTarget! : options.tabId
   const delivered = 'image' in options.detail
     ? (options.attachImage ?? attachClipboardImage)(destination)
@@ -87,10 +101,10 @@ export function deliverBrowserPrompt(options: {
 }
 
 export function BrowserPanel({
-  tabId, obscured, active, unloaded = false, sessionTitle = 'Browser', independent = false, promptTargetId = null, promptTextOnly = false, dock,
+  tabId, obscured, active, unloaded = false, sessionTitle = 'Browser', independent = false, promptTargetId = null, promptWsl = false, promptAntigravity = false, dock,
 }: {
   tabId: string; obscured: boolean; active: boolean; unloaded?: boolean; sessionTitle?: string; independent?: boolean
-  promptTargetId?: string | null; promptTextOnly?: boolean; dock?: { openInWindow: () => void; settings: JSX.Element }
+  promptTargetId?: string | null; promptWsl?: boolean; promptAntigravity?: boolean; dock?: { openInWindow: () => void; settings: JSX.Element }
 }): JSX.Element {
   const [state, setState] = useState(EMPTY_BROWSER)
   const [addressDraft, setAddressDraft] = useState<string | null>(null)
@@ -118,8 +132,9 @@ export function BrowserPanel({
   // The recording bar and review panel sit above the page, so the page view is placed again when they change.
   const recordingLayout = `${state.recording?.active?.status ?? ''}|${state.recording?.review?.id ?? ''}|${state.recording?.busy ?? ''}`
   const wasVisible = useRef(false)
-  const latest = useRef({ state, picking, sessionTitle, promptTextOnly })
-  latest.current = { state, picking, sessionTitle, promptTextOnly }
+  const screenshotTarget = { wsl: promptWsl, antigravity: promptAntigravity }
+  const latest = useRef({ state, picking, sessionTitle, screenshotTarget })
+  latest.current = { state, picking, sessionTitle, screenshotTarget }
   const promptDestination = useRef(promptTargetId)
   useLayoutEffect(() => {
     promptDestination.current = promptTargetId
@@ -248,7 +263,6 @@ export function BrowserPanel({
   const toPrompt = (detail: { text: string } | { image: true }, done: string, requestedTarget?: string | null): boolean => {
     const outcome = deliverBrowserPrompt({
       independent: Boolean(independent),
-      textOnly: latest.current.promptTextOnly,
       currentTarget: promptDestination.current ?? null,
       requestedTarget,
       tabId,
@@ -304,7 +318,7 @@ export function BrowserPanel({
       return window.copilotDesktop.browserScreenshot(tabId)
     }
     void capture().then(result => {
-      toPrompt({ image: true }, `Screenshot placed on the clipboard and attached with Alt+V${result.redacted ? ' (form fields, credential-marked elements, frames and canvases are masked)' : ''}. Review the prompt, then press Enter.`, requestedTarget)
+      toPrompt({ image: true }, screenshotNotice(latest.current.screenshotTarget, result.redacted), requestedTarget)
     }).catch(error => setError(errorMessage(error))).finally(() => setCapturing(false))
   }
   const addConsole = (): void => {
@@ -381,8 +395,8 @@ export function BrowserPanel({
         <RecordButton tabId={tabId} recording={state.recording} options={recordingOptions} setOptions={setRecordingOptions}
           disabled={!state.url || !showingPage || picking || Boolean(state.testing?.running)} onError={setError}
           onStarted={() => { closeControls(); setNotice(null); refreshRecording() }} />
-        <button type="button" className="browser-pick" title={promptTextOnly ? SCREENSHOT_IN_WSL : 'Attach a screenshot of the page to the prompt (form fields, credentials, frames and canvases are masked)'} aria-label="Attach screenshot to the prompt"
-          disabled={promptTextOnly || !state.url || !showingPage || capturing} onClick={addScreenshot}><ScreenshotIcon /> Attach screenshot</button>
+        <button type="button" className="browser-pick" title={screenshotTitle(screenshotTarget)} aria-label="Attach screenshot to the prompt"
+          disabled={!state.url || !showingPage || capturing} onClick={addScreenshot}><ScreenshotIcon /> Attach screenshot</button>
         <button type="button" className="browser-pick" title="Add this page's console errors and failed requests to the prompt" aria-label="Add console errors to the prompt"
           disabled={!state.url} onClick={() => { closeControls(); addConsole() }}><ConsoleErrorsIcon /> Add console errors</button>
         <button type="button" className="browser-zoom" aria-label={`Browser zoom ${Math.round(state.zoomFactor * 100)}%, select to reset`} title="Page zoom: Ctrl+= zooms in, Ctrl+- zooms out, Ctrl+0 or this button resets"

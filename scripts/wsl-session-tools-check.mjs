@@ -1,5 +1,6 @@
 // Optional Rocky10 check. Electron sets up the UI. Only the Linux CLI's real bash tool may
 // operate on the page and terminal. The local provider supplies a deterministic tool call.
+// The Attach screenshot step replaces the content of the Windows clipboard with the test page and does not restore it.
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
@@ -188,7 +189,7 @@ export async function startToolsModel(distro, reply) {
   } catch (e) { child.kill(); throw e }
 }
 
-export async function checkSessionTools({ win, ipc, until, phase, click, id, live, name, linux, temporary, processes, capture }) {
+export async function checkSessionTools({ win, ipc, ui, until, phase, click, id, live, name, linux, temporary, processes, capture }) {
   const { webContents } = await import('electron')
   const site = createServer((_req, res) => {
     res.setHeader('Content-Type', 'text/html')
@@ -297,6 +298,25 @@ export async function checkSessionTools({ win, ipc, until, phase, click, id, liv
       old = result.helper
       await until(async () => (await ipc('getTabBacklog', tab.id)).includes('Checks returned for ' + key), 'completed CLI tool turn')
       await capture('tools-' + step)
+      // Desktop puts the page on the Windows clipboard and sends Alt+V. The Linux CLI reads the image itself.
+      const unsent = 'Check the captured browser and terminal results.'
+      // The rendered rows, because the snapshot keeps what the CLI drew earlier.
+      const screen = () => ui("document.querySelector('.terminal-pane-active .xterm-rows')?.textContent ?? ''")
+      const idle = async () => { const rows = await screen(); return rows.includes('open sidebar') && !rows.includes('[image: ') }
+      await until(idle, 'idle Linux Copilot prompt before the screenshot')
+      assert.ok(!(await ipc('getTabBacklog', tab.id)).includes(unsent))
+      const browser = '.tool-browser-host:not([hidden])'
+      await click(browser + ' [aria-label="More browser controls"]')
+      await click(browser + ' .browser-controls [aria-label="Attach screenshot to the prompt"]:enabled')
+      await until(async () => (await screen()).includes('[image: '), 'Linux Copilot shows the screenshot in its prompt', 30000)
+      const notice = await ui(`document.querySelector('${browser} .browser-notice[role="status"]')?.textContent ?? ''`)
+      assert.match(notice, /Windows clipboard and Alt\+V sent.*Wait until the image appears in the prompt/)
+      await capture('screenshot-' + step)
+      // Nothing was sent: Ctrl+C drops the draft, so the image cannot join a later prompt.
+      await ipc('writeTab', tab.id, '\x03')
+      await until(idle, 'Linux Copilot prompt cleared')
+      assert.ok(!(await ipc('getTabBacklog', tab.id)).includes(unsent), 'the screenshot was never submitted')
+      console.log('Verified Attach screenshot reached the Linux Copilot prompt:', step)
       await ipc('toolTerminal', id, { action: 'close', id: shared.id })
       await ipc('toolTerminal', id, { action: 'close', id: terminal.id })
       const project = (await ipc('toolsState')).projects.find(p => p.profileId === id)

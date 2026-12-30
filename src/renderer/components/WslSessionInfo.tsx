@@ -93,7 +93,9 @@ function ToolbarFeatures({ distro, cli, tools, chat, allowAll = false, shellOnly
           <p>Open the web app in Browser, then ask {name} to {cli === 'copilot' || cli === 'codex' ? 'inspect the page or run a UI test.'
             : <>“Read <code>$COPILOT_DESKTOP_BROWSER_GUIDE</code> and inspect the page” or run a UI test.</>}</p>
           {!detached && !shellOnly && <p>In Git, choose <strong>Add notes</strong> or <strong>Explain all changes</strong> and {name} writes notes on the diff.</p>}
-          <p>In Browser, <strong>Add to prompt</strong> takes page elements, console errors and recordings. Screenshots can’t be attached in WSL.</p>
+          <p>In Browser, <strong>Add to prompt</strong> takes page elements, console errors and recordings. <strong>Attach screenshot</strong> puts
+            the page on the Windows clipboard and sends Alt+V. Wait for the image in the prompt before you press Enter.{cli === 'antigravity'
+            && <> Antigravity asks for <code>wl-clipboard</code> in {distro} to read it.</>}</p>
           {cli !== 'copilot' && cli !== 'codex' && !allowAll
             ? <p>Session terminals need a {name} session launched with Desktop <strong>Allow all</strong>.</p>
             : <>

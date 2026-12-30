@@ -604,7 +604,7 @@ if (!process.versions.electron) {
       if (!win.isVisible()) win.showInactive()
       console.log('Desktop visible', win.isVisible(), 'minimized', win.isMinimized())
       if (gitPrompts) await checkGitPrompts(live)
-      else await checkSessionTools({ win, ipc, until, phase, click, id, live, name, linux, temporary, processes, capture })
+      else await checkSessionTools({ win, ipc, ui, until, phase, click, id, live, name, linux, temporary, processes, capture })
       app.quit()
       return
     }
