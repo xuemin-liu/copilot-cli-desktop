@@ -30,8 +30,8 @@ export interface ScrollAnchor {
   total: number
   /** From the start of the history through the first key, so later output need not match. */
   prefix: string
-  /** Length of a pattern that repeats through the whole history, or zero if none was found. */
-  period: number
+  /** A pattern that repeats through the whole history, including the initial gap before the first letter or digit. */
+  period: { length: number; leadingRows: number } | null
 }
 
 const letters = (row: string): string => row.replace(/[^\p{L}\p{N}]+/gu, '')
@@ -55,12 +55,14 @@ export function scrollAnchor(rows: readonly string[], top: number, height: numbe
 }
 
 // Check the whole history only if the prefix already repeats. A distinct prompt can still be coming.
-function repeatingPeriod(texts: readonly string[], prefix: string): number {
-  if (prefix.length <= KEY_LENGTH) return 0
-  const period = prefix.indexOf(prefix.slice(0, KEY_LENGTH), 1)
-  if (period <= 0 || !prefix.startsWith(prefix.slice(period))) return 0
+function repeatingPeriod(texts: readonly string[], prefix: string): ScrollAnchor['period'] {
+  if (prefix.length <= KEY_LENGTH) return null
+  const length = prefix.indexOf(prefix.slice(0, KEY_LENGTH), 1)
+  if (length <= 0 || !prefix.startsWith(prefix.slice(length))) return null
   const all = texts.join('')
-  return all.startsWith(all.slice(period)) ? period : 0
+  // A block repeated only at the end must not turn the entire intervening history into a period.
+  if (all.length < 2 * length || !all.startsWith(all.slice(length))) return null
+  return { length, leadingRows: texts.findIndex(Boolean) }
 }
 
 /** A full, unique sample is needed to tell a shifted history from another copy of a repeated block. */
@@ -71,29 +73,38 @@ function uniqueStart(text: string, within: string): number {
   return at >= 0 && within.indexOf(sample, at + 1) < 0 ? at : -1
 }
 
-function alignedStart(text: string, { keys, prefix, total, period }: ScrollAnchor, placed: boolean): number | null {
+function alignedStart(text: string, texts: readonly string[], { keys, prefix, total, period }: ScrollAnchor, placed: boolean): number | null {
   const first = keys[0]
   if (!first) return null
   const start = total - first.after
   // A whole period scrolling off can bring the same prefix back. Only a unique alignment may move a placed copy.
-  if (!placed && text.length >= total && text.startsWith(prefix)) return start
-  if (!placed && period && text.length >= total - period && text.length >= KEY_LENGTH) {
-    // With no distinguishing text anywhere, prefer the smallest shift that accounts for the missing text.
+  if (text.length >= total && text.startsWith(prefix)) {
+    // The leading sample may repeat even when the full prefix includes distinct text between copies.
+    if (!placed || (!period && text.indexOf(prefix, 1) < 0)) return start
+  }
+  if (!placed && period && text.length >= total - period.length && text.length >= KEY_LENGTH) {
     const shift = prefix.indexOf(text.slice(0, KEY_LENGTH), total - text.length)
-    if (shift > 0 && shift <= period && shift <= start && text.startsWith(prefix.slice(shift))) return start - shift
+    // A split final line can shorten the text without shifting the start. A new leading blank row, however,
+    // can be the last row of a period whose letters and digits have all scrolled off.
+    const partial = shift < period.length || (shift === period.length && texts.findIndex(Boolean) > period.leadingRows)
+    if (shift > 0 && partial && shift <= start && text.startsWith(prefix.slice(shift))) return start - shift
   }
   // A full scrollback can drop the oldest rows or, on widening, show older ones again.
   // Require all the text from the later start through the reader's first key to match.
   const dropped = uniqueStart(text, prefix)
-  if (dropped > 0 && dropped <= start && text.startsWith(prefix.slice(dropped))) return start - dropped
+  // A reprint can also show an older copy that was already missing from the saved prefix.
+  if (dropped > 0 && dropped <= start && text.startsWith(prefix.slice(dropped)) && uniqueStart(text, text) === 0) {
+    return start - dropped
+  }
   // A unique start also identifies a reprint with a shorter prompt at the same width.
   const added = uniqueStart(prefix, text)
   if (added >= 0 && text.startsWith(prefix, added)) return start + added
 
   // An edit above a repeated run can change both starts. Straddle the first copy with a full key
   // and require a unique match there and an exact match all the way to the reader's copy.
-  const boundary = prefix.indexOf(first.text) - Math.floor(KEY_LENGTH / 2)
-  if (boundary >= 0) {
+  const firstCopy = prefix.indexOf(first.text)
+  const boundary = firstCopy - Math.floor(KEY_LENGTH / 2)
+  if (firstCopy < start && boundary >= 0) {
     const context = prefix.slice(boundary)
     const match = uniqueStart(context, text)
     if (match >= 0 && text.startsWith(context, match)) return match + start - boundary
@@ -105,7 +116,7 @@ function alignedStart(text: string, { keys, prefix, total, period }: ScrollAncho
 export function findScrollAnchor(rows: readonly string[], anchor: ScrollAnchor, placed = false): { row: number | null; total: number; verified: boolean } {
   const texts = rows.map(letters)
   const text = texts.join('')
-  const aligned = alignedStart(text, anchor, placed)
+  const aligned = alignedStart(text, texts, anchor, placed)
   for (const key of anchor.keys) {
     let found = aligned
     if (found === null) {
@@ -211,15 +222,17 @@ export function installScrollAnchor(terminal: Terminal, environment: Partial<Scr
     const { baseY } = terminal.buffer.active
     // Filling the buffer alone says nothing about whether the reader's copy has arrived.
     const full = baseY >= (terminal.options.scrollback ?? 1000)
-    const canHold = row !== null && row < baseY && (total >= anchor.total || (full && verified))
+    const caughtUp = total >= anchor.total
+    const canHold = row !== null && row < baseY && (caughtUp || (full && verified))
     if (row !== null && (!placed || verified)) {
       scrollTo(Math.min(row, last ? baseY : baseY - 1))
       placed = canHold
     }
     const ended = now()
     nextScan = ended + (ended - started) * SCAN_REST
-    // From here xterm keeps the text in place by itself: searching on would follow what a working CLI adds.
-    if (canHold && verified) endSearch()
+    // Even an aligned block can be an older copy that was already gone when we took the anchor.
+    // Keep looking until the old amount of text returns or the reprint settles.
+    if (canHold && verified && caughtUp) endSearch()
     // If streaming has since evicted every key, keep the oldest text instead of following live output.
     return row !== null || placed
   }

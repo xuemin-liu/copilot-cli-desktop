@@ -294,24 +294,77 @@ test('after widening, a matching row still on the live screen waits for more out
   assert.match(first(), /^line 285 /)
 })
 
-test('a key can look unique until the second copy arrives in a later chunk', async t => {
-  const clock = manualFrames()
-  const { term, write, first } = setup(t, { cols: 120, clock })
-  const rows = Array.from({ length: 1400 }, (_, i) => {
-    const copy = i >= 1150 ? i - 1150 : i - 700
-    if (copy >= 0 && copy < 40) return label(i) + 'copy ' + copy + ' run step'.repeat(4)
-    return label(i) + (i < 1000 ? 'row' + i : line(i) + 'more output '.repeat(3))
-  })
-  await write(rows.join('\r\n'))
-  term.scrollToLine(1150 - (rows.length - term.buffer.active.length))
-  assert.equal(first(), rows[1150])
-  await write(CLEAR + rows.slice(0, 1050).join('\r\n'))
-  clock.advance()
-  for (let from = 1050; from < rows.length; from += 50) {
-    await write('\r\n' + rows.slice(from, from + 50).join('\r\n'))
+for (const [earlier, reader] of [[700, 1150], [200, 1162]] as const) {
+  test(`a copy at ${earlier} can look unique until the reader's copy arrives`, async t => {
+    const clock = manualFrames()
+    const { term, write, first } = setup(t, { cols: 120, clock })
+    const rows = Array.from({ length: 1400 }, (_, i) => {
+      const copy = i >= 1150 ? i - 1150 : i - earlier
+      if (copy >= 0 && copy < 40) return label(i) + 'copy ' + copy + ' run step'.repeat(4)
+      return label(i) + (i < 1000 ? 'row' + i : line(i) + 'more output '.repeat(3))
+    })
+    await write(rows.join('\r\n'))
+    // The old buffer starts at 370. A copy at 200 is visible only during the reprint.
+    term.scrollToLine(reader - (rows.length - term.buffer.active.length))
+    assert.equal(first(), rows[reader])
+    await write(CLEAR + rows.slice(0, 1050).join('\r\n'))
     clock.advance()
-  }
-  assert.equal(first(), rows[1150])
+    for (let from = 1050; from < rows.length; from += 50) {
+      await write('\r\n' + rows.slice(from, from + 50).join('\r\n'))
+      clock.advance()
+    }
+    assert.equal(first(), rows[reader])
+  })
+}
+
+test('a split final line does not shift a full reprint back one period', async t => {
+  const clock = manualFrames()
+  const { term, write, first } = setup(t, { cols: 120, scrollback: 300, clock })
+  const rows = Array.from({ length: 330 }, (_, i) => label(i) + toolRow(i))
+  await write(rows.join('\r\n'))
+  term.scrollToLine(143)
+  await write(CLEAR + rows.slice(0, -1).join('\r\n') + '\r\n')
+  clock.advance()
+  assert.equal(first(), rows[143])
+  await write(rows[329]!)
+  clock.advance()
+  assert.equal(first(), rows[143])
+})
+
+test('a shorter periodic history can still be waiting for its last row', () => {
+  const rows = Array.from({ length: 399 }, (_, i) => toolRow(i))
+  const found = findScrollAnchor(rows.slice(0, -1), scrollAnchor(rows, 180, 30))
+  assert.equal(found.row, 180)
+  assert.equal(found.verified, false)
+})
+
+test('a new leading blank row can be the last row of a partial period', () => {
+  const rows = Array.from({ length: 333 }, (_, i) => toolRow(i))
+  const found = findScrollAnchor(rows.slice(3), scrollAnchor(rows.slice(0, 330), 143, 30))
+  assert.equal(found.row, 140)
+})
+
+test('an apparent trim can start in another copy of the block at the front', () => {
+  const block = Array.from({ length: 40 }, (_, i) => line(i))
+  const middle = Array.from({ length: 100 }, (_, i) => line(i + 100))
+  const old = [...block.slice(12), ...middle, ...block]
+  const anchor = scrollAnchor(old, 140, 20)
+  // The first two rows here also occur just before the reader. They were gone from the old first copy.
+  const partial = [...block.slice(10), ...middle, ...block.slice(0, -2)]
+  assert.equal(findScrollAnchor(partial, anchor).verified, false)
+  // The first key repeats, but the whole prefix, including the text between the copies, is unique.
+  const final = findScrollAnchor(old, anchor, true)
+  assert.equal(final.row, 140)
+  assert.ok(final.verified)
+})
+
+test('a short match around the reader alone cannot identify a repeated run', () => {
+  const block = Array.from({ length: 40 }, (_, i) => line(i))
+  const middle = Array.from({ length: 100 }, (_, i) => line(i + 100))
+  const anchor = scrollAnchor([...middle, ...block], 112, 20)
+  const earlier = findScrollAnchor(['earlier output', ...block], anchor)
+  assert.equal(earlier.row, 13)
+  assert.equal(earlier.verified, false)
 })
 
 test('a periodic prefix cannot displace a reader as whole periods scroll off', async t => {
