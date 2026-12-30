@@ -2,36 +2,28 @@
 // file dialogs select disposable fixture paths; no user data or model calls.
 import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { launchMigrationCheck } from './migration-check-launcher.mjs'
 
 if (!process.versions.electron) {
-  const root = await mkdtemp(join(tmpdir(), 'migration-electron-'))
-  const output = resolve('test-results/migration')
-  await mkdir(output, { recursive: true })
-  try {
-    const electron = (await import('electron')).default
-    const env = { ...process.env, MIGRATION_CHECK_ROOT: root, MIGRATION_CHECK_OUTPUT: output, COPILOT_HOME: join(root, 'copilot'), COPILOT_DESKTOP_CLI_HOME: join(root, 'controller'), COPILOT_OFFLINE: 'true' }
-    // Opt in with a test distribution name. The standard release check needs no WSL installation.
-    env.MIGRATION_CHECK_WSL = process.argv[2] ?? ''
-    delete env.ELECTRON_RUN_AS_NODE
-    const child = spawn(electron, [fileURLToPath(import.meta.url), '--disable-gpu'], { env, stdio: ['ignore', 'inherit', 'pipe'], windowsHide: true })
-    let stderr = ''
-    child.stderr.on('data', (chunk) => { stderr += chunk.toString(); process.stderr.write(chunk) })
-    const code = await new Promise((ok, fail) => { child.on('error', fail); child.on('exit', ok) })
-    assert.equal(code, 0)
-    if (env.MIGRATION_CHECK_WSL) assert.doesNotMatch(stderr, /Error occurred in handler for 'desktop:(sidebar-view-changed|tools-state)'/)
-    assert.ok(!stderr.includes("Error occurred in handler for 'desktop-settings:migration-"), 'closing Settings must not log an expected migration handler error')
-    assert.equal(JSON.parse(await readFile(join(output, 'result.json'), 'utf8')).passed, true)
-  } finally { await rm(root, { recursive: true, force: true }) }
-} else { void runElectronCheck() }
+  // The standard check needs no WSL installation. Opt in with a test distribution name.
+  await launchMigrationCheck(fileURLToPath(import.meta.url), { distribution: process.argv[2] })
+} else {
+  const electron = await import('electron')
+  const loaded = Promise.withResolvers()
+  const run = runElectronCheck(electron, loaded.resolve).catch(error => {
+    console.error(error)
+    electron.app.exit(1)
+  })
+  // Keep Electron from becoming ready until main has registered its startup handlers.
+  // Waiting for the UI checks themselves here would block the ready event they need.
+  await Promise.race([loaded.promise, run])
+}
 
-async function runElectronCheck() {
-  const { app, BrowserWindow, dialog, shell, ipcMain } = await import('electron')
+async function runElectronCheck({ app, BrowserWindow, dialog, shell, ipcMain }, onLoaded) {
   let statusRequests = 0
   let holdNextStatus = false, statusCaptured, releaseHeldStatus
   let releaseInitialStatus
@@ -50,7 +42,7 @@ async function runElectronCheck() {
   dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
   const root = process.env.MIGRATION_CHECK_ROOT, output = process.env.MIGRATION_CHECK_OUTPUT
   assert.ok(root && output)
-  for (const path of ['desktop', 'home', 'copilot']) await mkdir(join(root, path), { recursive: true })
+  assert.equal(app.isReady(), false, 'select the migration profile before Electron is ready')
   app.setPath('userData', join(root, 'desktop')); app.setPath('home', join(root, 'home'))
   app.getAppPath = () => fileURLToPath(new URL('../', import.meta.url))
   app.on('browser-window-created', (_event, window) => { window.show = () => {} })
@@ -71,6 +63,7 @@ async function runElectronCheck() {
   await mkdir(corruptJournal)
   await writeFile(join(corruptJournal, 'journal.json'), '{damaged fixture')
   await import('../dist/src/main/main.js')
+  onLoaded()
   console.log('[migration-check] Application loaded; waiting for Settings.')
   // The opt-in run starts a fresh Linux worker for each verification, including every commit recheck.
   const timeout = setTimeout(() => { console.error('Migration UI check timed out'); app.exit(1) }, process.env.MIGRATION_CHECK_WSL ? 360_000 : 90_000)
@@ -261,12 +254,15 @@ async function runElectronCheck() {
     await waitFor(() => afterRollback.webContents.executeJavaScript(`document.body.textContent.includes('Last import: cancelled')`), 'retained cancellation after import rollback')
     assert.equal(await readFile(join(root, 'copilot', 'settings.json'), 'utf8'), beforeCancelledImport)
     assert.equal(await readFile(instructions, 'utf8'), 'before cancelled import instructions')
-    await writeFile(join(output, 'result.json'), JSON.stringify({ passed: true, checks: ['nonfatal startup recovery', 'mount status survives progress', 'real recovery retry', 'acknowledgement bound to all journal identities and hashes', 'inspected recovery dismissal', 'explicit retained-backup deletion', '5000 progress events with bounded polling', 'missed Idle reconciled automatically', 'real settings renderer', 'real writer check', 'export IPC', 'archive validation', 'conflict preview', 'selected replacement', 'import readback', 'backup refresh preserves active export progress', 'close cancels stalled snapshot', 'reopened Settings status and last import', 'close during import rolls back without migration IPC errors'] }, null, 2))
+    await writeFile(join(root, 'result.json'), JSON.stringify({ passed: true, checks: ['nonfatal startup recovery', 'mount status survives progress', 'real recovery retry', 'acknowledgement bound to all journal identities and hashes', 'inspected recovery dismissal', 'explicit retained-backup deletion', '5000 progress events with bounded polling', 'missed Idle reconciled automatically', 'real settings renderer', 'real writer check', 'export IPC', 'archive validation', 'conflict preview', 'selected replacement', 'import readback', 'backup refresh preserves active export progress', 'close cancels stalled snapshot', 'reopened Settings status and last import', 'close during import rolls back without migration IPC errors'] }, null, 2))
     console.log('[migration-check] Production Settings export, conflict preview and import passed.')
     clearTimeout(timeout); app.quit()
   } catch (error) {
     console.error(error)
-    for (const window of BrowserWindow.getAllWindows()) console.error((await window.webContents.executeJavaScript('document.body.innerText')).slice(-6000))
+    for (const window of BrowserWindow.getAllWindows()) {
+      try { console.error((await window.webContents.executeJavaScript('document.body.innerText')).slice(-6000)) }
+      catch { /* Settings may already be closed. */ }
+    }
     clearTimeout(timeout); app.exit(1)
   }
 }

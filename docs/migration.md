@@ -213,8 +213,11 @@ separate and occurs only when its individual install button is clicked.
 concurrent changes, cancellation and recovery. `pnpm migration:smoke` exercises
 two isolated homes and the real usage worker. `pnpm migration:check` exercises
 the production Settings renderer, preload and IPC with disposable files and
-scripted native file dialogs and the real controller check; it saves screenshots and a result under
-`test-results/migration/`. It starts no model sessions or stops user processes.
+scripted native file dialogs and the real controller check. It saves screenshots
+under `test-results/migration/`. The launcher removes the old `result.json` before
+starting Electron and writes the new one only after confirming success and
+cleaning up the temporary profile. This check starts no model sessions and
+leaves user processes alone.
 After building, run `node scripts/migration-electron-check.mjs Ubuntu` with
 the name of a registered test distribution to exercise WSL mapping, cancellation
 and repair with a disposable Linux Git repository. This optional check needs
@@ -230,4 +233,6 @@ file aside and retry; do not terminate an unrelated process based on its PID alo
 Close external CLI sessions before importing.
 Export checks each file while reading it; import destination fingerprints detect
 changes after preview. Inventory, preview, and export do not block terminal input.
-Both migration smoke and Settings integration checks run on Windows as part of the release checks.
+
+Run the migration smoke and Settings integration checks manually on Windows
+when validating a release. The hosted release workflows do not run them.
