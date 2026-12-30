@@ -398,7 +398,10 @@ test('WSL Sessions ranks output ahead of unload, quit order and restoring the se
     latest = active.id
     assert.equal((await list()).latestWslId, latest)
     await waitFor(() => Date.now(), now => now > active.lastActivityAt!, 'distinct stop timestamp')
+    h.spawns[1]!.onKill = () => h.spawns[1]!.emitData('WSL shutdown')
     await h.request('desktop:unload-tab', idle)
+    assert.ok((await h.readSessionLog(idle)).includes('WSL shutdown'))
+    assert.ok(!h.windowFor().messages.some(m => m.channel === 'desktop:tab-output' && m.payload.data === 'WSL shutdown'))
     assert.equal((await list()).latestWslId, latest)
     h.beginQuit()
     await h.waitForQuit()

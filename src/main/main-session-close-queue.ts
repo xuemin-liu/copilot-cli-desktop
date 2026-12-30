@@ -102,6 +102,7 @@ import {
   reportWslCleanup,
   sessionOutputSequences,
   shuttingDown,
+  unloadingSessions,
   unrestoredProfileTabs,
 } from './main-state.js'
 import { noteTurn } from './main-git-runtime.js'
@@ -234,7 +235,11 @@ export async function unloadSessionTab(tabId: string, update?: {
           try { await managed.session.stop({ skipDiscovery }) }
           finally { managed.session.off('exit', onExit) }
           if (!exited || managed.session.processId !== null) throw new Error('The CLI process has not exited.')
-        } else await managed.session.stop().catch((error) => void writeAppLog(`Failed to stop session ${tabId}: ${String(error)}`))
+        } else {
+          // The CLI may clear the screen or leave its alternate buffer during shutdown.
+          unloadingSessions.add(managed.session)
+          await managed.session.stop().catch((error) => void writeAppLog(`Failed to stop session ${tabId}: ${String(error)}`))
+        }
         // A stop can return before `exit` fires, and the listeners go next.
         retireAndCleanupQuotaSpawn(tabId, true)
         noteTurn((turns) => turns.tabClosed(tabId))

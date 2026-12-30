@@ -487,6 +487,8 @@ test('document windows protect Git writes during close, promote, mode switch and
   await assert.rejects(h.request('desktop:unload-tab', id), /Git operation/)
   assert.equal(h.spawns[0]!.stopped, false)
   assert.equal(h.windowFor(id), window)
+  h.spawns[0]!.emitData('still live after refusal')
+  assert.ok(window.messages.some(m => m.channel === 'desktop:tab-output' && m.payload.data === 'still live after refusal'))
   write.writing = write.writeDuringFlush = false
   await h.request('desktop:unload-tab', id)
   assert.deepEqual(write.flushes, [id, id])
