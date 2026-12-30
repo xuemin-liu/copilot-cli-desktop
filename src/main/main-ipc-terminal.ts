@@ -223,8 +223,9 @@ export function registerTerminalIpc(): void {
       let expectedOrigin: string | null = null
       const workspaceRepository = async () => {
         if (!eligible) return null
-        if (!profile.wsl) return terminalPullRepository(folder, tab.launchWorktreePath, signal, localPullRuntime)
-        expectedOrigin = await linuxRead({ op: 'terminal-pr-origin', key: randomUUID() })
+        expectedOrigin = profile.wsl
+          ? await linuxRead({ op: 'terminal-pr-origin', key: randomUUID() })
+          : await terminalPullRepository(folder, tab.launchWorktreePath, signal, localPullRuntime)
         if (expectedOrigin !== null && !isTerminalPullRepository(expectedOrigin)) throw new Error('Invalid origin')
         return expectedOrigin
       }
@@ -239,9 +240,15 @@ export function registerTerminalIpc(): void {
         return consent.response === 1
       })
       if (!authorized) return { kind: 'cancelled' }
-      if (profile.wsl) return checkedPullPreview(await linuxRead({ op: 'terminal-pr-detail', key: randomUUID(),
-        url: target.url, ...(eligible ? { expectedOrigin } : {}) }))
-      return await readTerminalPullPreview(target, app.getPath('userData'), controller.signal, current)
+      const detail = profile.wsl
+        ? checkedPullPreview(await linuxRead({ op: 'terminal-pr-detail', key: randomUUID(),
+          url: target.url, ...(eligible ? { expectedOrigin } : {}) }))
+        : await readTerminalPullPreview(target, app.getPath('userData'), controller.signal, current)
+      // A pasted URL can preempt the list. Use the origin checked for this request, even after consent to read another repo.
+      if (detail.kind === 'ready' && expectedOrigin !== `${target.owner}/${target.repository}`.toLowerCase()) {
+        return { ...detail, review: 'outside-workspace' }
+      }
+      return detail
     } catch {
       return failure(current() ? 'unavailable' : 'cancelled')
     } finally {

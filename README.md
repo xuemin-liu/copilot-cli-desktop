@@ -143,8 +143,11 @@ handle, only input/output/resize events.
     does not change the lookup. A project opened at a subfolder without its own Git entry can still use URLs.
   - Sign in with GitHub CLI. In WSL, run `gh auth login` in the session's distribution. WSL previews use that
     distribution's account, including for links. Desktop asks before reading another repository or a URL when the
-    workspace repository is unknown. Preview reads the PR details and current-head checks without starting a review,
-    posting to GitHub or changing files.
+    workspace repository is unknown. Opening the preview only reads PR details and checks for the latest commit.
+  - For your own open PRs (including drafts) with both branches in this project's repository, choose **Start AI Review**.
+    Desktop fills in the PR and workspace. Read what the configured [review mode](#manual-pr-review-tiers) will do,
+    check the consent box and confirm to start. The default review loop can run code and post reviews on GitHub.
+    Follow progress in **Tasks** in the main window.
 - **Git panel** (Ctrl+Shift+G) shows the repositories in your project folder beside the
   session: branch, changed files, diffs and history, updated as Copilot works. It can
   add a diff, comments on its lines, or a request for a commit message, to the prompt box. It can stage and
@@ -791,7 +794,7 @@ and uses a vote threshold. **Balanced** and **Max** use a checker to verify find
 source. Assign a Claude Code or Codex CLI model to each reviewer and checker. You can also set concurrency
 and a total timeout.
 
-Choose **Tasks → Review a PR** for an open PR you authored in the workspace's GitHub repository.
+Choose **Preview GitHub PR → Start AI Review** or **Tasks → Review a PR** for an open PR you authored in the workspace's GitHub repository.
 The tiered review sends the diff and relevant code to the selected providers for read-only analysis.
 Tasks shows reviewer progress, findings, votes, verification evidence, and usage when available.
 It marks results as stale if the PR revision changes during the review. Automatic PR watching and

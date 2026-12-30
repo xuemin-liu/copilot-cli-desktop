@@ -15,6 +15,7 @@ import { ImportedSessions } from './components/ImportedContext.js'
 import { SessionTransferPanel } from './components/SessionTransferPanel.js'
 import type { SessionTransfer } from '../main/session-transfer-format.js'
 import { SessionWindow } from './components/SessionWindow.js'
+import { ManualReviewProvider } from './components/ManualReview.js'
 import { TERMINAL_PULL_PREVIEW_MODAL } from './terminal-pr-preview-events.js'
 import { SessionHistoryDialog } from './components/SessionHistoryDialog.js'
 import { CloseSessionDialog } from './components/CloseSessionDialog.js'
@@ -1011,6 +1012,10 @@ export function App(): JSX.Element {
       activeTabId={state.multipleDocuments ? documentTab?.id ?? null : activeWorkspaceTabId} focusedPeekTabId={effectiveFocusedPeekTabId} peekHostTabId={peekHostTabId} peekTabId={activePeekTabId}
       activeProfileId={state.activeProfileId} onPeek={updatePeekReviewer}
       toolsUrl={state.meetingToolsUrl ?? null} toolsFallback={state.meetingToolsFallback === true} dock={stripDock} />
+  const withSessionProviders = (content: JSX.Element) =>
+    <DisabledClis.Provider value={disabledClis}>
+      <ManualReviewProvider desktop={state} onError={setOperationError}>{content}</ManualReviewProvider>
+    </DisabledClis.Provider>
   const sessionWorkspace = (renderDocument?: (visible: boolean, focused: boolean) => JSX.Element) =>
     <SessionWorkspace onManageSkillPacks={setPackSource} renderDocument={renderDocument} tabs={sessionPaneTabs(state)}
       activeTabId={state.multipleDocuments && !documentTab && activePeekTabId ? null : state.activeTabId} activeProfileId={state.activeProfileId} canOpenTab={canOpenTab}
@@ -1063,11 +1068,11 @@ export function App(): JSX.Element {
       onChooseFolder={() => handleOperation(window.copilotDesktop.chooseTabFolder(tab.id))}
       onShowLog={() => showLog(tab.id)} />
     const session = documentTab ? sessionWorkspace(renderSession) : renderSession(true, true)
-    return <div className="session-document">{packDialog}{recent.dialog}{closeDialog}{chatCloseDialog}{documentTab && meetingStrip}{documentTools
+    return withSessionProviders(<div className="session-document">{packDialog}{recent.dialog}{closeDialog}{chatCloseDialog}{documentTab && meetingStrip}{documentTools
       ? <ToolPanelWorkspace desktop={state} tools={tools} act={actOnTools} reportError={setOperationError} open={dockOpen}
           chatTab={chatPanel ? { active: chatSelected, content: chatPanel, select: showChat, close: closeChat } : null}
           onDockLayout={updateStripDock} obscured={anyModalOpen}>{session}</ToolPanelWorkspace>
-      : <DetachedSessionChatDock chat={chatPanel} onLayout={updateStripDock} onClose={closeChat}>{session}</DetachedSessionChatDock>}</div>
+      : <DetachedSessionChatDock chat={chatPanel} onLayout={updateStripDock} onClose={closeChat}>{session}</DetachedSessionChatDock>}</div>)
   }
 
   gitPanelAvailable.current = viewMode === 'desktop' && state.activeProfileId !== null && !generalActive
@@ -1100,8 +1105,7 @@ export function App(): JSX.Element {
     )
   }
 
-  return (
-    <DisabledClis.Provider value={disabledClis}>
+  return withSessionProviders(
     <div className={`app-shell${sidebarCollapsed ? ' app-shell-sidebar-collapsed' : ''}`}>
       <Sidebar
         profiles={state.profiles}
@@ -1491,6 +1495,5 @@ export function App(): JSX.Element {
       {fileTarget && <WslFiles target={fileTarget} close={() => setFileTarget(null)} />}
       </ImportedSessions>
     </div>
-    </DisabledClis.Provider>
   )
 }

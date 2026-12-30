@@ -13,7 +13,9 @@ export async function checkPullPicker({ window, ipcMain, ui, until, written, cal
   const second = { kind: 'ready', workspace, next: null, pulls: [
     summary(18, 'Fix rendering'), summary(26, '<strong>New docs</strong>'),
   ] }
-  const lists = [], details = [], cancellations = []
+  const lists = [], details = [], cancellations = [], reviews = []
+  const own = { kind: 'ready', title: 'Preview from GitHub', head: 'd'.repeat(40), state: 'open', checks: 'passed', review: 'own' }
+  let detail = own, launch
   let reply = first
   for (const channel of ['terminal-pr-list', 'terminal-pr-preview', 'cancel-terminal-pr-preview']) ipcMain.removeHandler('desktop:' + channel)
   ipcMain.handle('desktop:terminal-pr-list', (_event, tabId, id, page, processId) => {
@@ -22,7 +24,11 @@ export async function checkPullPicker({ window, ipcMain, ui, until, written, cal
   })
   ipcMain.handle('desktop:terminal-pr-preview', (_event, tabId, id, url, processId) => {
     details.push({ tabId, id, url, processId })
-    return { kind: 'ready', title: 'Preview from GitHub', head: 'd'.repeat(40), state: 'open', checks: 'passed' }
+    return detail
+  })
+  ipcMain.handle('desktop:pr-review-start', (_event, ...args) => {
+    reviews.push(args)
+    return launch?.promise
   })
   ipcMain.handle('desktop:cancel-terminal-pr-preview', (_event, _tabId, id) => { cancellations.push(id) })
   const click = selector => ui(`document.querySelector('${selector}').click()`)
@@ -89,8 +95,55 @@ export async function checkPullPicker({ window, ipcMain, ui, until, written, cal
   await expectText('Preview from GitHub')
   assert.equal(details[0].url, 'https://github.com/org/repo/pull/15')
   assert.match(await contents(), /passed/i)
-  await click('.terminal-pull-dialog > button')
+  await click('.terminal-pull-github')
   await until(() => calls.at(-1)?.text === details[0].url, 'open on GitHub')
+  const start = '.terminal-pull-review'
+  const consent = '.terminal-pull-dialog input[type=checkbox]'
+  const submit = '.terminal-pull-dialog button[type=submit]'
+  const disabled = selector => ui(`document.querySelector('${selector}').disabled`)
+  const preview = async value => {
+    await open()
+    await enter(value)
+    await click('.terminal-pull-search button')
+    await expectText('Preview from GitHub')
+  }
+  const confirm = async () => {
+    await click(start)
+    await until(() => focused(consent), 'focus moves to consent')
+    assert.equal(await disabled(submit), true)
+    await click(consent)
+    assert.equal(await disabled(submit), false)
+  }
+  await writeFile(join(artifacts, 'pr-preview.png'), (await window.webContents.capturePage()).toPNG())
+  await confirm()
+  assert.equal(reviews.length, 0, 'opening and checking consent never launch')
+  await expectText('sandbox with network access')
+  await ui('window.configureReviews({ defaults: { tier: "lite" } })')
+  await expectText('Start Lite review')
+  assert.equal(await disabled(submit), true, 'a tier change needs fresh consent')
+  await click(consent)
+  await ui('window.configureReviews({ defaults: { tier: "lite" }, profile: { tieredReview: { tier: "balanced" } } })')
+  await expectText('Start Balanced review')
+  assert.equal(await disabled(submit), true)
+  window.setContentSize(380, 630)
+  await until(() => ui('innerWidth <= 380'), 'narrow preview')
+  assert.equal(await ui(`(() => {
+    const dialog = document.querySelector('.terminal-pull-dialog')
+    const box = document.querySelector('${consent}').getBoundingClientRect()
+    return dialog.scrollWidth <= dialog.clientWidth && box.width > 0 && box.width < 28 && box.height < 28
+  })()`), true, 'confirmation fits a narrow dialog')
+  await writeFile(join(artifacts, 'pr-confirm.png'), (await window.webContents.capturePage()).toPNG())
+  window.setContentSize(660, 630)
+  await click(consent)
+  launch = Promise.withResolvers()
+  await ui(`document.querySelector('${submit}').click(); document.querySelector('${submit}').form.requestSubmit()`)
+  await until(() => reviews.length === 1, 'tiered launch')
+  assert.deepEqual(reviews[0], [details[0].url, true, 'fixture', 'balanced'])
+  assert.equal(await disabled(submit), true)
+  launch.resolve()
+  await expectText('Review requested')
+  assert.equal(reviews.length, 1, 'rapid duplicate submission is ignored')
+  assert.match(await contents(), /Tasks in the main window/)
   await click('.terminal-pull-dialog .input-dialog-actions button:first-child')
   await until(() => focused(search), 'back to search')
   await enter('#0609')
@@ -99,7 +152,51 @@ export async function checkPullPicker({ window, ipcMain, ui, until, written, cal
   press('Enter')
   await expectText('Preview from GitHub')
   assert.equal(details.at(-1).url, 'https://github.com/org/repo/pull/609')
+  await ui('window.configureReviews({})')
+  await confirm()
+  launch = Promise.withResolvers()
+  await click(submit)
+  await until(() => reviews.length === 2, 'native launch')
+  assert.deepEqual(reviews[1], [details.at(-1).url, true, 'fixture', 'existing'])
+  await ui('window.setActive(false)')
+  await until(() => ui('!document.querySelector(".terminal-pull-dialog")'), 'reviewer tab switch closes picker')
+  await ui('window.setActive(true)')
+  await until(() => ui('!!document.querySelector(".terminal-pull-action")'), 'original tab reactivated')
+  await preview('https://github.com/Org/Repo/pull/609')
+  assert.equal(await disabled(start), true, 'pending state survives unmount and case changes')
   await close()
+  launch.reject(new Error('Review session stopped'))
+  await until(() => ui('document.querySelector(".session-operation-error span")?.textContent.includes("Review session stopped")'), 'late error survives tab switch')
+  assert.match(await ui('document.querySelector(".session-operation-error span").textContent'), /org\/repo\/pull\/609/)
+  for (const change of [{ review: 'other-author' }, { review: 'fork' }, { review: 'outside-workspace' }, { review: 'unknown' },
+    { state: 'closed' }, { state: 'merged' }]) {
+    detail = { ...own, ...change }
+    await preview('#15')
+    assert.equal(await ui(`!!document.querySelector('${start}')`), false, JSON.stringify(change))
+    await close()
+  }
+  detail = { ...own, state: 'draft' }
+  await ui('window.showWorkspace({ title: "WSL", popout: true, wslDistro: "Ubuntu" })')
+  await until(() => ui('document.querySelector(".session-pane-title").innerText === "WSL"'), 'WSL session')
+  await preview('#15')
+  assert.equal(await ui(`!!document.querySelector('${start}')`), false, 'distro mismatch')
+  await ui('window.configureReviews({ profile: { wsl: { name: "Ubuntu" } } })')
+  await expectText('Start AI Review')
+  await confirm()
+  await expectText('Linux reviewers read isolated copies in Ubuntu')
+  launch = Promise.withResolvers()
+  await click(submit)
+  await until(() => reviews.length === 3, 'WSL launch')
+  assert.deepEqual(reviews[2], [details[0].url, true, 'fixture', 'existing'])
+  launch.reject(new Error('Check Linux GitHub CLI'))
+  await expectText('Check Linux GitHub CLI')
+  assert.doesNotMatch(await contents(), /Error invoking remote method/)
+  assert.equal(await disabled(submit), true, 'retry requires fresh consent')
+  await close()
+  detail = own
+  await ui('window.configureReviews({}); window.showWorkspace({ title: "Pop-out", popout: true })')
+  await until(() => ui('document.querySelector(".session-pane-title").innerText === "Pop-out"'), 'native session restored')
+  console.log('PASS: preview AI review eligibility, consent, native/WSL/tiered launches, duplicate prevention and late errors')
 
   reply = { ...first, next: { ...page, openAfter: null, branchAfter: 'more' }, pulls: [first.pulls[0]] }
   await open()
