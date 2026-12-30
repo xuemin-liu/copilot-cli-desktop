@@ -450,8 +450,25 @@ export function installScrollAnchor(terminal: Terminal, environment: Partial<Scr
       if (marker) held = { marker, offset: cellOffset(buffer, first, buffer.viewportY), frame: 0 }
     }
     const width = Math.max(2, cols)
-    const prior = held && normal() && reflows && width < terminal.cols
-      ? beforeNarrowing(terminal, held.marker.line, held.offset, width, Math.max(1, rows))
+    const height = Math.max(1, rows)
+    const narrowsWithReflow = reflows && width < terminal.cols
+    if (held && normal() && !narrowsWithReflow && height < terminal.rows && Number.isInteger(cols) && Number.isInteger(rows)) {
+      // xterm drops rows below the cursor first, then trims excess history even without reflow.
+      // Move the marker before that trim can dispose it, even on the cursor line.
+      const end = Math.min(buffer.length, buffer.baseY + Math.max(buffer.cursorY + 1, height))
+      const trim = end - (options.scrollback ?? 1000) - height
+      const first = held.marker.line
+      if (first >= 0 && first < trim) {
+        const marker = terminal.registerMarker(trim - buffer.baseY - buffer.cursorY)
+        if (marker) {
+          held.offset = rowAtOffset(buffer, first, held.offset) < trim ? 0 : held.offset - cellOffset(buffer, first, trim)
+          held.marker.dispose()
+          held.marker = marker
+        } else releaseHeld()
+      }
+    }
+    const prior = held && normal() && narrowsWithReflow
+      ? beforeNarrowing(terminal, held.marker.line, held.offset, width, height)
       : null
     // xterm also leaves the cursor line in physical rows on widening. Its old cell offset
     // no longer describes the same row, especially when undoing a narrowing before the frame.

@@ -68,6 +68,55 @@ for (const [name, cols, rows] of [['narrower', 60, 30], ['wider', 140, 30], ['sh
   })
 }
 
+const blocks = (count: number) => Array.from({ length: count }, (_, i) => `block ${i} `.padEnd(20, 'x')).join('')
+const wrapped = blocks(5) + '\r\ntail'.repeat(11)
+const padded = 'A'.repeat(20) + 'B'.repeat(19) + '界' + 'C'.repeat(18) + 'D'.repeat(20) + 'E'.repeat(20) + '\r\ntail'.repeat(11)
+const prompt = blocks(15) + '\r\nbelow\x1b[1A'
+
+for (const [name, output, top, sizes, expected, text] of [
+  ['same width', wrapped, 3, [[20, 4]], 1, 'block 3 '],
+  ['wider', wrapped, 3, [[40, 4]], 0, 'block 3 '],
+  ['wide glyph after padding', padded, 4, [[40, 4]], 1, 'EEEE'],
+  ['first surviving prompt row', prompt, 1, [[20, 4]], 0, 'block 1 '],
+  ['first surviving prompt row on widening', prompt, 1, [[40, 4]], 0, 'block 1 '],
+  ['later prompt row on widening', prompt, 5, [[40, 4]], 4, 'block 5 '],
+  ['two resizes before a frame', prompt, 5, [[20, 5], [40, 3]], 3, 'block 5 '],
+] as const) {
+  test(`shortening a full buffer keeps the visible part of a wrapped line (${name})`, async t => {
+    const clock = manualFrames()
+    const { term, write, view, first } = setup(t, { cols: 20, rows: 6, scrollback: 10, clock })
+    await write(output)
+    term.scrollToLine(top)
+    assert.ok(first().includes(text))
+    for (const [cols, rows] of sizes) term.resize(cols, rows)
+    assert.equal(view().top, expected)
+    clock.advance()
+    assert.equal(view().top, expected)
+    assert.ok(first().includes(text))
+    assert.equal(term.markers.length, 0)
+  })
+}
+
+for (const mode of ['normal', 'windowsMode', 'older ConPTY', 'winpty'] as const) {
+  for (const [top, cols] of [[1, 20], [5, 20], [1, 15], [5, 15]] as const) {
+    test(`shortening a full buffer clamps only lost rows (${mode}, ${cols} columns, row ${top})`, async t => {
+      const clock = manualFrames()
+      const { term, write, view, first } = setup(t, { cols: 20, rows: 6, scrollback: 10, clock })
+      if (mode === 'windowsMode') term.options.windowsMode = true
+      if (mode === 'older ConPTY') term.options.windowsPty = { backend: 'conpty', buildNumber: 19045 }
+      if (mode === 'winpty') term.options.windowsPty = { backend: 'winpty', buildNumber: 22621 }
+      await write(Array.from({ length: 16 }, (_, i) => `row ${i}`).join('\r\n'))
+      term.scrollToLine(top)
+      assert.equal(first(), `row ${top}`)
+      term.resize(cols, 3)
+      assert.equal(view().top, Math.max(0, top - 3))
+      clock.advance()
+      assert.equal(first(), `row ${Math.max(3, top)}`)
+      assert.equal(term.markers.length, 0)
+    })
+  }
+}
+
 const wideLog = (count: number, width: number): string =>
   Array.from({ length: count }, (_, i) => line(i).padEnd(width, 'x')).join('\r\n')
 
