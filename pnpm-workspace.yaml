@@ -8,10 +8,14 @@ allowBuilds:
   koffi: false
   node-pty: true
   ssh2: false
-# Remove each override when its parent supports tar 8.
 overrides:
+  # Remove each tar override when its parent supports tar 8.
   app-builder-lib@26.18.0>tar: 8.2.3
   node-gyp@12.4.0>tar: 8.2.3
+  # Remove each semver override when the parent allows 7.8.6 or later and
+  # the lock resolves a fixed version. Otherwise update the selector on each parent bump.
+  app-builder-lib@26.18.0>semver: 7.8.6
+  electron-updater@6.8.11>semver: 7.8.6
 patchedDependencies:
   # Backport the node-gyp v13.2.0 download change to keep Node 24.0 support.
   # While patched, pnpm's patch_hash= in the first input can look like a
