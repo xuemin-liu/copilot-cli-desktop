@@ -32,7 +32,10 @@ import {
   restoreMainWindow,
 } from './main-window-tray.js'
 import { observe } from './main-workspaces.js'
-import { titleRequests } from './main-close-summary.js'
+import {
+  cancelAutomaticTitle,
+  titleRequests,
+} from './main-close-summary.js'
 import {
   keepUnsentInput,
   openDocument,
@@ -154,6 +157,7 @@ export function cancelGeneratedRename(tabId: string, followCopilot = false): voi
 }
 
 export function renameSessionTab(tabId: string, title: string, generated?: GeneratedRename): DesktopState {
+  cancelAutomaticTitle(tabId)
   titleRequests.get(tabId)?.abort()
   cancelGeneratedRename(tabId)
   setTabsState(renameTab(tabsState, tabId, title))
@@ -202,6 +206,7 @@ export function trackSessionName(tabId: string, env: NodeJS.ProcessEnv | null, p
     // Opening a picker does not change the recipient. Hold the command
     // until dismissal and recheck its original binding before delivery.
     if (input.kind === 'panel') return
+    if (input.kind === 'rename' || input.kind === 'switch') cancelAutomaticTitle(tabId)
     titleRequests.get(tabId)?.abort()
     // An untracked command breaks the ordering proof for older names. A
     // dismissed switch panel leaves it intact until the recipient changes.

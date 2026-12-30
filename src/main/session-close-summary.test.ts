@@ -1085,6 +1085,9 @@ test('Copilot sends conversation only to the worker with the verified account, p
   }
   assert.equal(await readFile(called, 'utf8'), 'prompt\n')
   await writeFile(events, original + jsonl(nested))
+  const automatic = request()
+  assert.equal(await generateSessionTitle('copilot', id, automatic.launch, AbortSignal.timeout(15_000), true), 'Summary input')
+  assert.deepEqual(automatic.trace.read(), [])
   const title = request()
   assert.equal(await device.title(title.launch, AbortSignal.timeout(15_000)), 'Pinned Login')
   title.reached('session.sendAndWait')
@@ -1233,6 +1236,10 @@ test('Claude sends a conversation only to the selected model after verifying its
   const request = JSON.parse(requests[0]!.body)
   assert.equal(request.model, 'claude-model')
   assert.match(request.message.content[0].text, /Sensitive fixture text/)
+  const automatic = workerTrace(home)
+  assert.equal(await generateSessionTitle('claude', id, launch('clear', automatic), AbortSignal.timeout(15_000), true), 'Sensitive fixture text')
+  assert.deepEqual(automatic.read(), [], 'automatic naming never launches a model worker')
+  assert.equal(requests.length, 1)
   assert.equal(await generateSessionTitle('claude', id, launch('clear'), AbortSignal.timeout(15_000)), 'A verified summary')
   assert.equal(JSON.parse(requests[1]!.body).model, 'claude-model')
 

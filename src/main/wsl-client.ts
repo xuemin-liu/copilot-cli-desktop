@@ -63,7 +63,8 @@ const READ_GIT = new Set([...wslTurnReads, 'status', 'diff', 'notes-diff', 'log'
 
 /** These reads must neither start a distribution nor extend an otherwise idle connection. */
 function passiveFileRead(request: WslRequest): boolean {
-  return request.op === 'conversation-view' || request.op === 'file-worktree' || request.op === 'file-asset' || (request.op === 'read' && request.poll === true)
+  return (request.op === 'session-title' && request.automaticProject !== undefined)
+    || request.op === 'conversation-view' || request.op === 'file-worktree' || request.op === 'file-asset' || (request.op === 'read' && request.poll === true)
 }
 
 // Room for timed-out reads whose answers may still arrive. Past it, the channel is closed as before.

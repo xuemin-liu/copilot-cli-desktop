@@ -62,6 +62,7 @@ import {
 import { observe } from './main-workspaces.js'
 import {
   setTabSessionId,
+  startAutomaticTitle,
   titleRequests,
   verifyDiscoveredCloseSummary,
 } from './main-close-summary.js'
@@ -162,7 +163,8 @@ export function scheduleActivityBroadcast(): void {
 /** Wires a session's lifecycle events to tab state for the given tab id.
  * Shared by session creation and restart, since a restarted tab keeps its
  * id but is backed by a brand-new `PtySession` instance. */
-export function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = false): void {
+export function wireSessionEvents(id: string, session: PtySession, options: { awaitingResumeId?: boolean; nameFromHistory?: boolean } = {}): void {
+  let awaitingResumeId = options.awaitingResumeId ?? false
   automationCloses.note(id, session, 'reset')
   deliveryGrants.delete(id)
   // A new process (a restart): no keep-going loop goes on, and a send of the old one is uncertain.
@@ -183,8 +185,16 @@ export function wireSessionEvents(id: string, session: PtySession, awaitingResum
     cliQuotaService?.noteRegularTabOpened(wiredTab.cli ?? 'copilot')
   }
   // Each new process of another CLI starts with an empty prompt and no trust screen seen yet.
-  if (wiredTab?.cli) otherCliInput.set(id, { session, draft: new PromptDraft(), trust: new TrustScreenTracker() })
-  else {
+  const naming = options.nameFromHistory ? startAutomaticTitle(id, session) : undefined
+  // Submissions invalidate an old read but never trigger naming by themselves.
+  if (naming) session.on('submit-input', () => naming.interrupt())
+  if (wiredTab?.cli) {
+    const draft = new PromptDraft({}, naming && (input => {
+      if (input.kind === 'rename' || input.kind === 'switch') naming.stop()
+      else naming.interrupt()
+    }))
+    otherCliInput.set(id, { session, draft, trust: new TrustScreenTracker() })
+  } else {
     otherCliInput.delete(id)
     if (wiredTab?.wslDistro) {
       // Keep the same draft invalidation rules, without ever consulting the Windows store.
@@ -208,6 +218,7 @@ export function wireSessionEvents(id: string, session: PtySession, awaitingResum
     if (managedTabs.get(id)?.session !== session) return
     noteDelivery('activity')
     noteReviewActivity(id, session)
+    if (wiredTab?.cli || wiredTab?.wslDistro) naming?.screen(session.screenActivity, !!session.lastSessionId)
     if (wiredTab?.wslDistro) {
       const other = otherCliInput.get(id)
       wslPromptActivity(wiredTab.cli ?? 'copilot', session.screenActivity, promptDrafts.get(id),
@@ -248,6 +259,7 @@ export function wireSessionEvents(id: string, session: PtySession, awaitingResum
     if (managedTabs.get(id)?.session !== session) return
     noteDelivery('activity')
     noteReviewActivity(id, session)
+    if (session.activity !== 'idle') naming?.interrupt()
     // The detail event follows this broadcast. Drop the prior turn's tools immediately.
     setTabsState({ ...tabsState, tabs: tabsState.tabs.map(tab => tab.id === id
       ? { ...tab, activity: session.activity, activityDetail: session.activity === 'working' ? tab.activityDetail ?? null : null }
@@ -263,7 +275,10 @@ export function wireSessionEvents(id: string, session: PtySession, awaitingResum
       observe(refreshSessionNames(), 'Could not read session names')
       // A turn that ended (an abort, say) took any approval it asked for with it: the next Enter is no answer to one.
       promptDrafts.get(id)?.approvalEnded()
-      onMeetingIdle(id)
+      const turn = onMeetingIdle(id)
+      if (!wiredTab?.cli && !wiredTab?.wslDistro && turn?.end === 'final' && !turn.desktop && turn.finalMessage?.trim()) {
+        naming?.completed(!!session.lastSessionId)
+      }
       noteTurn((turns) => turns.idle(id))
       if (activeTab && usesHostCliQuota(activeTab)
         && (activeTab.cli === 'claude' || activeTab.cli === 'antigravity')) {
@@ -353,7 +368,9 @@ export function wireSessionEvents(id: string, session: PtySession, awaitingResum
       awaitingResumeId = false
       const other = otherCliInput.get(id)?.draft
       const draft = other ?? promptDrafts.get(id)
-      // A conversation that the person resumed is another one, not the start of this one.
+      // An explicit resume rules out a fresh conversation. An ordinary edit can set the
+      // weaker "possible" flag, so let the history reader verify ownership after it settles.
+      if (!wiredTab?.lastSessionId && draft?.explicitResumePending) naming?.stop()
       if (other && !other.awaitingConversation && !firstConversations.has(session)
         && tabsState.tabs.find(candidate => candidate.id === id)?.lastSessionId === null) firstConversations.set(session, sessionId)
       draft?.conversationIdentified()
@@ -369,6 +386,7 @@ export function wireSessionEvents(id: string, session: PtySession, awaitingResum
       taskWarnings.clear(id)
     }
     if (previous && previous !== sessionId) {
+      naming?.stop()
       titleRequests.get(id)?.abort()
       cancelGeneratedRename(id, true)
       if (wiredTab?.wslDistro) {
@@ -392,6 +410,7 @@ export function wireSessionEvents(id: string, session: PtySession, awaitingResum
       nativeHosts.end(id)
     }
     setTabsState(setTabSessionId(tabsState, id, sessionId))
+    if (!previous && isForkSessionId(sessionId)) naming?.identified()
     noteDelivery(previous && previous !== sessionId ? 'reset' : 'binding')
     const tab = tabsState.tabs.find((candidate) => candidate.id === id)
     if ((tab?.cli === 'codex' || tab?.cli === 'antigravity') && discoveredCloseSummarySessions.has(session)
@@ -413,6 +432,7 @@ export function wireSessionEvents(id: string, session: PtySession, awaitingResum
   })
   session.on('desktop-event', (event: DesktopEvent) => handleDesktopEvent(id, event))
   session.on('exit', (exit: PtySessionExit) => {
+    naming?.stop()
     transferGrants.delete(session)
     if (managedTabs.get(id)?.session === session) {
       // Not for a session a restart already replaced: the tab's open turn would be the new session's.

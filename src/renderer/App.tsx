@@ -757,7 +757,7 @@ export function App(): JSX.Element {
     if (inputDialog.kind === 'new-session') {
       if (blockedCli || newSessionCliMissing) return
       if (newSessionAuto && !(autoCli?.settled && autoCli.cli)) return
-      // An empty name keeps the default shown in the box: the project's name.
+      // Pass a blank name through so a fresh session can be named from local history.
       // Linux can take a while over a WSL worktree. Keep the dialog on the project it was opened for, so trying again after
       // a failure starts in that workspace, whichever one is selected by then.
       setInputDialog({ ...inputDialog, ...((newSessionWslWorktree || newSessionWslExisting !== null) && newSessionProfile ? { profileId: newSessionProfile.id } : {}), pending: true, error: null })
@@ -1461,11 +1461,12 @@ export function App(): JSX.Element {
             {inputDialog.kind === 'new-session' && !blockedCli && newSessionCliMissing && (
               <p className="input-dialog-error" role="alert">{newSessionCliMissing.error?.split('\n', 1)[0]}</p>
             )}
-            {inputDialog.kind === 'new-session' && newSessionDefault !== null && !newSessionOther && !newSessionProfile?.wsl && (
+            {inputDialog.kind === 'new-session' && newSessionDefault !== null && (newSessionFresh || newSessionProfile?.wsl) && (
               <p className="fork-hint">
-                Leave it empty and Copilot names the session from your first prompt; until then the tab shows “{newSessionDefault}”.
-                {newSessionWorktree && <> It starts in its own Git worktree and branch, <code>{worktreeNamePrefix(inputDialog.value.trim() || newSessionDefault)}-…</code>, named from this.</>}
-                {newSessionExisting !== null && <> It starts in the existing worktree <code>{newSessionExisting}</code>, on whatever it has checked out.</>}
+                Leave the name blank for Desktop to name the tab from local history after a useful request finishes.
+                {!newSessionOther && <> The tab follows Copilot’s own name when available.</>}
+                {!newSessionOther && !newSessionProfile?.wsl && newSessionWorktree && <> It starts in its own Git worktree and branch, <code>{worktreeNamePrefix(inputDialog.value.trim() || newSessionDefault)}-…</code>.</>}
+                {!newSessionOther && !newSessionProfile?.wsl && newSessionExisting !== null && <> It starts in the existing worktree <code>{newSessionExisting}</code>, on whatever it has checked out.</>}
               </p>
             )}
             {inputDialog.error && <p className="input-dialog-error" role="alert">{inputDialog.error}</p>}

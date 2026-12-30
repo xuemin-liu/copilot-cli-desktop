@@ -20,7 +20,7 @@ import { isForkSessionId } from './copilot-rpc.js'
 import { isRemoteSessionId } from './session-id.js'
 import { readTransfer } from './session-transfer.js'
 import { readTitleContext } from './session-summary-history.js'
-import { localSessionTitle } from './session-title.js'
+import { automaticSessionTitle, localSessionTitle } from './session-title.js'
 import { checkSourceOwner, linuxLaunchPid } from './switch-history.js'
 import { isWorkflowCliVersion } from './workflow-capabilities.js'
 import { resolveProjectWorktree } from './git-discovery.js'
@@ -96,16 +96,23 @@ async function storedCopilot(id: string, cwd: string): Promise<'here' | 'moved' 
 }
 
 /** A title may be requested only for this live launch. No Linux conversation text leaves the worker. */
-export async function linuxSessionTitle(cwd: string, { cli, id, launchId }: import('./wsl-protocol.js').LinuxSwitchSource): Promise<string | null> {
+export async function linuxSessionTitle(cwd: string, { cli, id, launchId }: import('./wsl-protocol.js').LinuxSwitchSource,
+  automaticProject?: string): Promise<string | null> {
   if (!SESSION_CLIS.includes(cli) || !isForkSessionId(id) || !launchId) throw new Error('Invalid Linux title request.')
   const pid = await linuxLaunchPid(launchId)
   const source = { cli, id, pid }
   const program = { cwd, env: process.env }
-  await checkSourceOwner(source, program)
+  const verify = async () => {
+    if (automaticProject !== undefined && automaticProject !== cwd && (await resolveProjectWorktree(automaticProject, cwd))?.root !== cwd) {
+      throw new Error('The Linux worktree changed.')
+    }
+    await checkSourceOwner(source, program)
+  }
+  await verify()
   const context = await readTitleContext(cli, id, process.env, AbortSignal.timeout(25_000))
-  const title = localSessionTitle(context?.local.request ?? '')
+  const title = automaticProject !== undefined ? automaticSessionTitle(context?.local ?? {}) : localSessionTitle(context?.local.request ?? '')
   if (await linuxLaunchPid(launchId) !== pid) throw new Error('Linux session changed.')
-  await checkSourceOwner(source, program)
+  await verify()
   return title
 }
 

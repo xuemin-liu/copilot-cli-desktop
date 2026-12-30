@@ -18,6 +18,43 @@ test('Linux session titles require a live launch even for a valid saved ID', asy
   await assert.rejects(linuxSessionTitle('/tmp', { cli: 'copilot', id: randomUUID(), launchId: null }), /Invalid Linux title request/)
 })
 
+test('Linux automatic names verify the live launch and project and keep the wand permissive', { skip: process.platform !== 'linux' }, async t => {
+  const home = await mkdtemp(join(tmpdir(), 'wsl-title-'))
+  const previous = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = home
+  t.after(async () => {
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = previous
+    await rm(home, { recursive: true, force: true })
+  })
+  const cwd = join(home, 'repo')
+  const project = join(home, 'projects', 'fixture')
+  const sessions = join(home, 'sessions')
+  for (const path of [cwd, project, sessions]) await mkdir(path, { recursive: true })
+  const source = { cli: 'claude', id: randomUUID(), launchId: randomUUID() } as const
+  const child = spawn('sh', ['-c', 'export COPILOT_DESKTOP_LAUNCH="$1:$$"; exec "$2" -e "$3"', 'sh', source.launchId,
+    process.execPath, 'process.stdout.write("ready"); process.stdin.resume()'], { cwd, stdio: ['pipe', 'pipe', 'inherit'] })
+  t.after(async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return
+    const done = once(child, 'exit')
+    child.kill()
+    await done
+  })
+  await Promise.race([once(child.stdout, 'data'), once(child, 'exit').then(() => { throw new Error('Launch fixture exited early') })])
+  const session = join(sessions, child.pid + '.json')
+  await writeFile(session, JSON.stringify({ pid: child.pid, sessionId: source.id, cwd }))
+  const history = join(project, source.id + '.jsonl')
+  const prompt = (content: string) => JSON.stringify({ type: 'user', sessionId: source.id, message: { role: 'user', content } }) + '\n'
+  await writeFile(history, prompt('hello there'))
+  assert.equal(await linuxSessionTitle(cwd, source, cwd), null)
+  assert.equal(await linuxSessionTitle(cwd, source), 'there')
+  await writeFile(history, prompt('hello there') + prompt('Fix login redirects'))
+  assert.equal(await linuxSessionTitle(cwd, source, cwd), 'Fix login redirects')
+  await assert.rejects(linuxSessionTitle(cwd, source, home))
+  await writeFile(session, JSON.stringify({ pid: child.pid, sessionId: randomUUID(), cwd }))
+  await assert.rejects(linuxSessionTitle(cwd, source, cwd))
+})
+
 // Runs in the Linux CI job as well as in a local distro. Only --version and --help reach these fixtures.
 test('Linux CLI launch and resume use native settings and verified guest stores', { skip: process.platform !== 'linux' }, async t => {
   const home = await mkdtemp(join(tmpdir(), 'wsl-native-cli-'))

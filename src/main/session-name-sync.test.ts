@@ -112,6 +112,8 @@ test('only an uncertain command delays a history rename, including recall and co
     const draft = new PromptDraft({}, () => {})
     for (const key of keys) draft.note(key, 1000)
     draft.note('\r', 1050)
+    assert.equal(draft.historyTitleDelayMs(1050), 2_000)
+    assert.equal(draft.historyTitleDelayMs(3049), 1)
     assert.equal(draft.canNameFromHistory(3049), false)
     assert.equal(draft.canNameFromHistory(3050), true)
   }
