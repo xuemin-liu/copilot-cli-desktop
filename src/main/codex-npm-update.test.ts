@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } fr
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import test from 'node:test'
-import { setTimeout as delay } from 'node:timers/promises'
+import { setImmediate as turn, setTimeout as delay } from 'node:timers/promises'
 import { codexUpdateEnvironment, matchesNpmPrefix, recoverInterruptedCodexSwap, replaceCodexPackage, retirePreviousCodexPackages, runCodexNpmCommand, verifyStagedCodex } from './codex-npm-update.js'
 
 test('Codex npm updates keep npm and network configuration but exclude workspace paths and credentials', async () => {
@@ -50,21 +50,59 @@ test('Codex npm update targets only the resolved launcher and package in the eff
   }
 })
 
-test('timing out npm terminates its child before opening the update gate', { timeout: 12_000 }, async () => {
+test('timing out npm terminates its child before opening the update gate', { timeout: 12_000 }, async t => {
   const cwd = await mkdtemp(join(tmpdir(), 'codex-npm-tree-test-'))
+  const controller = new AbortController()
+  const cancel = (): void => {
+    t.mock.timers.reset() // The Windows tree cleanup fallback uses real timeouts.
+    controller.abort()
+  }
+  t.signal.addEventListener('abort', cancel, { once: true })
+  let command: Promise<string> | undefined
   try {
+    t.signal.throwIfAborted()
     const marker = join(cwd, 'heartbeat')
-    const descendant = `const fs = require('node:fs'); setInterval(() => fs.appendFileSync('heartbeat', 'x'), 30);`
-    const parent = `require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}], { stdio: 'inherit' }); setInterval(() => {}, 1000);`
-    await assert.rejects(runCodexNpmCommand({ command: process.execPath, prefixArgs: [] }, ['-e', parent], {
-      cwd, env: process.env, timeout: 1_500, signal: new AbortController().signal,
-    }), /timed out/)
+    // Both processes must outlive the test limit if tree termination breaks, but eventually release the pipes.
+    const expiry = 'setTimeout(() => process.exit(1), 20_000);'
+    const descendant = `const fs = require('node:fs'); setInterval(() => fs.appendFileSync('heartbeat', 'x'), 30); ${expiry}`
+    const parent = `require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}], { stdio: 'inherit' }); ${expiry}`
+
+    // Start the real process tree before advancing the command clock, even on a busy runner.
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    command = runCodexNpmCommand({ command: process.execPath, prefixArgs: [] }, ['-e', parent], {
+      cwd, env: process.env, timeout: 1_500, signal: controller.signal,
+    })
+    let settled = false
+    const markSettled = (): void => { settled = true }
+    void command.then(markSettled, markSettled)
+    const waitForHeartbeat = async (previous: number): Promise<void> => {
+      await t.waitFor(async () => {
+        if (!settled && !t.signal.aborted) assert.ok((await readFile(marker)).length > previous, 'waiting for a heartbeat')
+      }, { interval: 20, timeout: 8_000 })
+      t.signal.throwIfAborted()
+      if (settled) {
+        await command
+        assert.fail('npm exited before its deadline')
+      }
+    }
+
+    await waitForHeartbeat(0)
+    t.mock.timers.tick(1_499)
+    await turn()
+    // An unsettled command can already be stopping. Require a fresh write just before the deadline.
+    await waitForHeartbeat((await readFile(marker)).length)
+    t.mock.timers.tick(1)
+    t.mock.timers.reset()
+    await assert.rejects(command, /timed out/)
     const after = await readFile(marker, 'utf8')
     assert.ok(after.length > 0, 'descendant was running')
     await delay(150)
     assert.equal(await readFile(marker, 'utf8'), after, 'descendant cannot keep writing after timeout')
   } finally {
-    await rm(cwd, { recursive: true, force: true })
+    t.signal.removeEventListener('abort', cancel)
+    cancel()
+    await command?.catch(() => {})
+    await rm(cwd, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
   }
 })
 
