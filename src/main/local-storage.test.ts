@@ -358,26 +358,27 @@ test('starts lazily, shares active calls, times out promptly and prevents overla
 
   // Advance only the stalled scan's deadline. The real filesystem retry may take more than 50 ms.
   t.mock.timers.enable({ apis: ['setTimeout'] })
+  const byNextTurn = (scan: Promise<LocalStorageResult>) => Promise.race([scan, setImmediate()])
   assert.equal(scans, 0)
   const first = measure()
   assert.equal(measure(), first)
-  assert.deepEqual(await measure(1), { status: 'busy' })
+  assert.deepEqual(await byNextTurn(measure(1)), { status: 'busy' })
   await setImmediate()
   assert.equal(scans, 1)
   assert.deepEqual(reads, [basename(userData)])
 
   t.mock.timers.tick(49)
-  assert.equal(await Promise.race([first, setImmediate()]), undefined)
+  assert.equal(await byNextTurn(first), undefined)
   assert.equal(measure(), first)
   t.mock.timers.tick(1)
-  const atDeadline = await Promise.race([first, setImmediate()])
+  const atDeadline = await byNextTurn(first)
   assert.ok(atDeadline, 'expected the stalled scan to time out at 50 ms')
   const result = measured(atDeadline)
   const timedOut = { status: 'timed-out', bytes: null }
   const original = { checkpoints: timedOut, sessionMetadata: timedOut, logs: timedOut }
   assert.deepEqual(result.categories, original)
   assert.equal(result.totalBytes, null)
-  assert.deepEqual(await measure(), { status: 'busy' })
+  assert.deepEqual(await byNextTurn(measure()), { status: 'busy' })
   release(info)
   await setImmediate()
   assert.equal(scans, 1)
