@@ -260,7 +260,6 @@ import {
   type ClosedDesktopSession,
   type CloseIntent,
   type DesktopSessionArchive,
-  recordDesktopSessionClose,
 } from './desktop-session-catalog.js'
 import { workspaceRoomProblem } from './desktop-config.js'
 import './desktop-config.js'
@@ -534,9 +533,10 @@ import {
   titleRequests,
 } from './main-close-summary.js'
 import {
+  archiveSessionClose,
   coldCatalogTabs,
-  editDesktopSessionArchive,
   openSessionFromHistory,
+  scheduleSessionWake,
 } from './main-session-catalog.js'
 import {
   staleSwitch,
@@ -2126,11 +2126,10 @@ export const ALLOWED_CLOSE_SUMMARY_OWNERSHIP_DETAILS = new Set([
 
 export async function saveClosedSessionPreview(row: ClosedDesktopSession, request: CloseSummaryReady, intent?: CloseIntent): Promise<void> {
   let fallback: DesktopSessionArchive | undefined
-  let updated: ReturnType<typeof editDesktopSessionArchive> | undefined
+  let updated: DesktopSessionArchive | undefined
   await persistConfig(() => {
     if (configWritesBlocked) throw new Error('Desktop settings are read-only until configuration recovery is complete.')
-    const archive = editDesktopSessionArchive()
-    recordDesktopSessionClose(archive, row, intent)
+    const archive = archiveSessionClose(row, request.tabId, intent)
     fallback = { ...archive, summaries: { ...archive.summaries } }
     if (summaryNoteRevisions.get(request.nativeKey) === request.noteRevision
       && summaryNoteRevisions.get(row.id) === request.catalogNoteRevision) archive.summaries[row.id] = request.preview.text
@@ -2647,6 +2646,11 @@ if (!app.requestSingleInstanceLock()) {
     powerMonitor.on('resume', tickProjectSchedules)
     // A schedule's slot that passed while the computer slept is missed, not sent late: the tick sees how late it is.
     powerMonitor.on('resume', () => desktopSendTick())
+    scheduleSessionWake()
+    powerMonitor.on('resume', () => {
+      scheduleSessionWake()
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('desktop:session-clock-resumed')
+    })
     workflowNotifications.prime(attentionItems());setWorkflowAttentionReady(true)
     scheduleAutomaticUpdateCheck()
   }).catch((error) => {

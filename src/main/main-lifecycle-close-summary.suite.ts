@@ -319,12 +319,14 @@ test('a close summary write failure keeps the session and its previous note in t
   const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
   const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
   await harness.request('desktop:save-session-summary', (await list())[0]!.id, 'Existing note')
+  await harness.request('desktop:set-session-triage', (await list())[0]!.id, 'done')
   harness.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Generated note' }))
   const preview = await harness.request('desktop:prepare-close-summary', tabId, SOURCE) as import('./session-close-summary.js').CloseSummaryPreview
   harness.blockCloseSummaryConfigWrites()
   await assert.rejects(harness.request('desktop:close-tab', tabId, preview.token), /summary could not be saved/)
   assert.equal((await list())[0]?.status, 'closed')
   assert.equal((await list())[0]?.summary, 'Existing note')
+  assert.equal((await list())[0]?.triage?.state, 'done')
   await assert.rejects(harness.request('desktop:reopen-session'), /no readable copy/)
   await assert.rejects(harness.request('desktop:reopen-session'), /No recently closed/)
 }))

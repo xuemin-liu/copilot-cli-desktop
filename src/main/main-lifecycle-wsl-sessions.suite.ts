@@ -598,6 +598,42 @@ test('WSL Sessions failed resume during startup retains only the still pending t
   assert.equal((await list()).rows.find(row => row.id === b.id)?.status, 'running')
 }))
 
+test('WSL Sessions triage never connects to a stopped distribution or recreates a missing workspace', async () => fixture(async (h, directory) => {
+  const host = createWorkspaceProfile(directory)
+  const linux = createWorkspaceProfile({ name: 'Ubuntu', guid: randomUUID(), root: '/home/u/project' })
+  const missing: ClosedDesktopSession = {
+    workspacePath: null, wsl: { name: 'Debian', guid: randomUUID(), root: '/home/u/project' },
+    id: randomUUID(), workspaceId: randomUUID(), workspaceName: 'Gone', cwd: '/home/u/project', closedAt: 1,
+    tab: { title: 'Plan', lastSessionId: SOURCE },
+  }
+  host.tabs = [{ ...missing.tab }]
+  linux.tabs = [{ ...missing.tab }]
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [host, linux], activeProfileId: host.id,
+    sessionArchive: { version: 1, summaries: {}, closed: [missing] } }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  let calls = 0
+  h.stubWsl(() => { calls++; throw new Error('Distribution stopped') }, path => path, () => false, { opened: () => { calls++ } })
+  const list = () => h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', { text: '', workspaceId: null, status: null, cli: null, offset: 0 })
+  const set = (id: string, action: string) => h.request('desktop:set-session-triage', id, action)
+  const rows = (await list()).rows
+  assert.equal(rows.length, 3)
+  const id = rows.find(row => row.workspaceId === linux.id)!.id
+  await set(id, '15m')
+  await set(missing.id, 'done')
+  const after = (await list()).rows
+  assert.equal(after.find(row => !row.wsl)!.triage, undefined)
+  assert.equal(after.find(row => row.id === id)!.triage?.state, 'snoozed')
+  const gone = after.find(row => row.id === missing.id)!
+  assert.equal(gone.triage?.state, 'done')
+  assert.match(gone.openBlocked!, /unavailable/)
+  await set(missing.id, 'active')
+  await set(id, 'active')
+  assert.deepEqual((await list()).rows, rows)
+  assert.equal((await readDesktopConfig(join(directory, 'desktop.json'))).profiles.length, 2)
+  assert.equal(calls, 0)
+  assert.equal(h.spawns.length, 0)
+}))
+
 test('WSL Sessions keeps cold collections and dormant tabs separate from host History and other distributions', async () => fixture(async (h, directory) => {
   const projects = ['Ubuntu', 'Debian'].map(name => {
     const project = createWorkspaceProfile({ name, guid: randomUUID(), root: '/home/u/project' })
@@ -630,6 +666,9 @@ test('WSL Sessions keeps cold collections and dormant tabs separate from host Hi
   const retry = (await list()).rows.find(row => row.id === live.id)!
   assert.equal(retry.tabId, live.tabId)
   assert.equal(retry.wsl?.distro, 'Ubuntu')
+  await h.request('desktop:set-session-triage', retry.id, 'done')
+  assert.equal((await h.request('desktop:activate-tab', retry.tabId)).activeTabId, retry.tabId)
+  assert.deepEqual(calls, [primary.id], 'selecting the failed tab from an alert does not retry a launch')
 }))
 
 test('Reopen last closed WSL session previews offline after restart and requires stored history on Resume', async () => {
@@ -694,9 +733,11 @@ test('WSL Sessions keeps history asleep and resumes one exact worktree conversat
     h.configure(config, EMPTY_COPILOT_CAPABILITIES)
     h.createTestWindow()
     const tab = await h.createWslCopilot(project.id, undefined, feature)
+    h.registerAndSaveTab(project.id)
     const [row] = (await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', query)).rows
     assert.equal(row?.tabId, tab)
     await h.request('desktop:save-session-summary', row!.id, 'Continue here')
+    await h.request('desktop:set-session-triage', row!.id, 'done')
     await h.request('desktop:rename-tab', tab, 'Name pending at exit')
     await h.request('desktop:close-tab', tab)
     await h.flushConfig()
@@ -704,6 +745,7 @@ test('WSL Sessions keeps history asleep and resumes one exact worktree conversat
     assert.equal(closed.status, 'closed')
     assert.equal(closed.id, row!.id)
     assert.equal(closed.summary, 'Continue here')
+    assert.equal(closed.triage?.state, 'done')
     saved = JSON.stringify(config)
   })
   await fixture(async h => {
@@ -739,6 +781,7 @@ test('WSL Sessions keeps history asleep and resumes one exact worktree conversat
     const open = async () => h.request('desktop:open-desktop-session', closed.id)
     const latest = async () => h.request('desktop:continue-wsl-session', query)
     assert.deepEqual((await list())[0]?.wsl, { distro: location.name, cwd: feature.path })
+    assert.equal((await list())[0]?.triage?.state, 'done')
     assert.equal(calls, 0, 'passive listings do not wake Linux')
     const preview = async () => h.request<SessionTransfer>('desktop:preview-session-transfer', closed.id)
     await assert.rejects(preview(), /original WSL worktree/)
@@ -762,6 +805,7 @@ test('WSL Sessions keeps history asleep and resumes one exact worktree conversat
     assert.equal(rows[0]?.id, closed.id)
     assert.equal(rows[0]?.status, 'running')
     assert.equal(rows[0]?.summary, 'Continue here')
+    assert.equal(rows[0]?.triage?.state, 'done')
     const resumed = (await h.request('desktop:get-state')).tabs[0]!
     assert.equal(resumed.title, 'Name pending at exit')
     assert.equal(resumed.renamePending, true)

@@ -5,7 +5,10 @@
  * the channel. To add one, add both here and the handler there; an event goes with the calls it belongs to.
  * src/main/ipc-channels.test.ts fails when a channel here has no handler, or a handler has no entry in these files.
  */
-import type { DesktopSessionQuery } from '../main/desktop-session-catalog.js'
+import type {
+  DesktopSessionQuery,
+  SessionTriageAction,
+} from '../main/desktop-session-catalog.js'
 import type { DesktopState } from '../main/types.js'
 import type { DesktopBridgeParts } from './parts.js'
 
@@ -14,6 +17,8 @@ export interface SessionControlBridge {
   continueWslSession(filter: DesktopSessionQuery): Promise<DesktopState>
   openDesktopSession(id: string, collectionId?: string | null): Promise<DesktopState>
   saveSessionSummary(id: string, summary: string): Promise<void>
+  setSessionTriage(id: string, action: SessionTriageAction): Promise<void>
+  onSessionClockResumed(listener: () => void): () => void
   restartTab(tabId: string): Promise<DesktopState>
   useCliSettings(tabId: string, keys: string[]): Promise<DesktopState>
   /** For a tab whose folder is missing: pick a replacement folder, confirm what it changes, and start the tab there. */
@@ -25,11 +30,13 @@ export interface SessionControlBridge {
   retryCodexVoice(tabId: string, processId: number, sequence: number): Promise<boolean>
 }
 
-export const sessionControlBridge = ({ ipcRenderer }: DesktopBridgeParts): SessionControlBridge => ({
+export const sessionControlBridge = ({ ipcRenderer, listen }: DesktopBridgeParts): SessionControlBridge => ({
   openSessionHistory: (sessionId) => ipcRenderer.invoke('desktop:open-session-history', sessionId),
   continueWslSession: (filter) => ipcRenderer.invoke('desktop:continue-wsl-session', filter),
   openDesktopSession: (id, collectionId) => ipcRenderer.invoke('desktop:open-desktop-session', id, collectionId),
   saveSessionSummary: (id, summary) => ipcRenderer.invoke('desktop:save-session-summary', id, summary),
+  setSessionTriage: (id, action) => ipcRenderer.invoke('desktop:set-session-triage', id, action),
+  onSessionClockResumed: listener => listen('desktop:session-clock-resumed', listener),
   restartTab: (tabId) => ipcRenderer.invoke('desktop:restart-tab', tabId),
   useCliSettings: (tabId, keys) => ipcRenderer.invoke('desktop:use-cli-settings', tabId, keys),
   chooseTabFolder: (tabId) => ipcRenderer.invoke('desktop:choose-tab-folder', tabId),

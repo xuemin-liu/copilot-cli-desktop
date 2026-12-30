@@ -25,6 +25,30 @@ export interface DesktopSessionArchive {
   recentCloses?: RecentClose[]
   summaries: Record<string, string>
   collections: SessionCollection[]
+  /** Active is the absence of an entry. Keys are Desktop catalog IDs, never provider IDs. */
+  triage?: Record<string, SessionTriage>
+}
+
+export type SessionTriage = { state: 'done' } | { state: 'snoozed'; wakeAt: number }
+export type SessionTriageAction = 'active' | 'done' | '15m' | '1h' | 'tomorrow'
+
+export function sessionTriageForAction(action: unknown, now: number): SessionTriage | undefined {
+  switch (action) {
+    case 'active': return undefined
+    case 'done': return { state: 'done' }
+    case '15m': return { state: 'snoozed', wakeAt: now + 15 * 60_000 }
+    case '1h': return { state: 'snoozed', wakeAt: now + 60 * 60_000 }
+    case 'tomorrow': {
+      const today = new Date(now)
+      const morning = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1, 9)
+      return { state: 'snoozed', wakeAt: morning.getTime() }
+    }
+    default: throw new Error('Invalid session triage action.')
+  }
+}
+
+export function snoozeExpired(entry: SessionTriage, now: number): boolean {
+  return entry.state === 'snoozed' && entry.wakeAt <= now
 }
 
 export interface CloseIntent {
@@ -75,6 +99,7 @@ export interface DesktopSessionRow {
   workspaceName: string
   cli: SessionCli
   status: SessionLifecycleStatus | 'closed'
+  triage?: SessionTriage
   lastActivityAt: number | null
   closedAt: number | null
   summary: string
@@ -84,6 +109,7 @@ export interface DesktopSessionRow {
 
 export interface DesktopSessionQuery {
   collectionId?: string | null
+  triage?: 'active' | SessionTriage['state'] | null
   text: string
   workspaceId: string | null
   cli: SessionCli | null
@@ -93,6 +119,8 @@ export interface DesktopSessionQuery {
 
 export interface DesktopSessionsPage {
   collections: SessionCollection[]
+  /** Includes rows outside the selected filters and page. */
+  nextWakeAt: number | null
   unavailable: string[]
   collectionId: string | null
   offset: number
@@ -146,6 +174,21 @@ export function readDesktopSessionArchive(value: unknown, readTabs: (input: unkn
     if (normalizeCatalogId(id) !== id || typeof note !== 'string' || note.length > MAX_SESSION_SUMMARY) return corrupt()
     summaries[id] = normalizeSessionSummary(note)
   }
+  const triage: Record<string, SessionTriage> = {}
+  if (source.triage !== undefined) {
+    const entries = object(source.triage)
+    if (!entries) return corrupt()
+    for (const [id, value] of Object.entries(entries)) {
+      const entry = object(value)
+      if (normalizeCatalogId(id) !== id || !entry) return corrupt()
+      const { state, wakeAt } = entry
+      if (state === 'done' && Object.keys(entry).length === 1) triage[id] = { state }
+      else if (state === 'snoozed' && Object.keys(entry).length === 2 && typeof wakeAt === 'number'
+        && Number.isSafeInteger(wakeAt) && wakeAt > 0 && Number.isFinite(new Date(wakeAt).getTime())) {
+        triage[id] = { state, wakeAt }
+      } else return corrupt()
+    }
+  }
   const closed: ClosedDesktopSession[] = []
   const ids = new Set<string>()
   for (const item of source.closed) {
@@ -177,15 +220,27 @@ export function readDesktopSessionArchive(value: unknown, readTabs: (input: unkn
   }
   const recentCloses = readRecentCloses(source.recentCloses, closed)
   try { return { version: 1, closed, summaries, collections: readCollections(source.collections),
+    ...(source.triage !== undefined ? { triage } : {}),
     ...(recentCloses.length ? { recentCloses } : {}) } }
   catch { return corrupt() }
 }
 
-export function recordDesktopSessionClose(archive: DesktopSessionArchive, row: ClosedDesktopSession, intent?: CloseIntent): void {
+export function recordDesktopSessionClose(archive: DesktopSessionArchive, row: ClosedDesktopSession, intent?: CloseIntent,
+  otherOpenOnConversation: ReadonlySet<string> = new Set()): void {
   const native = catalogNativeKey(row.tab, row.wsl)
   // A history resume may have assigned a new Desktop ID to the same native conversation.
   const matches = native ? archive.closed.filter(previous => catalogNativeKey(previous.tab, previous.wsl) === native) : []
   const oldId = matches.length === 1 ? matches[0]!.id : null
+  if (archive.triage) {
+    const triage = archive.triage
+    const entry = triage[row.id] ?? (oldId ? triage[oldId] : undefined)
+    for (const previous of matches) {
+      if (!otherOpenOnConversation.has(previous.id)) delete triage[previous.id]
+    }
+    // The remaining tab could otherwise inherit this newly closed row through a now-unique alias.
+    if (entry && !otherOpenOnConversation.size && !snoozeExpired(entry, Date.now())) triage[row.id] = entry
+    else delete triage[row.id]
+  }
   if (oldId && oldId !== row.id) {
     archive.collections = archive.collections.map(item => !item.sessionIds.includes(oldId) ? item
       : { ...item, sessionIds: [...new Set(item.sessionIds.map(id => id === oldId ? row.id : id))] })
@@ -220,12 +275,26 @@ export function readDesktopSessionQuery(value: unknown): DesktopSessionQuery {
   }
   const collectionId = query.collectionId ?? null
   if (collectionId !== null && (!normalizeCatalogId(collectionId) || typeof collectionId !== 'string')) throw new Error('Invalid collection filter')
-  return { collectionId: collectionId?.toLowerCase() ?? null, text: query.text, workspaceId: query.workspaceId, cli: query.cli as SessionCli | null, status: query.status, offset: query.offset }
+  const triage = query.triage ?? null
+  if (triage !== null && triage !== 'active' && triage !== 'snoozed' && triage !== 'done') throw new Error('Invalid session triage filter')
+  return { collectionId: collectionId?.toLowerCase() ?? null, triage, text: query.text, workspaceId: query.workspaceId, cli: query.cli as SessionCli | null, status: query.status, offset: query.offset }
 }
 
 export function pageDesktopSessions(rows: DesktopSessionRow[], query: DesktopSessionQuery, archiveError: string | null,
-  stored: SessionCollection[] = [], aliases = new Map<string, string>()): DesktopSessionsPage {
-  const collections = stored.map(item => ({ ...item, sessionIds: [...resolveMembers(item, aliases)] }))
+  archive: Pick<DesktopSessionArchive, 'collections' | 'triage'> = { collections: [] },
+  aliases = new Map<string, string>(), now = Date.now()): DesktopSessionsPage {
+  let nextWakeAt: number | null = null
+  const triage = archive.triage
+  if (triage) {
+    const previous = new Map([...aliases].map(([oldId, id]) => [id, oldId]))
+    rows = rows.map(row => {
+      const entry = triage[row.id] ?? triage[previous.get(row.id) ?? '']
+      if (!entry || snoozeExpired(entry, now)) return row
+      if (entry.state === 'snoozed' && (nextWakeAt === null || entry.wakeAt < nextWakeAt)) nextWakeAt = entry.wakeAt
+      return { ...row, triage: entry }
+    })
+  }
+  const collections = archive.collections.map(item => ({ ...item, sessionIds: [...resolveMembers(item, aliases)] }))
     .sort((a, b) => Number(b.pinned) - Number(a.pinned) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
   const collection = collections.find(item => item.id === query.collectionId)
   const members = collection && new Set(collection.sessionIds)
@@ -239,6 +308,7 @@ export function pageDesktopSessions(rows: DesktopSessionRow[], query: DesktopSes
     if (query.workspaceId !== null && row.workspaceId !== query.workspaceId) return false
     if (query.cli !== null && row.cli !== query.cli) return false
     if (query.status !== null && (row.status === 'closed' ? 'closed' : 'open') !== query.status) return false
+    if (query.triage && query.triage !== (row.triage?.state ?? 'active')) return false
     const text = `${row.title}\n${row.summary}\n${row.workspaceName}\n${row.wsl?.distro ?? ''}\n${row.wsl?.cwd ?? ''}`.toLowerCase()
     return terms.every(term => text.includes(term))
   }).sort((a, b) => Number(a.status === 'closed') - Number(b.status === 'closed')
@@ -251,7 +321,7 @@ export function pageDesktopSessions(rows: DesktopSessionRow[], query: DesktopSes
   const activity = (row: DesktopSessionRow) => row.lastActivityAt ?? row.closedAt ?? 0
   const latest = query.workspaceId && (!query.collectionId || collection) ? matching.reduce<DesktopSessionRow | undefined>(
     (best, row) => row.wsl && !row.openBlocked && (!best || activity(row) > activity(best)) ? row : best, undefined) : undefined
-  return { latestWslId: latest?.id ?? null, collections, collectionId: collection?.id ?? null, unavailable, offset,
+  return { latestWslId: latest?.id ?? null, nextWakeAt, collections, collectionId: collection?.id ?? null, unavailable, offset,
     rows: matching.slice(offset, end), workspaces, previousOffset: offset > 0 ? Math.max(0, offset - PAGE_SIZE) : null,
     nextOffset: end < matching.length ? end : null, archiveError }
 }
