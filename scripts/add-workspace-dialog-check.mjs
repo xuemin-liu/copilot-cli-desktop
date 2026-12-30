@@ -2,7 +2,8 @@
 import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 const out = resolve('test-results/add-workspace-dialog')
@@ -14,7 +15,7 @@ if (!process.versions.electron) {
   const timer = setTimeout(() => child.kill(), 180_000)
   try { assert.equal(await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve) }), 0) }
   finally { clearTimeout(timer) }
-  console.log('PASS: Add workspace owns focus, both workspace types wait for Start a session and Run shows the CLI icons')
+  console.log('PASS: Add workspace owns focus, confirms and cancels clones, waits for Start a session and shows the CLI icons')
 } else {
   const { app, BrowserWindow, dialog, ipcMain } = await import('electron')
   const directory = join(out, `run-${Date.now()}`)
@@ -49,7 +50,7 @@ if (!process.versions.electron) {
     profile.tabs = [{ title: profile.name, lastSessionId: null }]
     await writeDesktopConfig(join(directory, 'userdata', 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id,
       closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
-    await import('../dist/src/main/main.js')
+    const { meetingGitRunner } = await import('../dist/src/main/main.js')
     await app.whenReady()
     let win
     for (let index = 0; index < 600 && !win; index++) { win = BrowserWindow.getAllWindows().find(window => window.webContents.getURL().endsWith('index.html')); if (!win) await delay(100) }
@@ -108,13 +109,13 @@ if (!process.versions.electron) {
     assert.deepEqual(typed, [], 'nothing typed for the dialog reached the session')
 
     const checkRunPicker = async () => {
-      await until('document.querySelector("#new-session-cli").options[3].innerText === "Antigravity CLI (not found)"', 'CLI detection')
+      await until('document.querySelector("#new-session-cli option[value=antigravity]").innerText === "Antigravity CLI (not found)"', 'CLI detection')
       const openPicker = async () => {
         await click('#new-session-cli')
         await until('document.querySelector("#new-session-cli:open")', 'Run picker opens')
       }
       await openPicker()
-      const choices = await ui(`Promise.all([...document.querySelector('#new-session-cli').options].map(async option => {
+      const choices = await ui(`Promise.all([...document.querySelectorAll('#new-session-cli option:not([value=auto])')].map(async option => {
         const style = getComputedStyle(option)
         const icon = new Image()
         icon.src = style.backgroundImage.slice(5, -2)
@@ -180,7 +181,7 @@ if (!process.versions.electron) {
       await ui(`${startButton}.click()`)
       await until('document.querySelector("#new-session-cli")', 'Start a session opens the CLI selector')
       assert.deepEqual(await ui('[...document.querySelector("#new-session-cli").options].map(option => option.value)'),
-        ['copilot', 'claude', 'codex', 'antigravity'])
+        ['auto', 'copilot', 'claude', 'codex', 'antigravity'])
       if (index === 0) await checkRunPicker()
       key('Escape')
       await closed('CLI choice can be cancelled')
@@ -201,6 +202,86 @@ if (!process.versions.electron) {
     await until('document.querySelector("#input-dialog-value").value === "Notes"', 'General name is entered')
     await ui('document.querySelector(".input-dialog").requestSubmit()')
     await checkWorkspace(1, added => { assert.equal(added.name, 'Notes'); assert.equal(added.general, true) })
+
+    // Use the real preload, native-dialog handlers, clone and registration. Only the dialogs and transport are fixtures.
+    const { createGitFixture } = await import('../dist/src/main/fixtures/git-fixture.js')
+    const { localClone } = await import('../dist/src/main/fixtures/workspace-clone.js')
+    const { emptyResult } = await import('../dist/src/main/git-process.js')
+    const git = await createGitFixture()
+    assert.ok(git)
+    const runner = await meetingGitRunner()
+    assert.ok(runner)
+    const run = runner.run
+    const confirm = dialog.showMessageBox
+    const pick = dialog.showOpenDialog
+    try {
+      const bare = join(git.root, 'bare.git')
+      git.plain(git.root, 'clone', '--bare', git.repo('source'), bare)
+      const address = 'https://github.com/owner/repo.git'
+      const target = join(directory, 'repo')
+      let picks = 0, starts = 0
+      const previews = []
+      dialog.showOpenDialog = async () => { picks++; return { canceled: false, filePaths: [directory] } }
+      dialog.showMessageBox = async (_owner, options) => {
+        assert.equal(existsSync(target), false)
+        previews.push(options)
+        return { response: previews.length === 1 ? 0 : 1 }
+      }
+      const release = Promise.withResolvers()
+      runner.run = async options => {
+        if (options.kind === 'network' && ++starts === 1) {
+          await release.promise
+          assert.ok(options.signal.aborted)
+          return emptyResult({ cancelled: true })
+        }
+        return git.runner.run(localClone(options, address, bare))
+      }
+      await open()
+      await ui('Array.from(document.querySelectorAll("input[name=workspace-type]")).at(-1).click()')
+      await until('document.querySelector("#clone-source")', 'clone mode')
+      await click('#clone-source')
+      win.webContents.insertText('gh repo clone owner/repo\nsecond command')
+      const submit = () => ui('document.querySelector(".input-dialog").requestSubmit()')
+      await submit()
+      await until('document.querySelector(".workspace-clone [role=alert]")', 'multiline paste rejected')
+      assert.equal(picks, 0)
+      await ui('document.querySelector("#clone-source").select()')
+      win.webContents.insertText('gh repo clone owner/repo')
+      await until('document.querySelector("#clone-folder").placeholder === "repo"', 'derived repository name')
+      const bounds = await ui(`(() => {
+        const form = document.querySelector('.input-dialog')
+        if (form.scrollWidth > form.clientWidth) throw new Error('Clone form overflows horizontally')
+        const { x, y, width, height } = form.getBoundingClientRect()
+        return { x: Math.floor(x), y: Math.floor(y), width: Math.ceil(width), height: Math.ceil(height) }
+      })()`)
+      await writeFile(join(out, 'clone.png'), (await win.webContents.capturePage(bounds)).toPNG())
+      await submit()
+      await until('document.querySelector("#clone-source:enabled")', 'preview cancelled')
+      assert.equal(starts, 0)
+      assert.equal(previews[0].defaultId, 0)
+      assert.ok(previews[0].detail.includes(address) && previews[0].detail.includes(target))
+      await submit()
+      await until('document.querySelector(".workspace-clone [role=status]")?.textContent.includes("Downloading")', 'clone running')
+      const end = Date.now() + 10_000
+      while (!starts && Date.now() < end) await delay(10)
+      assert.equal(starts, 1)
+      key('Escape')
+      await until('document.querySelector(".workspace-clone [role=status]")?.textContent.includes("Cancelling")', 'waiting for cancellation')
+      release.resolve()
+      await until('document.querySelector("#clone-source:enabled")', 'cancel settled')
+      assert.equal(existsSync(target), false)
+      await submit()
+      await closed('successful clone closes the form')
+      assert.equal(starts, 2)
+      addedWorkspaces.push(await ui('window.copilotDesktop.getState()'))
+      await checkWorkspace(2, added => assert.equal(added.path, target))
+    } finally {
+      runner.run = run
+      dialog.showMessageBox = confirm
+      dialog.showOpenDialog = pick
+      // Electron's Windows rmSync can fail on Git's read-only object files. Use the async retry path.
+      await rm(git.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+    }
 
     await ui('(async()=>{for(const tab of (await window.copilotDesktop.getState()).tabs) await window.copilotDesktop.closeTab(tab.id)})()').catch(() => {})
     await delay(1000); app.exit(0)

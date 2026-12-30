@@ -28,7 +28,7 @@
   box-shadow: 0 20px 70px rgb(0 0 0 / 55%);
 }
 
-.input-dialog:has(.wsl-picker, .wsl-fan-out-preview) {
+.input-dialog:has(.wsl-picker, .wsl-fan-out-preview, .workspace-clone) {
   width: min(540px, 100%);
   max-height: calc(100vh - 32px);
   overflow: auto;
@@ -105,7 +105,7 @@
   color: #b8c0cc;
 }
 
-.input-dialog input {
+.input-dialog input, .workspace-clone textarea {
   width: 100%;
   min-height: 38px;
   padding: 0 10px;
@@ -134,7 +134,7 @@
   font: inherit;
 }
 
-.input-dialog input:focus, .input-dialog select:focus {
+.input-dialog input:focus, .input-dialog select:focus, .workspace-clone textarea:focus {
   border-color: #537de8;
   box-shadow: 0 0 0 2px rgb(83 125 232 / 18%);
 }
@@ -143,6 +143,12 @@
   margin: 9px 0 0;
   color: #ff858d;
 }
+
+.workspace-clone { overflow-wrap: anywhere; }
+.workspace-clone textarea { display: block; resize: vertical; padding: 8px 10px; font: 13px/1.45 var(--font-mono, monospace); }
+.workspace-clone p { margin: 6px 0 12px; font-size: 13px; line-height: 1.45; }
+.workspace-clone #clone-hint { color: #b8c0cc; }
+.workspace-clone [role="status"] { color: #a8ceff; }
 
 .recent-sessions {
   width: min(560px, calc(100vw - 32px));

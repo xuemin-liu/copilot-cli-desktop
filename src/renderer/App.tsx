@@ -42,6 +42,7 @@ import { isSideChatOtherCli, otherCliSideChatWarning } from '../main/side-chat.j
 import { isShortcutModifier, isWindows } from './platform.js'
 import { WslFiles } from './components/WslFiles.js'
 import { WslPicker } from './components/WslPicker.js'
+import { useWorkspaceClone } from './components/WorkspaceClone.js'
 import { workspaceIdentity, workspaceLabel, type WslDistribution } from '../main/wsl-location.js'
 import { isNewTabKey, isReopenKey, tabShortcutOwner } from './tab-shortcuts.js'
 import { bindChatTabSelection, canOpenSessionChat, editChatDraft, chatTabSelected, closeChatTab, dockToggleSendsTools, openChatTab, pruneChatTabs, replayPendingDockShow, setChatTabVisible, type ChatTabs, type ChatToolsInfo } from './session-chat-tabs.js'
@@ -97,8 +98,7 @@ type InputDialog =
   | { kind: 'remote'; workspace: string; location: string; value: string; pending: boolean; error: string | null }
   | { kind: 'fork'; tabId: string; cli?: OtherCli; value: string; sourceSessionId: string; pending: boolean; error: string | null }
   | { kind: 'fan-out'; profileId: string; wsl?: WslFanOutRequest; stopping?: boolean; value: string; count: number; pending: boolean; error: string | null }
-  /** A project folder the person picks next, or a general workspace named here (`value`), whose folder the desktop makes. */
-  | { kind: 'add-workspace'; mode: 'project' | 'general' | 'wsl'; distro?: WslDistribution | undefined; value: string; pending: boolean; error: string | null }
+  | { kind: 'add-workspace'; mode: 'project' | 'general' | 'wsl' | 'clone'; distro?: WslDistribution | undefined; value: string; pending: boolean; error: string | null }
   /** Names a session before it starts; `profileId` null means the active project. */
   | { kind: 'new-session'; profileId: string | null; attachments: boolean; value: string; pending: boolean; error: string | null
       explicitCli?: boolean
@@ -139,6 +139,8 @@ export function App(): JSX.Element {
     void window.copilotDesktop.refreshCliQuotas?.(cli, guid).then((next) => { if (next) setCliQuotas(next) }).catch(() => {})
   }, [])
   const [inputDialog, setInputDialog] = useState<InputDialog | null>(null)
+  const cloning = inputDialog?.kind === 'add-workspace' && inputDialog.mode === 'clone'
+  const clone = useWorkspaceClone(cloning, () => setInputDialog(null))
   const [fileTarget, setFileTarget] = useState<import('../main/wsl-attachments.js').FileTarget | null>(null)
   const pickingImport = useRef(false)
   const [importNotice, setImportNotice] = useState<string | null>(null)
@@ -735,6 +737,10 @@ export function App(): JSX.Element {
         })
     }
     if (inputDialog.kind === 'add-workspace') {
+      if (inputDialog.mode === 'clone') {
+        void clone.submit()
+        return
+      }
       if (inputDialog.mode === 'wsl') {
         if (!inputDialog.distro || !inputDialog.value) return
         setInputDialog({ ...inputDialog, pending: true, error: null })
@@ -861,7 +867,7 @@ export function App(): JSX.Element {
 
   // Install the handler before the form is visible. The native import dialog handles Escape itself.
   const dialogOpen = inputDialog !== null && !importReview
-  const dialogPending = inputDialog?.pending === true
+  const dialogPending = inputDialog?.pending === true || clone.pending
   useLayoutEffect(() => {
     if (!dialogOpen) return
     const handleKeyDown = (event: KeyboardEvent): void => {
@@ -870,11 +876,12 @@ export function App(): JSX.Element {
       if (document.querySelector('#new-session-cli:open')) return
       event.preventDefault()
       event.stopPropagation()
-      if (!dialogPending && !pickingImport.current) setInputDialog(null)
+      if (clone.pending) clone.cancel()
+      else if (!dialogPending && !pickingImport.current) setInputDialog(null)
     }
     document.addEventListener('keydown', handleKeyDown, true)
     return () => document.removeEventListener('keydown', handleKeyDown, true)
-  }, [dialogOpen, dialogPending])
+  }, [dialogOpen, dialogPending, clone.pending, clone.cancel])
 
   useEffect(() => {
     if (!closeConfirm) return
@@ -1212,13 +1219,14 @@ export function App(): JSX.Element {
           <div className="empty-state welcome-state">
             <div className="welcome-mark" aria-hidden="true">C</div>
             <h1>Start with a workspace</h1>
-            <p>Add a project folder or create a general workspace. Start a session when you’re ready.</p>
+            <p>Add a project folder, clone a repository or create a general workspace. Start a session when you’re ready.</p>
             <button type="button" className="primary-button" onClick={openAddWorkspace}>
               Add workspace
             </button>
           </div>
         ) : (
           <>
+          {clone.notice}
           {importNotice && <div className="agent-switch-notice" role="status">
             <span>{importNotice}</span>
             <button type="button" className="icon-button" aria-label="Dismiss import notice" onClick={() => setImportNotice(null)}>×</button>
@@ -1329,22 +1337,28 @@ export function App(): JSX.Element {
               <div className="input-dialog-choices" role="radiogroup" aria-label="Workspace type">
                 <label className="input-dialog-check">
                   {/* This dialog opens without its text field, so the choice takes the focus: otherwise it stays in the terminal. */}
-                  <input type="radio" name="workspace-type" autoFocus checked={inputDialog.mode === 'project'} disabled={inputDialog.pending}
+                  <input type="radio" name="workspace-type" autoFocus checked={inputDialog.mode === 'project'} disabled={dialogPending}
                     onChange={() => setInputDialog({ ...inputDialog, mode: 'project', value: '', distro: undefined, error: null })} />
                   <span><strong>Project folder</strong><small>A folder on this computer that you choose next.</small></span>
                 </label>
                 <label className="input-dialog-check">
-                  <input type="radio" name="workspace-type" checked={inputDialog.mode === 'general'} disabled={inputDialog.pending}
+                  <input type="radio" name="workspace-type" checked={inputDialog.mode === 'general'} disabled={dialogPending}
                     onChange={() => setInputDialog({ ...inputDialog, mode: 'general', value: '', distro: undefined, error: null })} />
                   <span><strong>General</strong><small>For work with no project, like investigating this computer. The app makes a folder for it.</small></span>
                 </label>
                 {isWindows && <label className="input-dialog-check">
-                  <input type="radio" name="workspace-type" checked={inputDialog.mode === 'wsl'} disabled={inputDialog.pending}
+                  <input type="radio" name="workspace-type" checked={inputDialog.mode === 'wsl'} disabled={dialogPending}
                     onChange={() => setInputDialog({ ...inputDialog, mode: 'wsl', value: '', error: null })} />
                   <span><strong>WSL</strong><small>Open a Linux folder and run sessions, terminals and Git in its distribution.</small></span>
                 </label>}
+                <label className="input-dialog-check">
+                  <input type="radio" name="workspace-type" checked={cloning} disabled={dialogPending}
+                    onChange={() => setInputDialog({ ...inputDialog, mode: 'clone', value: '', distro: undefined, error: null })} />
+                  <span><strong>Clone repository…</strong><small>Download a Git repository into a new folder on this computer.</small></span>
+                </label>
               </div>
             )}
+            {clone.fields}
             {inputDialog.kind === 'add-workspace' && inputDialog.mode === 'wsl' && (
               <WslPicker disabled={inputDialog.pending} distro={inputDialog.distro} path={inputDialog.value}
                 change={(distro, value) => setInputDialog(current =>
@@ -1471,7 +1485,7 @@ export function App(): JSX.Element {
               </p>
             )}
             {inputDialog.error && <p className="input-dialog-error" role="alert">{inputDialog.error}</p>}
-            <div className="input-dialog-actions">
+            {cloning ? clone.actions : <div className="input-dialog-actions">
               {inputDialog.kind === 'fan-out' && inputDialog.wsl && inputDialog.pending
                 ? <button type="button" disabled={inputDialog.stopping} onClick={() => {
                   setInputDialog({ ...inputDialog, stopping: true })
@@ -1490,7 +1504,7 @@ export function App(): JSX.Element {
                   ? (inputDialog.mode === 'wsl' ? (inputDialog.error ? 'Retry opening WSL folder' : 'Open WSL folder') : inputDialog.mode === 'general' ? 'Create workspace' : 'Choose folder…')
                   : inputDialog.kind === 'remote' ? 'Connect' : inputDialog.kind === 'fork' ? (inputDialog.cli === 'antigravity' ? 'Fork into new tab' : 'Fork side chat') : inputDialog.kind === 'fan-out' ? `Start ${inputDialog.count} sessions` : inputDialog.kind === 'new-session' ? (inputDialog.attachments ? 'Choose files…' : 'Start session') : 'Rename'}
               </button>
-            </div>
+            </div>}
           </form>
         </div>
       )}

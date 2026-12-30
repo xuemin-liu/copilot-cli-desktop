@@ -1359,13 +1359,32 @@ startup permission, default resume mode, launch profile, and the last set of
 open tabs (title + deterministic session id + session-owned permission on
 current Copilot versions) to restore next time that profile is activated.
 
-**Add workspace** offers a project folder, a **General** workspace and, on Windows, a [WSL workspace](#wsl-workspaces).
+**Add workspace** lets you open a project folder, clone a repository, create a **General** workspace
+or, on Windows, open a [WSL workspace](#wsl-workspaces).
 Choose **General** for work with no project behind it, such as investigating this computer. A general
 workspace needs only a name: the app makes its folder in
 `Documents\Copilot Workspaces`, and you can have as many as the workspace limit
 allows. Git features are hidden for them. When the limit of 20 is reached,
 general workspaces are dropped before projects, and a new general workspace
 never replaces a project.
+
+### Clone a repository
+
+Choose **Add workspace → Clone repository…**. Paste an HTTPS or SSH clone URL such as
+`https://github.com/owner/repo.git`, `git@github.com:owner/repo.git` or `ssh://git@host:2222/team/repo.git`.
+You can also paste `git clone URL` or `gh repo clone owner/repo`. Desktop reads the address only.
+The GitHub shorthand uses HTTPS. Leave out credentials, options, extra arguments and shell commands.
+
+Choose a parent folder on this computer. The new folder defaults to the repository name.
+Review the source and full destination, then choose **Clone**. The destination must be new, even
+if an existing folder is empty. A verified clone appears in the sidebar. Choose **Start a session**
+when you're ready.
+
+Desktop uses local Git and your existing sign-in or SSH key. Use a direct URL without redirects or
+Git address rewrites. If you cancel or the clone fails, check the reported folder for partial files
+before retrying. Desktop leaves those files in place. It skips submodules, hooks and checkout
+filters, so Git LFS files remain pointers. For a WSL project, clone inside your distribution first,
+then open it with **Add workspace → WSL**.
 
 ## WSL workspaces
 
