@@ -50,6 +50,13 @@ test('Linux automatic names verify the live launch and project and keep the wand
   assert.equal(await linuxSessionTitle(cwd, source), 'there')
   await writeFile(history, prompt('hello there') + prompt('Fix login redirects'))
   assert.equal(await linuxSessionTitle(cwd, source, cwd), 'Fix login redirects')
+  const skill = JSON.stringify({ type: 'user', sessionId: source.id, origin: { kind: 'human' }, message: { role: 'user',
+    content: '<command-message>deliver-pr</command-message>\n<command-name>/deliver-pr</command-name>\n<command-args>Fix login redirects</command-args>' } }) + '\n'
+  await writeFile(history, skill)
+  assert.equal(await linuxSessionTitle(cwd, source, cwd), 'Fix login redirects')
+  await writeFile(history, skill + JSON.stringify({ type: 'ai-title', aiTitle: 'Login page redirects in a loop', sessionId: source.id }) + '\n')
+  assert.equal(await linuxSessionTitle(cwd, source, cwd), 'Login page redirects in a loop')
+  assert.equal(await linuxSessionTitle(cwd, source), 'Fix login redirects', 'the wand still reads the requests')
   await assert.rejects(linuxSessionTitle(cwd, source, home))
   await writeFile(session, JSON.stringify({ pid: child.pid, sessionId: randomUUID(), cwd }))
   await assert.rejects(linuxSessionTitle(cwd, source, cwd))

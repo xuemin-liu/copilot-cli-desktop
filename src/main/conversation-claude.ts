@@ -10,6 +10,20 @@ type Entry =
 // start with command-name and stay behind the shared control-message filter.
 const SKILL = /^<command-message>[^<]+<\/command-message>\s*<command-name>(\/[^\s<>]+)<\/command-name>(?:\s*<command-args>([\s\S]*)<\/command-args>)?$/
 
+const trustedSource = (source: unknown): boolean => source === undefined
+  || (typeof source === 'string' && ['typed', 'queued', 'user', 'prompt', 'human', 'cli'].includes(source))
+
+/** A skill the person typed, with its arguments as written. Null for local commands, injected skills and every other record. */
+export function typedSkill(event: RecordFields): { name: string; args: string } | null {
+  const { role, content } = fields(event.message)
+  if (event.type !== 'user' || role !== 'user' || event.isMeta || event.isSidechain || event.isCompactSummary
+    || event.agentId || event.parentToolCallId || event.sourceToolUseID
+    || fields(event.origin).kind !== 'human' || !trustedSource(event.promptSource)
+    || (Array.isArray(content) && content.some(block => fields(block).type === 'tool_result'))) return null
+  const skill = SKILL.exec(parts(content).trim())
+  return skill && { name: skill[1]!, args: skill[2] ?? '' }
+}
+
 function entry(event: RecordFields, uuid: string): Entry {
   const message = fields(event.message)
   const content = message.content
@@ -34,17 +48,15 @@ function entry(event: RecordFields, uuid: string): Entry {
   if (blocks.some(block => block.type === 'tool_result')) return { kind: 'tool' }
   const origin = fields(queued ? attachment.origin : event.origin).kind
   if (queued && (attachment.commandMode !== 'prompt' || origin !== 'human')) return { kind: 'skip' }
-  const source = event.promptSource
-  if ((origin !== undefined && origin !== 'human') || event.sourceToolUseID
-    || (source !== undefined && (typeof source !== 'string' || !['typed', 'queued', 'user', 'prompt', 'human', 'cli'].includes(source)))) {
+  if ((origin !== undefined && origin !== 'human') || event.sourceToolUseID || !trustedSource(event.promptSource)) {
     return { kind: 'boundary' }
   }
   if (event.isMeta) return { kind: queued ? 'boundary' : 'meta' }
   const id = identifier(event.promptId ?? attachment.promptId ?? attachment.uuid) ?? uuid
   if (!queued && text.trimStart().startsWith('<command-message>')) {
-    const skill = SKILL.exec(text.trim())
-    if (origin !== 'human' || !skill?.[1]) return { kind: 'unsupported' }
-    return { kind: 'skill', id, text: skill[2] ? skill[1] + ' ' + skill[2] : skill[1] }
+    const skill = typedSkill(event)
+    if (!skill) return { kind: 'unsupported' }
+    return { kind: 'skill', id, text: skill.args ? skill.name + ' ' + skill.args : skill.name }
   }
   return humanPrompt(text) ? { kind: 'user', text, id } : { kind: 'boundary' }
 }

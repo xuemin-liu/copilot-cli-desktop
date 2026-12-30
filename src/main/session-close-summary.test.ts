@@ -110,6 +110,83 @@ test('Claude titles ignore command records and stay local across a model switch 
   }
 })
 
+test('Claude names a chat from a typed skill or its saved title, but not from local commands', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'claude-title-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const project = join(home, 'projects', 'workspace')
+  await mkdir(project, { recursive: true })
+  const env = { CLAUDE_CONFIG_DIR: home }
+  const launch = { command: 'unused', prefixArgs: [], cwd: home, env, version: null }
+  const signal = AbortSignal.timeout(20_000)
+  const names = async (...entries: unknown[]) => {
+    await writeFile(join(project, id + '.jsonl'), jsonl(...entries))
+    return [await generateSessionTitle('claude', id, launch, signal, true), await generateSessionTitle('claude', id, launch, signal)]
+  }
+  const origin = { kind: 'human' }
+  const record = (content: unknown, extra = {}) => ({ type: 'user', sessionId: id, message: { role: 'user', content }, ...extra })
+  const wrapper = (args?: string) => '<command-message>deliver-pr</command-message>\n<command-name>/deliver-pr</command-name>'
+    + (args === undefined ? '' : '\n<command-args>' + args + '</command-args>')
+  const skill = (args?: string, extra = {}) => record(wrapper(args), { origin, ...extra })
+  const ai = (aiTitle: unknown, sessionId = id) => ({ type: 'ai-title', aiTitle, sessionId })
+  const custom = (customTitle: unknown, sessionId = id) => ({ type: 'custom-title', customTitle, sessionId })
+  const saved = 'Sleep button in session toolbar'
+  const task = 'Fix the login redirect loop'
+
+  assert.deepEqual(await names(skill(task)), ['Fix login redirect', 'Fix login redirect'])
+  assert.deepEqual(await names(record([{ type: 'text', text: wrapper(task) }], { origin, promptSource: 'typed' })), ['Fix login redirect', 'Fix login redirect'])
+  assert.deepEqual(await names(skill(task), ai(saved)), [saved, 'Fix login redirect'], 'the wand still reads the requests')
+  for (const args of [undefined, '', '   ', 'https://example.org/o/r/pull/12', 'docs/plan.md', '#123']) {
+    const [automatic] = await names(skill(args))
+    assert.equal(automatic, null, 'no words: ' + args)
+    assert.equal((await names(skill(args), ai(saved)))[0], saved, 'saved title: ' + args)
+  }
+
+  const excluded = [
+    record('<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>Fix login redirects</command-args>', { origin }),
+    record('<command-name>/effort</command-name>', { origin }),
+    skill(task, { origin: undefined }), skill(task, { origin: { kind: 'agent' } }), skill(task, { promptSource: 'task-notification' }),
+    skill(task, { isMeta: true }), skill(task, { isSidechain: true }), skill(task, { agentId: 'child' }), skill(task, { parentToolCallId: 'call' }),
+    skill(task, { sourceToolUseID: 'call' }), skill(task, { sessionId: randomUUID() }),
+    record([{ type: 'tool_result', content: 'x' }, { type: 'text', text: wrapper(task) }], { origin }),
+  ]
+  for (const entry of excluded) assert.deepEqual(await names(entry, ai(saved)), [null, null], JSON.stringify(entry))
+
+  const request = record(task)
+  for (const [entries, expected] of [
+    [[ai('First title here now'), ai(saved)], saved],
+    [[custom('My own login name'), ai(saved)], 'My own login name'],
+    [[custom('My own login name'), custom('/home/me'), ai(saved)], saved],
+    [[custom('My own login name'), custom(null)], 'Fix login redirect'],
+    [[ai(saved), ai('C:\\Users\\me')], 'Fix login redirect'],
+    [[ai(saved, randomUUID()), custom('Another chat', randomUUID())], 'Fix login redirect'],
+    [[{ ...ai(saved), isSidechain: true }, { ...custom('Helper name'), agentId: 'child' }], 'Fix login redirect'],
+  ] as const) assert.equal((await names(request, ...entries))[0], expected, JSON.stringify(entries))
+  for (const greeting of ['hello there', 'what can you do?', 'hey, how are you?', 'look into why', '谢谢', '123']) {
+    assert.equal((await names(record(greeting), ai(saved)))[0], null, 'waits for real work: ' + greeting)
+    const later = [record(greeting), ai('Friendly greeting'), request, ai('Friendly greeting')]
+    assert.equal((await names(...later))[0], 'Fix login redirect', 'a title made up earlier is not for the task: ' + greeting)
+    assert.equal((await names(...later, ai(saved)))[0], saved, 'a new title after the task is: ' + greeting)
+  }
+  assert.equal((await names(ai(saved), request))[0], saved, 'a title saved just before the first prompt is for it')
+  assert.equal((await names(ai(saved), skill('#123')))[0], saved, 'also for a skill')
+  assert.equal((await names(ai('Friendly greeting'), record('hello there'), request))[0], 'Fix login redirect', 'but not for a later task')
+  assert.equal((await names(record('hello there'), custom('My own login name')))[0], 'My own login name')
+
+  // A rewind leaves the abandoned skill on disk. Only the active branch counts.
+  const node = (entry: object, uuid: string, parentUuid: string | null) => ({ ...entry, uuid, parentUuid })
+  const reply = { type: 'assistant', sessionId: id, message: { role: 'assistant', model: 'claude-opus-4-8', content: 'Done' } }
+  const instructions = record([{ type: 'text', text: 'Add everything to the build' }], { isMeta: true })
+  const abandoned = [node(skill(task), 'a', null), node(instructions, 'b', 'a'), node(reply, 'c', 'b')]
+  assert.deepEqual(await names(...abandoned), ['Fix login redirect', 'Fix login redirect'])
+  assert.equal((await names(...abandoned, ai(saved), node(record('hello there'), 'd', null), node(reply, 'e', 'd')))[0], null)
+  assert.equal((await names(...abandoned, ai(saved), node(record('hello there'), 'd', 'c'), node(reply, 'e', 'd')))[0], saved)
+  const restarted = [node(record('Export the monthly report'), 'd', null), node(reply, 'e', 'd')]
+  assert.equal((await names(...abandoned, ai(saved), ...restarted, ai(saved)))[0], 'Export monthly report', 'the title was for the rewound request')
+  assert.equal((await names(ai(saved), ...abandoned, ...restarted))[0], 'Export monthly report', 'nor for a task after a rewind')
+  assert.equal((await names(node(record('hello there'), 'a', null), ai('Friendly greeting'), node(reply, 'b', 'a'),
+    node(skill('#123'), 'c', 'b'), node(reply, 'd', 'c')))[0], null, 'a greeting title is not for a later skill either')
+})
+
 test('Claude titles keep the main linked goal across a long tool turn and a verification request', async t => {
   const home = await mkdtemp(join(tmpdir(), 'claude-title-'))
   t.after(() => rm(home, { recursive: true, force: true }))

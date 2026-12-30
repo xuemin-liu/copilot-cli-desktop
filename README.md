@@ -197,7 +197,9 @@ handle, only input/output/resize events.
   each. Enter a name in **New session** or leave it blank. A fresh tab starts
   with the project or CLI name. After a useful request finishes, Desktop can
   name the tab once from local chat history, with no extra model call. For
-  Copilot, the tab follows Copilot's own name whenever available. Automatic
+  Copilot, the tab follows Copilot's own name whenever available. For Claude
+  Code, it takes the title Claude saved for the chat if there is one, and a typed
+  skill such as `/deliver-pr fix the login page` counts as a request. Automatic
   titles never type into the terminal. If Desktop misses a quick turn or
   can't verify the history, it waits for a later turn. Restarting ends the
   attempt. This applies to new interactive sessions on the host and in WSL.
