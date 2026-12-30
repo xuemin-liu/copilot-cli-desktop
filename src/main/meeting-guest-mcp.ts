@@ -5,7 +5,7 @@ import { MEETING_ID_PATTERN } from './meeting.js'
 import { MAX_MEETING_REPLY_CHARS } from './meeting-messages.js'
 import { isBlockingHead, isPrReviewRecordId } from './pr-review-limit.js'
 import {
-  cleanGuestName, GUEST_MATERIAL, GUEST_MCP_SERVER_NAME, GUEST_MCP_WAIT_SECONDS, GUEST_STAY_IN_TURN, guestWakeKey, handleGuestRequest, MAX_GUEST_NAME_CHARS, startOutcome,
+  cleanGuestName, GUEST_MATERIAL, GUEST_MCP_SERVER_NAME, GUEST_MCP_WAIT_SECONDS, GUEST_STAY_IN_TURN, guestHandoffRound, guestWakeKey, handleGuestRequest, MAX_GUEST_NAME_CHARS, startOutcome,
   type GuestCommand, type GuestDeps, type GuestMailbox, type GuestSeat,
 } from './meeting-guests.js'
 import { MAX_REVIEWER_ENTRIES } from './reviewer-capacity.js'
@@ -1333,6 +1333,9 @@ export class GuestMcpServer {
     this.changed()
     const end = await watching
     if (end === null) response.destroy()
-    else text(200, guestWatchText(seat, end, this.mailbox.given(seat.id) !== null))
+    else {
+      const handoff = end === 'closed' && guestHandoffRound(seat, this.deps) !== null
+      text(200, guestWatchText(seat, end, this.mailbox.given(seat.id) !== null, handoff))
+    }
   }
 }

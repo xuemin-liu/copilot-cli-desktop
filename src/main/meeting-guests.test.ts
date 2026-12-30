@@ -323,6 +323,7 @@ test('co-work invitations distinguish the work scope for tool and helper attende
     assert.match(invitation, /co-work meeting K7QF/)
     assert.match(invitation, /Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
     assert.match(invitation, /your person must authorize edits/i)
+    assert.match(invitation, /stop polling and retain any handoff/)
     assert.doesNotMatch(invitation, /review only/i)
     if (!toolsOnly) assert.match(invitation, /meeting-guest reply -File/)
   }
@@ -387,6 +388,7 @@ function meeting(maxRounds = 6): {
   const deps: GuestDeps = {
     ready: () => true,
     isOpen: (id) => hub.isOpen(id),
+    coWorkHandoffRound: (id, seatId) => hub.coWorkHandoffRound(id, seatId),
     join: (seat) => { try { hub.join({ tabId: seat.id, title: `${seat.name} (guest)`, folder: null }, seat.meetingId, { role: seat.role }); return null } catch (error) { return (error as Error).message } },
     leave: (seat) => hub.leave(seat.id),
     turnCompleted: (seat, item, reply) => hub.turnCompleted(seat.id, item, reply),
@@ -1579,6 +1581,30 @@ test('a WSL co-work seat belongs to one tab, delivers Linux instructions and sen
   assert.equal(hub.views()[0]?.participants.length, 0)
   assert.equal(mailbox.seatsOf(prompt.id).length, 0)
   assert.equal((await call({ ...prompt, offset: 2048 })).ok, false)
+})
+
+test('a waiting WSL co-work attendee gets helper references until the agreed meeting expires', async () => {
+  const { call, prompt, hub, mailbox, timers } = wslMeeting()
+  await call(prompt)
+  await call({ command: 'next' })
+  await call({ command: 'reply', text: 'Ready for handoff' })
+  hub.join({ tabId: 'second', title: 'Second', folder: null }, prompt.id, { nextRound: true })
+  hub.post('tab-host', 'propose-close', 'Deliver the Linux fix with deliver-pr.', null)
+  const vote = (await call({ command: 'next' })).message
+  assert.match(vote, /show -Name transcript/)
+  await call({ command: 'reply', text: 'AGREE' })
+  const seat = mailbox.seatsOf(prompt.id)[0]!
+  const waiting = call({ command: 'next' })
+  assert.equal(mailbox.waiting(seat.id), true)
+  assert.ok(hub.postAnswer('second', 'AGREE'))
+  const close = (await waiting).message
+  assert.match(close, /^The meeting is closed\..*show -Name post -Round 2.*show -Name transcript/)
+  assert.doesNotMatch(close, /meeting_show|To answer|C:[\\/]/)
+  assert.equal(seat.closed, 'The meeting is closed.')
+  assert.equal(seat.farewell, null)
+  assert.match((await call({ command: 'show', name: 'post', round: 2, offset: 0 })).message, /Linux fix/)
+  timers.advance(hub.nextForgetAt()! - timers.now())
+  assert.equal((await call({ command: 'next' })).message, 'The meeting is closed.')
 })
 
 test('a direct WSL invitation uses the reserved tab and role, blocks other joins, and leaves sharing unapproved', async () => {

@@ -1879,6 +1879,7 @@ export const guestDeps: GuestDeps = {
   ready: () => guestsReady,
   isOpen: (id) => meetingHub.isOpen(id),
   isCoWork: (id) => meetingHub.isCoWork(id),
+  coWorkHandoffRound: (id, seatId) => meetingHub.coWorkHandoffRound(id, seatId),
   isChat: (id) => meetingHub.isChat(id),
   join: (seat, reserved = false) => {
     // A direct join by ID has just created its mailbox seat. Invitations secured their place earlier.
