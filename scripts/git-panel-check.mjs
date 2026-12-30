@@ -85,8 +85,8 @@ if (!process.versions.electron) {
   const env = { ...process.env, GIT_PANEL_CHECK_DIR: directory, GIT_PANEL_CHECK_ARTIFACTS: artifacts }
   delete env.ELECTRON_RUN_AS_NODE
   const flags = process.argv.slice(2).filter(flag => ['--change-navigation', '--worktree-storage', '--cursor-context', '--active-session', '--subscription-recovery', '--wsl-resubscribe', '--refresh-notes'].includes(flag))
-  // The layout checks of the notes compare pixels, which a scaled display would make fractional.
-  const scale = refreshNotes ? ['--force-device-scale-factor=1'] : []
+  // Fractional display scaling can round the exact content sizes these checks request.
+  const scale = !flags.length || refreshNotes || navigationOnly ? ['--force-device-scale-factor=1'] : []
   // In a hidden Linux window Page Down can start a scroll animation that never advances.
   const scroll = !flags.length && process.platform === 'linux' ? ['--disable-smooth-scrolling'] : []
   const child = spawn((await import('electron')).default, [...scale, ...scroll, fileURLToPath(import.meta.url), ...flags], { env, stdio: 'inherit', windowsHide: true })
