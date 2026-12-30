@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { parseCopilotQuotaResult } from './cli-quota-parse.js'
+import type { CliQuotaSnapshot } from './cli-quota-types.js'
 import { UsageLedger } from './usage-ledger.js'
 import { UsageService } from './usage-service.js'
 import { WslReadTimeout, type WslClient } from './wsl-client.js'
@@ -499,4 +500,243 @@ test('a stalled distribution gets one bounded drain across simultaneous tab exit
   await tick()
   assert.equal(calls, 1)
   assert.equal(writes, 0)
+})
+
+// Claude Code and Antigravity have no quota RPC. Linux runs their own usage command, for `limits`.
+const windows = (cli: 'claude' | 'antigravity', remaining = 41): CliQuotaSnapshot => ({
+  cli, installed: true, planLabel: null, source: 'check', provisional: false, updatedAt: new Date().toISOString(),
+  staleReason: null, error: null, windows: [{ id: 'weekly', label: 'Weekly', usedPercent: 100 - remaining, remainingPercent: remaining, resetsAt: null }],
+})
+const told = (cli: 'claude' | 'antigravity', staleReason: 'signed-out' | 'unsupported'): CliQuotaSnapshot =>
+  ({ ...windows(cli), staleReason, windows: [] })
+/** A connection whose Linux worker answers `limits` with `answer`, and counts what it was asked. */
+function limitChannel(target: typeof ubuntu, answer: (cli: string) => unknown) {
+  const asked: string[] = []
+  const linux = channel(target, raw => {
+    const request = raw as unknown as { op: string; cli: string }
+    if (request.op !== 'limits') return null
+    asked.push(request.cli)
+    return answer(request.cli)
+  })
+  return { ...linux, asked }
+}
+const remaining = (service: WslTelemetry, tabId: string) => {
+  const entry = service.entries().find(e => e.tabIds.includes(tabId))
+  return entry && (entry.snapshot.windows[0]?.remainingPercent ?? entry.snapshot.staleReason)
+}
+
+for (const cli of ['claude', 'antigravity'] as const) {
+  test('a live Linux ' + cli + ' session shows what its own usage command reports', async t => {
+    let changes = 0
+    const service = new WslTelemetry(() => null, () => { changes++ })
+    const linux = limitChannel(ubuntu, () => windows(cli))
+    service.setEnabled(true)
+    t.after(service.attach('one', linux.client, cli, null))
+    assert.deepEqual(service.entries().map(e => [e.snapshot.cli, e.refreshing, e.snapshot.staleReason]), [[cli, true, 'unsupported']])
+    await tick()
+    assert.deepEqual(linux.asked, [cli])
+    const [entry] = service.entries()
+    assert.deepEqual([entry?.guid, entry?.name, entry?.tabIds, entry?.refreshing, entry?.snapshot.source, remaining(service, 'one')],
+      [ubuntu.guid, ubuntu.name, ['one'], false, 'check', 41])
+    assert.ok(changes >= 2)
+    // Switching CLI usage off forgets the reading and asks nothing more.
+    service.setEnabled(false)
+    assert.deepEqual(service.entries(), [])
+    await service.refresh(cli)
+    assert.deepEqual(linux.asked, [cli])
+  })
+}
+
+test('several Linux Antigravity tabs share one running check, and only a started connection is asked', async t => {
+  const service = new WslTelemetry(() => null, () => {})
+  let answer!: (value: unknown) => void
+  const linux = limitChannel(ubuntu, () => new Promise(resolve => { answer = resolve }))
+  service.setEnabled(true)
+  const stops = ['one', 'two', 'three', 'four'].map(tab => service.attach(tab, linux.client, 'antigravity', null))
+  t.after(() => stops.forEach(stop => stop()))
+  await tick()
+  // The person asks while the first check runs: that joins it too.
+  const manual = service.refresh('antigravity', true, ubuntu.guid)
+  await tick()
+  assert.deepEqual(linux.asked, ['antigravity'])
+  assert.deepEqual(service.entries().map(e => [e.tabIds, e.refreshing]), [[['one', 'two', 'three', 'four'], true]])
+  // The tab that started the check closes. Its connection goes on, so the check does.
+  stops[0]!()
+  answer(windows('antigravity', 77))
+  await manual
+  assert.deepEqual(linux.asked, ['antigravity'])
+  assert.deepEqual(service.entries().map(e => [e.tabIds, e.refreshing, e.snapshot.windows[0]?.remainingPercent]), [[['two', 'three', 'four'], false, 77]])
+
+  const cold = limitChannel({ ...ubuntu, root: '/cold' }, () => windows('claude'))
+  Object.assign(cold.client, { started: false })
+  service.attach('cold', cold.client, 'claude', null)
+  await service.refresh('claude')
+  assert.deepEqual(cold.asked, [])
+})
+
+test('a Linux Claude Code check on the closed tab\'s connection is replaced by one on the survivor\'s', async t => {
+  const service = new WslTelemetry(() => null, () => {})
+  const late: ((value: unknown) => void)[] = []
+  const first = limitChannel(ubuntu, () => new Promise(resolve => { late.push(resolve) }))
+  const second = limitChannel({ ...ubuntu, root: '/two' }, () => windows('claude', 12))
+  service.setEnabled(true)
+  const stop = service.attach('first', first.client, 'claude', null)
+  t.after(service.attach('second', second.client, 'claude', null))
+  await tick()
+  assert.deepEqual([first.asked.length, second.asked.length], [1, 0], 'the second tab joined the running check')
+  stop()
+  await tick()
+  assert.deepEqual([first.asked.length, second.asked.length], [1, 1], 'not held back by the 60 seconds since the first attempt')
+  assert.equal(remaining(service, 'second'), 12)
+  late[0]!(windows('claude', 99))
+  await tick()
+  assert.equal(remaining(service, 'second'), 12, 'the answer for the closed tab is dropped')
+})
+
+test('Linux Claude Code and Antigravity are checked at a session start, on request and every 15 minutes while a window shows', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.parse('2026-09-01T00:00:00Z') })
+  let changes = 0
+  const service = new WslTelemetry(() => null, () => { changes++ })
+  let reply: unknown = windows('antigravity', 60)
+  const linux = limitChannel(ubuntu, () => reply)
+  service.setEnabled(true)
+  const stops = [service.attach('one', linux.client, 'antigravity', null)]
+  t.after(() => stops.forEach(stop => stop()))
+  const wait = async (ticks: number) => { for (let i = 0; i < ticks; i++) { t.mock.timers.tick(30_000); await tick() } }
+  await tick()
+  assert.equal(linux.asked.length, 1)
+
+  // A second tab within 60 seconds reuses the reading. A later one is a new session start.
+  stops.push(service.attach('two', linux.client, 'antigravity', null))
+  await tick()
+  assert.equal(linux.asked.length, 1)
+  assert.equal(remaining(service, 'two'), 60)
+
+  // The timer leaves the reading alone, without a broadcast, until 15 minutes have passed.
+  const quiet = changes
+  await wait(29)
+  assert.deepEqual([linux.asked.length, changes], [1, quiet])
+  reply = windows('antigravity', 55)
+  await wait(1)
+  assert.equal(linux.asked.length, 2)
+  assert.equal(remaining(service, 'one'), 55)
+
+  stops.push(service.attach('three', linux.client, 'antigravity', null))
+  await tick()
+  assert.equal(linux.asked.length, 2)
+  await wait(3)
+  stops.push(service.attach('four', linux.client, 'antigravity', null))
+  await tick()
+  assert.equal(linux.asked.length, 3, 'a session start more than 60 seconds after the last check asks again')
+
+  // Asking by hand never waits.
+  await service.refresh('antigravity', true, ubuntu.guid)
+  assert.equal(linux.asked.length, 4)
+
+  // No window shows the limits: the timer checks nothing, however long. The check runs when a window is back.
+  service.noteWindowVisibility(false)
+  await wait(70)
+  assert.equal(linux.asked.length, 4)
+  reply = windows('antigravity', 9)
+  service.noteWindowVisibility(true)
+  await tick()
+  assert.equal(linux.asked.length, 5)
+  assert.equal(remaining(service, 'one'), 9)
+  service.noteWindowVisibility(true)
+  await tick()
+  assert.equal(linux.asked.length, 5)
+
+  // A check without an answer leaves no reading and is tried again after 5 minutes, also when it says "unsupported".
+  reply = null
+  await wait(30)
+  assert.equal(linux.asked.length, 6)
+  assert.equal(remaining(service, 'one'), 'unsupported')
+  assert.equal(service.entries()[0]?.snapshot.source, 'none')
+  await wait(9)
+  assert.equal(linux.asked.length, 6)
+  reply = told('antigravity', 'unsupported')
+  await wait(1)
+  assert.equal(linux.asked.length, 7)
+  assert.equal(service.entries()[0]?.snapshot.source, 'check')
+  await wait(29)
+  assert.equal(linux.asked.length, 7)
+  reply = told('antigravity', 'signed-out')
+  await wait(1)
+  assert.equal(linux.asked.length, 8)
+  assert.equal(remaining(service, 'one'), 'signed-out')
+})
+
+test('a Linux limit check goes to another root only when its own refuses the request', async t => {
+  const service = new WslTelemetry(() => null, () => {})
+  let mode: 'null' | 'timeout' | 'refused' = 'null'
+  const preferred = limitChannel(ubuntu, () => {
+    if (mode === 'null') return null
+    throw mode === 'timeout' ? new WslReadTimeout() : new Error('Missing root')
+  })
+  const other = limitChannel({ ...ubuntu, root: '/other' }, () => windows('claude', 30))
+  const codex = limitChannel({ ...ubuntu, root: '/codex' }, () => windows('claude', 1))
+  const rockyTab = limitChannel(rocky, () => windows('claude', 2))
+  service.setEnabled(true)
+  const stops = [service.attach('other', other.client, 'claude', null), service.attach('codex', codex.client, 'codex', null),
+    service.attach('rocky', rockyTab.client, 'antigravity', null), service.attach('preferred', preferred.client, 'claude', null)]
+  t.after(() => stops.forEach(stop => stop()))
+  await tick()
+  const reset = () => { for (const linux of [preferred, other, codex, rockyTab]) linux.asked.length = 0 }
+  for (mode of ['null', 'timeout'] as const) {
+    reset()
+    await service.refresh('claude', true, ubuntu.guid)
+    assert.deepEqual([preferred.asked, other.asked, codex.asked, rockyTab.asked], [['claude'], [], [], []], mode)
+    assert.equal(remaining(service, 'preferred'), 'unsupported', mode)
+  }
+  mode = 'refused'
+  reset()
+  await service.refresh('claude', true, ubuntu.guid)
+  assert.deepEqual([preferred.asked, other.asked, codex.asked, rockyTab.asked], [['claude'], ['claude'], [], []])
+  assert.equal(remaining(service, 'preferred'), 30)
+})
+
+test('Linux limit answers are refused when they are not what that CLI\'s check can say', async t => {
+  const service = new WslTelemetry(() => null, () => {})
+  let reply: unknown
+  const linux = limitChannel(ubuntu, () => reply)
+  const copilot = channel({ ...ubuntu, root: '/copilot' }, request => request.op !== 'quota' ? null
+    : 'check' in request ? { context: 'a'.repeat(64) } : { context: 'a'.repeat(64), snapshot: { ...result(5).snapshot, source: 'check' } })
+  service.setEnabled(true)
+  t.after(service.attach('claude', linux.client, 'claude', null))
+  t.after(service.attach('copilot', copilot.client, 'copilot', id))
+  await tick()
+  assert.equal(service.entries().find(e => e.tabIds.includes('copilot'))?.snapshot.windows.length, 0, 'Copilot still accepts only its RPC')
+  const refused: unknown[] = [
+    { ...windows('claude'), source: 'rpc' }, { ...windows('claude'), source: 'statusline' }, { ...windows('claude'), provisional: true },
+    { ...windows('claude'), staleReason: 'signed-out' }, { ...windows('claude'), windows: [] }, { ...told('claude', 'unsupported'), staleReason: 'error' },
+    { ...windows('claude'), cli: 'antigravity' }, { ...windows('claude'), error: 'Sign in' }, { ...windows('claude'), updatedAt: 'now' },
+    { ...windows('claude'), windows: Array(33).fill(windows('claude').windows[0]) }, 'text', 7,
+  ]
+  for (reply of refused) {
+    await service.refresh('claude', true, ubuntu.guid)
+    assert.deepEqual([service.entries().find(e => e.tabIds.includes('claude'))?.snapshot.source, remaining(service, 'claude')], ['none', 'unsupported'], JSON.stringify(reply))
+  }
+  for (reply of [windows('claude', 3), told('claude', 'signed-out'), told('claude', 'unsupported')]) {
+    await service.refresh('claude', true, ubuntu.guid)
+    assert.equal(service.entries().find(e => e.tabIds.includes('claude'))?.snapshot.source, 'check')
+  }
+})
+
+test('a Linux limit reading goes with its last session and with its connection', async t => {
+  const service = new WslTelemetry(() => null, () => {})
+  const linux = limitChannel(ubuntu, () => windows('antigravity', 20))
+  service.setEnabled(true)
+  const one = service.attach('one', linux.client, 'antigravity', null)
+  const two = service.attach('two', linux.client, 'antigravity', null)
+  await tick()
+  one()
+  assert.equal(remaining(service, 'two'), 20, 'a surviving tab keeps the reading without a new check')
+  two()
+  assert.deepEqual(service.entries(), [])
+  // A new session checks again, also right away.
+  t.after(service.attach('three', linux.client, 'antigravity', null))
+  await tick()
+  assert.equal(linux.asked.length, 2)
+  linux.disconnect()
+  assert.deepEqual(service.entries(), [])
 })

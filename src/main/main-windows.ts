@@ -51,6 +51,7 @@ import {
   settingsPreloadPath,
   tempReviewers,
   writeAppLog,
+  wslTelemetry,
 } from './main.js'
 import {
   cliQuotaService,
@@ -123,25 +124,30 @@ export function createWindow(
   window.on('focus', refreshMenus)
   window.on('focus', () => {
     cliQuotaService?.noteWindowVisibility(true)
+    wslTelemetry.noteWindowVisibility(true)
     if (desktopConfig.activeProfileId) gitService?.requestRefresh(desktopConfig.activeProfileId)
   })
   // A hidden window (tray mode) or a minimized one must not keep running git.
   window.on('hide', () => {
     recomputeGitPause()
     cliQuotaService?.noteWindowVisibility(false)
+    wslTelemetry.noteWindowVisibility(false)
   })
   installGitShortcut(window)
   window.on('minimize', () => {
     recomputeGitPause()
     cliQuotaService?.noteWindowVisibility(false)
+    wslTelemetry.noteWindowVisibility(false)
   })
   window.on('show', () => {
     recomputeGitPause()
     cliQuotaService?.noteWindowVisibility(true)
+    wslTelemetry.noteWindowVisibility(true)
   })
   window.on('restore', () => {
     recomputeGitPause()
     cliQuotaService?.noteWindowVisibility(true)
+    wslTelemetry.noteWindowVisibility(true)
   })
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', (event, targetUrl) => {

@@ -38,8 +38,22 @@ each probe, using file metadata only (Copilot `config.json`, Codex `auth.json`).
 Changes outside those files may only become visible on the next full refresh
 (every five minutes or manually). A refresh keeps the last reading while the
 account file is unchanged. A failed probe clears it and waits for the next full
-refresh or an account file change. Missing account files, unsupported RPCs,
-disconnection and Linux Claude or Antigravity sessions have no live limits.
+refresh or an account file change. Missing account files, unsupported RPCs
+and disconnection leave no live limits.
+
+Live Linux Claude Code and Antigravity sessions have no quota RPC. Desktop runs
+their own usage command in the distribution instead (`claude -p /usage`,
+`agy usage --json`), through the session's connection. This sends no prompt to
+a model. One check is four or five short processes and may take up to 45
+seconds, so it runs when a session starts, when you select **Refresh**, and
+every 15 minutes while a Desktop window is visible. Several sessions of one CLI
+in a distribution share one check and one reading. A check without an answer is
+tried again after five minutes. Desktop does not watch these CLIs' account
+files: after you sign in or switch accounts inside a running session, select
+**Refresh** or wait for the next check. Claude Code older than 2.1.356, and an
+account that uses an API key or another provider, report no limits. The reading
+goes with the last session of that CLI in the distribution.
+
 Windows quota never fills a gap in Linux coverage.
 
 ## Saved data and backups

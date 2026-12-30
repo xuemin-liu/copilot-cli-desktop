@@ -16,10 +16,22 @@ interface Observation {
   /** When the last full probe started, successful or not. */
   attempted?: number
   refreshing: boolean
+  /** The running check of a checked CLI. Everything that would start another one waits for this one. */
+  work?: Promise<void>
 }
+/** Why a checked CLI is looked at: a session started, the 30 second timer, the person asked, or the owner tab closed. */
+type Trigger = 'attach' | 'timer' | 'manual' | 'handoff'
+type CheckedCli = 'claude' | 'antigravity'
 
 const REFRESH_MS = 300_000
+/**
+ * Claude Code and Antigravity have no quota RPC. Their own usage command runs in the distribution instead, as several
+ * short processes, so it runs less often than the RPCs and never twice at once.
+ */
+const CHECK_MS = 900_000
+const CHECK_REUSE_MS = 60_000
 const CONTEXT = /^[0-9a-f]{64}$/
+const checked = (cli: SessionCli): cli is CheckedCli => cli === 'claude' || cli === 'antigravity'
 
 function unavailable(cli: SessionCli): CliQuotaSnapshot {
   return { ...emptyCliQuotaSnapshot(cli, true), staleReason: 'unsupported', error: 'Live limits unavailable in this Linux session.' }
@@ -27,10 +39,15 @@ function unavailable(cli: SessionCli): CliQuotaSnapshot {
 
 function validSnapshot(value: CliQuotaSnapshot, cli: SessionCli): boolean {
   const percent = (v: number | null) => v === null || (Number.isFinite(v) && v >= 0 && v <= 100)
-  return value?.cli === cli && value.source === 'rpc' && value.error === null
+  // A usage command answers with windows, or says why it has none. Nothing it says may pass as a cached reading.
+  const answered = (): boolean => value.provisional === false
+    && (value.staleReason === null ? value.windows.length > 0
+      : (value.staleReason === 'signed-out' || value.staleReason === 'unsupported') && value.windows.length === 0)
+  return value?.cli === cli && value.source === (checked(cli) ? 'check' : 'rpc') && value.error === null
     && typeof value.updatedAt === 'string' && Number.isFinite(Date.parse(value.updatedAt))
     && (value.planLabel === null || typeof value.planLabel === 'string')
     && Array.isArray(value.windows) && value.windows.length <= 32 && JSON.stringify(value).length <= 16384
+    && (!checked(cli) || answered())
     && value.windows.every(w => w && typeof w.id === 'string' && typeof w.label === 'string'
       && percent(w.usedPercent) && percent(w.remainingPercent)
       && (w.resetsAt === null || (typeof w.resetsAt === 'string' && Number.isFinite(Date.parse(w.resetsAt))))
@@ -45,6 +62,7 @@ export class WslTelemetry {
   private readonly quotas = new Map<string, Observation>()
   private timer?: NodeJS.Timeout
   private enabled = false
+  private visible = true
 
   constructor(private readonly ledger: () => Ledger | null, private readonly changed: () => void) {}
 
@@ -67,7 +85,7 @@ export class WslTelemetry {
       void this.refresh(undefined, false)
     }, 30_000).unref()
     void this.collect(client)
-    void this.probe(session, true)
+    void (checked(cli) ? this.check(session, 'attach') : this.probe(session, true))
     return finish
   }
 
@@ -181,18 +199,41 @@ export class WslTelemetry {
 
   private key(s: LiveSession): string { return s.client.target.guid + ':' + s.cli }
 
+  /**
+   * The timer does not check Claude Code or Antigravity while no window shows their limits. Copilot and Codex keep
+   * their timer. A check that came due while hidden runs when a window shows again.
+   */
+  noteWindowVisibility(visible: boolean): void {
+    if (this.visible === visible) return
+    this.visible = visible
+    if (visible) for (const cli of ['claude', 'antigravity'] as const) void this.refresh(cli, false)
+  }
+
   private invalidate(s: LiveSession): void {
     const key = this.key(s)
     const observed = this.quotas.get(key)
     if (observed?.owner === s) {
-      this.quotas.delete(key)
       const replacement = [...this.live].find(other => this.key(other) === key && other.client.started)
+      if (checked(s.cli) && replacement && s.client.started) {
+        if (replacement.client === s.client) {
+          // The same connection goes on: a running check stays the one check, and its answer goes to the survivor.
+          observed.owner = replacement
+        } else {
+          // A check through the closed tab's connection is dropped. The survivor asks again through its own.
+          this.quotas.set(key, { owner: replacement, snapshot: observed.snapshot, refreshing: false,
+            ...(observed.attempted === undefined ? {} : { attempted: observed.attempted }) })
+          if (observed.refreshing) void this.check(replacement, 'handoff')
+        }
+        this.changed()
+        return
+      }
+      this.quotas.delete(key)
       if (replacement && s.client.started) {
         // Closing one tab says nothing about the account. Hand the reading over as a new observation, so a reply
         // still on its way to the closed tab is dropped, and confirm the account through the surviving tab.
         this.quotas.set(key, { ...observed, owner: replacement, refreshing: false })
         void this.probe(replacement, observed.refreshing)
-      } else if (replacement) void this.probe(replacement, true)
+      } else if (replacement) void (checked(s.cli) ? this.check(replacement, 'handoff') : this.probe(replacement, true))
     }
     this.changed()
   }
@@ -210,8 +251,63 @@ export class WslTelemetry {
     await Promise.all([...groups.values()].map(s => this.probe(s, force)))
   }
 
+  /**
+   * Asks Claude Code or Antigravity in Linux what it has left, through a live session's own connection. Nothing here
+   * opens a connection: `started` is read in the same turn as each request.
+   */
+  private check(owner: LiveSession, trigger: Trigger): Promise<void> {
+    const { cli, client } = owner
+    if (!this.enabled || !checked(cli) || !client.started || !this.live.has(owner)) return Promise.resolve()
+    const key = this.key(owner)
+    const previous = this.quotas.get(key)
+    const joined = (work = Promise.resolve()): Promise<void> => {
+      // A tab that joins is listed with the reading at once.
+      if (trigger === 'attach') this.changed()
+      return work
+    }
+    if (previous?.refreshing && previous.work && trigger !== 'handoff') return joined(previous.work)
+    const age = previous?.attempted === undefined ? Infinity : Date.now() - previous.attempted
+    // A failed check left no reading, so it is tried again as soon as a failed quota probe is.
+    const interval = previous?.snapshot.source === 'check' ? CHECK_MS : REFRESH_MS
+    const due = trigger === 'manual' || trigger === 'handoff' || (trigger === 'attach' ? age >= CHECK_REUSE_MS : this.visible && age >= interval)
+    if (!due) return joined()
+    const current: Observation = { owner, snapshot: previous?.snapshot ?? unavailable(cli), refreshing: true, attempted: Date.now() }
+    this.quotas.set(key, current)
+    this.changed()
+    const valid = () => this.quotas.get(key) === current && current.owner.client.started && this.live.has(current.owner)
+    const alternatives = this.alternatives(client.target.guid, new Set([client]), cli)
+    return current.work = (async () => {
+      try {
+        while (valid()) {
+          try {
+            const answer = await current.owner.client.call({ op: 'limits', cli })
+            if (!valid()) return
+            // No answer is final for this attempt: Linux already waited as long as a check may take.
+            current.snapshot = answer && validSnapshot(answer, cli) ? answer : unavailable(cli)
+            return
+          } catch (error) {
+            if (!valid()) return
+            // Only a request this root refused goes on to another root, never to another CLI.
+            const next = error instanceof WslReadTimeout ? undefined : alternatives.next().value
+            if (next) {
+              current.owner = next
+              continue
+            }
+            current.snapshot = unavailable(cli)
+            return
+          }
+        }
+      } finally {
+        current.refreshing = false
+        delete current.work
+        if (valid()) this.changed()
+      }
+    })()
+  }
+
   private async probe(owner: LiveSession, force: boolean): Promise<void> {
     const { cli, client } = owner
+    if (checked(cli)) return this.check(owner, force ? 'manual' : 'timer')
     if (!this.enabled || !client.started || !this.live.has(owner)) return
     const key = this.key(owner)
     const previous = this.quotas.get(key)
