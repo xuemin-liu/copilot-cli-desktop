@@ -48,6 +48,7 @@ import {
   catalogNativeKey,
   closeBinding,
   type ClosedDesktopSession,
+  type CloseIntent,
   type DesktopSessionArchive,
   type DesktopSessionRow,
   type DesktopSessionsPage,
@@ -57,6 +58,9 @@ import {
   readDesktopSessionArchive,
   readDesktopSessionQuery,
   type RecentClose,
+  recordDesktopSessionClose,
+  sessionTriageForAction,
+  snoozeExpired,
 } from './desktop-session-catalog.js'
 import { readRestoredTabs } from './desktop-config.js'
 import { copilotSessionRoot } from './session-fork.js'
@@ -177,7 +181,22 @@ export function desktopSessionArchive(): DesktopSessionArchive {
 
 export function editDesktopSessionArchive(): DesktopSessionArchive {
   const archive = desktopSessionArchive()
-  return { ...archive, summaries: { ...archive.summaries } }
+  return { ...archive, summaries: { ...archive.summaries }, ...(archive.triage ? { triage: { ...archive.triage } } : {}) }
+}
+
+export function archiveSessionClose(row: ClosedDesktopSession, tabId: string, intent?: CloseIntent): DesktopSessionArchive {
+  const archive = editDesktopSessionArchive()
+  const native = closedNativeKey(row)
+  // A final scan can change the catalog ID. Only the live tab ID identifies the closing tab.
+  const others = new Set<string>()
+  if (native && archive.triage) {
+    for (const entry of openCatalogSessions()) {
+      if (entry.kind === 'live' && entry.tab.id === tabId) continue
+      if (openNativeKey(entry) === native) others.add(entry.id)
+    }
+  }
+  recordDesktopSessionClose(archive, row, intent, others)
+  return archive
 }
 
 export async function closedCatalogSession(tab: DesktopSessionTab, sessionId: string | null, processCwd: string | null | undefined,
@@ -384,7 +403,9 @@ export function listDesktopSessions(filter: unknown): DesktopSessionsPage {
   try { archive = desktopSessionArchive() }
   catch (error) { archiveError = error instanceof Error ? error.message : String(error) }
   const { rows, aliases } = catalogRows(archive)
-  return pageDesktopSessions(rows, query, archiveError, archive.collections, aliases)
+  const now = Date.now()
+  void retireElapsedSnoozes(archive, now)
+  return pageDesktopSessions(rows, query, archiveError, archive, aliases, now)
 }
 
 export function openNativeKey(entry: OpenCatalogSession) {
@@ -428,31 +449,116 @@ function catalogRows(archive: DesktopSessionArchive) {
   return { rows, aliases, allOpen }
 }
 
-export async function editSessionCollection(action: CollectionAction): Promise<void> {
+function saveCatalogIdentity(entry: OpenCatalogSession): void {
+  if (entry.kind === 'saved' && !entry.profile.wsl && isAmbiguousUnboundReviewerTabForProfile(localFolder(entry.profile), entry.tab, copilotSessionRoot(process.env))) {
+    throw new Error('This saved tab may be a legacy reviewer session.')
+  }
+  // A legacy tab may have received its first catalog UUID when the list was read.
+  // Include that UUID in this same write, including partially restored profiles.
+  writeProfileTabsIntoConfig()
+  if (!entry.profile.tabs.some(tab => tab.catalogId === entry.id)) throw new Error('Wait for this session to finish loading.')
+}
+
+async function persistCatalogEdit(edit: (archive: DesktopSessionArchive) => void): Promise<void> {
   let previous: unknown
   let updated: DesktopSessionArchive | undefined
   await persistConfig(() => {
     const archive = editDesktopSessionArchive()
-    const { rows, aliases, allOpen } = catalogRows(archive)
-    const eligible = new Set(rows.map(row => row.id))
-    archive.collections = editCollections(archive.collections, action, eligible, aliases)
-    if (action.type === 'add') {
-      const entry = allOpen.find(row => row.id === action.sessionId)
-      if (entry) {
-        if (entry.kind === 'saved' && !entry.profile.wsl && isAmbiguousUnboundReviewerTabForProfile(localFolder(entry.profile), entry.tab, copilotSessionRoot(process.env))) {
-          throw new Error('This saved tab may be a legacy reviewer session.')
-        }
-        // A legacy tab may have received its first catalog UUID when the list was read.
-        // Include that UUID in this same write, including partially restored profiles.
-        writeProfileTabsIntoConfig()
-        if (!entry.profile.tabs.some(tab => tab.catalogId === entry.id)) throw new Error('Wait for this session to finish loading.')
-      }
-    }
+    edit(archive)
     previous = desktopConfig.sessionArchive
     desktopConfig.sessionArchive = updated = archive
   }, () => {
     if (updated && desktopConfig.sessionArchive === updated) desktopConfig.sessionArchive = previous
   })
+}
+
+export async function editSessionCollection(action: CollectionAction): Promise<void> {
+  await persistCatalogEdit(archive => {
+    const { rows, aliases, allOpen } = catalogRows(archive)
+    const eligible = new Set(rows.map(row => row.id))
+    archive.collections = editCollections(archive.collections, action, eligible, aliases)
+    if (action.type === 'add') {
+      const entry = allOpen.find(row => row.id === action.sessionId)
+      if (entry) saveCatalogIdentity(entry)
+    }
+  })
+}
+
+export async function setSessionTriage(id: string, action: unknown): Promise<void> {
+  await persistCatalogEdit(archive => {
+    if (shuttingDown()) throw new Error('Desktop is closing.')
+    const value = sessionTriageForAction(action, Date.now())
+    const { rows, allOpen } = catalogRows(archive)
+    if (rows.filter(row => row.id === id).length !== 1) throw new Error('That session is no longer available.')
+    const open = allOpen.find(row => row.id === id)
+    if (open) saveCatalogIdentity(open)
+    const native = open && openNativeKey(open)
+    const triage = archive.triage ??= {}
+    // Clear stale aliases even when a second open tab currently prevents inheritance.
+    // Its own catalog entry must never be changed by this edit.
+    const openIds = new Set(allOpen.map(row => row.id))
+    const retained = new Set(archive.closed.map(row => row.id))
+    for (const row of archive.closed) {
+      if (native && closedNativeKey(row) === native && !openIds.has(row.id)) delete triage[row.id]
+    }
+    for (const tab of tabsState.tabs) if (tab.catalogId) retained.add(tab.catalogId)
+    for (const profile of desktopConfig.profiles) {
+      for (const tab of profile.tabs) if (tab.catalogId) retained.add(tab.catalogId)
+    }
+    for (const tabs of unrestoredProfileTabs.values()) {
+      for (const tab of tabs) if (tab.catalogId) retained.add(tab.catalogId)
+    }
+    for (const key of Object.keys(triage)) if (!retained.has(key)) delete triage[key]
+    if (value) triage[id] = value
+    else delete triage[id]
+  })
+  scheduleSessionWake()
+}
+
+let retiringSnoozes = false
+async function retireElapsedSnoozes(archive: DesktopSessionArchive, now: number): Promise<void> {
+  if (!archive.triage || retiringSnoozes || configWritesBlocked || shuttingDown()
+    || !Object.values(archive.triage).some(entry => snoozeExpired(entry, now))) return
+  retiringSnoozes = true
+  // Reads already project elapsed entries as Active, even during recovery or after a disk failure.
+  // Throwing inside the queued change skips the write if another edit won the race.
+  const nothingDue = new Error('No elapsed snoozes to retire.')
+  try {
+    await persistCatalogEdit(current => {
+      if (!current.triage || shuttingDown()) throw nothingDue
+      const at = Date.now()
+      let changed = false
+      for (const [id, entry] of Object.entries(current.triage)) {
+        if (!snoozeExpired(entry, at)) continue
+        delete current.triage[id]
+        changed = true
+      }
+      if (!changed) throw nothingDue
+    })
+  } catch (error) {
+    if (error !== nothingDue) return // A later catalog read can retry a failed write.
+  } finally {
+    retiringSnoozes = false
+  }
+  // Another deadline may have passed while the preceding write was in flight.
+  scheduleSessionWake()
+}
+
+let wakeTimer: NodeJS.Timeout | undefined
+/** Keep the stored archive current even when Sessions is closed. Never start or resume a CLI. */
+export function scheduleSessionWake(): void {
+  clearTimeout(wakeTimer)
+  if (configWritesBlocked || shuttingDown()) return
+  let archive: DesktopSessionArchive
+  try { archive = desktopSessionArchive() } catch { return }
+  if (!archive.triage) return
+  const now = Date.now()
+  void retireElapsedSnoozes(archive, now)
+  let next = Infinity
+  for (const entry of Object.values(archive.triage)) {
+    if (entry.state === 'snoozed' && entry.wakeAt > now) next = Math.min(next, entry.wakeAt)
+  }
+  if (next < Infinity) wakeTimer = setTimeout(scheduleSessionWake, Math.min(next - now, 2_147_483_647)).unref()
 }
 
 export function requireCollectionMember(collectionId: string, id: string): void {

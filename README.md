@@ -174,6 +174,14 @@ handle, only input/output/resize events.
   or narrow it by workspace, CLI or status. **Pin** keeps it at the top of the panel. Removing a member or
   deleting a collection keeps the sessions and their permissions intact. Collections are stored locally.
   Older versions may discard collections when saving the session archive after a downgrade.
+- In **Sessions**, choose **Active** in the triage filter to focus on work you want to see now.
+  The default **All triage states** also includes **Snoozed** and **Done** across workspaces.
+  **Snooze…** for 15 minutes, one hour or tomorrow at 9 AM local time. The row shows the exact
+  wake time. It becomes Active then, even after a restart. Choose **Wake now** to bring it back sooner.
+  **Mark as done** is reversible with **Mark active**. These actions only change the list. They leave
+  processes, tabs, drafts, schedules, history and collections alone, even for unavailable workspaces.
+  Live sessions needing attention appear above the filters. **Needs you** and pending approvals stay available.
+  Triage is saved locally. Older versions may discard it when they save the session archive.
 - **Recent open sessions** (sidebar **⋯** menu or **Ctrl+Tab**, including on macOS) selects the previous session
   across workspaces. Use **Ctrl+Tab**, **Ctrl+Shift+Tab** or the arrow keys to cycle, **Enter** to switch or
   **Esc** to cancel. Previewing a dormant session leaves it asleep.

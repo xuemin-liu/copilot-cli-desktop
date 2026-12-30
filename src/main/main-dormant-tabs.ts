@@ -25,7 +25,6 @@ import type { PerCliConfig } from './agent-cli-settings.js'
 import {
   type ClosedDesktopSession,
   type CloseIntent,
-  recordDesktopSessionClose,
 } from './desktop-session-catalog.js'
 import { copilotSessionRoot } from './session-fork.js'
 import { storedSessionCwd } from './session-catalog.js'
@@ -67,7 +66,7 @@ import {
   unverifiedSwitchSources,
 } from './main-other-cli.js'
 import { desktopCatalogId } from './main-close-summary.js'
-import { editDesktopSessionArchive } from './main-session-catalog.js'
+import { archiveSessionClose } from './main-session-catalog.js'
 import { switchRecipients } from './main-agent-switch.js'
 import {
   dormantFolderReads,
@@ -424,9 +423,7 @@ export function startDormantTab(tabId: string): Promise<void> {
 // Closing a live process must still remove the tab in memory during recovery.
 export async function saveClosedSessionArchive(row: ClosedDesktopSession, tabId: string, intent?: CloseIntent): Promise<void> {
   await persistConfig(() => {
-    const archive = editDesktopSessionArchive()
-    recordDesktopSessionClose(archive, row, intent)
-    desktopConfig.sessionArchive = archive
+    desktopConfig.sessionArchive = archiveSessionClose(row, tabId, intent)
     setTabsState(closeTab(tabsState, tabId))
     writeProfileTabsIntoConfig()
   }, undefined, 'memory')

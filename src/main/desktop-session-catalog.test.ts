@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os'
 import test from 'node:test'
 import { normalizeDesktopConfig, readRestoredTabs } from './desktop-config.js'
 import { collectionAliases, editCollections, resolveMembers } from './session-collections.js'
-import { normalizeSessionSummary, pageDesktopSessions, readDesktopSessionArchive, readDesktopSessionQuery,
-  recordDesktopSessionClose, type ClosedDesktopSession, type DesktopSessionRow } from './desktop-session-catalog.js'
+import { catalogNativeKey, normalizeSessionSummary, pageDesktopSessions, readDesktopSessionArchive, readDesktopSessionQuery,
+  recordDesktopSessionClose, sessionTriageForAction, type ClosedDesktopSession, type DesktopSessionRow } from './desktop-session-catalog.js'
 
 function entry(title: string): ClosedDesktopSession {
   return {
@@ -13,6 +13,92 @@ function entry(title: string): ClosedDesktopSession {
     tab: { title, lastSessionId: null }, closedAt: Date.now(),
   }
 }
+
+test('triage uses elapsed minutes and a local morning across DST, and rejects invalid presets and archive entries', t => {
+  const original = process.env.TZ
+  t.after(() => {
+    if (original === undefined) delete process.env.TZ
+    else process.env.TZ = original
+  })
+  process.env.TZ = 'America/Chicago'
+  const now = new Date(2026, 2, 7, 9).getTime()
+  assert.deepEqual(sessionTriageForAction('15m', now), { state: 'snoozed', wakeAt: now + 900_000 })
+  assert.deepEqual(sessionTriageForAction('1h', now), { state: 'snoozed', wakeAt: now + 3_600_000 })
+  assert.deepEqual(sessionTriageForAction('tomorrow', now), { state: 'snoozed', wakeAt: now + 23 * 3_600_000 })
+  const fall = new Date(2026, 9, 31, 9).getTime()
+  assert.deepEqual(sessionTriageForAction('tomorrow', fall), { state: 'snoozed', wakeAt: fall + 25 * 3_600_000 })
+  assert.throws(() => sessionTriageForAction({ wakeAt: 1 }, now), /Invalid/)
+  const id = randomUUID()
+  const read = (triage: unknown) => readDesktopSessionArchive({ version: 1, summaries: {}, closed: [], triage }, readRestoredTabs)
+  const done = { state: 'done' }
+  const snoozed = { state: 'snoozed', wakeAt: now }
+  const valid = { [id]: done, [randomUUID()]: snoozed }
+  assert.deepEqual(read(valid).triage, valid)
+  for (const bad of [null, [], { wrong: done }, { [id]: null }, { [id]: { state: 'active' } }, { [id]: { ...done, wakeAt: 1 } },
+    ...[0, -1, '123', null, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER].map(wakeAt => ({ [id]: { ...snoozed, wakeAt } }))]) {
+    assert.throws(() => read(bad), /kept/)
+  }
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  assert.equal(readDesktopSessionQuery(query).triage, null)
+  assert.throws(() => readDesktopSessionQuery({ ...query, triage: 'closed' }), /triage filter/)
+})
+
+test('triage filters before paging and WSL Continue, and the next deadline includes hidden rows', () => {
+  const rows: DesktopSessionRow[] = Array.from({ length: 83 }, (_, i) => ({
+    id: randomUUID(), title: 'Plan', workspaceId: 'p1', workspaceName: 'Project', cli: 'copilot',
+    wsl: { distro: 'Ubuntu', cwd: '/project' }, status: 'closed', lastActivityAt: i, closedAt: 100 - i, summary: '', openBlocked: null,
+  }))
+  const earliest = rows[81]!, latest = rows[82]!
+  const archive = { collections: [], triage: {
+    [earliest.id]: { state: 'snoozed' as const, wakeAt: 2000 }, [latest.id]: { state: 'done' as const },
+  } }
+  const query = readDesktopSessionQuery({ text: 'plan', workspaceId: 'p1', cli: null, status: 'closed', offset: 0 })
+  const page = (triage: 'done' | 'snoozed' | 'active' | null, now: number) =>
+    pageDesktopSessions(rows, { ...query, triage }, null, archive, new Map(), now)
+  assert.equal(page(null, 1999).rows.length, 80)
+  assert.equal(page('done', 1999).nextWakeAt, 2000)
+  assert.equal(page('active', 1999).latestWslId, rows[80]!.id)
+  assert.deepEqual(page('snoozed', 1999).rows.map(row => row.id), [earliest.id])
+  assert.equal(page('snoozed', 2000).rows.length, 0)
+  assert.equal(page('active', 2000).latestWslId, earliest.id)
+  assert.equal(page('done', 2001).latestWslId, latest.id)
+  assert.equal(page('active', 2001).nextWakeAt, null)
+  assert.equal(earliest.triage, undefined)
+})
+
+test('triage follows a unique History alias but cannot leak to a competing open tab on close or fallback', () => {
+  const first = entry('Same')
+  first.tab.lastSessionId = randomUUID()
+  const native = catalogNativeKey(first.tab)!
+  const next = { ...first, id: randomUUID() }
+  const other = randomUUID()
+  const archive = readDesktopSessionArchive(undefined, readRestoredTabs)
+  recordDesktopSessionClose(archive, first)
+  archive.triage = { [first.id]: { state: 'done' } }
+  const query = readDesktopSessionQuery({ text: '', workspaceId: null, cli: null, status: null, offset: 0 })
+  const state = (...ids: string[]) => {
+    const rows = ids.map(id => ({ id, title: 'Same', workspaceId: 'project', workspaceName: 'Project', cli: 'copilot' as const,
+      status: 'running' as const, lastActivityAt: 1, closedAt: null, summary: '', openBlocked: null }))
+    const aliases = collectionAliases(new Map(ids.map(id => [id, native])), new Map(archive.closed.map(row => [row.id, native])))
+    return pageDesktopSessions(rows, query, null, archive, aliases).rows.map(row => row.triage?.state ?? 'active')
+  }
+  assert.deepEqual(state(next.id), ['done'])
+  assert.deepEqual(state(next.id, other), ['active', 'active'])
+  recordDesktopSessionClose(archive, next, undefined, new Set([other]))
+  assert.deepEqual(archive.triage, {})
+  assert.deepEqual(state(other), ['active'])
+  archive.triage[next.id] = { state: 'done' }
+  recordDesktopSessionClose(archive, next, undefined, new Set([other]))
+  recordDesktopSessionClose(archive, next, undefined, new Set([other]))
+  assert.deepEqual(state(other), ['active'], 'same-ID close cannot lend Done to the other tab')
+  archive.triage[next.id] = { state: 'done' }
+  recordDesktopSessionClose(archive, first)
+  recordDesktopSessionClose(archive, first)
+  assert.deepEqual(archive.triage, { [first.id]: { state: 'done' } })
+  archive.triage[first.id] = { state: 'snoozed', wakeAt: 1 }
+  recordDesktopSessionClose(archive, next)
+  assert.deepEqual(archive.triage, {})
+})
 
 test('a Windows history row with a WSL share stays readable alongside later closes', { skip: process.platform !== 'win32' }, () => {
   const archive = readDesktopSessionArchive(undefined, readRestoredTabs)
@@ -173,14 +259,14 @@ test('collection selection precedes paging, composes with filters and keeps unav
   const first = { id: randomUUID(), name: 'A', pinned: false, sessionIds: [rows[0]!.id, rows[4]!.id, missing] }
   const pinned = { ...first, id: randomUUID(), name: 'Z', pinned: true }
   const query = readDesktopSessionQuery({ collectionId: first.id, offset: 80, text: 'plan 4', status: 'closed', cli: 'claude', workspaceId: 'project' })
-  const page = pageDesktopSessions(rows, query, null, [first, pinned])
+  const page = pageDesktopSessions(rows, query, null, { collections: [first, pinned] })
   assert.deepEqual(page.rows, [rows[4]])
   assert.equal(page.offset, 0)
   assert.equal(page.collections[0]?.id, pinned.id)
   assert.deepEqual(page.unavailable, [missing])
   assert.deepEqual(editCollections([first], { type: 'remove', id: first.id, sessionId: missing }, new Set(), new Map())[0]?.sessionIds,
     [rows[0]!.id, rows[4]!.id])
-  assert.equal(pageDesktopSessions(rows, query, null, []).collectionId, null)
+  assert.equal(pageDesktopSessions(rows, query, null).collectionId, null)
   assert.throws(() => readDesktopSessionQuery({ ...query, collectionId: 'missing' }), /filter/)
 })
 
