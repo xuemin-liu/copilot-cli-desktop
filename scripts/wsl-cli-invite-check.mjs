@@ -178,7 +178,11 @@ if (!process.versions.electron) {
   try {
     const launch = node(serveModel, cli, base + '/model.log', POST, REPLY)
     model = spawn(launch.file, launch.args, { cwd: launch.cwd, env: launch.env, windowsHide: true })
-    const listening = String((await once(model.stdout, 'data', { signal: AbortSignal.timeout(15_000) }))[0]).trim()
+    // A stand-in that exits first closes its output without data, and the timer alone does not keep Node running.
+    const listening = String((await Promise.race([
+      once(model.stdout, 'data', { signal: AbortSignal.timeout(15_000) }),
+      once(model, 'exit').then(([code]) => { throw Error('The stand-in model exited early: ' + code) }),
+    ]))[0]).trim()
     assert.match(listening, /^\d+$/)
     linux('setup', cli, base, process.env.WSL_CHECK_CLI ?? '', listening, KEY)
     const env = { ...process.env }
