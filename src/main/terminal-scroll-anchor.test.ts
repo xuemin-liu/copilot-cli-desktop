@@ -294,6 +294,62 @@ test('after widening, a matching row still on the live screen waits for more out
   assert.match(first(), /^line 285 /)
 })
 
+test('a key can look unique until the second copy arrives in a later chunk', async t => {
+  const clock = manualFrames()
+  const { term, write, first } = setup(t, { cols: 120, clock })
+  const rows = Array.from({ length: 1400 }, (_, i) => {
+    const copy = i >= 1150 ? i - 1150 : i - 700
+    if (copy >= 0 && copy < 40) return label(i) + 'copy ' + copy + ' run step'.repeat(4)
+    return label(i) + (i < 1000 ? 'row' + i : line(i) + 'more output '.repeat(3))
+  })
+  await write(rows.join('\r\n'))
+  term.scrollToLine(1150 - (rows.length - term.buffer.active.length))
+  assert.equal(first(), rows[1150])
+  await write(CLEAR + rows.slice(0, 1050).join('\r\n'))
+  clock.advance()
+  for (let from = 1050; from < rows.length; from += 50) {
+    await write('\r\n' + rows.slice(from, from + 50).join('\r\n'))
+    clock.advance()
+  }
+  assert.equal(first(), rows[1150])
+})
+
+test('a periodic prefix cannot displace a reader as whole periods scroll off', async t => {
+  const clock = manualFrames()
+  const { term, write, first, settle } = setup(t, { cols: 80, scrollback: 300, clock })
+  const rows = Array.from({ length: 350 }, (_, i) => label(i) + toolRow(i))
+  await write(rows.slice(0, 330).join('\r\n'))
+  term.scrollToLine(143)
+  term.resize(120, 30)
+  clock.advance()
+  assert.equal(first(), rows[143])
+  // One new row arrives before the first scan. Three more bring back the exact prefix.
+  await write(CLEAR + rows.slice(0, 331).join('\r\n'))
+  clock.advance()
+  assert.equal(first(), rows[143])
+  for (let from = 331; from < rows.length; from += 3) {
+    await write('\r\n' + rows.slice(from, from + 3).join('\r\n'))
+    clock.advance()
+    assert.equal(first(), rows[143])
+  }
+  await settle()
+  assert.equal(first(), rows[143])
+})
+
+test('a periodic run in a full buffer still waits for a distinct prompt', async t => {
+  const clock = manualFrames()
+  const { term, write, first } = setup(t, { cols: 120, scrollback: 300, clock })
+  const rows = Array.from({ length: 350 }, (_, i) => label(i) + toolRow(i))
+  await write(rows.join('\r\n') + '\r\ninitial prompt same length')
+  term.scrollToLine(260 - 21)
+  assert.equal(first(), rows[260])
+  await write(CLEAR + rows.join('\r\n'))
+  clock.advance()
+  await write('\r\nupdated prompt same length')
+  clock.advance()
+  assert.equal(first(), rows[260])
+})
+
 test('several clears in a row keep the first place, also with a resize during the reprint', async t => {
   const { term, write, first, settle } = setup(t)
   await write(lines(400))
