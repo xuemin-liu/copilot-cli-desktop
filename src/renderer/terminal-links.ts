@@ -615,3 +615,260 @@ export function buildLogicalLine(
   }
   return { text, cells }
 }
+
+/** A link found at one terminal row. `cells` are all of its cells, also those on other rows. */
+export interface RowLink extends TerminalLinkTarget {
+  cells: LineCellRef[]
+  /** Set when the CLI, not xterm, broke the link over rows. */
+  joined?: {
+    /** Every continuation reads like the rest of an address, not merely like text after a full row. */
+    certain: boolean
+    /** Shorter readings for the asked row, tried in turn when the whole path does not exist. */
+    shorter: TerminalLinkTarget[]
+  }
+}
+
+interface ScreenRow {
+  /** The row's own text: without its border, indent, scroll bar and Copilot's "3 lines" label. */
+  cells: Array<LineCellRef & { chars: string }>
+  border: string
+  start: number
+  end: number
+  first: string
+  firstEnd: number
+  last: string
+  lastStart: number
+  /** Text runs up to the terminal's last column. */
+  full: boolean
+}
+
+const JOINED_ROWS = 20
+const BLOCK_ROWS = 12
+/** How far before the terminal's edge a CLI ends its longest rows: margins, a scroll bar and Copilot's "17 lines" label. */
+const EDGE_COLUMNS = 14
+const MAX_PATH_TRIES = 4
+const MAX_PATH_CHARS = 4_096
+const BORDER_CHAR = /^[\u2502\u2503\u2551\u2588\u258c\u258e\u258f\u2590]$/
+const BULLET_CHAR = /^[\u2022\u25cf]$/
+const LIST_MARKER = /^(?:[-*+\u2022\u25cf]|\d+[.)])$/
+const STARTS_NEW_LINK = /^(?:https?:\/\/|file:\/\/|[A-Za-z]:[\\/]|\.{1,2}[\\/])/i
+/**
+ * Columns a CLI leaves free after a full row, as measured in recordings from 80 to 200 columns. An address is joined only
+ * at exactly these: it cannot be checked, and a whole one is often followed by another line of output. Rows that end
+ * elsewhere (Copilot's header and replies, Claude Code's output) come with a hyperlink that has the whole address.
+ */
+const FREE_IN_BORDER = 6, FREE_IN_PROMPT = 1
+/** The border of a command in Codex, which fills its rows to the last column. Copilot's is one column to the left. */
+const CODEX_BORDER = /^2\D/
+/** A commit, or a date: the start of a log line, not the rest of an address. */
+const LOG_LINE = /^(?:[0-9a-f]{40}|(?=[0-9a-f]*\d)[0-9a-f]{7,12}(?= )|\d{4}-\d{2}-\d{2}\S*)(?: |$)/
+const ADDRESS_CHAR = /[\\/?=&%#_~\d]/
+
+/** How sure it is that a row's last word goes on in the next row. */
+const SEPARATE = 0, PATH_ONLY = 1, AT_EDGE = 2, ADDRESS = 3
+
+function readScreenRow(line: BufferLineLike | undefined, cols: number, row: number): ScreenRow | null {
+  if (!line) return null
+  const all: ScreenRow['cells'] = []
+  for (let column = 0; column < cols; column++) {
+    const cell = line.getCell(column)
+    const width = cell?.getWidth() ?? 0
+    // Claude Code prints a no-break space after its "\u23bf" marker.
+    if (cell && width > 0) all.push({ row, column, width, chars: cell.getChars().trim() || ' ' })
+  }
+  let from = 0
+  let to = all.length
+  let border = ''
+  for (; from < to; from++) {
+    const { chars, column } = all[from]!
+    if (BORDER_CHAR.test(chars)) border += `${column}${chars}`
+    else if (chars !== ' ') break
+  }
+  const trimEnd = (): void => { while (to > from && all[to - 1]!.chars === ' ') to-- }
+  const full = all.at(-1)?.chars !== ' '
+  trimEnd()
+  const rightBorder = to > from && BORDER_CHAR.test(all[to - 1]!.chars)
+  if (rightBorder) {
+    to--
+    trimEnd()
+  }
+  // Copilot's command header: "$ Shell cat /home/me/fi 3 lines".
+  const label = /^\$ .*\S(\s+\d+ lines?)$/.exec(all.slice(from, to).map(cell => cell.chars).join(''))
+  if (label) to -= label[1]!.length
+  if (from >= to) return null
+  const cells = all.slice(from, to)
+  const gap = cells.findIndex(cell => cell.chars === ' ')
+  const firstWord = gap === -1 ? cells : cells.slice(0, gap)
+  const lastWord = cells.slice(cells.findLastIndex(cell => cell.chars === ' ') + 1)
+  const endOf = (cell: LineCellRef): number => cell.column + cell.width
+  return {
+    cells, border, start: cells[0]!.column, end: endOf(cells.at(-1)!),
+    first: firstWord.map(cell => cell.chars).join(''), firstEnd: endOf(firstWord.at(-1)!),
+    last: lastWord.map(cell => cell.chars).join(''), lastStart: lastWord[0]!.column,
+    full: full && !rightBorder,
+  }
+}
+
+/**
+ * The links that touch one row, with those a CLI broke over several rows put back together.
+ *
+ * Copilot, Claude Code, Codex and Antigravity wrap their own text: xterm sees separate lines, each with its indent and
+ * border. They move a word that fits to the next row and break only a word longer than a full row (Codex also breaks a
+ * shorter path after "/" or "-"). So rows belong together only where such a break is the one explanation of the layout.
+ * A path can be checked when it is opened, and carries shorter readings for that. An address cannot, so it needs more.
+ */
+export function findLinksAtRow(getLine: (row: number) => BufferLineLike | undefined, cols: number, row: number): RowLink[] {
+  const logical = buildLogicalLine(getLine, cols, row)
+  // A link of another row of the line is left out: xterm would take its columns as used on this row and drop links here.
+  const plain: RowLink[] = scanLineForLinks(logical.text)
+    .map(({ start, end, ...target }) => ({ ...target, cells: logical.cells.slice(start, end) }))
+    .filter(link => link.cells.some(cell => cell.row === row))
+
+  const rows = new Map<number, ScreenRow | null>()
+  const at = (index: number): ScreenRow | null => {
+    let read = rows.get(index)
+    if (read === undefined) rows.set(index, read = index < 0 ? null : readScreenRow(getLine(index), cols, index))
+    return read
+  }
+  /** xterm's own wrap, which starts the next row in the first column. */
+  const softWrapped = (index: number): boolean => {
+    const above = at(index)
+    const next = at(index + 1)
+    return Boolean(getLine(index + 1)?.isWrapped && above && next && next.start === 0 && next.border === ''
+      && (above.full || next.cells[0]!.width === 2))
+  }
+  const continues = (index: number): number => {
+    const above = at(index)
+    const below = at(index + 1)
+    if (!above || !below || STARTS_NEW_LINK.test(below.first) || LIST_MARKER.test(below.first)) return SEPARATE
+    // Codex puts its border under a bullet: "• You ran ..." and then "  │ the rest".
+    if (above.border !== below.border && !(above.border === '' && BULLET_CHAR.test(above.cells[0]!.chars))) return SEPARATE
+    if (below.start < above.start || below.start > above.lastStart) return SEPARATE
+    // Codex and Antigravity break after "-" and "/": the row then stops short by up to the piece that did not fit.
+    // In a command, Codex also breaks after "?", and never before a digit.
+    const codex = CODEX_BORDER.test(below.border)
+    const breaksAfter = codex ? /[-/?]$/.test(above.last) && !/^\d/.test(below.first) : /[-/]$/.test(above.last)
+    const piece = breaksAfter ? (codex ? /^.*?(?:[-/?](?!\d)|$)/ : /^[^-/]*[-/]?/).exec(below.first)![0].length : 0
+    if (cols - above.end > EDGE_COLUMNS + piece) return SEPARATE
+    const fitsOneRow = (above.end - above.lastStart) + (below.firstEnd - below.start) <= above.end - below.start
+    if (fitsOneRow && !breaksAfter) return SEPARATE
+    let atEdge = true
+    let edgeSeen = false
+    for (const step of [-1, 1]) {
+      for (let distance = 1; distance <= BLOCK_ROWS; distance++) {
+        const near = index + step * distance
+        const other = at(near)
+        if (!other || other.border !== below.border || (near !== index + 1 && other.start !== below.start)) break
+        // Claude Code's prompt box ends some rows one column early.
+        if (other.end > above.end + Math.max(1, piece)) return SEPARATE
+        if (other.end > above.end + piece) atEdge = false
+        if (other.end === above.end) edgeSeen = true
+      }
+    }
+    if (fitsOneRow) return PATH_ONLY
+    const address = ADDRESS_CHAR.test(below.first)
+    if (!atEdge && !address) return SEPARATE
+    const free = cols - above.end
+    const full = codex ? free < Math.max(1, piece) : above.border !== '' ? free === FREE_IN_BORDER && atEdge : free <= FREE_IN_PROMPT
+    if (!full) return PATH_ONLY
+    // Codex has only the command itself in these rows, never a line of output.
+    if (!codex && LOG_LINE.test(below.cells.map(cell => cell.chars).join(''))) return PATH_ONLY
+    if (address) return ADDRESS
+    return edgeSeen && !/[.,;:!?)\]]$/.test(above.last) ? AT_EDGE : PATH_ONLY
+  }
+
+  /** Links over a break the CLI made, reading rows together wherever they are at least this sure. */
+  const joinedLinks = (type: RowLink['type'], sure: number): RowLink[] => {
+    let from = row
+    let to = row
+    while (row - from < JOINED_ROWS && (softWrapped(from - 1) || continues(from - 1) >= sure)) from--
+    while (to - row < JOINED_ROWS && (softWrapped(to) || continues(to) >= sure)) to++
+    if (from === to) return []
+    let text = ''
+    const cells: LineCellRef[] = []
+    const breaks: Array<{ at: number; certain: boolean }> = []
+    for (let index = from; index <= to; index++) {
+      const read = at(index)!
+      if (index > from && !softWrapped(index - 1)) {
+        const level = continues(index - 1)
+        // Not sure enough for an address, so the row after it starts something else.
+        if (level === PATH_ONLY && /https?:\/\/\S*$/i.test(text)) {
+          text += ' '
+          cells.push(cells.at(-1)!)
+        } else breaks.push({ at: text.length, certain: level === ADDRESS })
+      }
+      for (const { chars, ...ref } of read.cells) {
+        for (let unit = 0; unit < chars.length; unit++) cells.push(ref)
+        text += chars
+      }
+    }
+    return scanLineForLinks(text).flatMap(({ start, end, ...target }) => {
+      const crossed = breaks.filter(point => point.at > start && point.at < end)
+      const own = cells.slice(start, end)
+      if (target.type !== type || crossed.length === 0 || target.text.length > MAX_PATH_CHARS || !own.some(cell => cell.row === row)) return []
+      const shorter: TerminalLinkTarget[] = []
+      if (type === 'path') {
+        const cuts = [start, ...crossed.map(point => point.at), end]
+        for (let size = cuts.length - 2; size > 1; size--) {
+          for (let first = 0; first + size < cuts.length; first++) {
+            const cutFrom = cuts[first]!
+            const cutTo = cuts[first + size]!
+            if (!cells.slice(cutFrom, cutTo).some(cell => cell.row === row)) continue
+            // Only a parent folder of the path: opening it would hide that the file is missing.
+            if (cutTo < end && /[\\/]/.test(text.slice(cutTo - 1, cutTo + 1))) continue
+            const part = scanLineForLinks(text.slice(cutFrom, cutTo)).find(link => link.type === 'path')
+            if (part) shorter.push(toTarget(part))
+          }
+        }
+      }
+      return [{ ...target, cells: own, joined: { certain: crossed.every(point => point.certain), shorter } }]
+    })
+  }
+
+  const key = (cell: LineCellRef): string => `${cell.row}:${cell.column}`
+  const joined: RowLink[] = []
+  let rest = plain
+  for (const link of [...joinedLinks('url', AT_EDGE), ...joinedLinks('path', PATH_ONLY)]) {
+    const own = new Set(link.cells.map(key))
+    if (joined.some(other => other.cells.some(cell => own.has(key(cell))))) continue
+    const replaced = rest.filter(part => part.cells.some(cell => own.has(key(cell))))
+    rest = rest.filter(part => !replaced.includes(part))
+    // What this row opens by itself is always the last try.
+    const alone = link.type === 'path' ? replaced.find(part => part.type === 'path' && part.cells.some(cell => cell.row === row && own.has(key(cell)))) : undefined
+    const shorter = link.joined!.shorter.slice(0, MAX_PATH_TRIES - (alone ? 2 : 1))
+    if (alone) shorter.push(toTarget(alone))
+    joined.push({ ...link, joined: { certain: link.joined!.certain, shorter } })
+  }
+  return [...rest, ...joined]
+}
+
+function toTarget({ type, text, line, column }: TerminalLinkTarget): TerminalLinkTarget {
+  return { type, text, ...(line === undefined ? {} : { line }), ...(column === undefined ? {} : { column }) }
+}
+
+/**
+ * Whether an OSC 8 link is a CLI's own cut-off reading of an address it broke over rows. Copilot turns each row of its
+ * command output into links after wrapping it, so the first row's target ends where the row does. Anything that could
+ * be a link somebody wrote is left alone: the target must be the visible text, and only the rest of that address may follow.
+ */
+export function isCutOffHyperlink(
+  links: readonly RowLink[],
+  row: number,
+  hyperlink: { target: string; start: number; end: number },
+  targetAt: (row: number, column: number) => string | undefined,
+): boolean {
+  const { target, start, end } = hyperlink
+  const whole = links.find(link => link.type === 'url' && link.joined?.certain && link.cells[0]?.row === row && link.cells[0].column === start)
+  if (!whole || whole.text === target || !whole.text.startsWith(target)) return false
+  const last = whole.cells[target.length - 1]
+  if (!last || last.row !== row || last.column + last.width !== end) return false
+  const onRow = whole.cells.filter(cell => cell.row === row).length
+  if (!/^[.,;:!?'")\]]*$/.test(whole.text.slice(target.length, onRow))) return false
+  const visible = new Map<number, string>()
+  whole.cells.forEach((cell, index) => visible.set(cell.row, (visible.get(cell.row) ?? '') + whole.text[index]))
+  return whole.cells.every(cell => {
+    if (cell.row === row) return true
+    const other = targetAt(cell.row, cell.column)
+    return other === undefined || other === visible.get(cell.row)
+  })
+}

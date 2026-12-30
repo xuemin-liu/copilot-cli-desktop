@@ -1,7 +1,7 @@
 import type { IBuffer, IBufferCell, IBufferLine, ILinkProvider, Terminal } from '@xterm/xterm'
 import { SerializeAddon } from '@xterm/addon-serialize'
 import { parseTerminalPullUrl } from '../main/terminal-pr-preview-types.js'
-import { buildLogicalLine, REJECTED_OSC8_URI, scanLineForLinks } from './terminal-links.js'
+import { buildLogicalLine, findLinksAtRow, isCutOffHyperlink, REJECTED_OSC8_URI, scanLineForLinks } from './terminal-links.js'
 
 interface OscLinkCore {
   _oscLinkService?: { getLinkData(id: number): { uri: string } | undefined }
@@ -61,8 +61,14 @@ export function installTerminalPullLinks(terminal: Terminal): { visible: () => s
   if (!links || typeof links.getLinkData !== 'function' || !providers || providers.length !== 1 || !oscProvider
     || oscId(terminal.buffer.active.getLine(0)?.getCell(0)) === null) return null
   // The built-in OSC provider must not claim a rejected marker's range: ordinary text-link fallback stays available.
+  // Nor the range of an address the CLI cut off where it broke the row: the text-link provider has the whole one.
   providers[0] = { provideLinks: (row, callback) => oscProvider.provideLinks(row, result => {
-    const accepted = result?.filter(link => link.text !== REJECTED_OSC8_URI)
+    const buffer = terminal.buffer.active
+    const targetAt = (line: number, column: number) => links.getLinkData(oscId(buffer.getLine(line)?.getCell(column)) ?? 0)?.uri
+    let found: ReturnType<typeof findLinksAtRow> | undefined
+    const accepted = result?.filter(link => link.text !== REJECTED_OSC8_URI && !(/^https?:/i.test(link.text)
+      && isCutOffHyperlink(found ??= findLinksAtRow(line => buffer.getLine(line), terminal.cols, row - 1), row - 1,
+        { target: link.text, start: link.range.start.x - 1, end: link.range.end.x }, targetAt)))
     callback(accepted?.length ? accepted : undefined)
   }) }
 
