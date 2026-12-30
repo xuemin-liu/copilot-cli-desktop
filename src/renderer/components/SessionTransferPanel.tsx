@@ -1,3 +1,4 @@
+import { useDisabledClis } from '../disabled-clis.js'
 import { useEffect, useLayoutEffect, useRef, useState, type JSX } from 'react'
 import { describeOtherCliPermissions } from '../../main/agent-cli-settings.js'
 import { PERMISSION_PRESET_INFO } from '../../main/permission-presets.js'
@@ -30,6 +31,7 @@ export function SessionTransferPanel({ preview, desktop, dialogProfileId, close 
   const { data } = preview
   const [text, setText] = useState(data.text)
   const [normalized, setNormalized] = useState(false)
+  const blocked = useDisabledClis()
   const [cli, setCli] = useState(data.cli)
   const [available, setAvailable] = useState<{
     key: string
@@ -56,7 +58,7 @@ export function SessionTransferPanel({ preview, desktop, dialogProfileId, close 
   const review = JSON.stringify([settings, startIn, worktree])
   const ready = confirmed === review && !!text.trim() && !pending
   const canStart = !!profile && !!settings && (startIn === 'folder' || !!worktree)
-    && selectedCli?.error === null
+    && selectedCli?.error === null && !blocked.includes(cli)
 
   useEffect(() => { setConfirmed(null) }, [review])
 
@@ -160,8 +162,8 @@ export function SessionTransferPanel({ preview, desktop, dialogProfileId, close 
         }}>
           {SESSION_CLIS.map(value => {
             const choice = loaded?.choices.find(item => item.cli === value)
-            return <option value={value} key={value} disabled={!choice || !!choice.error}>
-              {sessionCliLabel(value)}{choice?.error ? ' (unavailable)' : ''}
+            return <option value={value} key={value} disabled={!choice || blocked.includes(value) || !!choice.error}>
+              {sessionCliLabel(value)}{blocked.includes(value) ? ' (disabled)' : choice?.error ? ' (unavailable)' : ''}
             </option>
           })}
         </select>

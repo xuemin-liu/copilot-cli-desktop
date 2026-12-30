@@ -8,6 +8,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { requireEnabledCli } from './main-cli-policy.js'
 import { randomUUID } from 'node:crypto'
 import {
   readWslLocation,
@@ -102,6 +103,7 @@ async function fanOutWslSessions(event: IpcMainInvokeEvent, profile: WorkspacePr
   activeWslFanOut = run
   setPendingSessionCreations(pendingSessionCreations + 1)
   const check = () => {
+    requireEnabledCli()
     if (run.stopped) throw new Error('Stopped at your request.')
     assertMainWindowSender(event)
     if (shuttingDown()) throw new Error('The app is shutting down or updating.')
@@ -148,6 +150,7 @@ async function fanOutWslSessions(event: IpcMainInvokeEvent, profile: WorkspacePr
 }
 
 export async function fanOutSessions(event: IpcMainInvokeEvent, profile: WorkspaceProfile, label: string, count: number, request?: WslFanOutRequest): Promise<FanOutResult> {
+  requireEnabledCli()
   if (fanOutRunning) throw new Error('A fan-out is already starting sessions; wait for it to finish')
   if (!Number.isInteger(count) || count < 2 || count > FAN_OUT_MAX) throw new Error(`Fan out into 2 to ${FAN_OUT_MAX} sessions`)
   const availableSlots = fanOutAvailableSlots(tabsState, desktopConfig.maxSessionTabs)

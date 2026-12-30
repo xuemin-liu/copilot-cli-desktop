@@ -9,6 +9,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { reviewerBlock } from './main-cli-policy.js'
 import { desktopSendVersionRefusal } from './workflow-capabilities.js'
 import { createHash } from 'node:crypto'
 import type { WslPromptRelay } from './wsl-desktop-send.js'
@@ -223,6 +224,8 @@ export function meetingEntries(profile: WorkspaceProfile) {
   const error = emptyReviewerOverrideError(profile)
   if (error) return error
   const { entries } = workspaceReviewerList(profile, desktopConfig.reviewerEntries)
+  const blocked = reviewerBlock(entries)
+  if (blocked) return blocked
   return entries.length ? entries : 'Choose at least one reviewer in Settings.'
 }
 

@@ -8,6 +8,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { requireEnabledCli } from './main-cli-policy.js'
 import { randomUUID } from 'node:crypto'
 import type { SwitchProgram } from './switch-history.js'
 import {
@@ -203,6 +204,7 @@ export async function switchSessionAgent(event: IpcMainInvokeEvent, review: Agen
   const { folder, tabId, revision } = review
   const current = () => {
     assertProtectionWritable()
+    requireEnabledCli(cli)
     transferWindow(event)
     const value = switchSource(tabId)
     if (review.request !== latestSwitchRequest || value.source !== review.source

@@ -21,6 +21,7 @@ import {
   worthAsking,
 } from './auto-cli.js'
 import {
+  disabledCliReason,
   OTHER_CLIS,
   type SessionCli,
   type SessionCliChoice,
@@ -46,7 +47,7 @@ async function rank(profile: WorkspaceProfile, clis: readonly SessionCli[], wait
   const { showCliUsage } = desktopConfig, { wsl: target } = profile
   // Off means that Desktop reads no usage at all, not only that it shows none.
   if (!showCliUsage) wslLimits.clear()
-  const candidates = () => clis.map(cli => ({
+  const candidates = () => clis.filter(cli => !desktopConfig.disabledClis.includes(cli)).map(cli => ({
     cli, model: profileCliModel(profile, cli),
     snapshot: !showCliUsage ? null : target ? wslLimits.snapshot(target, cli) : cliQuotaService?.reading(cli) ?? null,
   }))
@@ -61,8 +62,10 @@ async function rank(profile: WorkspaceProfile, clis: readonly SessionCli[], wait
   return { ranks: rankAutoClis(candidates(), lastUsedCli(profile.id), Date.now()), settled: wait || !old.length }
 }
 
-const unavailable = (choices: readonly SessionCliChoice[]): AutoRefusal[] => choices.filter(choice => choice.error)
-  .map(({ cli, error }) => ({ cli, why: error!.split('\n', 1)[0]! }))
+const unavailable = (choices: readonly SessionCliChoice[]): AutoRefusal[] => choices.flatMap(({ cli, error }) => {
+  const why = desktopConfig.disabledClis.includes(cli) ? disabledCliReason(cli) : error?.split('\n', 1)[0]
+  return why ? [{ cli, why }] : []
+})
 
 /** For the new-session dialog. Without `wait`, what is known already. */
 export async function answerAutoCli(profile: WorkspaceProfile, wait: boolean): Promise<AutoCliAnswer> {

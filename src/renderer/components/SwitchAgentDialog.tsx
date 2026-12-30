@@ -1,3 +1,4 @@
+import { useDisabledClis } from '../disabled-clis.js'
 import { useEffect, useLayoutEffect, useRef, useState, type JSX } from 'react'
 import type { AgentSwitchPreview, AgentSwitchResult } from '../../main/session-agent-switch.js'
 import { sessionCliLabel, type SessionCli } from '../../main/session-cli.js'
@@ -17,6 +18,7 @@ export function SwitchAgentDialog({ tabId, atLimit, onClose }: {
   const dialog = useRef<HTMLDialogElement>(null)
   const [revision, setRevision] = useState(0)
   const [preview, setPreview] = useState<AgentSwitchPreview | null>(null)
+  const blocked = useDisabledClis()
   const [cli, setCli] = useState<SessionCli | ''>('')
   const [title, setTitle] = useState('')
   const [normalized, setNormalized] = useState(false)
@@ -24,7 +26,7 @@ export function SwitchAgentDialog({ tabId, atLimit, onClose }: {
   const [error, setError] = useState('')
   const [retry, setRetry] = useState(false)
   const choice = preview?.choices.find(item => item.cli === cli)
-  const ready = !!choice && !choice.error && !!title.trim() && !!preview?.transfer.text.trim() && !pending && !atLimit
+  const ready = !!choice && !blocked.includes(choice.cli) && !choice.error && !!title.trim() && !!preview?.transfer.text.trim() && !pending && !atLimit
   useLayoutEffect(() => {
     const element = dialog.current!
     element.showModal()
@@ -41,7 +43,7 @@ export function SwitchAgentDialog({ tabId, atLimit, onClose }: {
     void window.copilotDesktop.previewAgentSwitch(tabId).then(data => {
       if (closed) { cancel(data.token); return }
       token = data.token
-      const available = data.choices.filter(item => !item.error)
+      const available = data.choices.filter(item => !blocked.includes(item.cli) && !item.error)
       const preferred = data.transfer.cli === 'claude' ? 'codex' : 'claude'
       setCli(available.find(item => item.cli === preferred)?.cli ?? available[0]?.cli ?? '')
       const name = cleanTitle(data.title)
@@ -80,8 +82,8 @@ export function SwitchAgentDialog({ tabId, atLimit, onClose }: {
         <label>Switch to
           <select disabled={pending || retry} value={cli} onChange={event => setCli(event.target.value as SessionCli)}>
             {!cli && <option value="">No other CLI available</option>}
-            {preview.choices.map(item => <option key={item.cli} value={item.cli} disabled={!!item.error}>
-              {item.label}{item.error ? ' (unavailable)' : ''}
+            {preview.choices.map(item => <option key={item.cli} value={item.cli} disabled={blocked.includes(item.cli) || !!item.error}>
+              {item.label}{blocked.includes(item.cli) ? ' (disabled)' : item.error ? ' (unavailable)' : ''}
             </option>)}
           </select>
         </label>
@@ -99,7 +101,7 @@ export function SwitchAgentDialog({ tabId, atLimit, onClose }: {
         {choice && <><span>Permissions</span><span>{choice.permissions}</span>
           <span>Model</span><span>{choice.settings}</span></>}
       </div>
-      {!cli && <p role="alert">Install another supported CLI to switch agents.</p>}
+      {!cli && <p role="alert">Enable or install another supported CLI to switch agents.</p>}
       {atLimit && !pending && <p role="alert">Close a session to make room for a new tab.</p>}
       <label className="switch-agent-context">Conversation
         <small>{preview.transfer.partial ? 'Condensed history' : 'Saved messages'}</small>

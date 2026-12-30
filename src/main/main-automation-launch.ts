@@ -101,6 +101,7 @@ import {
   beginAutomaticLaunch,
   checkAutomationCapacity,
   checkIssueDelivery,
+  checkRuleEnabled,
   checkLocalReview,
   checkWslReview,
   interruptAutomaticProject,
@@ -318,6 +319,7 @@ export async function launchIssueDelivery(rule:AutomationRule, delivery:CliRun, 
   context:CheckoutContext, reserve?:ReserveAutomationWorktree, checkpoint?:IssueCheckpoint, checkReviewers?:()=>void) {
   const {projectId, repository} = rule
   const {cli} = delivery
+  checkRuleEnabled(cli)
   const verifyReviewers = deliveryReviewerGuard(projectId, checkReviewers)
   const runner = await meetingGitRunner(context).catch(error => { throw ruleRefused(error) })
   const current = () => authorized() && !shuttingDown() && !migrationService?.exclusive
@@ -332,7 +334,7 @@ export async function launchIssueDelivery(rule:AutomationRule, delivery:CliRun, 
     checkAutomationCapacity(projectId)
     await prepareIssueSkills(cli)
   } catch (error) {
-    if (error instanceof ProjectCapacityRefused) throw error
+    if (error instanceof ProjectCapacityRefused || error instanceof AutomationLaunchRefused) throw error
     throw new AutomationLaunchRefused('Check CLI, model, skill and meeting availability, and workspace permissions', undefined, undefined, true)
   }
   const git = checkoutRunner(runner, context)
@@ -369,6 +371,7 @@ export async function launchIssueDelivery(rule:AutomationRule, delivery:CliRun, 
   checkAutomationCapacity(projectId)
   // Keep maintenance out between this check and the session's own launch guard, including worktree creation.
   if (cli === 'copilot' && copilotBeingReplaced) throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS, undefined, undefined, true)
+  checkRuleEnabled(cli)
   verifyReviewers()
   const pending=beginAutomaticLaunch(projectId)
   if (cli === 'copilot') setPendingSessionCreations(pendingSessionCreations + 1)
@@ -432,6 +435,7 @@ export async function launchPullReview(rule:AutomationRule, choice:CliRun, event
   if (!project) throw new AutomationLaunchRefused('Select an existing project for this rule', 'rule')
   /** What passes by itself. It is checked first, so waiting for a slot never starts a WSL distribution. */
   const free = () => {
+    checkRuleEnabled(cli)
     if (!current()) throw new AutomationLaunchRefused('Automatic work is paused or busy')
     checkAutomationCapacity(projectId)
     if (!project.wsl && cli === 'copilot' && copilotBeingReplaced) throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS, undefined, undefined, true)

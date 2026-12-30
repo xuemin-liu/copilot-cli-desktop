@@ -1,3 +1,4 @@
+import { useDisabledClis } from '../disabled-clis.js'
 import { useEffect, useLayoutEffect, useRef, useState, type JSX } from 'react'
 import { createPortal } from 'react-dom'
 import type { DesktopState, WorkspaceProfile } from '../../main/types.js'
@@ -44,6 +45,7 @@ export function ScheduleDialog({ rows, profiles, activeProfileId, paused, paused
   const dialog = useRef<HTMLDialogElement>(null)
   const projects = profiles.filter(p => !p.general)
   const [projectId, setProject] = useState(projects.find(p => p.id === activeProfileId)?.id ?? projects[0]?.id ?? '')
+  const disabledClis = useDisabledClis()
   const [cli, setCli] = useState<CliChoice>('copilot')
   const [available, setAvailable] = useState<{projectId:string; choices:SessionCliChoice[]}>()
   const choices = available?.projectId === projectId ? available.choices : []
@@ -56,7 +58,7 @@ export function ScheduleDialog({ rows, profiles, activeProfileId, paused, paused
   const [failure, setFailure] = useState('')
   const [creating, setCreating] = useState(!rows.length)
   const project = projects.find(p => p.id === projectId)
-  const ready = choices.some(c => (cli === AUTO_CLI || c.cli === cli) && !c.error)
+  const ready = choices.some(c => (cli === AUTO_CLI || c.cli === cli) && !c.error && !disabledClis.includes(c.cli))
   const blocked = (id: string) => paused || pausedProjects.includes(id)
 
   useLayoutEffect(() => {
@@ -102,7 +104,7 @@ export function ScheduleDialog({ rows, profiles, activeProfileId, paused, paused
           {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
         </select></label>
         <label>CLI<select value={cli} onChange={e => setCli(e.target.value as CliChoice)}>
-          {CLI_CHOICES.map(id => <option key={id} value={id}>{cliChoiceLabel(id)}{choices.find(c => c.cli === id)?.error ? ' (unavailable)' : ''}</option>)}
+          {CLI_CHOICES.map(id => <option key={id} value={id} disabled={id !== AUTO_CLI && disabledClis.includes(id)}>{cliChoiceLabel(id)}{id !== AUTO_CLI && disabledClis.includes(id) ? ' (disabled)' : choices.find(c => c.cli === id)?.error ? ' (unavailable)' : ''}</option>)}
         </select></label>
         <label>Frequency<select value={kind} onChange={e => setKind(e.target.value as typeof kind)}>
           <option value="once">Once</option><option value="every">Interval</option><option value="daily">Daily</option>

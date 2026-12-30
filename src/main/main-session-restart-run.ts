@@ -8,6 +8,8 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { CliDisabledError } from './session-cli.js'
+import { requireEnabledCli } from './main-cli-policy.js'
 import { dirname } from 'node:path'
 import { spawnNodePty } from './node-pty-backend.js'
 import { permissionCompatibilityWarning } from './permission-presets.js'
@@ -180,6 +182,7 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
   let { prepared, worktree } = catalog?.prepared ? { prepared: catalog.prepared, worktree: catalog.worktree }
     : await prepareWslRestart(tab, profile, previous, catalog)
   if (shuttingDown()) throw new Error('The app is shutting down or updating.')
+  requireEnabledCli(tab.cli)
   stopping()
   cancelHeldInput(tabId)
   meetingHub.closeChatsForOwner(tabId)
@@ -216,7 +219,7 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
     broadcastState()
     refreshMenus()
     wireSessionEvents(tabId, session)
-    await session.start()
+    await session.start(async () => requireEnabledCli(tab.cli))
     if (catalog && session.status !== 'running' && session.status !== 'approval-needed') {
       throw new Error('The Linux CLI exited during resume.')
     }
@@ -226,7 +229,7 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
     prepared.session.removeAllListeners()
     managedTabs.delete(tabId)
     forgetSessionName(tabId)
-    setTabsState(setTabStatus(tabsState, tabId, 'crashed'))
+    setTabsState(setTabStatus(tabsState, tabId, error instanceof CliDisabledError ? 'dormant' : 'crashed'))
     setTabsState(setTabProcessId(tabsState, tabId, null))
     syncTabState()
     broadcastState()
@@ -247,6 +250,7 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
   if (wslResume && (pending || tabTransitionQueue.has(tabId))) throw new Error('Wait for the current session transition to finish.')
   if (pending) return pending
   const initialTab = tabsState.tabs.find(tab => tab.id === tabId)
+  if (initialTab) requireEnabledCli(initialTab.cli)
   if (initialTab?.remote) throw new Error('A remote session cannot be restarted')
   if (initialTab?.tempReviewer) throw new Error('Use Retry in the PR reviewers bar to restart a temporary reviewer')
   if (initialTab?.reviewer) throw new Error('Sandboxed PR review sessions cannot be restarted; close the tab and start a new review')
@@ -263,6 +267,7 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
     // by which point the tab could have been closed or its profile removed.
     let tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
     if (!tab) throw new Error('This session tab no longer exists')
+    requireEnabledCli(tab.cli)
     // Restarting a remote tab used to work (the old PtySession.restart() just
     // replayed its original --connect argument verbatim), but this function
     // rebuilds args from a workspace profile's current settings, which a
@@ -285,6 +290,7 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
         releaseTools = wsl.tools.selection(savedProfile.wsl).hold()
         return await restartWslTab(tab, savedProfile, () => { stopRequested = true }, wslResume)
       } catch (error) {
+        if (error instanceof CliDisabledError) throw error
         // A startup restore has no IPC caller to show the error. Keep the reason with a stopped tab
         // until a successful retry. Failed validation must leave a running session alone.
         const current = tabsState.tabs.find(t => t.id === tabId)
@@ -360,6 +366,7 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
       const meetingArgs = sideCli ? [] : await otherCliMeetingArgs(cli, meetingTabTag(tabId), resolution, cwd)
       const inlineCodex = await supportsCodexInline(resolution)
       sessionTools = await prepareSessionTools(tabId, workspaceProfileId, tab, {}, { resolution, cwd }).catch(handleToolSetupFailure)
+      requireEnabledCli(cli)
       stopRequested = true
       meetingHub.closeChatsForOwner(tabId)
       cancelHeldInput(tabId)
@@ -500,12 +507,12 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
       reportOtherCliFolder(tabId, replacement, cwd)
       try {
         sessionTools?.bridge.activate()
-        await replacement.start()
+        await replacement.start(async () => requireEnabledCli(cli))
       } catch (error) {
         replacement.removeAllListeners()
         retireAndCleanupQuotaSpawn(tabId, true)
         managedTabs.delete(tabId)
-        setTabsState(setTabStatus(tabsState, tabId, 'crashed'))
+        setTabsState(setTabStatus(tabsState, tabId, error instanceof CliDisabledError ? 'dormant' : 'crashed'))
         setTabsState(setTabProcessId(tabsState, tabId, null))
         cliQuotaService?.noteRegularTabExited(cli, tabId)
         syncTabState()
@@ -585,6 +592,7 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
       if (sessionTools) desktopEnvironment = await prepareDesktopControlEnvironment(tabId, { ...tab, sessionPermissionPreset }, plan.env)
     }
     if (desktopEnvironment) plan.env = desktopEnvironment
+    requireEnabledCli()
     await desktopControl?.unregister(tabId, 'Turned off: the session restarted.')
 
     stopRequested=true
@@ -721,7 +729,7 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
         if (shuttingDown()) session.cancelWorktreeStart()
         else worktreeCloses.get(tabId)?.prepare(session)
       }
-      await session.start()
+      await session.start(async () => requireEnabledCli())
       // A fresh session starts in the chosen folder; a moved one stays pending until Copilot records that folder.
       if (!resumeSessionId) {
         setTabsState({ ...tabsState, tabs: tabsState.tabs.map((candidate) => {
@@ -735,7 +743,7 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
     } catch (error) {
       await desktopControl?.unregister(tabId, 'Turned off: the session failed to start.')
       managedTabs.delete(tabId)
-      setTabsState(setTabStatus(tabsState, tabId, 'crashed'))
+      setTabsState(setTabStatus(tabsState, tabId, error instanceof CliDisabledError ? 'dormant' : 'crashed'))
       // The old process's PID is still sitting in tabsState from its own
       // last 'status' event ('stopping', emitted with the still-live PID
       // just before the kill) — its own exit is 'expected' and emits no

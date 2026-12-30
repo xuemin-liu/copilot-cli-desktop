@@ -9,6 +9,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { requireEnabledCli } from './main-cli-policy.js'
 import { randomUUID } from 'node:crypto'
 import { wslLaunchIds } from './wsl-session.js'
 import { checkDistribution } from './wsl-process.js'
@@ -513,6 +514,7 @@ async function openExistingCatalogSession(entry: OpenCatalogSession, recent?: Re
   }
   if (regularTabCount(tabsState) >= MAX_MAX_SESSION_TABS) throw new SessionCapacityError('Close a session tab to open this saved session.')
   const remaining = coldCatalogTabs(current.profile).filter(tab => tab !== current.tab)
+  requireEnabledCli(current.tab.cli)
   const tabId = addDormantSessionTab(current.profile, current.tab, false)
   if (remaining.length) unrestoredProfileTabs.set(current.profile.id, remaining)
   else unrestoredProfileTabs.delete(current.profile.id)
@@ -585,6 +587,7 @@ async function reopenRecent(recent: RecentClose): Promise<boolean> {
   // Let that operation finish or roll back before treating the tab as open.
   const pendingOpen = () => pendingCatalogOpens.get(native) ?? pendingCatalogOpens.get(row.id)
   if (row.wsl && open?.kind !== 'live' && !pendingOpen()) {
+    requireEnabledCli(row.tab.cli)
     const owner = mainWindow
     if (!owner || owner.isDestroyed()) return false
     const answer = await dialog.showMessageBox(owner, {
@@ -670,6 +673,7 @@ async function resumeClosedCatalogSession(row: ClosedDesktopSession, recent?: Re
   }
   const existing = opened()
   if (existing) return openExistingCatalogSession(existing, recent)
+  requireEnabledCli(row.tab.cli)
   const profile = catalogWorkspace(row)
   if (!profile || row.wsl) throw new Error('The original workspace is unavailable.')
   const cwd = row.cwd
@@ -692,6 +696,7 @@ async function resumeClosedCatalogSession(row: ClosedDesktopSession, recent?: Re
   }
   assertSavedTabCapacity(profile.id)
   const remaining = coldCatalogTabs(profile)
+  requireEnabledCli(row.tab.cli)
   const tabId = addDormantSessionTab(profile, { ...row.tab, catalogId: row.id }, false)
   restoreClosePosition(tabId, recent)
   provisionalCatalogTabs.add(tabId)
@@ -740,11 +745,13 @@ export async function openSessionFromHistory(sessionId: string): Promise<Desktop
   if (!isForkSessionId(sessionId)) throw new Error('Invalid session id')
   const open = tabsState.tabs.find((tab) => !tab.remote && !tab.wslDistro && !tab.cli && tab.lastSessionId === sessionId)
   if (open) return activateSessionTab(open.id)
+  requireEnabledCli()
   if (!isCopilotResolved()) throw new Error('Copilot CLI is not available yet')
   if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`Close or unload a session tab first: no more than ${desktopConfig.maxSessionTabs} can be open`)
   const session = await readStoredSession(copilotSessionRoot(process.env), sessionId)
   if (!session?.cwd) throw new Error('That session is no longer stored')
   let target = await projectForSession(session)
+  requireEnabledCli()
   if (!target) {
     const folder = session.gitRoot && sameOrInside(session.cwd, session.gitRoot) ? session.gitRoot : session.cwd
     if (!await stat(folder).then((info) => info.isDirectory(), () => false)) throw new Error(`The folder that session ran in no longer exists: ${folder}`)
@@ -761,6 +768,7 @@ export async function openSessionFromHistory(sessionId: string): Promise<Desktop
   // Listing the project's saved tabs may have used up the room checked above; this tab is new, so the setting applies.
   if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`Close or unload a session tab first: no more than ${desktopConfig.maxSessionTabs} can be open`)
   assertSavedTabCapacity(target.profile.id)
+  requireEnabledCli()
   const tabId = addDormantSessionTab(target.profile, {
     title: session.name ?? session.firstPrompt ?? target.profile.name,
     ...(protectHistoryRedraws(sessionId) ? { switched: true as const } : {}),

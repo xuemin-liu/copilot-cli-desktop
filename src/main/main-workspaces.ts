@@ -8,6 +8,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { validateReviewerChoices } from './session-cli.js'
 import {
   isWslShare,
   workspaceLabel,
@@ -160,7 +161,7 @@ export async function restoreTabsForProfile(
     // A fresh tab for an empty workspace is not a saved session to retain.
     if (!restored.length) {
       if (droppedLegacyReviewerTabs) void persistConfig().catch((error) => void writeAppLog(`Failed to save session tabs: ${String(error)}`))
-      if (!activate || !allowFreshSession || profile.manualSessionStart || profile.wsl) return
+      if (!activate || !allowFreshSession || desktopConfig.disabledClis.includes('copilot') || profile.manualSessionStart || profile.wsl) return
       try {
         await createSessionTab(profile, 'new', null, [], null, profile.name, {
           carryStandalonePeek: true,
@@ -367,6 +368,7 @@ export async function updateWorkspaceProfile(
     checks.validate(catalogs)
     const next = nextReviewers()
     if (next && next !== 'clear' && !profile.general) {
+      validateReviewerChoices(desktopConfig.disabledClis, next.own ?? [], workspaceOwnReviewers(profile) ?? desktopConfig.reviewerEntries)
       const changed = !sameReviewerEntries(next.own ?? [], workspaceOwnReviewers(profile) ?? [])
       const label = `Workspace "${normalizedName}"`
       if (next.override && (changed || !profile.reviewerOverride)) {

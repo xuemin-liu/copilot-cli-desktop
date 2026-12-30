@@ -1,3 +1,11 @@
+import {
+  CliDisabledError,
+  SESSION_CLIS,
+  defaultSessionCli,
+  disabledCliList,
+  validateDisabledClis,
+  validateReviewerChoices,
+} from './session-cli.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { DEFAULT_REVIEWER_CLIS, normalizeReviewerClis, otherCliLaunchKey } from './session-cli.js'
@@ -25,4 +33,29 @@ test('legacy reviewer CLI normalization preserves canonical order and deduplicat
     normalizeReviewerClis(['antigravity', 'codex', 'claude', 'codex', 'copilot']),
     ['copilot', 'claude', 'codex', 'antigravity'],
   )
+})
+
+test('disabled CLIs default to none, keep all four disabled and reject malformed edits', () => {
+  for (const value of [null, 'copilot', ['unknown'], ['codex', 1]]) {
+    assert.deepEqual(disabledCliList(value), [])
+    assert.throws(() => validateDisabledClis(value))
+  }
+  assert.throws(() => validateDisabledClis(['codex', 'codex']))
+  assert.deepEqual(validateDisabledClis([...SESSION_CLIS].reverse()), SESSION_CLIS)
+})
+
+test('New session skips missing and disabled choices without changing discovery data', () => {
+  const choices = SESSION_CLIS.map(cli => ({ cli, label: cli, version: null, error: cli === 'claude' ? 'missing' : null }))
+  assert.equal(defaultSessionCli(choices, []), 'copilot')
+  assert.equal(defaultSessionCli(choices, ['copilot']), 'codex')
+  assert.equal(defaultSessionCli(choices, SESSION_CLIS), undefined)
+  assert.equal(choices[0]?.error, null)
+})
+
+test('disabled reviewer rows can be retained but cannot be added or reassigned', () => {
+  const saved = [{ id: 'one', cli: 'claude' as const }]
+  validateReviewerChoices(['claude'], saved, saved)
+  validateReviewerChoices(['claude'], [], saved)
+  assert.throws(() => validateReviewerChoices(['claude'], saved, []), CliDisabledError)
+  assert.throws(() => validateReviewerChoices(['claude'], saved, [{ id: 'one', cli: 'codex' }]), CliDisabledError)
 })

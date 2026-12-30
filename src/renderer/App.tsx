@@ -1,3 +1,4 @@
+import { DisabledClis } from './disabled-clis.js'
 import { insertIntoPrompt } from './prompt-insert.js'
 import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import type { FormEvent, JSX } from 'react'
@@ -34,7 +35,7 @@ import { activeWorkspaceRegularTab, applyPeekReviewerRequest, clearPeekForActiva
 import { errorMessage } from './errors.js'
 import { canOpenSessionTab, desktopViewMode } from './desktop-view-state.js'
 import { MAX_SESSION_TITLE_CHARS, newSessionStartIn, offersExistingWorktrees, worktreeNamePrefix } from '../main/session-name.js'
-import { AUTO_CLI, OTHER_CLI_UPDATES, OTHER_CLIS, otherCliLaunchKey, sessionCliLabel, type CliChoice, type OtherCli, type SessionCli, type SessionCliChoice } from '../main/session-cli.js'
+import { AUTO_CLI, defaultSessionCli, disabledCliReason, SESSION_CLIS, OTHER_CLI_UPDATES, OTHER_CLIS, otherCliLaunchKey, sessionCliLabel, type CliChoice, type OtherCli, type SessionCli, type SessionCliChoice } from '../main/session-cli.js'
 import { autoCliText, useAutoCli } from './auto-cli-choice.js'
 import { emptyCliQuotasState, type CliQuotasState } from '../main/cli-quota-types.js'
 import { isSideChatOtherCli, otherCliSideChatWarning } from '../main/side-chat.js'
@@ -43,7 +44,7 @@ import { WslFiles } from './components/WslFiles.js'
 import { WslPicker } from './components/WslPicker.js'
 import { workspaceIdentity, workspaceLabel, type WslDistribution } from '../main/wsl-location.js'
 import { isNewTabKey, isReopenKey, tabShortcutOwner } from './tab-shortcuts.js'
-import { bindChatTabSelection, editChatDraft, chatTabSelected, closeChatTab, dockToggleSendsTools, openChatTab, pruneChatTabs, replayPendingDockShow, setChatTabVisible, type ChatTabs, type ChatToolsInfo } from './session-chat-tabs.js'
+import { bindChatTabSelection, canOpenSessionChat, editChatDraft, chatTabSelected, closeChatTab, dockToggleSendsTools, openChatTab, pruneChatTabs, replayPendingDockShow, setChatTabVisible, type ChatTabs, type ChatToolsInfo } from './session-chat-tabs.js'
 import { buildSessionClosePromptContext, type SessionCloseOptions, type SessionCloseSource } from './session-close-confirm.js'
 import type { CloseSummaryPreview } from '../main/session-close-summary.js'
 
@@ -100,6 +101,7 @@ type InputDialog =
   | { kind: 'add-workspace'; mode: 'project' | 'general' | 'wsl'; distro?: WslDistribution | undefined; value: string; pending: boolean; error: string | null }
   /** Names a session before it starts; `profileId` null means the active project. */
   | { kind: 'new-session'; profileId: string | null; attachments: boolean; value: string; pending: boolean; error: string | null
+      explicitCli?: boolean
       /** Keep the normal launch draft while reviewing a transfer for this workspace. */
       importReview?: { data: SessionTransfer; profileId: string } | null
       /** Whether this session starts in its own worktree; null until changed, which means the project's setting. */
@@ -219,14 +221,14 @@ export function App(): JSX.Element {
       ?? visible(SESSION_TERMINAL_INPUT) ?? visible('.session-chat-toggle')
     target?.focus()
   }, [currentChatTab])
-  const chatControl = chatOwnerId && chatOwner && canStartChat(chatOwner) ? (
+  const chat = state.sessionChats?.find(view => view.ownerTabId === chatOwner?.id)
+  const chatControl = chatOwnerId && chatOwner && canOpenSessionChat(canStartChat(chatOwner), chat) ? (
     <button type="button" aria-expanded={chatVisible} aria-label="Open session chat"
       className="icon-button session-chat-toggle" title="Open session chat"
       aria-controls={currentChatTab ? `tool-content-${SESSION_CHAT_TOOL_ID}` : undefined} onClick={() => showChat(true)}>
       <MessageCircle size={16} aria-hidden="true" focusable="false" />
     </button>
   ) : null
-  const chat = state.sessionChats?.find(view => view.ownerTabId === chatOwner?.id)
   const chatPanel = currentChatTab && chatOwner ? (
     <SessionChatPanel draft={currentChatTab.draft?.text ?? ''}
       setDraft={text => setChatTabs(tabs => editChatDraft(tabs, chatOwner.id, text))}
@@ -461,8 +463,9 @@ export function App(): JSX.Element {
     : null
   const newSessionDefault = newSessionProfile?.name ?? null
   // With Auto, everything below follows the CLI it stands for, and that CLI is what starts.
+  const disabledClis = state.disabledClis ?? []
   const newSessionAuto = inputDialog?.kind === 'new-session' && inputDialog.cli === AUTO_CLI
-  const autoCli = useAutoCli(newSessionAuto ? newSessionProfile?.id ?? null : null)
+  const autoCli = useAutoCli(newSessionAuto ? newSessionProfile?.id ?? null : null, disabledClis.join())
   const newSessionCli: SessionCli = inputDialog?.kind !== 'new-session' ? 'copilot' : inputDialog.cli === AUTO_CLI ? autoCli?.cli ?? 'copilot' : inputDialog.cli
   // Only a fresh session can get one; 'continue' and the picker resume an earlier session where it ran.
   // Other CLIs always start fresh and only create a worktree on explicit request.
@@ -540,6 +543,14 @@ export function App(): JSX.Element {
     window.addEventListener('focus', refresh)
     return () => { stale = true; window.removeEventListener('focus', refresh) }
   }, [otherCliLaunches, takeInstalledVersions])
+  const fixedCopilot = inputDialog?.kind === 'new-session' && inputDialog.attachments && !newSessionProfile?.wsl
+  const preferred = sessionClis && !fixedCopilot ? defaultSessionCli(sessionClis, disabledClis) : undefined
+  useEffect(() => {
+    if (preferred) setInputDialog(current => current?.kind === 'new-session' && !current.pending && !current.explicitCli && current.cli !== preferred
+      ? { ...current, cli: preferred } : current)
+  }, [preferred])
+  const allDisabled = disabledClis.length === SESSION_CLIS.length
+  const blockedCli = allDisabled || ((!newSessionAuto || !!autoCli?.cli) && disabledClis.includes(newSessionCli))
   const newSessionCliMissing = sessionClis?.find((choice) => choice.cli === newSessionCli && choice.error !== null) ?? null
   const showLog = (tabId: string): void => {
     void window.copilotDesktop.showSessionLog(tabId).catch((error: unknown) => setOperationError(errorMessage(error)))
@@ -744,6 +755,7 @@ export function App(): JSX.Element {
       return
     }
     if (inputDialog.kind === 'new-session') {
+      if (blockedCli || newSessionCliMissing) return
       if (newSessionAuto && !(autoCli?.settled && autoCli.cli)) return
       // An empty name keeps the default shown in the box: the project's name.
       // Linux can take a while over a WSL worktree. Keep the dialog on the project it was opened for, so trying again after
@@ -1000,8 +1012,10 @@ export function App(): JSX.Element {
       activeTabId={state.multipleDocuments ? documentTab?.id ?? null : activeWorkspaceTabId} focusedPeekTabId={effectiveFocusedPeekTabId} peekHostTabId={peekHostTabId} peekTabId={activePeekTabId}
       activeProfileId={state.activeProfileId} onPeek={updatePeekReviewer}
       toolsUrl={state.meetingToolsUrl ?? null} toolsFallback={state.meetingToolsFallback === true} dock={stripDock} />
-  const withManualReviews = (content: JSX.Element) =>
-    <ManualReviewProvider desktop={state} onError={setOperationError}>{content}</ManualReviewProvider>
+  const withSessionProviders = (content: JSX.Element) =>
+    <DisabledClis.Provider value={disabledClis}>
+      <ManualReviewProvider desktop={state} onError={setOperationError}>{content}</ManualReviewProvider>
+    </DisabledClis.Provider>
   const sessionWorkspace = (renderDocument?: (visible: boolean, focused: boolean) => JSX.Element) =>
     <SessionWorkspace onManageSkillPacks={setPackSource} renderDocument={renderDocument} tabs={sessionPaneTabs(state)}
       activeTabId={state.multipleDocuments && !documentTab && activePeekTabId ? null : state.activeTabId} activeProfileId={state.activeProfileId} canOpenTab={canOpenTab}
@@ -1054,7 +1068,7 @@ export function App(): JSX.Element {
       onChooseFolder={() => handleOperation(window.copilotDesktop.chooseTabFolder(tab.id))}
       onShowLog={() => showLog(tab.id)} />
     const session = documentTab ? sessionWorkspace(renderSession) : renderSession(true, true)
-    return withManualReviews(<div className="session-document">{packDialog}{recent.dialog}{closeDialog}{chatCloseDialog}{documentTab && meetingStrip}{documentTools
+    return withSessionProviders(<div className="session-document">{packDialog}{recent.dialog}{closeDialog}{chatCloseDialog}{documentTab && meetingStrip}{documentTools
       ? <ToolPanelWorkspace desktop={state} tools={tools} act={actOnTools} reportError={setOperationError} open={dockOpen}
           chatTab={chatPanel ? { active: chatSelected, content: chatPanel, select: showChat, close: closeChat } : null}
           onDockLayout={updateStripDock} obscured={anyModalOpen}>{session}</ToolPanelWorkspace>
@@ -1091,7 +1105,7 @@ export function App(): JSX.Element {
     )
   }
 
-  return withManualReviews(
+  return withSessionProviders(
     <div className={`app-shell${sidebarCollapsed ? ' app-shell-sidebar-collapsed' : ''}`}>
       <Sidebar
         profiles={state.profiles}
@@ -1340,12 +1354,12 @@ export function App(): JSX.Element {
               <>
                 <label htmlFor="new-session-cli">Run</label>
                 <select id="new-session-cli" name="cli" disabled={inputDialog.pending} value={inputDialog.cli}
-                  onChange={(event) => setInputDialog({ ...inputDialog, cli: event.target.value as CliChoice, error: null })}>
-                  <option value={AUTO_CLI}>Auto (most limit left)</option>
-                  {(['copilot', ...OTHER_CLIS] as const).map((cli) => {
+                  onChange={(event) => setInputDialog({ ...inputDialog, cli: event.target.value as CliChoice, explicitCli: true, error: null })}>
+                  <option value={AUTO_CLI} disabled={allDisabled}>Auto (most limit left)</option>
+                  {SESSION_CLIS.map((cli) => {
                     const choice = sessionClis?.find((candidate) => candidate.cli === cli)
-                    return <option key={cli} value={cli}>
-                      {sessionCliLabel(cli)}{choice?.error ? ' (not found)' : choice?.version && (cli !== 'copilot' || newSessionProfile?.wsl) ? ` ${choice.version}` : ''}
+                    return <option key={cli} value={cli} disabled={disabledClis.includes(cli)}>
+                      {sessionCliLabel(cli)}{disabledClis.includes(cli) ? ' (disabled)' : choice?.error ? ' (not found)' : choice?.version && (cli !== 'copilot' || newSessionProfile?.wsl) ? ` ${choice.version}` : ''}
                     </option>
                   })}
                 </select>
@@ -1440,7 +1454,11 @@ export function App(): JSX.Element {
               {newSessionWslExisting !== null && <><br />It starts in the existing worktree <code>{newSessionWslExisting}</code>, on whatever it has checked out,
                 as a tab of this workspace.</>}
             </p>}
-            {inputDialog.kind === 'new-session' && newSessionCliMissing && (
+            {inputDialog.kind === 'new-session' && blockedCli && <p className="input-dialog-error" role="alert">
+              {allDisabled ? 'All CLIs are disabled. Enable one in Settings → Enabled CLIs.' : disabledCliReason(newSessionCli)}{' '}
+              <button type="button" onClick={() => void window.copilotDesktop.openSettings()}>Open Settings</button>
+            </p>}
+            {inputDialog.kind === 'new-session' && !blockedCli && newSessionCliMissing && (
               <p className="input-dialog-error" role="alert">{newSessionCliMissing.error?.split('\n', 1)[0]}</p>
             )}
             {inputDialog.kind === 'new-session' && newSessionDefault !== null && !newSessionOther && !newSessionProfile?.wsl && (
@@ -1465,7 +1483,7 @@ export function App(): JSX.Element {
                 || (inputDialog.kind === 'add-workspace' && inputDialog.mode === 'wsl' && (!inputDialog.distro || !inputDialog.value))
                 || (newSessionAuto && !(autoCli?.settled && autoCli.cli))
                 || (inputDialog.kind === 'new-session' && !!newSessionProfile?.wsl && !sessionClis?.length)
-                || (inputDialog.kind === 'new-session' && (newSessionOther || !!newSessionProfile?.wsl) && newSessionCliMissing !== null)}>
+                || (inputDialog.kind === 'new-session' && (blockedCli || newSessionCliMissing !== null))}>
                 {inputDialog.pending ? (inputDialog.kind === 'fan-out' ? 'Starting sessions…' : 'Working…') : inputDialog.kind === 'add-workspace'
                   ? (inputDialog.mode === 'wsl' ? (inputDialog.error ? 'Retry opening WSL folder' : 'Open WSL folder') : inputDialog.mode === 'general' ? 'Create workspace' : 'Choose folder…')
                   : inputDialog.kind === 'remote' ? 'Connect' : inputDialog.kind === 'fork' ? (inputDialog.cli === 'antigravity' ? 'Fork into new tab' : 'Fork side chat') : inputDialog.kind === 'fan-out' ? `Start ${inputDialog.count} sessions` : inputDialog.kind === 'new-session' ? (inputDialog.attachments ? 'Choose files…' : 'Start session') : 'Rename'}

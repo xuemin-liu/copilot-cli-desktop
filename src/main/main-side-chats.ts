@@ -8,6 +8,8 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { meetingEntries } from './main-wsl-meetings.js'
+import { requireEnabledCli } from './main-cli-policy.js'
 import { randomUUID } from 'node:crypto'
 import { wslLaunchIds } from './wsl-session.js'
 import {
@@ -17,10 +19,6 @@ import {
 import { wslKey } from './wsl-location.js'
 import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
 import type { IpcMainInvokeEvent } from 'electron'
-import {
-  emptyReviewerOverrideError,
-  workspaceReviewerList,
-} from './reviewer-settings.js'
 import { otherCliModelSelection } from './agent-cli-settings.js'
 import {
   checkAntigravityForkStore,
@@ -115,6 +113,7 @@ async function forkWslSideChat(parent: DesktopSessionTab, profile: WorkspaceProf
   const root = parent.wslWorktree?.path
   /** The workspace as it is now: Linux may take a while, and the main tab can be closed or repaired meanwhile. */
   const ready = (): WorkspaceProfile => {
+    requireEnabledCli(cli)
     if (shuttingDown()) throw new Error('The app is shutting down or updating.')
     assertSideChatParent(parent.id)
     const tab = tabsState.tabs.find(candidate => candidate.id === parent.id)!
@@ -170,9 +169,11 @@ export async function forkAntigravityTab(tabId: string, sourceId: string, title:
   const original = switchSource(tabId)
   const { tab, profile, session } = original
   const cli = 'antigravity'
+  requireEnabledCli(cli)
   const settings = switchSettings(profile, cli)
   const stale = 'Wait for the current Antigravity session to finish and check its saved ID before forking.'
   const current = () => {
+    requireEnabledCli(cli)
     const live = switchSource(tabId)
     if (live.source !== original.source || live.session !== session || !session?.acceptsInput || session.status !== 'running'
       || live.tab.cli !== cli || live.tab.status !== 'running' || live.tab.invalidWslWorktree || live.tab.lastSessionId !== sourceId
@@ -268,6 +269,7 @@ export async function forkSideChat(tabId: string, sourceSessionId: string, title
     if (!tab || tab.remote || tab.sideChat || (tab.cli && !isSideChatOtherCli(tab.cli)) || tab.tempReviewer || tab.reviewer) {
       throw new Error('Select a local main Copilot, Claude Code or Codex session to fork into a side chat')
     }
+    requireEnabledCli(tab.cli)
     const existing = tabsState.tabs.find((candidate) => candidate.sideParentTabId === tabId)
     if (existing) throw new Error('This session already has a side chat. Close it before creating another fork.')
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error('Close a session tab before opening a side chat')
@@ -282,6 +284,7 @@ export async function forkSideChat(tabId: string, sourceSessionId: string, title
     const protectFork = switchRecipients.has(tabId) || isProtectedSession(sourceSessionId) || !!desktopConfig.pendingCopilotImports?.length
     const operation = protectFork ? randomUUID() : undefined
     if (operation) await beginCopilotCopy(operation)
+    requireEnabledCli()
     const forkId = await forkSessionSnapshot(state.resolution, plan.cwd, { ...process.env, ...plan.env }, sourceSessionId, sessionTitle)
     try {
       if (operation) await protectSession(forkId, operation)
@@ -314,9 +317,8 @@ export function wslChatAvailability(tab: DesktopSessionTab): NonNullable<Desktop
   if (!launch || (tab.status !== 'running' && tab.status !== 'approval-needed') || !wslMeetings.get(session)?.available) {
     return { problem: 'Start or restart the session to connect its meeting helper.' }
   }
-  if (!workspaceReviewerList(profile, desktopConfig.reviewerEntries).entries.length) {
-    return { problem: emptyReviewerOverrideError(profile) ?? 'Choose at least one reviewer in Settings.' }
-  }
+  const entries = meetingEntries(profile)
+  if (typeof entries === 'string') return { problem: entries }
   return { target: promptHash(JSON.stringify([launch, tab.lastSessionId, tab.workspaceProfileId, wslKey(profile.wsl), tab.wslWorktree?.path])) }
 }
 

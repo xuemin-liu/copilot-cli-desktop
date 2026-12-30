@@ -20,13 +20,13 @@ export function followAutoCli(profileId: string, ask: Ask, accept: (answer: Auto
 }
 
 /** The CLI Auto stands for in this workspace, read again each time Auto is chosen. Null until the first answer. */
-export function useAutoCli(profileId: string | null): AutoCliAnswer | null {
+export function useAutoCli(profileId: string | null, policy = ''): AutoCliAnswer | null {
   const [answer, setAnswer] = useState<{ profileId: string; answer: AutoCliAnswer } | null>(null)
   useEffect(() => {
     setAnswer(null)
     if (profileId === null) return
     return followAutoCli(profileId, (id, wait) => window.copilotDesktop.autoCli(id, wait), next => setAnswer({ profileId, answer: next }))
-  }, [profileId])
+  }, [profileId, policy])
   return answer && answer.profileId === profileId ? answer.answer : null
 }
 

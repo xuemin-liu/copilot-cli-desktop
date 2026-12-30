@@ -8,6 +8,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { requireEnabledCli } from './main-cli-policy.js'
 import { wslLaunchIds } from './wsl-session.js'
 import { checkDistribution } from './wsl-process.js'
 import {
@@ -84,6 +85,7 @@ export function registerSessionTransferIpc(): void {
     const grants = transferGrants
     const { settings, worktree: selection } = target
     const check = () => {
+      requireEnabledCli(kind)
       transferWindow(event)
       if (grants !== transferGrants) throw new Error('The transfer was cancelled.')
       return transferProfile(profileId, kind, settings)
