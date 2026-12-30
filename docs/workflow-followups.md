@@ -113,8 +113,12 @@ permissions, which govern its edits, commits and pushes, and, unlike a follow-up
 
 ## Review loop (PR reviewer)
 
-**Tasks → Review a PR** runs the desktop's version of `/review-pr` ([plan](pr-loops-plan.md), Phase 2). It asks for its
-own consent, because the review session runs the PR's code.
+Choose **Start AI Review** in **Preview GitHub PR** to use the selected PR and session workspace, or enter the URL
+under **Tasks → Review a PR**. Both use the [configured manual review mode](../README.md#manual-pr-review-tiers).
+Read the consent message and confirm to launch. Opening the preview alone never starts a review.
+
+The default **Existing** mode runs the desktop's version of `/review-pr` ([plan](pr-loops-plan.md), Phase 2).
+The native review session can run the PR's code and publish reviews on GitHub.
 
 - Desktop fetches the PR's head into your project under a ref of the review's own (`refs/desktop-review/<id>`) and
   adds a detached `git worktree` of it, hooks off, in a reviewer folder beside (never inside) its data folder, as

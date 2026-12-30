@@ -17,7 +17,7 @@ const query = `query TerminalPullPreview($owner: String!, $repo: String!, $numbe
   repository(owner: $owner, name: $repo, followRenames: false) {
     nameWithOwner
     pullRequest(number: $number) {
-      number title state isDraft headRefOid
+      number title state isDraft headRefOid viewerDidAuthor isCrossRepository
       statusCheckRollup { state commit { oid } }
     }
   }
@@ -108,7 +108,10 @@ export function decodePullPreview(value: unknown, target: TerminalPullTarget): T
     if (rollup?.state === 'FAILURE' || rollup?.state === 'ERROR') checks = 'failed'
     if (rollup?.state === 'PENDING' || rollup?.state === 'EXPECTED') checks = 'pending'
   }
-  return { kind: 'ready', title: pull.title, state, head: pull.headRefOid, checks }
+  const review = pull.isCrossRepository === true ? 'fork'
+    : pull.viewerDidAuthor === false ? 'other-author'
+    : pull.viewerDidAuthor === true && pull.isCrossRepository === false ? 'own' : 'unknown'
+  return { kind: 'ready', title: pull.title, state, head: pull.headRefOid, checks, review }
 }
 
 export async function githubToken(cwd: string, signal: AbortSignal, program?: string): Promise<string | null> {
@@ -226,8 +229,9 @@ export function checkedPullList(result: TerminalPullDiscovery, page: TerminalPul
 export function checkedPullPreview(result: TerminalPullPreview): TerminalPullPreview {
   if (result.kind === 'ready' && typeof result.title === 'string' && typeof result.head === 'string' && /^[a-f0-9]{40}$/.test(result.head)
     && ['open', 'closed', 'merged', 'draft'].includes(result.state) && ['passed', 'failed', 'pending', 'unknown'].includes(result.checks)) {
-    const { title, head, state, checks } = result
-    return { kind: 'ready', title, head, state, checks }
+    const { title, head, state, checks, review } = result
+    return { kind: 'ready', title, head, state, checks,
+      review: review === 'own' || review === 'fork' || review === 'other-author' ? review : 'unknown' }
   }
   return { kind: result.kind === 'signed-out' || result.kind === 'cancelled' ? result.kind : 'unavailable' }
 }

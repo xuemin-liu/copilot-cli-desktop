@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type JSX, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
+import { PreviewReview } from './ManualReview.js'
 import { terminalPullInput, type TerminalPullDiscovery, type TerminalPullPage, type TerminalPullPreview as PullResult,
   type TerminalPullSummary } from '../../main/terminal-pr-preview-types.js'
 
@@ -26,6 +27,7 @@ export function updatePullList(view: PullPreviewView, result: TerminalPullDiscov
 
 interface Props {
   view: PullPreviewView
+  workspaceId: string | undefined
   wslDistro: string | undefined
   onSelect: (url: string) => void
   onMore: (page: TerminalPullPage) => void
@@ -34,7 +36,19 @@ interface Props {
   changeFocus: (action: () => void) => void
 }
 
-export function TerminalPullPreview({ view, wslDistro, onSelect, onMore, onBack, onClose, changeFocus }: Props): JSX.Element {
+function reviewAction(result: PullResult | null, url: string, workspaceId: string | undefined, wslDistro: string | undefined) {
+  if (result?.kind !== 'ready' || (result.state !== 'open' && result.state !== 'draft')) return null
+  switch (result.review) {
+    case 'own':
+      return <PreviewReview key={JSON.stringify([workspaceId, url])} url={url} workspaceId={workspaceId} wslDistro={wslDistro} />
+    case 'fork': return <p>AI review is unavailable for PRs from forks.</p>
+    case 'other-author': return <p>AI review is available for PRs you authored.</p>
+    case 'outside-workspace': return <p>To request an AI review, open this PR in a session for its repository.</p>
+    default: return <p>Could not verify eligibility for AI review.</p>
+  }
+}
+
+export function TerminalPullPreview({ view, workspaceId, wslDistro, onSelect, onMore, onBack, onClose, changeFocus }: Props): JSX.Element {
   const titleId = useId()
   const inputId = useId()
   const dialog = useRef<HTMLDialogElement>(null)
@@ -145,7 +159,10 @@ export function TerminalPullPreview({ view, wslDistro, onSelect, onMore, onBack,
           <dt>Checks</dt><dd>{detail.result.checks === 'unknown' ? 'Unknown' : detail.result.checks}</dd>
         </dl>
       </> : <p role="status">{detail.result.kind === 'signed-out' ? signIn : detail.result.kind === 'cancelled' ? 'Preview cancelled.' : 'PR details unavailable.'}</p>}
-      <button type="button" onClick={() => { void window.copilotDesktop.openExternalUrl(detail.url).catch(() => undefined) }}>Open on GitHub</button>
+      <div className="terminal-pull-actions">
+        <button type="button" className="terminal-pull-github" onClick={() => { void window.copilotDesktop.openExternalUrl(detail.url).catch(() => undefined) }}>Open on GitHub</button>
+        {reviewAction(detail.result, detail.url, workspaceId, wslDistro)}
+      </div>
     </>}
     <div className="input-dialog-actions">
       {detail ? <button type="button" onClick={onBack}>Back to PRs</button>
