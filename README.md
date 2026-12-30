@@ -1182,7 +1182,7 @@ Use **Settings → CLI updates** to configure each CLI.
 ## Requirements
 
 - Windows 10 or later, macOS 12 or later, or a 64-bit Linux desktop for the packaged application.
-- Node.js 24 and pnpm 11.5.3 for source development and the CLI.
+- Node.js 24 and pnpm 11.29.1 for source development and the CLI.
 - The [`copilot` CLI](https://github.com/github/copilot-cli) itself to
   actually spawn sessions. On Windows it can also be installed or repaired from Desktop Settings using
   the official WinGet package. Verified npm installations remain
