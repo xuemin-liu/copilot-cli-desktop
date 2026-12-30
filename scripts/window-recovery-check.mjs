@@ -11,10 +11,11 @@ import { ui as runInWindow } from './check-helpers.mjs'
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 if (!process.versions.electron) {
   const directory = await mkdtemp(join(tmpdir(), 'window-recovery-'))
-  const env = { ...process.env, DESKTOP_WINDOW_CHECK_DIRECTORY: directory, COPILOT_HOME: join(directory, 'copilot-home'),
-    COPILOT_DISABLE_KEYTAR: '1', COPILOT_DISABLE_AUTO_UPDATE: '1', COPILOT_OFFLINE: 'true' }
-  delete env.ELECTRON_RUN_AS_NODE
   try {
+    // Offline Copilot exits immediately without a provider. This check sends no prompts.
+    const { checkEnvironment } = await import('../dist/scripts/check-conversation.js')
+    const env = await checkEnvironment(directory, 'http://127.0.0.1:1/v1', 'ui-check-model')
+    env.DESKTOP_WINDOW_CHECK_DIRECTORY = directory
     const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...process.argv.slice(2)],
       { env, stdio: 'inherit', windowsHide: true, timeout: 180_000 })
     const code = await new Promise((resolve, reject) => { child.once('error', reject); child.once('close', resolve) })
@@ -31,7 +32,6 @@ if (!process.versions.electron) {
   void run().catch(error => { console.error(error); app.exit(1) })
   async function run() {
     await mkdir(join(directory, 'userdata'), { recursive: true })
-    await mkdir(join(directory, 'copilot-home'), { recursive: true })
     const workspace = join(directory, 'workspace'); await mkdir(workspace)
     await writeFile(join(workspace, 'a.txt'), 'window recovery fixture\n')
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
