@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { promisify } from 'node:util'
+import { mockSessionLogStat } from './fixtures/session-log-stat.js'
 import { copilotSessionRoot } from './session-fork.js'
 import { visitSessionHistoryLines } from './session-history.js'
 import { desktopNonceLine } from './keep-going.js'
@@ -385,7 +386,44 @@ test('a replaced, truncated or malformed Linux log cannot reuse a live request',
       await writeFile(path, ask() + ask())
     } else if (kind === 'truncated') await writeFile(path, '')
     else await appendFile(path, 'not JSON\n')
-    await assert.rejects(log.latest())
+    await assert.rejects(log.latest(), kind === 'malformed' ? SyntaxError : /session log changed/, kind)
+  }
+})
+
+test('the WSL log distinguishes file and device IDs that round to the same number', async t => {
+  const path = join(await directory(t), 'events.jsonl')
+  await writeFile(path, ask())
+  const stat = mockSessionLogStat(t, path)
+  stat.dev = stat.ino
+  for (const key of ['ino', 'dev'] as const) {
+    const log = new WslJoinLog(path)
+    const id = stat[key]!
+    await log.snapshot()
+    assert.equal(log.size, Buffer.byteLength(ask()))
+    await log.checkIdentity()
+    stat[key] = id + 1n
+    assert.equal(Number(id), Number(stat[key]))
+    await assert.rejects(log.checkIdentity(), /session log changed/, key)
+    stat[key] = id
+  }
+})
+
+test('the WSL log accepts only regular files with safe byte offsets', async t => {
+  const dir = await directory(t)
+  await assert.rejects(new WslJoinLog(dir).snapshot(), /regular Copilot log/)
+  const path = join(dir, 'events.jsonl')
+  await writeFile(path, '')
+  const stat = mockSessionLogStat(t, path)
+  const log = new WslJoinLog(path)
+  stat.size = BigInt(Number.MAX_SAFE_INTEGER)
+  await log.snapshot()
+  assert.equal(log.size, Number.MAX_SAFE_INTEGER)
+  await log.checkIdentity()
+  for (const size of [stat.size + 1n, -1n]) {
+    stat.size = size
+    await assert.rejects(new WslJoinLog(path).snapshot(), /log size/)
+    await assert.rejects(log.checkIdentity(), /log size/)
+    assert.equal(log.size, Number.MAX_SAFE_INTEGER)
   }
 })
 
