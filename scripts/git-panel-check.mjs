@@ -87,8 +87,8 @@ if (!process.versions.electron) {
   const flags = process.argv.slice(2).filter(flag => ['--change-navigation', '--worktree-storage', '--cursor-context', '--active-session', '--subscription-recovery', '--wsl-resubscribe', '--refresh-notes'].includes(flag))
   // Fractional display scaling can round the exact content sizes these checks request.
   const scale = !flags.length || refreshNotes || navigationOnly ? ['--force-device-scale-factor=1'] : []
-  // In a hidden Linux window Page Down can start a scroll animation that never advances.
-  const scroll = !flags.length && process.platform === 'linux' ? ['--disable-smooth-scrolling'] : []
+  // In a hidden Linux window, Page Down (default) and Home (WSL resubscription) can start a scroll animation that never advances.
+  const scroll = (!flags.length || wslResubscribe) && process.platform === 'linux' ? ['--disable-smooth-scrolling'] : []
   const child = spawn((await import('electron')).default, [...scale, ...scroll, fileURLToPath(import.meta.url), ...flags], { env, stdio: 'inherit', windowsHide: true })
   const timer = setTimeout(() => child.kill(), subscriptionOnly ? 120_000 : 360_000)
   try {
