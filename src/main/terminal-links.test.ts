@@ -684,16 +684,33 @@ test('rows that only look alike are not joined into an address', () => {
   }
 })
 
+test('an address that Codex broke in its command is whole on each row', () => {
+  // Recorded: Codex breaks after "-", "/" and "?" unless a digit follows, and otherwise fills the row to the last column.
+  const cases: Array<[number, string[], string]> = [
+    [80, ['\u2022 You ran echo https://github.com/xuemin-liu/copilot-cli-desktop/', '  \u2502 commit/5bdc5cb4d38dd946e14c2a15aaec8f762aab2847 END'],
+      'https://github.com/xuemin-liu/copilot-cli-desktop/commit/5bdc5cb4d38dd946e14c2a15aaec8f762aab2847'],
+    [80, ['\u2022 You ran echo https://example.com/first-segment/second-segment/third-segment/', '  \u2502 fourth-segment/fifth-segment/sixth-segment/seventh-segment/eighth-segment/', '  \u2502 ninth-segment/page?query=END'],
+      'https://example.com/first-segment/second-segment/third-segment/fourth-segment/fifth-segment/sixth-segment/seventh-segment/eighth-segment/ninth-segment/page?query=END'],
+    [100, ['\u2022 You ran echo https://example.com/token?', '  \u2502 id=' + 'a1b2c3d4e5f6a7b8c9d0'.repeat(5).slice(0, 93), '  \u2502 ' + 'a1b2c3d4e5f6a7b8c9d0'.repeat(10).slice(93, 189), '  \u2502 ' + 'a1b2c3d4e5f6a7b8c9d0'.repeat(10).slice(189) + ' END'],
+      'https://example.com/token?id=' + 'a1b2c3d4e5f6a7b8c9d0'.repeat(10)],
+  ]
+  for (const [cols, rows, url] of cases) {
+    rows.forEach((_, row) => assert.deepEqual(findLinksAtRow(screen(cols, rows), cols, row).map(link => link.text), [url], `${url.slice(0, 40)}, row ${row}`))
+  }
+})
+
 test('a whole address is not joined to the next line of output, at any width', () => {
   const url = 'https://github.com/xuemin-liu/copilot-cli-desktop/pull/960'
   const next = ['5bdc5cb4 Open the whole link', '5bdc5cb4d38dd946e14c2a15aaec8f762aab2847', '2026-12-30T10:52:00Z started', 'src/renderer/terminal-links.ts', '/home/user/notes.md', 'v2.1', 'done']
-  for (const [first, rest, full] of [[' │ ', ' │ ', 6], ['  ⎿ \u00a0', '     ', 1], ['  ', '  ', 1], ['', '', 1]] as const) {
+  for (const [first, rest, full] of [[' │ ', ' │ ', 6], ['  ⎿ \u00a0', '     ', 1], ['  ', '  ', 1], ['', '', 1], ['\u2022 You ran echo ', '  \u2502 ', 0]] as const) {
     for (const line of next) {
       const rows = [first + url, rest + line]
       for (let cols = rows[0]!.length; cols < rows[0]!.length + 20; cols++) {
         // Where the row is exactly full, a file or a version may be the rest of the address: nothing on screen tells.
         const free = cols - rows[0]!.length
         if ((free === full || (full === 1 && free === 0)) && /[/.]/.test(line)) continue
+        // Codex has no output in these rows, so a commit there is an argument of the same command.
+        if (full === 0 && free === 0) continue
         const links = findLinksAtRow(screen(cols, rows), cols, 0)
         assert.deepEqual(links.map(link => link.text), [url], `${cols} columns, then ${line}`)
         assert.equal(isCutOffHyperlink(links, 0, { target: url, start: first.length, end: rows[0]!.length }, () => undefined), false)

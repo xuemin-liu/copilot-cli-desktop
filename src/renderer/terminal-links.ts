@@ -657,7 +657,9 @@ const STARTS_NEW_LINK = /^(?:https?:\/\/|file:\/\/|[A-Za-z]:[\\/]|\.{1,2}[\\/])/
  * at exactly these: it cannot be checked, and a whole one is often followed by another line of output. Rows that end
  * elsewhere (Copilot's header and replies, Claude Code's output) come with a hyperlink that has the whole address.
  */
-const FREE_IN_BORDER = 6, FREE_IN_PROMPT = 1, FREE_ABOVE_BORDER = 2
+const FREE_IN_BORDER = 6, FREE_IN_PROMPT = 1
+/** The border of a command in Codex, which fills its rows to the last column. Copilot's is one column to the left. */
+const CODEX_BORDER = /^2\D/
 /** A commit, or a date: the start of a log line, not the rest of an address. */
 const LOG_LINE = /^(?:[0-9a-f]{40}|(?=[0-9a-f]*\d)[0-9a-f]{7,12}(?= )|\d{4}-\d{2}-\d{2}\S*)(?: |$)/
 const ADDRESS_CHAR = /[\\/?=&%#_~\d]/
@@ -743,8 +745,10 @@ export function findLinksAtRow(getLine: (row: number) => BufferLineLike | undefi
     if (above.border !== below.border && !(above.border === '' && BULLET_CHAR.test(above.cells[0]!.chars))) return SEPARATE
     if (below.start < above.start || below.start > above.lastStart) return SEPARATE
     // Codex and Antigravity break after "-" and "/": the row then stops short by up to the piece that did not fit.
-    const breaksAfter = /[-/]$/.test(above.last)
-    const piece = breaksAfter ? /^[^-/]*[-/]?/.exec(below.first)![0].length : 0
+    // In a command, Codex also breaks after "?", and never before a digit.
+    const codex = CODEX_BORDER.test(below.border)
+    const breaksAfter = codex ? /[-/?]$/.test(above.last) && !/^\d/.test(below.first) : /[-/]$/.test(above.last)
+    const piece = breaksAfter ? (codex ? /^.*?(?:[-/?](?!\d)|$)/ : /^[^-/]*[-/]?/).exec(below.first)![0].length : 0
     if (cols - above.end > EDGE_COLUMNS + piece) return SEPARATE
     const fitsOneRow = (above.end - above.lastStart) + (below.firstEnd - below.start) <= above.end - below.start
     if (fitsOneRow && !breaksAfter) return SEPARATE
@@ -765,10 +769,10 @@ export function findLinksAtRow(getLine: (row: number) => BufferLineLike | undefi
     const address = ADDRESS_CHAR.test(below.first)
     if (!atEdge && !address) return SEPARATE
     const free = cols - above.end
-    const full = above.border !== '' ? free === FREE_IN_BORDER && atEdge
-      : below.border !== '' ? free >= FREE_ABOVE_BORDER && free - piece < FREE_ABOVE_BORDER
-        : free <= FREE_IN_PROMPT
-    if (!full || LOG_LINE.test(below.cells.map(cell => cell.chars).join(''))) return PATH_ONLY
+    const full = codex ? free < Math.max(1, piece) : above.border !== '' ? free === FREE_IN_BORDER && atEdge : free <= FREE_IN_PROMPT
+    if (!full) return PATH_ONLY
+    // Codex has only the command itself in these rows, never a line of output.
+    if (!codex && LOG_LINE.test(below.cells.map(cell => cell.chars).join(''))) return PATH_ONLY
     if (address) return ADDRESS
     return edgeSeen && !/[.,;:!?)\]]$/.test(above.last) ? AT_EDGE : PATH_ONLY
   }
