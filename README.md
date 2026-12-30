@@ -1323,10 +1323,15 @@ does not end at the end of a rule. A file there cannot use `@import` or a relati
 A script that reads `styles.css` itself must call `inlineStyles()` of
 `scripts/styles-inline.mjs` to get the whole stylesheet.
 
-`pnpm smoke` and `pnpm cli:smoke` are best-effort: without a real `copilot`
-binary on PATH they log that and exit successfully.
-With `copilot` installed locally, `pnpm smoke` resolves it and spawns a real,
-short-lived pty session end to end.
+`corepack pnpm smoke` starts a short Copilot terminal session and checks that the process tree exits
+on request. It skips if it cannot resolve a usable CLI version. The default check permits the `gh copilot`
+fallback, which can download the CLI into the temporary profile. It does not wait for a prompt.
+
+Use `corepack pnpm smoke --require-cli` to require an idle, empty Copilot prompt within 60 seconds
+of launch. Install a direct executable or a verifiable npm shim first. An existing cached executable
+also works. This mode never asks `gh` to install one. Both modes use a temporary trusted folder and
+profile, point the model at loopback and send no questions. They exercise `node-pty` under Node.
+The packaged Windows terminal uses a separate Electron helper.
 
 On Windows, `corepack pnpm wsl:check Rocky10` runs an opt-in Electron check in a disposable Linux project. `corepack pnpm wsl:worktree-check Rocky10` checks, the same way, that a session started in an existing Linux worktree is a tab of the workspace it was started from.
 Replace `Rocky10` with your registered distribution name. It requires Linux Node.js 24+, Git and Copilot CLI.
@@ -1832,9 +1837,11 @@ actual behavior without a real tty attached is unverified here; for full
 interactive TUI behavior, use the desktop app's session tabs instead. This is
 a deliberate, documented simplification, not an oversight.
 
-`pnpm cli:smoke` verifies the parts of the start/status/restart/logs/stop
-lifecycle that do not require a real `copilot` binary, and otherwise logs
-that a full run needs one installed locally.
+`corepack pnpm cli:smoke` checks for a controller state entry. If one exists, even a damaged file
+or dangling link, it leaves it alone and skips discovery. Otherwise it checks for a usable direct
+Copilot CLI in a temporary profile. It never contacts a controller or determines whether one is running.
+The `cli-commands` tests cover start, status, logs, restart and stop using an isolated controller
+and a local CLI fixture.
 
 ## Windows packaging
 
