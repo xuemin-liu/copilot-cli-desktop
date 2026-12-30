@@ -144,6 +144,8 @@ test('WSL toolbar help describes the controls for this CLI and window without of
       assert.equal(unavailable !== undefined, cli === 'copilot', label)
       assert.match(offered, /Skills.*Manage skill packs/)
       assert.match(offered, /host-meeting.*review-meeting.*co-work.*To join.*K7QF/)
+      // Every Linux CLI can be invited directly.
+      assert.match(offered, /so a host can use Add session…/, label)
       assert.equal(text.includes('COPILOT_DESKTOP_MEETING_HELPER'), cli !== 'copilot', label)
       if (cli === 'copilot') assert.match(text, /Keep going and scheduled prompts.*connected helper.*Unavailable in WSL/)
       assert.doesNotMatch(unavailable ?? '', /Skills menu|Desktop control|side chat|AI notes/)

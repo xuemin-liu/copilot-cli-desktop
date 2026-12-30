@@ -192,7 +192,13 @@ if (!process.versions.electron) {
     console.error('The model saw: ' + linux('log', cli, base).trim().split('\n').slice(-4).join('\n'))
     throw error
   } finally {
-    if (model) { model.stdin.end(); await once(model, 'exit') }
+    // A stand-in that already exited emits no second `exit`. Waiting for one would skip the cleanup and hide the error.
+    if (model && model.exitCode === null && model.signalCode === null) {
+      model.stdin.end()
+      const stop = setTimeout(() => model.kill(), 5_000)
+      await once(model, 'exit')
+      clearTimeout(stop)
+    }
     linux('cleanup', cli, base)
   }
 } else {
