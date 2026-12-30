@@ -6,7 +6,7 @@
   "description": "An unofficial Electron desktop shell for the GitHub Copilot CLI, for Windows, macOS and Linux",
   "homepage": "https://github.com/xuemin-liu/copilot-cli-desktop",
   "type": "module",
-  "packageManager": "pnpm@11.5.3",
+  "packageManager": "pnpm@11.29.1",
   "main": "dist/src/main/main.js",
   "bin": {
     "copilot-desktop": "dist/src/cli/cli.js"
