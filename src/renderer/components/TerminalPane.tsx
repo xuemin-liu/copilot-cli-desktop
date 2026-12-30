@@ -20,11 +20,10 @@ import { requestGitCursorContext } from '../git-cursor-context.js'
 import {
   Osc8LinkFilter,
   REJECTED_OSC8_URI,
-  buildLogicalLine,
+  findLinksAtRow,
   formatTerminalLinkPreview,
   isSupportedOsc8Payload,
   parseTerminalHyperlink,
-  scanLineForLinks,
   type TerminalLinkTarget,
 } from '../terminal-links.js'
 import { installTerminalPullLinks } from '../terminal-pr-links.js'
@@ -63,6 +62,8 @@ export interface TerminalPaneProps {
 const LINK_PROGRESS_DELAY_MS = 300
 /** A notice about a clicked link lies over the terminal's first rows, so it leaves by itself. */
 const LINK_NOTICE_SHOWN_MS = 8000
+/** A path a CLI broke over rows is tried in shorter readings too, but none is started after this long. */
+const LINK_RETRY_MS = 3000
 
 function terminalHasText(terminal: Terminal): boolean {
   const buffer = terminal.buffer.active
@@ -368,7 +369,10 @@ export function TerminalPane({ tabId, conversation, active, focused = active, se
     }
 
     // A plain click on a path opens the file in a File tab; with Ctrl (Cmd on macOS) it is shown in the file manager.
-    const openLink = async (link: TerminalLinkTarget, reveal: boolean): Promise<void> => {
+    const openTarget = (link: TerminalLinkTarget, reveal: boolean) => link.type === 'url'
+      ? window.copilotDesktop.openExternalUrl(link.text)
+      : window.copilotDesktop.openFile({ tabId }, link.text, { ...(link.line ? { line: link.line } : {}), ...(link.column ? { column: link.column } : {}), ...(reveal ? { reveal } : {}) })
+    const openLink = async (link: TerminalLinkTarget, reveal: boolean, shorter: readonly TerminalLinkTarget[] = []): Promise<void> => {
       const request = ++linkRequestRef.current
       setLinkNotice(null)
       // An open that answers at once shows nothing; only one that takes a while says it is still working.
@@ -376,9 +380,16 @@ export function TerminalPane({ tabId, conversation, active, focused = active, se
         if (request === linkRequestRef.current) setLinkNotice({ message: link.type === 'url' ? 'Opening link…' : reveal ? 'Revealing file…' : 'Opening file…', tone: 'info', pending: true })
       }, LINK_PROGRESS_DELAY_MS)
       try {
-        const result = link.type === 'url'
-          ? await window.copilotDesktop.openExternalUrl(link.text)
-          : await window.copilotDesktop.openFile({ tabId }, link.text, { ...(link.line ? { line: link.line } : {}), ...(link.column ? { column: link.column } : {}), ...(reveal ? { reveal } : {}) })
+        const started = performance.now()
+        let result = await openTarget(link, reveal)
+        for (const reading of shorter) {
+          if (request !== linkRequestRef.current) return
+          if (!result || result.ok || result.reason !== 'missing' || performance.now() - started > LINK_RETRY_MS) break
+          const next = await openTarget(reading, reveal)
+          // A shorter reading that leads out of the workspace says nothing about the path that was clicked.
+          if (next && !next.ok && next.reason === 'outside-workspace') break
+          result = next
+        }
         if (request !== linkRequestRef.current) return
         if (result && !result.ok) {
           setLinkNotice(result.reason === 'missing'
@@ -400,9 +411,9 @@ export function TerminalPane({ tabId, conversation, active, focused = active, se
     // A release that happens in another window never arrives here: forget the press it would have answered.
     const forgetLinkPress = (): void => { linkClick.reset(); setLinkPreview(null) }
     window.addEventListener('blur', forgetLinkPress)
-    const activateLink = (event: MouseEvent, link: TerminalLinkTarget | null): void => {
+    const activateLink = (event: MouseEvent, link: TerminalLinkTarget | null, shorter?: readonly TerminalLinkTarget[]): void => {
       if (event.button !== 0 || event.shiftKey || !link || !linkClick.opens()) return
-      void openLink(link, event.ctrlKey || event.metaKey)
+      void openLink(link, event.ctrlKey || event.metaKey, shorter)
     }
     // Copilot renders Markdown destinations as OSC 8 links. xterm only activates HTTP(S) by default.
     terminal.options.linkHandler = {
@@ -424,20 +435,34 @@ export function TerminalPane({ tabId, conversation, active, focused = active, se
     const linkDisposable = terminal.registerLinkProvider({
       provideLinks(bufferLineNumber, callback) {
         const row = bufferLineNumber - 1
-        const logical = buildLogicalLine((line) => terminal.buffer.active.getLine(line), terminal.cols, row)
-        const links = scanLineForLinks(logical.text).flatMap((link) => {
-          const first = logical.cells[link.start]
-          const last = logical.cells[link.end - 1]
+        const find = () => findLinksAtRow((line) => terminal.buffer.active.getLine(line), terminal.cols, row)
+        const links = find().flatMap((found) => {
+          let link = found
+          const onRow = link.cells.filter(cell => cell.row === row)
+          // Between the rows of a link the CLI broke lie its border, label and scroll bar. Those stay the CLI's.
+          const cells = link.joined ? onRow : link.cells
+          const first = cells[0]
+          const last = cells.at(-1)
+          const column = onRow[0]?.column
           if (!first || !last) return []
+          const preview = () => setLinkPreview(link.joined && link.type === 'url' ? link.text : null)
           return [{
             text: link.text,
             range: {
               start: { x: first.column + 1, y: first.row + 1 },
               end: { x: last.column + last.width, y: last.row + 1 },
             },
-            activate: (event: MouseEvent) => activateLink(event, link),
-            hover: () => { linkClick.hover(true); setLinkPreview(null) },
-            leave: () => linkClick.hover(false),
+            activate: (event: MouseEvent) => {
+              // xterm keeps a link while the pointer rests on its row, also when the CLI has since printed the next one.
+              const fresh = find().find(other => other.cells.some(cell => cell.row === row && cell.column === column))
+              const shown = link
+              link = fresh ?? link
+              // An address is opened only as it was shown. The next click opens the one shown now.
+              if (link.text !== shown.text && (link.type === 'url' || shown.type === 'url')) preview()
+              else activateLink(event, link, link.joined?.shorter)
+            },
+            hover: () => { linkClick.hover(true); preview() },
+            leave: () => { linkClick.hover(false); setLinkPreview(null) },
           }]
         })
         callback(links.length > 0 ? links : undefined)

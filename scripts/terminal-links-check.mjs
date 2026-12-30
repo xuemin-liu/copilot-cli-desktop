@@ -542,6 +542,81 @@ if (!process.versions.electron) {
         }
       }
 
+      // Links the CLI itself broke over rows, each with its border: xterm sees separate lines.
+      {
+        const broken = (text, width) => Array.from({ length: Math.ceil(text.length / width) }, (_, index) => text.slice(index * width, (index + 1) * width))
+        const width = wrapCols - 8
+        const url = 'https://example.com/' + 'segment-one/'.repeat(Math.ceil(width * 1.5 / 12)) + 'page?query=1'
+        const path = '/home/user/' + 'folder_one/'.repeat(Math.ceil(width * 1.5 / 11)) + 'target.ts'
+        const urlRows = broken(url, width), pathRows = broken(path, width)
+        assert.ok(urlRows.length >= 2 && pathRows.length >= 2)
+        const show = async (rows, sequence) => {
+          window.webContents.send('desktop:tab-output', { tabId: 'tab-1', sequence, data: '\u001b[3J\u001b[2J\u001b[H\u001b[?1003h\u001b[?1006h' + rows.join('\r\n') })
+          const last = rows.at(-1).replace(/\u001b\]8;[^\u001b]*\u001b\\/g, '')
+          await until(() => ui(`Array.from(document.querySelectorAll('.xterm-rows > div'), row => row.textContent.replace(/\\u00a0/g, ' ').trimEnd()).includes(${JSON.stringify(last)})`), 'rows broken by the CLI')
+        }
+        const bordered = rows => rows.map(row => ' │ ' + row)
+        await show([...bordered(urlRows), '', ...bordered(pathRows)], 4.1)
+        for (const row of urlRows) {
+          written.length = 0
+          await clickLink(row)
+          assert.deepEqual(calls.splice(0), [{ type: 'url', text: url }], 'click on ' + row)
+          assert.equal(await until(preview, 'preview of a joined address'), url)
+          assert.deepEqual(written.filter(leftButton), [], 'joined link clicks are consumed')
+        }
+        for (const row of pathRows) {
+          await clickLink(row)
+          assert.deepEqual(calls.splice(0), [{ type: 'path', tabId: 'tab-1', text: path }], 'click on ' + row)
+          assert.equal(await preview(), null, 'the preview of the address is gone')
+        }
+        // The border before a continuation is still the CLI's.
+        {
+          const point = await locate(urlRows[1])
+          const cell = await ui('document.querySelector(".xterm-screen").getBoundingClientRect().width') / wrapCols
+          const border = { x: Math.round(point.x - 5 * cell), y: point.y }
+          window.webContents.sendInputEvent({ type: 'mouseMove', ...border })
+          await delay(150)
+          assert.equal(await preview(), null, 'leaving the link clears its preview')
+          written.length = 0
+          window.webContents.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...border })
+          window.webContents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...border })
+          await delay(100)
+          assert.deepEqual(calls.splice(0), [], 'the border opens nothing')
+          assert.equal(written.filter(leftButton).length, 2, 'the border click reaches the CLI')
+        }
+        // A path that does not exist whole is tried as the clicked row shows it, and the notice names the whole path.
+        mode = 'missing'
+        await clickLink(pathRows.at(-1))
+        await until(notice, 'notice for a missing joined path')
+        const tried = calls.splice(0).map(call => call.text)
+        assert.equal(tried[0], path)
+        assert.ok(tried.length > 1 && tried.length <= 4 && tried.every(text => text.endsWith('target.ts')), 'only readings that hold the clicked row: ' + tried.join(' | '))
+        assert.equal(await notice(), 'File or folder not found or inaccessible: ' + path + '×')
+        await ui('document.querySelector(".terminal-link-error button").click()')
+        await until(async () => (await notice()) === null, 'dismissed joined-path notice')
+        mode = 'success'
+        // Copilot links each row after breaking it, so the first row's own target is cut off.
+        await show(['', ' │ ' + hyperlink(urlRows[0], urlRows[0]), ...bordered(urlRows.slice(1))], 4.2)
+        await clickLink(urlRows[0])
+        assert.deepEqual(calls.splice(0), [{ type: 'url', text: url }], 'cut-off hyperlink')
+        // The CLI prints the next row while the pointer rests on the first: the address shown is refreshed before it opens.
+        // The cursor waits below, so only the next row is drawn and xterm keeps the link of the first.
+        await show(['', ' │ ' + urlRows[0], '', '', 'waiting'], 4.3)
+        const resting = await locate(urlRows[0])
+        window.webContents.send('desktop:tab-output', { tabId: 'tab-1', sequence: 4.4, data: '\u001b[3;1H │ tail?query=2' })
+        await delay(200)
+        const press = async () => {
+          window.webContents.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...resting })
+          window.webContents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...resting })
+          await delay(100)
+        }
+        await press()
+        assert.deepEqual(calls.splice(0), [], 'an address that changed since it was shown does not open')
+        assert.equal(await until(preview, 'refreshed preview'), urlRows[0] + 'tail?query=2')
+        await press()
+        assert.deepEqual(calls.splice(0), [{ type: 'url', text: urlRows[0] + 'tail?query=2' }])
+      }
+
       const pull = number => `https://github.com/org/repo/pull/${number}`
       window.webContents.send('desktop:tab-output', { tabId: 'tab-1', sequence: 5, data: '\u001b[3J\u001b[2J\u001b[H' + [
         ' '.repeat(wrapCols - 10) + hyperlink('Details', 'https://example.com/details'),
@@ -730,7 +805,21 @@ if (!process.versions.electron) {
       const { checkPullPicker } = await import('./terminal-pr-picker-check.mjs')
       await checkPullPicker({ window, ipcMain, ui, until, written, calls, artifacts })
 
-      await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, checks: ['URL click', 'neutral missing file notice', 'notice over the terminal without resizing it', 'dismiss notice', 'workspace rejection alert', 'real IPC error formatting', 'backtick path with spaces', 'path inside inline-code command', 'line and column passed on', 'Ctrl click reveals', 'OSC 8 relative file and web links', 'OSC 8 hover destination preview', 'right-click does not open embedded link', 'unsupported OSC 8 protocols ignored', 'rejected file:// OSC 8 preserves visible path fallback', 'success clears notice', 'pending feedback', 'stale rejection ignored', 'deactivation clears pending and completed notices', 'no unhandled rejections', 'React StrictMode cleanup', 'persistent aligned and draggable scrollback thumb', 'explicit keyboard PR preview and OSC 8 provenance', 'cancellation and focus restoration', 'stable pop-out toolbar across session activity and font sizes'] }, null, 2))
+      // Links the CLI broke over rows are joined without the adapter too.
+      {
+        const cols = Number(sizes.at(-1).split('x')[0])
+        const url = 'https://example.com/' + 'segment-one/'.repeat(Math.ceil(cols / 12)) + 'page?query=1'
+        const rows = [url.slice(0, cols - 8), url.slice(cols - 8)]
+        window.webContents.send('desktop:tab-output', { tabId: 'tab-1', sequence: 100, data: '\u001bc' + ['', '', '', ...rows.map(row => ' │ ' + row)].join('\r\n') })
+        await until(() => ui(`document.querySelector('.xterm-rows')?.textContent.includes(${JSON.stringify(rows[1])})`), 'broken link without the adapter')
+        for (const row of rows) {
+          calls.length = 0
+          await clickLink(row)
+          assert.deepEqual(calls, [{ type: 'url', text: url }], 'click without the adapter on ' + row)
+        }
+      }
+
+      await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, checks: ['URL click', 'links a CLI broke over rows', 'neutral missing file notice', 'notice over the terminal without resizing it', 'dismiss notice', 'workspace rejection alert', 'real IPC error formatting', 'backtick path with spaces', 'path inside inline-code command', 'line and column passed on', 'Ctrl click reveals', 'OSC 8 relative file and web links', 'OSC 8 hover destination preview', 'right-click does not open embedded link', 'unsupported OSC 8 protocols ignored', 'rejected file:// OSC 8 preserves visible path fallback', 'success clears notice', 'pending feedback', 'stale rejection ignored', 'deactivation clears pending and completed notices', 'no unhandled rejections', 'React StrictMode cleanup', 'persistent aligned and draggable scrollback thumb', 'explicit keyboard PR preview and OSC 8 provenance', 'cancellation and focus restoration', 'stable pop-out toolbar across session activity and font sizes'] }, null, 2))
       console.log('PASS: Electron terminal links, feedback, and live and stopped scrollbars')
     } catch (error) {
       console.error(error)
