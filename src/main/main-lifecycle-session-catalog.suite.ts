@@ -101,44 +101,76 @@ test('session triage persists by catalog ID across workspaces and retires an ove
   })
 })
 
-test('session triage rechecks elapsed snoozes after a slow write and never overwrites a queued resnooze', async () => fixture(async (h, directory) => {
-  const profile = createWorkspaceProfile(directory)
-  const a = randomUUID(), b = randomUUID()
-  profile.tabs = [{ title: 'A', lastSessionId: SOURCE, catalogId: a }, { title: 'B', lastSessionId: FORK, catalogId: b }]
-  const archive: DesktopSessionArchive = { version: 1, closed: [], collections: [], summaries: {}, triage: {
-    [a]: { state: 'snoozed', wakeAt: 1 }, [b]: { state: 'snoozed', wakeAt: Date.now() + 60_000 },
-  } }
-  const config = { ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id, sessionArchive: archive }
-  h.configure(config, EMPTY_COPILOT_CAPABILITIES)
-  h.createTestWindow()
-  const list = () => h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', triageQuery)
-  const started = titleGate<void>(), release = titleGate<void>()
-  h.holdDesktopConfigWrite(() => true, () => release.promise, started.resolve)
-  try {
-    assert.ok((await list()).nextWakeAt)
-    await started.promise
-    await passTime(65_000)
-    assert.equal((await list()).nextWakeAt, null)
-  } finally { release.resolve() }
-  await waitFor(() => config.sessionArchive.triage?.[b], value => !value, 'second wake while retiring the first')
-  await h.flushConfig()
-  assert.deepEqual(Object.keys(config.sessionArchive.triage ?? {}), [])
+test('session triage rechecks elapsed snoozes after a slow write and never overwrites a queued resnooze', async () => {
+  await fixture(async (h, directory) => {
+    const profile = createWorkspaceProfile(directory)
+    const a = randomUUID(), b = randomUUID()
+    profile.tabs = [{ title: 'A', lastSessionId: SOURCE, catalogId: a }, { title: 'B', lastSessionId: FORK, catalogId: b }]
+    const archive: DesktopSessionArchive = { version: 1, closed: [], collections: [], summaries: {}, triage: {
+      [a]: { state: 'snoozed', wakeAt: 1 }, [b]: { state: 'snoozed', wakeAt: Date.now() + 60_000 },
+    } }
+    const config = { ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id, sessionArchive: archive }
+    h.configure(config, EMPTY_COPILOT_CAPABILITIES)
+    h.createTestWindow()
+    const list = () => h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', triageQuery)
+    const first = titleGate<void>(), second = titleGate<void>()
+    let writing = 0
+    h.holdDesktopConfigWrite(() => true, () => first.promise, () => { writing = 1 })
+    try {
+      assert.ok((await list()).nextWakeAt)
+      await waitFor(() => writing, value => value === 1, 'first expired snooze write')
+      await passTime(65_000)
+      assert.equal((await list()).nextWakeAt, null)
+      // Observe the in-memory edit while its second write is still pending, even on a fast disk.
+      h.holdDesktopConfigWrite(() => true, () => second.promise, () => { writing = 2 })
+      first.resolve()
+      await waitFor(() => writing, value => value === 2, 'second wake while retiring the first')
+      assert.deepEqual(Object.keys(config.sessionArchive.triage ?? {}), [])
+      const flushed = h.flushConfig()
+      second.resolve()
+      await flushed
+    } finally {
+      first.resolve()
+      second.resolve()
+    }
+    const saved = (await readDesktopConfig(join(directory, 'desktop.json'))).sessionArchive as DesktopSessionArchive
+    assert.deepEqual(Object.keys(saved.triage ?? {}), [])
+  })
 
-  // A read sees an old, expired snooze while a replacement is ahead of cleanup in the write queue.
-  config.sessionArchive = { ...archive, triage: { [a]: { state: 'snoozed', wakeAt: 1 } } }
-  const saving = titleGate<void>(), resume = titleGate<void>()
-  h.holdDesktopConfigWrite(() => true, () => resume.promise, saving.resolve)
-  const note = h.request('desktop:save-session-summary', a, 'Note')
-  await saving.promise
-  let writes = 0
-  h.holdDesktopConfigWrite(() => { writes++; return false }, async () => {})
-  const later = h.request('desktop:set-session-triage', a, '1h')
-  try { assert.equal((await list()).nextWakeAt, null) } finally { resume.resolve() }
-  await Promise.all([note, later])
-  await h.flushConfig()
-  assert.equal(writes, 1, 'the stale cleanup skipped its write')
-  assert.ok((await list()).nextWakeAt! > Date.now())
-}))
+  // A queue flush can precede the wake scheduler's final recheck. Give this race its own scheduler.
+  await fixture(async (h, directory) => {
+    const profile = createWorkspaceProfile(directory)
+    const a = randomUUID()
+    profile.tabs = [{ title: 'A', lastSessionId: SOURCE, catalogId: a }]
+    const sessionArchive: DesktopSessionArchive = { version: 1, closed: [], collections: [], summaries: {},
+      triage: { [a]: { state: 'snoozed', wakeAt: 1 } } }
+    h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id, sessionArchive }, EMPTY_COPILOT_CAPABILITIES)
+    h.createTestWindow()
+    const list = () => h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', triageQuery)
+    const resume = titleGate<void>()
+    let saving = false
+    h.holdDesktopConfigWrite(() => true, () => resume.promise, () => { saving = true })
+    const note = h.request('desktop:save-session-summary', a, 'Note')
+    let writes = 0
+    const before = Date.now()
+    try {
+      await waitFor(() => saving, Boolean, 'summary write')
+      h.holdDesktopConfigWrite(() => { writes++; return false }, async () => {})
+      // Queue the replacement before the first list read can start cleanup.
+      const later = h.request('desktop:set-session-triage', a, '1h')
+      assert.equal((await list()).nextWakeAt, null)
+      resume.resolve()
+      await Promise.all([note, later])
+    } finally { resume.resolve() }
+    await h.flushConfig()
+    assert.equal(writes, 1, 'the stale cleanup skipped its write')
+    const wakeAt = (await list()).nextWakeAt
+    assert.ok(wakeAt && wakeAt >= before + 3_600_000 && wakeAt <= Date.now() + 3_600_000)
+    const saved = (await readDesktopConfig(join(directory, 'desktop.json'))).sessionArchive as DesktopSessionArchive
+    assert.equal(saved.summaries[a], 'Note')
+    assert.deepEqual(saved.triage?.[a], { state: 'snoozed', wakeAt })
+  })
+})
 
 test('session triage respects aliases, stale requests, competing open IDs and read-only recovery', async () => fixture(async (h, directory) => {
   const profile = createWorkspaceProfile(directory)
