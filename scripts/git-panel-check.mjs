@@ -1234,7 +1234,8 @@ ${point.missing}`)
     const hookPath = join(alpha, '.git', 'hooks', 'pre-commit')
     const marker = join(directory, 'hook-ran.txt')
     await mkdir(join(alpha, '.git', 'hooks'), { recursive: true })
-    await writeFile(hookPath, `#!/bin/sh\necho "hook says hi" >&2\necho ran > "${forwardSlashes(marker)}"\n`)
+    await rm(hookPath, { force: true })
+    await writeFile(hookPath, `#!/bin/sh\necho "hook says hi" >&2\necho ran > "${forwardSlashes(marker)}"\n`, { mode: 0o755 })
     await writeFile(join(alpha, 'hooked.txt'), 'x\n')
     service.requestRefresh(PROFILE)
     await until('[...document.querySelectorAll(".git-entry-name")].some(element => element.innerText === "hooked.txt")', 'new file listed')
@@ -1322,7 +1323,7 @@ ${point.missing}`)
     assert.equal(existsSync(marker), true, 'the approved hook ran')
     assert.equal(gitIn('log', '-1', '--format=%s').trim(), 'chore: through a hook')
 
-    await writeFile(hookPath, '#!/bin/sh\necho "slow hook started"\nsleep 30\n')
+    await writeFile(hookPath, '#!/bin/sh\necho "slow hook started"\nsleep 30\n', { mode: 0o755 })
     await writeFile(join(alpha, 'slow.txt'), 'x\n')
     service.requestRefresh(PROFILE)
     await until('[...document.querySelectorAll(".git-entry-name")].some(element => element.innerText === "slow.txt")', 'slow.txt listed')
@@ -1370,6 +1371,8 @@ ${point.missing}`)
     await screenshot('cancelled.png')
     results.hooksAndCancel = true
     results.repositoryScopedFeedback = true
+    // The local commits in the next step would each wait for the slow hook.
+    await rm(hookPath, { force: true })
     await ui('window.__setWorktree(null)')
     reportedWorktrees.length = 0
     service.requestRefresh(PROFILE)
@@ -1576,7 +1579,6 @@ ${point.missing}`)
     results.discard = true
 
     // 17. Amend: an unpushed commit is reworded from the panel; once it is pushed, Amend says it is not possible.
-    await rm(join(alpha, '.git', 'hooks', 'pre-commit'), { force: true })   // the slow hook from step 13 is not what this step is about
     git(alpha, 'commit', '--allow-empty', '--no-verify', '-q', '-m', 'amend me')
     const countBefore = gitIn('rev-list', '--count', 'HEAD').trim()
     const headBeforeAmend = gitIn('rev-parse', 'HEAD').trim()
