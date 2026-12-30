@@ -432,6 +432,8 @@ for (const [label, request, outcome] of [
     await h.pumpMeetingDelivery()
     await pause(350)
     h.deferTaskEnter()
+    // Record each offset before appending. The host can receive the digest or vote result before refreshRecords returns.
+    const beforeDigest = hostSpawn.written.length
     await appendFile(sessionPath(reviewerSessionId),
       line('user.message', { content: `[meeting ${meetingId} · round 1 · from the desktop]\nReview`, interactionId: 'rev-r1' }) +
       line('assistant.turn_start', { turnId: 'rev-r1' }) +
@@ -441,7 +443,6 @@ for (const [label, request, outcome] of [
 
     // The round-1 digest reaches the host, which answers it by proposing to close. (A monitor reset on the way, as in the
     // closing-vote test above, would rightly clear the grant.)
-    const beforeDigest = hostSpawn.written.length
     hostSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
     await passTime(2100)
     await h.pumpMeetingDelivery()
@@ -460,13 +461,13 @@ for (const [label, request, outcome] of [
     await passTime(2100)
     await h.pumpMeetingDelivery()
     h.flushTaskEnter()
+    const beforeClose = hostSpawn.written.length
     await appendFile(sessionPath(reviewerSessionId),
       line('user.message', { content: `[meeting ${meetingId} · round 2 · vote · from the desktop]\nVote`, interactionId: 'rev-r2' }) +
       line('assistant.turn_start', { turnId: 'rev-r2' }) +
       line('assistant.message', { interactionId: 'rev-r2', phase: 'final_answer', content: 'AGREE' }) +
       line('assistant.turn_end', { turnId: 'rev-r2' }))
     await h.refreshRecords(reviewerId)
-    const beforeClose = hostSpawn.written.length
     hostSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
     await passTime(2100)
     await h.pumpMeetingDelivery()
