@@ -1,5 +1,7 @@
 # Maintainer checklist
 
+Start with the [offline report](#offline-health-report), then [select checks](#selecting-checks) for the affected workflows.
+
 **Before merging**, check the exact revision and the [release policy](README.md#releases).
 Even a documentation change can ship. If the candidate needs manual verification,
 [hold publication](docs/release-recovery.md#stop-publication) first.
@@ -123,6 +125,76 @@ depends on live package installs.
   the cause open.
 - Give any quarantined check an owner, a reproducer and a review date within seven days.
   Require equivalent manual evidence or keep the release on hold.
+
+## Offline health report
+
+Run from a trusted checkout with Node 24 and Git 2.30 or newer. Use the direct
+command for an offline check, including before installing dependencies. Git
+transports are disabled for the report. Older Git can try to fetch missing
+objects in a partial clone, so a comparison that needs them can fail. Use a
+complete local checkout for that comparison.
+
+```sh
+node scripts/health.mjs
+node scripts/health.mjs --base HEAD
+```
+
+On a prepared checkout, `corepack pnpm health` and `corepack pnpm health --base HEAD`
+run the same script. Corepack can download pnpm, and pnpm can install missing or
+stale dependencies before starting a script. Use Node directly to avoid both.
+
+- The report checks the [package scenarios](scripts/health.mjs) and their entry
+  files, then runs just `check:imports` for import, IPC and style rules. A missing
+  scenario or entry, unsupported check syntax, failed invariant or invalid explicit
+  base exits nonzero. Review new script names manually and add them to a group.
+- The default comparison uses the merge base of HEAD and local `origin/main`
+  without fetching. A missing default base gives **comparison unavailable**.
+  Supply a local revision with `--base` to compare directly. Use HEAD for just
+  local changes, including in shallow checkouts. A new commit upstream will
+  remain invisible until you update your local refs.
+- Read the size notices as review prompts. Look for a reproducible bug or
+  repeated conflicts before splitting a file. A new or growing file crossing
+  1,500 lines, or a file already over that size growing by **more than 50 net
+  lines**, gets a notice. Test files, suites, fixtures and check scripts are
+  separate. Reports show at most ten paths per group.
+- Git compares the base with the working files, including staged edits,
+  unstaged edits and nonignored new paths. Later edits can cancel staged ones.
+  Git infers renames by similarity. Copies, substantial rewrites and unstaged
+  moves can look like new paths. The count includes tracked text changes and
+  nonignored untracked paths. Git can list untouched binary files after a timestamp
+  change, so tracked binary and large entries are unverified. Line counts
+  cover source and tooling in `src/`, `scripts/` and `resources/pr-workflows/`,
+  including CSS and Python. Vendor, generated and declaration files are excluded.
+  Links, binary files, nested repositories and files over 1 MiB are skipped.
+
+The command leaves the checkout and Git index alone. A style test uses temporary
+files. The speed target is under ten seconds on a prepared checkout. CI runs the
+report test once per OS through `test:scripts` and logs its time. There is no
+timing gate. Builds, `myterminal:check`, live application tests, remote CI and
+publication remain separate.
+
+## Selecting checks
+
+Use the report to check the inventory, then run the affected scenarios separately.
+On December 30, 2026, [package.json](package.json) had 60 scenarios with 80 distinct
+entry files. The count covers `smoke`, `:smoke`, `:check` and `wsl:*-check`.
+Flags can select different cases in one file. The report traces compiled entries
+back to source and checks the Vitest configuration. It does not follow imports
+or enumerate every standalone script. In particular, package and CI helpers and
+live reviews can run outside those 60 commands.
+
+The change author owns targeted checks. Build first for desktop checks that
+use `dist/` and omit a build. Use disposable profiles and workspaces. Keep
+account use, live calls and billable checks opt-in. The links below identify
+reference evidence or instructions. Collect fresh results for each revision.
+
+| Workflow and tier | Who and when | Setup and expected result | Reference |
+| --- | --- | --- | --- |
+| Session lifecycle, targeted | Author on CLI changes | Direct CLI on each affected OS. Use `smoke --require-cli` for prompt and shutdown. Verify resume separately. Use `fork:smoke` with a local model for independent fork. | [Strict smoke](https://github.com/xuemin-liu/copilot-cli-desktop/pull/967), [fork and pop-out](https://github.com/xuemin-liu/copilot-cli-desktop/pull/961) |
+| Crash recovery and migration, targeted | Author on window or storage changes | Display for `window-recovery:check` and `renderer-recovery:check`. Verify restored tabs and a decision after repeated failure. Use `migration:smoke` and `migration:check` to verify settings, usage and destination. | [Migration](https://github.com/xuemin-liu/copilot-cli-desktop/pull/959), [recovery instructions](docs/release-recovery.md) |
+| Git and WSL, manual | Author on workspace changes | Check `git:check` and `wsl:worktree-check` on Windows with a registered distribution. Match the tab, shell and Git panel to the same worktree. `wsl:clone-check` needs network. Run `scripts/wsl-live-review-check.mjs` only with explicit approval for live use. | [Setup](README.md#development), [clone coverage](https://github.com/xuemin-liu/copilot-cli-desktop/pull/973) |
+| Input and window focus, targeted and advisory | Author on UI changes, maintainer weekly | Run `paste:check` and `popout:check` with a display. Check the paste target, focus and terminal identity. Inspect Windows links and Linux parallel sessions via `gui-pilot-report.mjs`. | [Pilot reports](#gui-pilot-reports), [December 30 run](https://github.com/xuemin-liu/copilot-cli-desktop/actions/runs/52853752034) |
+| Packaged launch, Windows required and Unix advisory in CI | Release owner on each candidate | Review `audit-package.ts` and `package-smoke.ts` results on matching hardware. Inspect `package-pilot.mjs` for macOS and Linux. Require separate evidence for an installed upgrade. | [Packaged launch](#packaged-launch), [upgrade exercise](docs/release-recovery.md#rehearse-without-publishing) |
 
 ## Weekly review
 
