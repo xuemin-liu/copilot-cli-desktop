@@ -87,7 +87,9 @@ if (!process.versions.electron) {
   const flags = process.argv.slice(2).filter(flag => ['--change-navigation', '--worktree-storage', '--cursor-context', '--active-session', '--subscription-recovery', '--wsl-resubscribe', '--refresh-notes'].includes(flag))
   // The layout checks of the notes compare pixels, which a scaled display would make fractional.
   const scale = refreshNotes ? ['--force-device-scale-factor=1'] : []
-  const child = spawn((await import('electron')).default, [...scale, fileURLToPath(import.meta.url), ...flags], { env, stdio: 'inherit', windowsHide: true })
+  // In a hidden Linux window Page Down can start a scroll animation that never advances.
+  const scroll = !flags.length && process.platform === 'linux' ? ['--disable-smooth-scrolling'] : []
+  const child = spawn((await import('electron')).default, [...scale, ...scroll, fileURLToPath(import.meta.url), ...flags], { env, stdio: 'inherit', windowsHide: true })
   const timer = setTimeout(() => child.kill(), subscriptionOnly ? 120_000 : 360_000)
   try {
     const code = await new Promise((accept, reject) => { child.once('error', reject); child.once('exit', accept) })
@@ -304,8 +306,13 @@ if (!process.versions.electron) {
       ipcMain.handle('desktop:git-drafts-read', () => null)
       ipcMain.handle('desktop:git-drafts', (_event, _profile, _tab, data) => { drafts = data })
     }
+    let notesReadError, notesReads = 0
     if (!navigationOnly && !refreshNotes && !wslResubscribe) {
-      ipcMain.handle('desktop:git-notes-get', () => ({ notes: [], withheldReason: null }))
+      ipcMain.handle('desktop:git-notes-get', () => {
+        notesReads++
+        if (notesReadError) throw new Error(notesReadError)
+        return { notes: [], withheldReason: null }
+      })
     }
     if (!refreshNotes) ipcMain.handle('desktop:git-notes-overview', () => ({ repoFolder: '', files: [], moreFiles: 0, summary: null }))
     let checkRefresh
@@ -1060,6 +1067,61 @@ ${point.missing}`)
     }).map(line => line.textContent.trim())`)
     assert.ok(visibleChanges.length >= 3, `three complete changed lines on screen at 460×560: ${visibleChanges.join(', ')}`)
     await screenshot('short-window.png')
+
+    // A long notes error must leave the code and Try again usable at the largest list share.
+    const codeBeforeError = await text('.git-diff-lines')
+    for (const width of [460, 320]) {
+      window.setContentSize(width, 560)
+      await until(`innerWidth === ${width} && innerHeight === 560`, 'short window for notes retry')
+      notesReadError = 'Unable to read /' + 'a'.repeat(520)
+      window.webContents.send('desktop:git-notes-changed', { profileId: PROFILE, repoFolder: alpha, path: 'a.txt', staged: false })
+      const alert = '.git-diff-area .git-message-error'
+      await until(`!!document.querySelector('${alert} button')`, 'failed notes read')
+      assert.ok((await text(alert)).includes(notesReadError))
+      const layout = await ui(`(() => {
+        const panel = document.querySelector('.git-panel')
+        const area = panel.querySelector('.git-diff-area')
+        const lines = area.querySelector('.git-diff-lines')
+        const error = area.querySelector('.git-message-error')
+        const message = error.querySelector('span')
+        const button = error.querySelector('button')
+        const rect = button.getBoundingClientRect()
+        const x = Math.round(rect.left + rect.width / 2), y = Math.round(rect.top + rect.height / 2)
+        return {
+          x, y, reachable: document.elementFromPoint(x, y) === button,
+          fits: [panel, area].every(el => el.scrollTop === 0 && el.scrollHeight <= el.clientHeight + 1),
+          separate: lines.getBoundingClientRect().bottom <= error.getBoundingClientRect().top + 1,
+          code: lines.clientHeight >= 50 && lines.scrollHeight > lines.clientHeight,
+          wraps: message && message.scrollHeight > message.clientHeight && message.scrollWidth <= message.clientWidth + 1
+        }
+      })()`)
+      assert.ok(layout.reachable && layout.fits && layout.separate && layout.code && layout.wraps, `notes error at ${width}: ${JSON.stringify(layout)}`)
+      const reads = notesReads
+      notesReadError = undefined
+      if (width === 460) {
+        // click() scrolls its target into view, which would hide a clipped button.
+        const point = { x: layout.x, y: layout.y }
+        window.webContents.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...point })
+        window.webContents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...point })
+      } else {
+        window.webContents.focus()
+        await ui(`document.querySelector('${alert} button').focus({ preventScroll: true })`)
+        pressDiffKey(['shift'], 'Tab')
+        await until(`!!document.querySelector('${alert} span:focus-visible')`, 'long error reachable by keyboard')
+        pressDiffKey([], 'PageDown')
+        await until(`document.querySelector('${alert} span:focus-visible')?.scrollTop > 0`, 'scroll the full error with the keyboard')
+        pressDiffKey([], 'Tab')
+        await until(`!!document.querySelector('${alert} button:focus')`, 'Tab to retry')
+        assert.equal(await ui('document.querySelector(".git-panel").scrollTop'), 0)
+        pressDiffKey([], 'Return')
+      }
+      await until(async () => notesReads > reads && await ui(`!document.querySelector('${alert}')`), 'retry reads the notes and clears the error')
+      assert.equal(notesReads, reads + 1)
+      assert.equal(await text('.git-diff-lines'), codeBeforeError)
+    }
+    window.setContentSize(460, 560)
+    await until('innerWidth === 460', 'width restored after notes retry')
+    await ui('document.querySelector(".git-changes .splitter-horizontal").focus()')
     // Back to the default share (80 → 40 in steps of 5) and size for the rest of the check.
     for (let step = 0; step < 8; step++) { window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Up' }); window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Up' }) }
     await until('document.querySelector(".git-changes .splitter-horizontal").getAttribute("aria-valuenow") === "40"', 'list share back to 40')
