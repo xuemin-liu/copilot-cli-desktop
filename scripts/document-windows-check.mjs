@@ -12,6 +12,19 @@ export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows
     'window.copilotDesktop.' + method + '(...' + JSON.stringify(args) + ')')
   const project = async window => (await invoke(window, 'toolsState')).projects.find(item => item.profileId === p1.id)
   const action = (window, request) => invoke(window, 'toolsAction', p1.id, request)
+  const clickIn = async (window, selector, modifiers = []) => {
+    const spot = await run(window.webContents, `(() => {
+      const el = document.querySelector(${JSON.stringify(selector)})
+      if (!el) return null
+      el.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+      const r = el.getBoundingClientRect()
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+    })()`)
+    assert.ok(spot, `element found for click: ${selector}`)
+    for (const type of ['mouseDown', 'mouseUp']) {
+      window.webContents.sendInputEvent({ type, ...spot, button: 'left', clickCount: 1, modifiers })
+    }
+  }
   const shortcut = async (window, keyCode, shift = false) => {
     window.focus()
     await waitFor(() => window.isFocused(), 'focus for ' + keyCode)
@@ -198,8 +211,26 @@ export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows
   await action(unloading, { type: 'add', kind: 'git' })
   await until(box, 'second Git tab', unloading.webContents)
   await run(unloading.webContents, `(() => {${typeDraft('saved by unload')}})()`)
-  await invoke(win, 'unloadTab', secondId)
-  await waitFor(() => unloading.isDestroyed(), 'unload closes document with Git')
+  // Sleep, right after Restart in the toolbar, unloads the session from its own window.
+  const sleepSel = '.session-window .session-restart + button.session-sleep'
+  await until(`document.querySelector(${JSON.stringify(sleepSel)})?.disabled === false`, 'Sleep button beside Restart', unloading.webContents)
+  await writeFile(join(directory, 'sleep-button.png'), (await unloading.webContents.capturePage()).toPNG())
+  await clickIn(unloading, sleepSel)
+  await waitFor(() => unloading.isDestroyed(), 'Sleep closes document with Git')
+  const asleep = (await state()).tabs.find(t => t.id === secondId)
+  assert.equal(asleep.status, 'dormant')
+  assert.equal(asleep.processId, null)
+  await invoke(win, 'activateTab', secondId)
+  let sleeping
+  await waitFor(async () => {
+    for (const window of toolWindows()) {
+      if (!window.webContents.isLoading() && (await invoke(window, 'getState')).windowSessionId === secondId) { sleeping = window; return true }
+    }
+  }, 'selecting the sleeping session opens its window')
+  const resumeLabel = asleep.lastSessionId === null ? 'Start session' : 'Resume session'
+  await until(`[...document.querySelectorAll('.session-window .primary-button')].some(b => b.textContent === '${resumeLabel}')`, 'sleeping session offers ' + resumeLabel, sleeping.webContents)
+  assert.equal(await run(sleeping.webContents, 'document.querySelector(".session-sleep")'), null, 'a sleeping session has no Sleep button')
+  assert.equal((await state()).tabs.find(t => t.id === secondId).status, 'dormant', 'selecting it does not start it')
   await invoke(win, 'restartTab', secondId)
   const other = await documentFor(secondId)
   await until(`${box}?.value === 'saved by unload'`, 'unload preserves Git draft', other.webContents)
@@ -261,19 +292,6 @@ export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows
   assert.equal((await state()).tabs.find(t => t.id === first.id).processId, pid)
 
   // ---- Close session button in multiple-document session windows ----------------------------------------
-  const clickIn = async (window, selector, modifiers = []) => {
-    const spot = await run(window.webContents, `(() => {
-      const el = document.querySelector(${JSON.stringify(selector)})
-      if (!el) return null
-      el.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-      const r = el.getBoundingClientRect()
-      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
-    })()`)
-    assert.ok(spot, `element found for click: ${selector}`)
-    for (const type of ['mouseDown', 'mouseUp']) {
-      window.webContents.sendInputEvent({ type, ...spot, button: 'left', clickCount: 1, modifiers })
-    }
-  }
   const pressIn = (window, keyCode) => {
     window.webContents.sendInputEvent({ type: 'keyDown', keyCode })
     window.webContents.sendInputEvent({ type: 'keyUp', keyCode })

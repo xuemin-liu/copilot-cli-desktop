@@ -533,6 +533,29 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
     assert.match(multiDocMainHtml, /title="Close session \(Shift\+click to skip confirmation\)"/)
     assert.match(multiDocMainHtml, /<button[^>]*class="icon-button session-close"[^>]*data-close-session-id="tab-main"[^>]*>×<\/button>/)
 
+    // Sleep sits right after Restart, only in a document window, and only where the session can be unloaded.
+    const sleepWindow = (extra: Partial<DesktopSessionTab> = {}, multipleDocuments = true, source = tab) => renderToStaticMarkup(
+      <SessionWindow tab={{ ...source, ...extra }} tabs={[tab, side]} multipleDocuments={multipleDocuments}
+        desktopControl={{ allowed: true, ready: true, view: undefined }} chatControl={chatControl}
+        error={null} onReturn={noop} onClose={noop} onRestart={noop} onSleep={noop} onShowLog={noop} />,
+    )
+    const sleepButton = (html: string) => html.match(/<button[^>]*session-sleep[^>]*>☾<\/button>/)?.[0]
+    assert.deepEqual(browserActions(sleepWindow()), ['Show browser', 'Open session chat', 'Restart Main session', 'Sleep Main session', 'Desktop control'])
+    assert.doesNotMatch(workspaceHtml, /session-sleep/)
+    assert.equal(sleepButton(sleepWindow({}, false)), undefined, 'a single document pop-out has no Sleep')
+    for (const extra of [
+      { status: 'dormant' }, { remote: true },
+      { reviewer: true }, { tempReviewer: { repository: 'o/r', prLabel: '#1' } },
+    ]) {
+      assert.equal(sleepButton(sleepWindow(extra as unknown as Partial<DesktopSessionTab>)), undefined, JSON.stringify(extra))
+    }
+    for (const status of ['starting', 'stopping'] as const) assert.match(sleepButton(sleepWindow({ status })) ?? '', / disabled=""/, status)
+    for (const extra of [{}, { status: 'crashed' }, { status: 'completed' }, { cli: 'codex' }, { wslDistro: 'Ubuntu' }] as Partial<DesktopSessionTab>[]) {
+      const button = sleepButton(sleepWindow(extra))
+      assert.ok(button && !/disabled/.test(button), JSON.stringify(extra))
+    }
+    assert.match(sleepButton(sleepWindow({}, true, side)) ?? '', /aria-label="Sleep Side chat"/)
+
     // Check both the terminal access button and the passive indicator in each host.
     for (const terminalAccess of ['available', 'allow-all'] as const) {
       const codex = { ...tab, cli: 'codex' as const, terminalAccess }

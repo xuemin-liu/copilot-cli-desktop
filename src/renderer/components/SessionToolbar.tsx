@@ -30,6 +30,7 @@ interface SessionToolbarProps {
   chatControl?: ReactNode
   forkControl?: ReactNode
   onRestart?: (() => void) | undefined
+  onSleep?: (() => void) | undefined
   desktopControl?: ReactNode
   keepGoingShown: boolean
   onToggleKeepGoing: () => void
@@ -42,7 +43,7 @@ interface SessionToolbarProps {
 /** Both hosts supply the actions they support. Keep their visual and keyboard order here. */
 export function SessionToolbar({
   tab, tabs, inWindow = false, visible = true, poppedOut = false, obscured = false, titleExtras,
-  toolsControl, gitOpen = false, onToggleGit, browserControl, chatControl, forkControl, onRestart, desktopControl,
+  toolsControl, gitOpen = false, onToggleGit, browserControl, chatControl, forkControl, onRestart, onSleep, desktopControl,
   keepGoingShown, onToggleKeepGoing, onManageSkillPacks, onError, windowControl, onClose,
 }: SessionToolbarProps): JSX.Element {
   const distro = visible && tab.wslDistro
@@ -71,6 +72,9 @@ export function SessionToolbar({
       {!tab.remote && onRestart && <button type="button" className="icon-button session-restart"
         disabled={tab.status === 'starting' || tab.status === 'stopping'} onClick={onRestart} aria-label={`Restart ${tab.title}`}
         title="Restart this session, keeping the same conversation, its model and its saved permissions">↻</button>}
+      {!tab.remote && !tab.tempReviewer && !tab.reviewer && tab.status !== 'dormant' && onSleep && <button type="button" className="icon-button session-sleep"
+        disabled={tab.status === 'starting' || tab.status === 'stopping'} onClick={onSleep} aria-label={`Sleep ${tab.title}`}
+        title="Sleep: stop this session to free its memory and close this window. Resume it from the sidebar">☾</button>}
       {desktopControl}
     </span>
     <div className="session-prompt-actions">
