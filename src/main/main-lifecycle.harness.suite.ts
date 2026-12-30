@@ -72,6 +72,7 @@ export interface Harness {
   mockDocumentRepo(tabId: string): void
   /** The Git panel's repository is in `folder`. A WSL session also gets its notes bridge, as its launch opens it. */
   notesRepo(tabId: string, folder: string): void
+  promptRedrawWaits(): number
   setQuestionDiff(text: string, beforeRead?: () => Promise<void>): void
   replyToQuestion(tabId: string, profileId: string, noteId: string, questionId: string): Promise<unknown>
   gitNotesAction(tabId: string, profileId: string, request: unknown): Promise<unknown>
@@ -448,6 +449,13 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
   if (!lifecycleBundle) {
     const mainPath = fileURLToPath(new URL('./main.js', import.meta.url))
     const mocks: Record<string, string> = {
+      // Count the real promptRedrawn waits in this fixture alone, leaving all other timers untouched.
+      'prompt-delay': `
+        import { setTimeout as delay } from 'node:timers/promises';
+        let waits = 0;
+        export function promptRedrawWaits() { return waits; }
+        export function setTimeout(...args) { waits++; return delay(...args); }
+      `,
       './browser-debug.js': `
         export let lastBounds;
         export const browserConfigs = [];
@@ -804,6 +812,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
     assert.ok(source.includes('void withShutdownDeadline(stopAllSessions()'))
     const testSource = source.replace('void withShutdownDeadline(stopAllSessions()', 'quitCleanupForTest = withShutdownDeadline(quitWorkForTest = stopAllSessions()')
     const harnessSource = testSource + `
+        import { promptRedrawWaits } from 'prompt-delay';
         let quitCleanupForTest, quitWorkForTest, deferredTaskEnter;
         import {
           copilotMaintenance,
@@ -1066,6 +1075,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             wsl.repoFolder = () => folder;
             wslToolsFor(desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId), tab.cli ?? 'copilot')(managedTabs.get(tabId).session);
           },
+          promptRedrawWaits,
           setQuestionDiff(text, beforeRead) {
             const entry = { id: 'entry-1', kind: 'changed', path: 'src/a.ts', originalPath: null };
             const deps = gitCommitNotes().deps;
@@ -2810,6 +2820,11 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           if (args.path === 'electron') return { path: 'store-electron', namespace: 'test-boundary' }
           return { path: confEntry, external: true }
         })
+        builder.onResolve({ filter: /^(prompt-delay|node:timers\/promises)$/, namespace: 'file' }, args => {
+          if (args.path === 'prompt-delay' || /[\\/]main-git-notes\.js$/.test(args.importer)) {
+            return { path: 'prompt-delay', namespace: 'test-boundary' }
+          }
+        })
         builder.onResolve({ filter: /^(electron|electron-updater|\.\/(switch-destination|agent-cli|codex-side-chat|codex-npm-update|antigravity-fork|antigravity-mcp|pr-workflow-skills|browser-debug|browser-session-root|background-exec-git|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|wsl-process|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
         builder.onLoad({ filter: /.*/, namespace: 'test-boundary' }, (args) => ({ contents: mocks[args.path]!, loader: 'js', resolveDir: dirname(mainPath) }))
         builder.onLoad({ filter: /[\\/]main\.js$/ }, (args) => realpathSync.native(args.path) === entry ? { contents: harnessSource, loader: 'js', resolveDir: dirname(mainPath) } : null)
@@ -2823,6 +2838,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
     assert.equal(variableCopies.length, 1, `main-variables.js must be in the lifecycle bundle exactly once, found: ${variableCopies.join(', ') || 'none'}`)
     const external = Object.values(bundle.metafile.outputs).flatMap(output => output.imports)
     assert.ok(!external.some(item => item.external && /^(electron|electron-store)(\/|$)/.test(item.path)), 'external Electron import in lifecycle bundle')
+    const notes = Object.entries(bundle.metafile.inputs).find(([name]) => /(^|[\\/])main-git-notes\.js$/.test(name))
+    assert.ok(notes?.[1].imports.some(item => item.path === 'test-boundary:prompt-delay'), 'observe promptRedrawn waits')
     const stores = Object.entries(bundle.metafile.inputs).filter(([name]) => /(^|[\\/])electron-store[\\/]index\.js$/.test(name))
     assert.equal(stores.length, 1, 'bundle electron-store once')
     const imports = stores[0]![1].imports

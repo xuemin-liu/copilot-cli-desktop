@@ -15,7 +15,7 @@ publish or hold. One person can fill all three roles.
 | Every change | [CI](.github/workflows/ci.yml) uses the push for same-repository branches and the pull request for forks. All seven build and unit-test jobs (three Windows, two Linux, two macOS) must pass for automatic tagging. Check branch rules separately for merge enforcement. |
 | Once per OS in CI | Type checking includes import, IPC and style checks. Script tests and native file-tab clipboard tests run on each OS. macOS and Linux also build and audit unsigned packages. |
 | Optional CI trials | Windows terminal links and Linux parallel GUI sessions with a pinned Copilot CLI can fail without failing the job. Check the [pilot reports](#gui-pilot-reports). |
-| Windows release build | Tags, changes to the Windows release workflow on a PR and manual build checks exercise Windows packaging and packaged startup. The release build also runs `smoke` and `cli:smoke`. Both can skip without Copilot. The former checks terminal startup and shutdown. The latter only checks controller state and CLI discovery. |
+| Windows release build | Tags, changes to the Windows release workflow on a PR and manual build checks exercise Windows packaging and packaged startup. `smoke` checks a short CLI launch and shutdown when available. It can use `gh copilot`. `cli:smoke` checks for a controller state entry and skips direct CLI discovery if present. Neither requires an interactive prompt. |
 | Affected changes | Verify session start, resume, independent fork, restart and stop, paste and focus across pop-outs, crash recovery, migration and worktree cleanup as applicable. Use a disposable workspace, a registered WSL distribution for Linux sessions on Windows, and actual packaged launch on macOS and Linux. Record untested combinations. |
 
 Use the [development commands](README.md#development) and [script list](package.json).
@@ -23,6 +23,11 @@ For example, run `corepack pnpm migration:smoke` for a synthetic transfer and
 `corepack pnpm window-recovery:check` for renderer recovery. Treat unclassified checks as
 manual. Record the commit, OS, CLI version, result and evidence link. Distinguish failed,
 skipped and unavailable checks. Only an executed pass satisfies a release requirement.
+
+For terminal changes, run `corepack pnpm smoke --require-cli` with a direct Copilot CLI or npm shim.
+It requires an empty idle prompt and verified shutdown under Node in a disposable profile. Test the
+packaged Windows helper separately. The controller lifecycle runs in `cli-commands.test.ts` against a
+local fixture. `cli:smoke` neither starts a controller nor checks its liveness.
 
 ## GUI pilot reports
 

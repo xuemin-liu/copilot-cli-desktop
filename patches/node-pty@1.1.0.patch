@@ -67,3 +67,9 @@ diff --git a/lib/windowsTerminal.js b/lib/windowsTerminal.js
              _this._agent.resize(cols, rows);
              _this._cols = cols;
              _this._rows = rows;
+diff --git a/prebuilds/darwin-arm64/spawn-helper b/prebuilds/darwin-arm64/spawn-helper
+old mode 100644
+new mode 100755
+diff --git a/prebuilds/darwin-x64/spawn-helper b/prebuilds/darwin-x64/spawn-helper
+old mode 100644
+new mode 100755

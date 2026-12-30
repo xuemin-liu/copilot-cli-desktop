@@ -1,7 +1,50 @@
 import assert from 'node:assert/strict'
 import { readdir, readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import test from 'node:test'
 import { load } from 'js-yaml'
+import { checkMacPty, macBundles } from '../../scripts/mac-pty-audit.js'
+
+test('both macOS outputs need executable terminal helpers, even with another native candidate', async () => {
+  const { build } = JSON.parse(await readFile('package.json', 'utf8'))
+  const roots = macBundles(build)
+  assert.deepEqual(roots.sort(), ['mac', 'mac-arm64'].map(folder => join('release', folder, 'Copilot CLI Desktop.app')).sort())
+  const files = new Map<string, { isFile(): boolean; mode: number }>()
+  const inspect = (path: string) => files.get(path)
+  const app = 'renamed.app'
+  const file = (dir: string, name: string) =>
+    join(app, 'Contents', 'Resources', 'app.asar.unpacked', 'node_modules', 'node-pty', dir, name)
+  const module = (dir: string) => files.set(file(dir, 'pty.node'), { isFile: () => true, mode: 0o644 })
+  const helper = (dir: string, mode = 0o755, regular = true) =>
+    files.set(file(dir, 'spawn-helper'), { isFile: () => regular, mode })
+  const audit = () => checkMacPty(app, inspect)
+  checkMacPty('win-unpacked', () => assert.fail('traversed non-Mac package'))
+  checkMacPty('linux-unpacked', () => assert.fail('traversed non-Mac package'))
+  for (const root of roots) assert.throws(() => checkMacPty(root, inspect), /Missing packaged/)
+  const arm = 'prebuilds/darwin-arm64', intel = 'prebuilds/darwin-x64'
+  module(arm)
+  helper(arm)
+  assert.throws(audit, /darwin-x64/)
+  module(intel)
+  assert.throws(audit, /spawn-helper/)
+  for (const mode of [0o644, 0o641, 0o744]) {
+    helper(intel, mode)
+    assert.throws(audit, /spawn-helper/)
+  }
+  helper(intel, 0o777, false)
+  assert.throws(audit, /spawn-helper/)
+  helper(intel)
+  audit()
+  module('build/Release')
+  assert.throws(audit, /build\/Release/)
+  helper('build/Release')
+  helper(arm, 0o644)
+  assert.throws(audit, /darwin-arm64/)
+  files.clear()
+  module('build/Debug')
+  helper('build/Debug')
+  audit()
+})
 
 interface PackageBuildConfig {
   scripts?: Record<string, unknown>
