@@ -254,6 +254,14 @@ export function extractCloseSummaryContext(cli: ModelSummaryCli, head: string, t
       const message = claudeTitleMessage(event, sessionId)
       if (message) add(message.role, message.text)
     } else {
+      // The offline text takes only what the person asked and what Claude answered: no command records, compaction
+      // summaries, or replies Claude Code wrote itself, such as an API error. The model input below stays as it was.
+      const spoken = claudeTitleMessage(event, sessionId)
+      if (spoken && !(spoken.role === 'assistant' && (row(event.message).model === '<synthetic>' || event.isApiErrorMessage))) {
+        const excerpt = localExcerpt(spoken.text)
+        if (spoken.role === 'user') local.request ||= excerpt
+        else if (excerpt) local.reply = excerpt
+      }
       if (event.isSidechain || event.isMeta || event.sessionId !== sessionId) continue
       const message = row(event.message)
       if (event.type === 'user' && message.role === 'user') add('user', messageText(message.content))
@@ -668,7 +676,7 @@ export async function readModelContext(cli: ModelSummaryCli, sessionId: string, 
   if (!log) return null
   const context = extractCloseSummaryContext(cli, log.head, log.tail, sessionId)
   if (!context) return null
-  if (cli === 'copilot' && log.truncated) {
+  if (log.truncated) {
     const headEnd = log.head.lastIndexOf('\n')
     const complete = headEnd >= 0 ? log.head.slice(0, headEnd) : ''
     const request = complete ? extractCloseSummaryContext(cli, log.head, complete, sessionId)?.local.request : undefined

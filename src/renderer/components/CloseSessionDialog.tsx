@@ -27,7 +27,8 @@ export function CloseSessionDialog({ tab, context, pending, error, showSummary, 
   onCancelRef.current = onCancel
 
   const copy = describeSessionClosePrompt(tab, context)
-  const summaryProgress = tab.cli === 'codex' || tab.cli === 'antigravity'
+  // A WSL session's summary is read from its Linux history. No model is asked, whichever CLI it runs.
+  const summaryProgress = tab.wslDistro || tab.cli === 'codex' || tab.cli === 'antigravity'
     ? 'Generating a local summary.'
     : tab.cli === 'claude' ? 'Generating a summary with this session’s model. This may use model quota.'
       : 'Generating a summary. This may use model quota.'

@@ -299,6 +299,8 @@ export type WslRequest =
   /** What one CLI has left of its limits. Asked per CLI, so a slow one never holds back the others. */
   | { op: 'limits'; cli: SessionCli }
   | { op: 'session-title'; source: LinuxSwitchSource; automaticProject?: string }
+  /** The offline close summary of a live launch. `project`: the workspace root, to check a linked worktree against. */
+  | { op: 'session-summary'; source: LinuxSwitchSource; project: string }
   | { op: 'conversation-view'; source: LinuxSwitchSource; project: string }
   | { op: 'antigravity-fork'; sourceId: string; launchId: string }
   | { op: 'session-folder' }
@@ -390,6 +392,7 @@ interface Responses {
   quota: import('./wsl-linux-quota.js').LinuxQuota | null
   limits: import('./cli-quota-types.js').CliQuotaSnapshot | null
   'session-title': string | null
+  'session-summary': string | null
   'conversation-view': import('./conversation-view.js').ConversationView
   'antigravity-fork': string
   'session-export': SessionTransfer | null

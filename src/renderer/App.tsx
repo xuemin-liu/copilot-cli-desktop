@@ -590,7 +590,7 @@ export function App(): JSX.Element {
     if (anyModalOpenRef.current || closeConfirmRef.current !== null) return
     const tab = tabsRef.current.find((tab) => tab.id === tabId)
     if (!tab) return
-    const summaryRequestId = !tab.wslDistro && !tab.remote && !tab.sideChat && !tab.reviewer && !tab.tempReviewer ? crypto.randomUUID() : null
+    const summaryRequestId = !tab.remote && !tab.sideChat && !tab.reviewer && !tab.tempReviewer ? crypto.randomUUID() : null
     const next: CloseConfirmDialogState = {
       requestId: nextCloseRequestId.current++,
       tabId,

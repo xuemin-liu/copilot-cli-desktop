@@ -19,7 +19,7 @@ import { copilotFolder, copilotStartedIn } from './wsl-copilot-folder.js'
 import { isForkSessionId } from './copilot-rpc.js'
 import { isRemoteSessionId } from './session-id.js'
 import { readTransfer } from './session-transfer.js'
-import { readTitleContext } from './session-summary-history.js'
+import { formatLocalSummary, readAntigravitySummary, readCodexSummary, readModelContext, readTitleContext } from './session-summary-history.js'
 import { automaticSessionTitle, localSessionTitle } from './session-title.js'
 import { checkSourceOwner, linuxLaunchPid } from './switch-history.js'
 import { isWorkflowCliVersion } from './workflow-capabilities.js'
@@ -114,6 +114,29 @@ export async function linuxSessionTitle(cwd: string, { cli, id, launchId }: impo
   if (await linuxLaunchPid(launchId) !== pid) throw new Error('Linux session changed.')
   await verify()
   return title
+}
+
+/**
+ * The offline close summary of this live launch: its first request and latest reply, read from the Linux store.
+ * No CLI is started and no model is asked. Only the short text leaves the worker.
+ */
+export async function linuxSessionSummary(cwd: string, { cli, id, launchId }: import('./wsl-protocol.js').LinuxSwitchSource,
+  project: string): Promise<string | null> {
+  if (!SESSION_CLIS.includes(cli) || !isForkSessionId(id) || !launchId || typeof project !== 'string') throw new Error('Invalid Linux summary request.')
+  const pid = await linuxLaunchPid(launchId)
+  const source = { cli, id, pid }
+  const verify = async () => {
+    if (project !== cwd && (await resolveProjectWorktree(project, cwd))?.root !== cwd) throw new Error('The Linux worktree changed.')
+    await checkSourceOwner(source, { cwd, env: process.env })
+  }
+  await verify()
+  const signal = AbortSignal.timeout(25_000)
+  const local = cli === 'codex' ? await readCodexSummary(id, process.env, signal)
+    : cli === 'antigravity' ? await readAntigravitySummary(id, process.env, signal)
+      : (await readModelContext(cli, id, process.env))?.local
+  if (await linuxLaunchPid(launchId) !== pid) throw new Error('Linux session changed.')
+  await verify()
+  return (local && formatLocalSummary(local)?.text) ?? null
 }
 
 /** A remote connection has no local session, permissions, worktree or helper provisioning. */

@@ -57,8 +57,34 @@ test('Claude uses the native model record and ignores tool content and other con
     { type: 'assistant', sessionId: id, isSidechain: true, message: { role: 'assistant', model: 'child-model', content: 'Wrong agent.' } },
   )
   assert.deepEqual(extractCloseSummaryContext('claude', claude, claude, id), {
-    model: 'claude-model', local: {}, messages: [{ role: 'user', text: 'Check the fixtures.' }, { role: 'assistant', text: 'One fixture needs updating.' }],
+    model: 'claude-model', local: { request: 'Check the fixtures.', reply: 'One fixture needs updating.' },
+    messages: [{ role: 'user', text: 'Check the fixtures.' }, { role: 'assistant', text: 'One fixture needs updating.' }],
   })
+})
+
+test('the offline Claude summary skips command records, compaction summaries and replies Claude Code wrote itself', () => {
+  const user = (content: string, extra: object = {}) => ({ type: 'user', sessionId: id, message: { role: 'user', content }, ...extra })
+  const reply = (content: string, extra: object = {}, model = 'claude-model') =>
+    ({ type: 'assistant', sessionId: id, message: { role: 'assistant', model, content }, ...extra })
+  const local = (...events: object[]) => extractCloseSummaryContext('claude', jsonl(...events), jsonl(...events), id)?.local
+  const controls = [
+    user('<command-name>/model</command-name>'), user('<local-command-stdout>Set model to Sonnet</local-command-stdout>'),
+    user('<bash-stdout>On branch main</bash-stdout>'), user('<system-reminder>System context</system-reminder>'),
+    user('This session is being continued from an earlier one.', { isCompactSummary: true }),
+    user('A subagent prompt', { agentId: 'agent-1' }),
+  ]
+  assert.deepEqual(local(...controls, user('Repair the login redirect.'), reply('The redirect keeps its query now.'),
+    reply('API Error: 529 overloaded', { isApiErrorMessage: true }, '<synthetic>'), reply('No response requested.', {}, '<synthetic>'),
+    reply('API Error: connection reset', { isApiErrorMessage: true })),
+  { request: 'Repair the login redirect.', reply: 'The redirect keeps its query now.' })
+  assert.deepEqual(local(...controls), {}, 'only command records: nothing to summarize')
+  // A skill the person typed is the request, by its arguments.
+  const skill = user('<command-message>deliver-pr</command-message>\n<command-name>/deliver-pr</command-name>\n<command-args>Fix the flaky upload test</command-args>',
+    { origin: { kind: 'human' } })
+  assert.deepEqual(local(skill, reply('Opened the pull request.')), { request: 'Fix the flaky upload test', reply: 'Opened the pull request.' })
+  // The host still asks the model for Claude Code: the text it is given is unchanged by any of this.
+  assert.deepEqual(extractCloseSummaryContext('claude', jsonl(controls[0]!, user('Repair it.'), reply('Done.')), jsonl(controls[0]!, user('Repair it.'), reply('Done.')), id)?.messages,
+    [{ role: 'user', text: '<command-name>/model</command-name>' }, { role: 'user', text: 'Repair it.' }, { role: 'assistant', text: 'Done.' }])
 })
 
 test('Claude titles ignore command records and stay local across a model switch until the next reply', async t => {
