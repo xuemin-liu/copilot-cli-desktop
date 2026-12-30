@@ -128,8 +128,11 @@ depends on live package installs.
 
 ## Offline health report
 
-Run from a trusted checkout with Node 24 and Git with `--no-lazy-fetch` support.
-Use the direct command for an offline check, including before installing dependencies.
+Run from a trusted checkout with Node 24 and Git 2.30 or newer. Use the direct
+command for an offline check, including before installing dependencies. Git
+transports are disabled for the report. Older Git can try to fetch missing
+objects in a partial clone, so a comparison that needs them can fail. Use a
+complete local checkout for that comparison.
 
 ```sh
 node scripts/health.mjs

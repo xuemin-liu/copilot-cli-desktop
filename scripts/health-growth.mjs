@@ -7,10 +7,11 @@ const batchLimit = 16 * byteLimit
 
 function git(args, input) {
   return execFileSync('git', [
-    '--no-lazy-fetch', '--no-optional-locks', '-c', 'core.fsmonitor=false',
+    '--no-optional-locks', '-c', 'core.fsmonitor=false',
     '-c', 'diff.autoRefreshIndex=false', '-c', `core.bigFileThreshold=${byteLimit}`, ...args,
   ], {
-    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    // Deny transports even on Git versions that ignore GIT_NO_LAZY_FETCH.
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '' },
     stdio: 'pipe', input, maxBuffer: batchLimit, timeout: 15_000,
   })
 }
@@ -70,14 +71,15 @@ function changes(base) {
     else paths.set(after, before)
   }
   const others = git(['ls-files', '--others', '--exclude-standard', '-z']).toString().split('\0')
-  for (const path of others) if (path && !paths.has(path)) paths.set(path, path)
+  // An untracked file can reuse a path that was removed or renamed away.
+  for (const path of others) if (path) paths.set(path, null)
   return { paths, binary }
 }
 
 // Read the old versions of only the oversized candidates, without a process per file.
 function previousLines(base, candidates) {
   const result = new Map()
-  if (!candidates.length) return result
+  if (!candidates.some(file => file.before !== null)) return result
   const tree = new Map()
   for (const row of git(['ls-tree', '-rlz', base]).toString().split('\0')) {
     const match = /^100\d+ blob ([\da-f]+) +(\d+)\t/.exec(row)
@@ -86,6 +88,7 @@ function previousLines(base, candidates) {
   const selected = []
   let total = 0
   for (const { before } of candidates) {
+    if (before === null) continue
     const blob = tree.get(before)
     if (!blob) result.set(before, null)
     else if (blob.size <= byteLimit) {
@@ -137,7 +140,7 @@ export function reportGrowth(explicit) {
   const prior = previousLines(base, candidates)
   const notes = { Production: [], Tests: [] }
   for (const { kind, path, before, current } of candidates) {
-    const old = prior.get(before)
+    const old = before === null ? null : prior.get(before)
     if (old === undefined) { skipped++; continue }
     if (old > lineLimit && current - old <= 50) continue
     const label = old === null ? `${current} lines, new path or unstaged move` : `${old} → ${current} (+${current - old})`
