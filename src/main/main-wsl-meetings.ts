@@ -52,6 +52,7 @@ import type {
 import { validLinuxPull } from './wsl-verdict.js'
 import {
   WslDelivery,
+  WSL_REVIEWER_NOTICE,
   wslPrStatus,
   wslPull,
 } from './wsl-pr-review.js'
@@ -71,7 +72,8 @@ import {
   emptyReviewerOverrideError,
   type ResolvedReviewer,
   resolveReviewerEntries,
-  workspaceReviewerList,
+  type ReviewerOverrides,
+  reviewStartList,
 } from './reviewer-settings.js'
 import { sessionCliLabel } from './session-cli.js'
 import type { TempReviewerGroup } from './pr-temp-reviewers.js'
@@ -220,17 +222,17 @@ export interface WslReviewPin {
 export interface MeetingRoster { reviewers: ResolvedReviewer[]; allowAll: boolean }
 
 /** Reading the configured group does not need a CLI or its model catalog. */
-export function meetingEntries(profile: WorkspaceProfile) {
-  const error = emptyReviewerOverrideError(profile)
+export function meetingEntries(profile: WorkspaceProfile, overrides?: ReviewerOverrides) {
+  const error = !overrides && emptyReviewerOverrideError(profile)
   if (error) return error
-  const { entries } = workspaceReviewerList(profile, desktopConfig.reviewerEntries)
+  const { entries } = reviewStartList(profile, desktopConfig.reviewerEntries, overrides)
   const blocked = reviewerBlock(entries)
   if (blocked) return blocked
   return entries.length ? entries : 'Choose at least one reviewer in Settings.'
 }
 
-export async function meetingRoster(profile: WorkspaceProfile, linux = false): Promise<MeetingRoster> {
-  const entries = meetingEntries(profile)
+export async function meetingRoster(profile: WorkspaceProfile, linux = false, overrides?: ReviewerOverrides): Promise<MeetingRoster> {
+  const entries = meetingEntries(profile, overrides)
   if (typeof entries === 'string') throw new MeetingReviewerError(entries)
   const allowAll = desktopConfig.reviewerAllowAll
   const reviewers = await resolveReviewerEntries(entries, profile, linux ? async () => [] : getModelCatalog)
@@ -242,8 +244,8 @@ export function meetingCapacityError(count: number, used: number, hostTabId?: st
     ?? meetingPlaceError(used, desktopConfig.meetingParticipantLimit, count)
 }
 
-export function reviewSettings(profile: WorkspaceProfile): string {
-  const input = [workspaceReviewerList(profile, desktopConfig.reviewerEntries), profile.launch, profile.otherCli,
+export function reviewSettings(profile: WorkspaceProfile, overrides?: ReviewerOverrides): string {
+  const input = [reviewStartList(profile, desktopConfig.reviewerEntries, overrides), profile.launch, profile.otherCli,
     profile.permissionPreset, desktopConfig.reviewerAllowAll, desktopConfig.provider]
   return createHash('sha256').update(JSON.stringify(input, (_key, value) =>
     value && typeof value === 'object' && !Array.isArray(value)
@@ -358,7 +360,7 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
   const grantFor = (request: Extract<WslPrAction, { action: 'start' | 'before-push' }>) =>
     delivery.authorized(request.prompt, tabForLaunch()?.lastSessionId, profile.id, request.action === 'start' ? request.retryOf : undefined)
   const failure = (message: string) => ({ ok: false, message })
-  const status = (review: TempReviewerGroup) => ({ ok: true, message: wslPrStatus(tempGroupStatusPayload(review)) })
+  const status = (review: TempReviewerGroup) => ({ ok: true, message: wslPrStatus(tempGroupStatusPayload(review), !!review.reviewerOverrides) })
   // The check right before a merge comes after the reviewers exited. Only this launch's own approved run qualifies.
   const recheck = (request: WslPrAction, tabId: string) => request.action === 'finish' && group?.stage === 'ended'
     && group.outcome === 'approved' && tempReviewers.latestForHost(tabId) === group
@@ -436,6 +438,7 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
             includeHostKey: true, askedFromPrompt: request.prompt.asked ?? null,
             ...(grant ? { delivery: { grant, current: () => current() && grantFor(request) === grant } } : {}),
             retryOf: request.retryOf,
+            reviewerOverrides: request.reviewerOverrides,
             wsl: { ...wsl, bind: created => {
               group = created
               linuxPulls.set(created, wsl)
@@ -550,7 +553,7 @@ export function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => Deskto
         if (!live) return false
         const settings = () => {
           const p = workspace()
-          return p?.wsl && JSON.stringify([wslKey(p.wsl), reviewSettings(p)])
+          return p?.wsl && JSON.stringify([wslKey(p.wsl), reviewSettings(p, request.reviewerOverrides)])
         }
         const snapshot = settings()
         const unchanged = () => settings() === snapshot
@@ -570,7 +573,7 @@ export function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => Deskto
           const pending = () => current() && active() && valid()
           while (pending()) {
             try {
-              const roster = await meetingRoster(live, true)
+              const roster = await meetingRoster(live, true, request.reviewerOverrides)
               const limit = meetingCapacityError(roster.reviewers.length, 0)
               if (limit) throw new Error(limit + ' Wait for another review to finish.')
               const review = new LinuxReview(await read(local), local, active, read)
@@ -589,7 +592,7 @@ export function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => Deskto
           }
           return 'The session or settings changed. Start /review-and-fix-local again.'
         }
-        const roster = await meetingRoster(live, true).catch(error => error instanceof Error ? error.message : 'Could not resolve the reviewers.')
+        const roster = await meetingRoster(live, true, request.reviewerOverrides).catch(error => error instanceof Error ? error.message : 'Could not resolve the reviewers.')
         if (!current()) return false
         if (typeof roster === 'string') return roster
         const limit = meetingCapacityError(roster.reviewers.length, 0, tabForLaunch()?.id)
@@ -645,7 +648,7 @@ export function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => Deskto
         hostTabId: hostTab.id, wsl: { profile, hostTab, pin, approval } })
       const scope = pin.commit ? 'Reviewing Linux commit ' + pin.commit + '. '
         : 'Posts and patches only. Reviewers have no checkout. ' + (pin.postsReason ? pin.postsReason + ' ' : '')
-      return scope + message
+      return scope + message + (request.reviewerOverrides ? ' ' + WSL_REVIEWER_NOTICE : '')
     },
     validateUnattended: async () => { await pin.meeting?.validate(true) },
     validateLocal: async (local, patch) => {

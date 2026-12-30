@@ -280,6 +280,17 @@ test('the helper sends the file and the uncommitted changes, and prints the desk
     assert.equal((await run('retry-reviewer', '-SeatId', 'bad id')).code, 1)
     assert.equal((await run('status', '-SeatId', 'cli_2-a')).code, 1)
     assert.equal(calls.length, 5, 'invalid retry arguments do not reach Desktop')
+    const file = join(directory, 'review seats.json')
+    const choices = [{ cli: 'codex', model: 'astra', reasoningEffort: 'high' }]
+    await writeFile(file, JSON.stringify(choices))
+    const args = ['start', '-Topic', 'Review', '-File', join(directory, 'plan.md'), '-ReviewersFile', file]
+    assert.notEqual((await run(...args)).code, 0)
+    const selected = await run(...args, '-Reviewers')
+    assert.equal(selected.code, 0, selected.stderr)
+    assert.deepEqual(calls.at(-1)?.request.reviewerOverrides, choices)
+    await writeFile(file, '[]')
+    assert.notEqual((await run(...args, '-Reviewers')).code, 0)
+    assert.equal(calls.length, 6)
   } finally {
     await server.close()
     await rm(directory, { recursive: true, force: true })
@@ -464,6 +475,13 @@ test('pr-reviewers and pr-wait pass actions, PR targets, wait timeouts, and JSON
       assert.notEqual((await run('pr-reviewers', '-Action', 'round', '-Head', 'c'.repeat(40))).code, 0, 'round requires -File')
       assert.notEqual((await run('pr-reviewers', '-Action', 'wait', '-Wait', '999')).code, 0)
       assert.equal(calls.length, 6)
+      const file = join(directory, 'review seats.json')
+      const choices = [{ cli: 'claude', model: 'claude-fable-5-2' }]
+      await writeFile(file, JSON.stringify(choices))
+      const selected = await run('pr-reviewers', '-Action', 'start', '-Pr', '12', '-ReviewersFile', file)
+      assert.equal(selected.code, 0, selected.stderr)
+      assert.deepEqual(calls.at(-1)?.request.reviewerOverrides, choices)
+      assert.notEqual((await run('pr-reviewers', '-Action', 'status', '-ReviewersFile', file)).code, 0)
   } finally {
     await server.close()
     await rm(directory, { recursive: true, force: true })

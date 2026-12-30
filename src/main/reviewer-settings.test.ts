@@ -6,9 +6,30 @@ import {
   desktopReviewerWorkspaces, profileModelEffortError, resolveReviewerEntries, reviewerCatalogClis, reviewerWorkspaceModels, saveWithReviewerCatalogs,
   validateDesktopReviewerModels, validateReviewerEntries, validateReviewerModelOverrides, type ReviewerEntry,
   emptyReviewerOverrideError, setWorkspaceReviewers, validateWorkspaceReviewerEntries, workspaceOwnReviewers, workspaceReviewerList,
-  reviewersCheckedOnSave,
+  reviewersCheckedOnSave, reviewStartList, validateReviewerOverrides, sameReviewerOverrides,
 } from './reviewer-settings.js'
 import { buildSessionLaunchArgs, DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
+
+test('per-run choices replace saved lists without editing them or inheriting saved seats', async () => {
+  const profile = { reviewerOverride: true, reviewerEntries: [], permissionPreset: 'default' as const,
+    launch: DEFAULT_SESSION_LAUNCH_CONFIG, otherCli: { codex: { model: 'workspace', reasoningEffort: 'medium' } } }
+  const global = [{ id: 'saved', cli: 'claude' as const }]
+  const choices = validateReviewerOverrides([{ cli: 'codex', model: ' gpt-6.3-astra ', reasoningEffort: 'high' }, { cli: 'codex' }])
+  const list = reviewStartList(profile, global, choices)
+  assert.equal(list.source, 'request')
+  const seats = await resolveReviewerEntries(list.entries, profile, async () => [])
+  assert.deepEqual(seats.map(s => [s.id, s.label]), [
+    ['run-1', 'Codex CLI 1 (gpt-6.3-astra, high effort)'], ['run-2', 'Codex CLI 2 (workspace, medium effort)'],
+  ])
+  assert.ok(sameReviewerOverrides(choices, structuredClone(choices)))
+  assert.ok(!sameReviewerOverrides(choices, [...choices].reverse()))
+  assert.deepEqual(reviewStartList(profile, global), { source: 'workspace', entries: [] })
+  assert.deepEqual(reviewStartList({}, global).entries, global)
+  for (const bad of [null, [], true, Array(17).fill({ cli: 'codex' }), ...[
+    { id: 'saved' }, { cli: 'unknown' }, { model: ' ' }, { model: '-bad' }, { model: 1 }, { modle: 'oops' },
+    { effort: 'high' }, { reasoningEffort: 'bad' }, { cli: 'antigravity', reasoningEffort: 'default' }, { permissionPreset: 'all' },
+  ].map(fields => [{ cli: 'claude' }, { cli: 'codex', ...fields }])]) assert.throws(() => validateReviewerOverrides(bad))
+})
 
 test('reviewer model and effort resolve together against the reviewed workspace', async () => {
   const workspace = {

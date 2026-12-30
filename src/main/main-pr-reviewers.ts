@@ -71,10 +71,10 @@ import { isLocalFilesystemPath } from './external-targets.js'
 import { isSameFolder } from './file-view.js'
 import type { GitRunner } from './git-runner.js'
 import {
-  emptyReviewerOverrideError,
   type ResolvedReviewer,
   resolveReviewerEntries,
-  workspaceReviewerList,
+  type ReviewerOverrides,
+  sameReviewerOverrides,
 } from './reviewer-settings.js'
 import { isReviewerCli } from './session-cli.js'
 import { constantTimeTokenEqual } from '../cli/runtime-core.js'
@@ -193,6 +193,7 @@ import {
 } from './main-meeting-delivery.js'
 import {
   linuxPulls,
+  meetingEntries,
   type WslReviewGuard,
 } from './main-wsl-meetings.js'
 import {
@@ -928,6 +929,7 @@ export async function startTempReviewersFlow(options: {
   prInput?: string | undefined
   prUrlInput?: string | undefined
   retryOf?: string | undefined
+  reviewerOverrides?: ReviewerOverrides | undefined
   personTurn?: object | undefined
   headInput?: string | undefined
   baseInput?: string | undefined
@@ -943,11 +945,14 @@ export async function startTempReviewersFlow(options: {
   if ((!runner && !options.wsl) || options.profile.general) {
     return { ok: false, message: 'Start temporary PR reviewers in a Git workspace project.' }
   }
-  // A workspace whose own list is empty starts no reviewers, never the global ones; refuse before any host work. A
-  // review already running for this tab still answers with its status below.
-  const emptyOverride = emptyReviewerOverrideError(options.profile)
-    ?? reviewerBlock(workspaceReviewerList(options.profile, desktopConfig.reviewerEntries).entries)
-  if (emptyOverride && !(options.hostTabId && tempReviewers.activeForHost(options.hostTabId))) return { ok: false, message: emptyOverride }
+  // Select the linked list before checking for an empty workspace list or disabled CLI.
+  let reviewerOverrides = options.reviewerOverrides
+  if (options.retryOf !== undefined && options.hostTabId) {
+    try { reviewerOverrides = tempReviewers.retryReviewerOverrides(options.hostTabId, reviewerOverrides) }
+    catch (error) { return { ok: false, message: (error as Error).message } }
+  }
+  const initial = meetingEntries(options.profile, reviewerOverrides)
+  if (typeof initial === 'string' && !(options.hostTabId && tempReviewers.activeForHost(options.hostTabId))) return { ok: false, message: initial }
   let parsedPr: ReturnType<typeof parseAnyPullRequestInput> | null = null
   const rawPr = options.prInput?.trim() || options.prUrlInput?.trim() || options.askedFromPrompt?.prUrl || (options.askedFromPrompt?.number !== null && options.askedFromPrompt?.number !== undefined ? String(options.askedFromPrompt.number) : '')
   if (rawPr) {
@@ -1037,6 +1042,9 @@ export async function startTempReviewersFlow(options: {
     )
     if (existingForHost && samePull) {
       if (options.retryOf !== undefined) return { ok: false, message: 'A review is already active. Check status or wait to recover the running review.' }
+      if (!sameReviewerOverrides(existingForHost.reviewerOverrides, reviewerOverrides)) {
+        return { ok: false, message: 'This PR already has a different reviewer list. Check status or wait for that review.' }
+      }
       if (deliveryTarget) return { ok: false, message: 'Stop the existing PR review before starting the agreed delivery review.' }
       if (options.nestedCheckout && !await isSameFolder(existingForHost.projectPath, checkoutRoot)) {
         return { ok: false, message: 'This tab is already reviewing the pull request from a different checkout.' }
@@ -1049,11 +1057,8 @@ export async function startTempReviewersFlow(options: {
   }
 
   // Checked again with the list it guards: Settings can have changed while the revisions above were looked up.
-  const emptyOverrideNow = emptyReviewerOverrideError(options.profile)
-  if (emptyOverrideNow) return { ok: false, message: emptyOverrideNow }
-  const { entries } = workspaceReviewerList(options.profile, desktopConfig.reviewerEntries)
-  const blocked = reviewerBlock(entries)
-  if (blocked) return { ok: false, message: blocked }
+  const entries = meetingEntries(options.profile, reviewerOverrides)
+  if (typeof entries === 'string') return { ok: false, message: entries }
   const clis = entries.map((entry) => entry.cli)
   const allowAll = !options.wsl && desktopConfig.reviewerAllowAll
   if (!options.wsl && !allowAll && clis.includes('copilot') && options.profile.permissionPreset === 'read-only') {
@@ -1126,6 +1131,7 @@ export async function startTempReviewersFlow(options: {
       base: revisions.base,
       maxRounds: desktopConfig.prReviewRoundLimit ? desktopConfig.prReviewMaxRounds : null,
       retryOf: options.retryOf,
+      reviewerOverrides,
       verificationMode: options.profile.prVerificationMode ?? desktopConfig.prVerificationMode,
       reviewers,
       allowAll,
@@ -1182,7 +1188,7 @@ export async function startTempReviewersFlow(options: {
 export async function startTempReviewersCommand(
   tab: DesktopSessionTab,
   sessionId: string | undefined,
-  request: Pick<MeetingRequest, 'pr' | 'head' | 'base' | 'text' | 'retryOf'>,
+  request: Pick<MeetingRequest, 'pr' | 'head' | 'base' | 'text' | 'retryOf' | 'reviewerOverrides'>,
 ): Promise<MeetingResponse> {
   if (tab.remote || tab.sideChat || tab.tempReviewer || tab.reviewer) {
     return { ok: false, message: 'Start temporary PR reviewers from a local foreground session.' }
@@ -1241,6 +1247,7 @@ export async function startTempReviewersCommand(
     checkoutFolder: folder,
     prInput: request.pr,
     retryOf: request.retryOf,
+    reviewerOverrides: request.reviewerOverrides,
     headInput: request.head,
     baseInput: request.base,
     context: request.text,
@@ -1408,6 +1415,7 @@ function resolveMcpHostGroup(hostKey: string | null, desktopTag: string | null):
 
 export async function startTempReviewersMcp(options: {
   retryOf?: string
+  reviewerOverrides?: ReviewerOverrides
   desktopTag: string | null
   folder?: string
   pr?: string
@@ -1434,6 +1442,7 @@ export async function startTempReviewersMcp(options: {
     prInput: options.pr,
     prUrlInput: options.prUrl,
     retryOf: options.retryOf,
+    reviewerOverrides: options.reviewerOverrides,
     headInput: options.head,
     baseInput: options.base,
     context: options.context,

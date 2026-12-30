@@ -267,6 +267,15 @@ test('allocates suffixed backup paths on repeated unmanaged replacements and sup
   await assert.rejects(stat(join(hostHome, '.claude', 'skills')), { code: 'ENOENT' })
 })
 
+test('hidden review guides specify both start options and keep delivery choices separate', async () => {
+  for (const name of ['review-meeting', 'review-and-fix-local', 'review-and-fix-pr', 'deliver-pr']) {
+    const guide = await readFile(join(BUNDLED_PR_TOOLS, 'skills', name, 'SKILL.md'), 'utf8')
+    assert.match(guide, /reviewer_overrides/)
+    assert.match(guide, /-ReviewersFile/)
+    if (name === 'deliver-pr') assert.match(guide, /each phase.*opening plan and closing proposal/)
+  }
+})
+
 test('every bundled skill ships a SKILL.md and both meeting skills use the correct start options', async () => {
   const skills = resolve('resources/pr-workflows/skills')
   assert.deepEqual((await readdir(skills)).sort(), [...PR_WORKFLOW_SKILL_NAMES].sort(), 'the folder and the list of provisioned skills are the same')

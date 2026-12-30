@@ -1,4 +1,5 @@
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
+import { sameReviewerOverrides, type ReviewerOverrides } from './reviewer-settings.js'
 import { handleGuestRequest, type GuestCommand, type GuestDeps, type GuestMailbox, type GuestResponse, type GuestSeat } from './meeting-guests.js'
 import { selectionKey, validVerification, validWslLocalReview } from './wsl-local-review.js'
 
@@ -25,12 +26,12 @@ export interface NativeLocalHostOptions {
    */
   askSharing(tabId: string, seat: GuestSeat, local: LocalReview, wanted: () => boolean, current: () => boolean): Promise<boolean | 'busy'>
   /** Starts the configured hidden reviewers for the seat's meeting, bound to the tab. Its first step holds round one. */
-  startReviewers(tabId: string, seat: GuestSeat): Promise<string>
+  startReviewers(tabId: string, seat: GuestSeat, overrides?: ReviewerOverrides): Promise<string>
   /** The relay's seat came or went: the tab's strip follows it. */
   changed(): void
 }
 
-export interface NativeStart { topic: string; text: string; localReview: unknown }
+export interface NativeStart { reviewerOverrides?: ReviewerOverrides | undefined; topic: string; text: string; localReview: unknown }
 
 export type NativeRelayCommand = Extract<GuestCommand, 'next' | 'show' | 'round' | 'propose-close' | 'end' | 'status' | 'retry-reviewer'>
 
@@ -44,7 +45,7 @@ export interface NativeRelayFields {
 interface Relay {
   owner: NativeHostOwner
   /** Waiting for consent or Git. An identical retry takes this seat up again; a different start replaces it. */
-  starting?: { key: string; seat: GuestSeat; local: LocalReview }
+  starting?: { key: string; seat: GuestSeat; local: LocalReview; reviewerOverrides: ReviewerOverrides | undefined }
   seat?: GuestSeat
   /** The untracked selection the person approved with the first snapshot. Later rounds keep it. */
   selection?: string
@@ -134,6 +135,10 @@ export class NativeLocalHosts {
     }
     if (relay?.seat?.closed === null) return refuse(`Finish meeting ${relay.seat.meetingId} first.`)
     const key = JSON.stringify([request.topic, request.text, local])
+    if (relay?.starting?.seat.closed === null && relay.starting.key === key
+      && !sameReviewerOverrides(relay.starting.reviewerOverrides, request.reviewerOverrides)) {
+      return refuse('The pending local review used a different reviewer list. Repeat the original request.')
+    }
     if (relay?.starting && (relay.starting.key !== key || relay.starting.seat.closed !== null)) {
       this.mailbox.close(relay.starting.seat.id, 'Superseded by a different start.')
       delete relay.starting
@@ -146,7 +151,7 @@ export class NativeLocalHosts {
       // The token is dropped here: only this relay ever speaks for the seat.
       const { seat } = this.mailbox.invite('', tab.title, null, { kind: 'host', folder: tab.folder, granted: false, native: true })
       this.mailbox.setDesktopTag(seat, tab.tag)
-      relay.starting = { key, seat, local }
+      relay.starting = { key, seat, local, reviewerOverrides: request.reviewerOverrides }
       relay.selection = selectionKey(local)
       // A closed seat of an earlier review is replaced now, not when the person may yet decline.
       delete relay.seat
@@ -178,7 +183,7 @@ export class NativeLocalHosts {
     relay.seat = seat
     this.options.changed()
     // No await between the open meeting and this call: its first step holds round one for the reviewers.
-    const reviewers = await this.options.startReviewers(tabId, seat)
+    const reviewers = await this.options.startReviewers(tabId, seat, request.reviewerOverrides)
       .catch(error => `Local review coverage gap: hidden reviewers could not be started: ${error instanceof Error ? error.message : String(error)} End this meeting without sign-off.`)
     return { ok: true, message: `${result.message} ${reviewers}` }
   }

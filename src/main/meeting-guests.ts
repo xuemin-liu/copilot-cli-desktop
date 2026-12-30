@@ -1,3 +1,4 @@
+import type { ReviewerOverrides } from './reviewer-settings.js'
 import { localSnapshotId, type LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
 import { LocalReviewDelivery, validLocalReview, type NativeReader, type ReviewRound } from './local-review-delivery.js'
 import { createHash, randomBytes } from 'node:crypto'
@@ -908,8 +909,8 @@ export interface GuestDeps {
    * The host asked for hidden reviewer sessions with its start: the desktop starts one per configured reviewer CLI.
    * Answers what the host is told. It holds the first round before it waits for anything.
    */
-  prepareReview?(tag: string | null, folder: string | null, local: boolean): Promise<NonNullable<GuestSeat['configuredHost']> | string>
-  startReviewers?(seat: GuestSeat, desktopTag: string | null, hasChanges: boolean): Promise<string>
+  prepareReview?(tag: string | null, folder: string | null, local: boolean, overrides?: ReviewerOverrides): Promise<NonNullable<GuestSeat['configuredHost']> | string>
+  startReviewers?(seat: GuestSeat, desktopTag: string | null, hasChanges: boolean, overrides?: ReviewerOverrides): Promise<string>
   retryReviewer?(seat: GuestSeat, seatId: string): GuestResponse
   leave(seat: GuestSeat): void
   turnCompleted(seat: GuestSeat, delivery: MeetingDelivery, reply: string): void
@@ -956,6 +957,7 @@ export interface GuestDeps {
   checkFolder(path: string): Promise<string | null>
   /** Forge-agnostic temporary PR reviewer host operations exposed over MCP to any CLI session. */
   prReviewersStart?(options: {
+    reviewerOverrides?: ReviewerOverrides
     retryOf?: string
     desktopTag: string | null
     folder?: string

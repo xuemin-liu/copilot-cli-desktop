@@ -854,9 +854,10 @@ export async function askFollowUpConfirmation(tabId: string, meetingId: string, 
         `Session: ${display(meetingParty(tabId).title) || 'Untitled session'}`,
         `Workspace: ${displayedCheckout ?? 'No workspace folder'}`,
         `Topic proposed by the agent: ${display(request.topic) || 'Untitled meeting'}`,
-        request.reviewers
-          ? 'This request starts the configured hidden reviewers.'
-          : 'No hidden reviewers requested.',
+        request.reviewerOverrides
+          ? 'Hidden reviewers for this meeting only (omitted choices follow the workspace):\n' + request.reviewerOverrides
+            .map(({ cli, model, reasoningEffort }) => [cli, model && display(model), reasoningEffort && reasoningEffort + ' effort'].filter(Boolean).join(' · ')).join('\n')
+          : request.reviewers ? 'This request starts the configured hidden reviewers.' : 'No hidden reviewers requested.',
         request.changes?.trim()
           ? 'The attached patch will be shared with meeting reviewers, including agents who join with the meeting ID.'
           : 'No patch attached.',

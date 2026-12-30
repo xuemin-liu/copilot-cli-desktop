@@ -55,7 +55,7 @@ function helper(secret: string): string {
 import { resolve } from 'node:path'
 const fail = message => { console.error(message); process.exitCode = 1 }
 const args = process.argv.slice(2)
-for (const flag of ['-File', '-LocalReview']) {
+for (const flag of ['-File', '-LocalReview', '-ReviewersFile']) {
   const file = args.indexOf(flag)
   if (file > 0 && args[file + 1]) args[file + 1] = resolve(args[file + 1])
 }

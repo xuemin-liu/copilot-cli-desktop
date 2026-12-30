@@ -8,6 +8,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import type { ReviewerOverrides } from './reviewer-settings.js'
 import {
   requireEnabledCli,
   reviewerBlock,
@@ -411,9 +412,9 @@ export function resolveMeetingHostTab(tabId: string): { ok: true; profile: Works
   return { ok: true, profile, hostTab: tab, checkoutFolder: managedTabs.get(tab.id)?.session.sessionCwd ?? tab.worktree?.path ?? tab.launchWorktreePath ?? profile.path }
 }
 
-export async function meetingPreflight(profile: WorkspaceProfile, local: boolean, hostTabId?: string): Promise<string | null> {
+export async function meetingPreflight(profile: WorkspaceProfile, local: boolean, hostTabId?: string, overrides?: ReviewerOverrides): Promise<string | null> {
   try {
-    const { reviewers } = await meetingRoster(profile)
+    const { reviewers } = await meetingRoster(profile, false, overrides)
     return meetingCapacityError(reviewers.length, 0, hostTabId)
       ?? (local && localReviewNeedsTools(reviewers) && !guestMcp.url() ? 'Desktop meeting tools are unavailable.' : null)
   } catch (error) { return error instanceof Error ? error.message : 'Could not resolve reviewers.' }
@@ -438,18 +439,18 @@ export function boundReviewHost(tag: string | null) {
   return { id, profile, folder, current }
 }
 
-export async function prepareMcpReview(tag: string | null, folder: string | null, local: boolean) {
+export async function prepareMcpReview(tag: string | null, folder: string | null, local: boolean, overrides?: ReviewerOverrides) {
   const host = boundReviewHost(tag)
   if (!tag || !host) return 'Start reviewers from a running Desktop project tab.'
   if (folder && !await isSameFolder(host.folder, folder)) return 'Use the checkout of the current Desktop tab.'
-  const settings = reviewSettings(host.profile)
-  const problem = await meetingPreflight(host.profile, local, local ? undefined : host.id)
+  const settings = reviewSettings(host.profile, overrides)
+  const problem = await meetingPreflight(host.profile, local, local ? undefined : host.id, overrides)
   if (problem) return problem
   const current = (seat: GuestSeat) => {
     if (!host.current()) return false
     if (!seat.meetingId) {
       const profile = desktopConfig.profiles.find(p => p.id === host.profile.id)
-      return !!profile && reviewSettings(profile) === settings
+      return !!profile && reviewSettings(profile, overrides) === settings
     }
     const group = meetingReviewers.forMeeting(seat.meetingId)
     return group?.hostTabId === host.id && group.stage !== 'ended' && group.seats.size > 0
@@ -477,6 +478,7 @@ export function meetingReviewerPlacesUsed(meetingId: string, view = meetingHub.v
 export async function startMeetingReviewers(options: { meetingId: string; desktopTag: string | null; folder: string | null; hostTabId?: string
   /** A Copilot tab's verified local review: the checkout the person approved, and a failure worded as a coverage gap. */
   checkout?: string; localReview?: boolean
+  reviewerOverrides?: ReviewerOverrides | undefined
   wsl?: { profile: WorkspaceProfile; hostTab: DesktopSessionTab; pin: WslReviewPin; approval: WslReviewerApproval }
 }): Promise<string> {
   const { meetingId } = options
@@ -502,7 +504,7 @@ export async function startMeetingReviewers(options: { meetingId: string; deskto
   const { profile } = resolved
   let roster: MeetingRoster
   try {
-    roster = options.wsl?.approval.roster ?? await meetingRoster(profile)
+    roster = options.wsl?.approval.roster ?? await meetingRoster(profile, false, options.reviewerOverrides)
   } catch (error) {
     return refuse(error instanceof Error ? error.message : String(error))
   }
