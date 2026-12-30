@@ -68,7 +68,9 @@
   font-size: 12px;
   font-weight: 600;
 }
-.conversation-answer .conversation-author { color: #85d5c4; }
+:is(.conversation-answer, .conversation-updates) .conversation-author { color: #85d5c4; }
+.conversation-updates { margin-bottom: 16px; color: #c3cfe1; }
+.conversation-updates .conversation-markdown + .conversation-markdown { margin-top: 0.8em; }
 .conversation-missing { color: #adbad0; font-size: 13px; }
 .conversation-plain { white-space: pre-wrap; }
 .conversation-markdown > :first-child { margin-top: 0; }

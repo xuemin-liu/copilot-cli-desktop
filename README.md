@@ -17,7 +17,7 @@ handle, only input/output/resize events.
 
 ## Features
 
-- **[Conversation Only](#conversation-only)** lets you read your prompts and final answers above the running CLI's input.
+- **[Conversation Only](#conversation-only)** lets you read your prompts and the assistant's replies above the running CLI's input.
   Switch back to **Full Terminal** for the complete output.
 - **[WSL workspaces](#wsl-workspaces)** on Windows open a Linux folder in a local distribution and run sessions,
   terminals, file previews and Git there.
@@ -331,8 +331,9 @@ with isolated homes, and a local executable fixture for `agy`.
 ## Conversation Only
 
 Select **Show Conversation Only** (speech bubbles) in the session toolbar. Type in the CLI's usual input.
-The reader shows saved prompts and confirmed final answers, including Markdown, code and links. **Working…**
-indicates a turn in progress. Click **Full Terminal** to see commands, tool output and progress at any time.
+The reader shows saved prompts, the replies the assistant writes while it works and its final answers, including
+Markdown, code and links. Replies written before the final answer are slightly dimmed. **Working…** indicates a turn
+in progress. Click **Full Terminal** to see commands and tool output at any time.
 Switching views keeps the running process, draft, terminal size and scrollback. To type after selecting
 text in the reader, click the CLI input or press Escape.
 

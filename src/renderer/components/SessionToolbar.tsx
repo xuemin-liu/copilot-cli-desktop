@@ -77,7 +77,7 @@ export function SessionToolbar({
       {!poppedOut && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button conversation-toggle"
         aria-label={tab.conversationOnly ? 'Show Full Terminal' : 'Show Conversation Only'} aria-pressed={!!tab.conversationOnly}
         aria-describedby={tab.conversationOnly ? conversationNoticeSlot(tab.id) : undefined}
-        title={tab.conversationOnly ? 'Show Full Terminal' : 'Conversation Only — show prompts and final answers'}
+        title={tab.conversationOnly ? 'Show Full Terminal' : 'Conversation Only — show prompts and replies'}
         onMouseDown={event => event.preventDefault()}
         onClick={() => { void window.copilotDesktop.setConversationOnly(tab.id, !tab.conversationOnly)
           .catch(() => onError('Could not change this session’s view.')) }}>

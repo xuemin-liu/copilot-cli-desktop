@@ -90,9 +90,10 @@ if (!process.versions.electron) {
     }
     const toggle = () => ui("document.querySelector('.conversation-toggle').click()")
     const shown = "document.querySelector('.conversation-reader')"
-    const turn = { prompts: ['Explain the change.\nInclude a code sample.'], state: 'complete',
+    const turn = { prompts: ['Explain the change.\nInclude a code sample.'], state: 'complete', updates: [],
       answer: 'Use **one** call. See [the guide](https://example.com/guide).\n\n~~~js\n  const value = await read()\n~~~' }
-    const waiting = { prompts: ['Check this too'], state: 'pending', answer: null }
+    const waiting = { prompts: ['Check this too', 'Are you done?', 'What is left?'], state: 'pending', answer: null,
+      updates: [{ after: 1, text: 'Starting with the **reader**.' }, { after: 2, text: 'No. CI is still running.' }, { after: 2, text: 'CI passed.' }] }
     const history = last => JSON.stringify({ kind: 'ready', turns: [turn, last] })
     const rule = '─'.repeat(72)
     const layouts = {
@@ -117,6 +118,8 @@ if (!process.versions.electron) {
         assert.equal(await ui("document.querySelector('.conversation-answer pre code').textContent"), '  const value = await read()\n')
         assert.equal(await ui("document.querySelectorAll('.conversation-turn').length"), 2)
         assert.match(await ui(shown + '.innerText'), /Working…/)
+        assert.deepEqual(await ui("[...document.querySelectorAll('.conversation-turn:last-child > *')].map(e => e.innerText.split(/\\n+/).join(' '))"),
+          ['You Check this too', 'Assistant Starting with the reader.', 'You Are you done?', 'Assistant No. CI is still running. CI passed.', 'You What is left?'])
         assert.doesNotMatch(await ui(shown + '.innerText'), /command output|draft/)
         assert.equal(await ui("document.elementFromPoint(200, 150).closest('.conversation-reader') != null"), true)
         assert.deepEqual(await ui('sizes.at(-1)'), await ui('initialSize'))
@@ -160,7 +163,7 @@ if (!process.versions.electron) {
       await ui('historyView = ' + history({ ...turn, answer: unsafe }) + '; change({cli: "copilot"})')
       await paint(layouts.copilot)
       await toggle()
-      await until("document.querySelectorAll('.conversation-markdown').length === 4")
+      await until("document.querySelectorAll('.conversation-markdown').length === 4 && !document.querySelector('.conversation-updates')")
       assert.equal(await ui("document.querySelector('.conversation-turn:last-child').querySelectorAll('img, [src], [href], [data-url], script').length"), 0)
       assert.deepEqual(resources, [])
       await ui('historyView = {kind:"unsupported"}; change({lastSessionId: "replacement"})')

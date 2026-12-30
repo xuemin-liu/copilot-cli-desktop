@@ -1,6 +1,6 @@
 import { isCodexUserThread } from './codex-rollout.js'
 import { conversationView, MAX_TURNS, type ConversationTurn, type ConversationView } from './conversation-view.js'
-import { fields, finish, humanPrompt, identifier, parts, turn, type ConversationProjection, type RecordFields } from './conversation-records.js'
+import { fields, finish, humanPrompt, identifier, parts, progress, turn, type ConversationProjection, type RecordFields } from './conversation-records.js'
 import { nestedCopilotRecord } from './session-transfer.js'
 import { ClaudeConversation } from './conversation-claude.js'
 
@@ -18,14 +18,23 @@ abstract class LinearConversation implements ConversationProjection {
   abstract append(record: RecordFields): void
 
   protected end(state: 'interrupted' | 'error' | 'unconfirmed' = 'unconfirmed'): void {
-    if (this.current?.state === 'pending') finish(this.current, null, state)
+    if (this.current?.state === 'pending') {
+      this.supersede()
+      finish(this.current, null, state)
+    }
     this.current = undefined
+    this.candidate = null
+  }
+
+  /** More work followed a possible final answer. It was still said. */
+  protected supersede(): void {
+    progress(this.current, this.candidate)
     this.candidate = null
   }
 
   snapshot(): ConversationView {
     if (!this.cwd) return { kind: 'waiting' }
-    return conversationView(this.turns.filter(t => t.prompts.length).map(t => ({ ...t, prompts: [...t.prompts] })))
+    return conversationView(this.turns.filter(t => t.prompts.length).map(t => ({ ...t, prompts: [...t.prompts], updates: [...t.updates] })))
   }
 }
 
@@ -71,17 +80,20 @@ class CopilotConversation extends LinearConversation {
       this.end(event.type === 'abort' ? 'interrupted' : 'error')
     } else if (event.type === 'assistant.turn_start') {
       this.call = data.interactionId === undefined || data.interactionId === this.interaction ? identifier(data.turnId) : null
-      this.candidate = null
+      this.supersede()
     } else if (event.type === 'tool.execution_start' || event.type === 'tool.execution_complete' || event.type === 'assistant.reasoning') {
-      this.candidate = null
+      this.supersede()
     } else if (event.type === 'assistant.message') {
       // A model call can end with commentary before tools run. An ambiguous
-      // message (including a split one) must never complete the prompt.
-      this.candidate = !event.isMeta && !data.isMeta && this.call && data.interactionId === this.interaction
-        && (data.turnId === undefined || data.turnId === this.call)
-        && data.phase === 'final_answer' && (data.chunkCount === undefined || data.chunkCount === 1)
-        && (data.toolRequests === undefined || (Array.isArray(data.toolRequests) && !data.toolRequests.length))
-        && typeof data.content === 'string' ? data.content : null
+      // message must never complete the prompt. Show it as an update.
+      // Hide a split one, which could be missing its other parts.
+      this.supersede()
+      if (event.isMeta || data.isMeta || !this.call || data.interactionId !== this.interaction
+        || (data.turnId !== undefined && data.turnId !== this.call)
+        || (data.chunkCount !== undefined && data.chunkCount !== 1) || typeof data.content !== 'string') return
+      if (data.phase === 'final_answer'
+        && (data.toolRequests === undefined || (Array.isArray(data.toolRequests) && !data.toolRequests.length))) this.candidate = data.content
+      else progress(this.current, data.content)
     } else if (event.type === 'assistant.turn_end') {
       if (this.call && data.turnId === this.call && this.candidate && !data.error
         && (data.interactionId === undefined || data.interactionId === this.interaction)) {
@@ -89,7 +101,7 @@ class CopilotConversation extends LinearConversation {
         this.end()
       }
       this.call = null
-      this.candidate = null
+      this.supersede()
     }
   }
 }
@@ -151,7 +163,9 @@ class CodexConversation extends LinearConversation {
       // Prefer a single channel across the turn. Equal text is not identity.
       const canonical = data.type === 'user_message'
       if (canonical && !this.canonical) {
+        this.supersede()
         this.current.prompts = []
+        this.current.updates = this.current.updates.map(({ text }) => ({ after: 1, text }))
         this.items.clear()
         this.canonical = true
       }
@@ -164,8 +178,8 @@ class CodexConversation extends LinearConversation {
         this.end()
         return
       }
+      this.supersede()
       this.current.prompts.push(text)
-      this.candidate = null
     } else if (event && (data.type === 'task_complete' || data.type === 'turn_complete')) {
       if (data.turn_id === this.active && this.current.prompts.length && !data.error
         && (data.last_agent_message == null || data.last_agent_message === this.candidate)) finish(this.current, this.candidate)
@@ -173,14 +187,18 @@ class CodexConversation extends LinearConversation {
     } else if (event && (data.type === 'turn_aborted' || data.type === 'error')) {
       this.end(data.type === 'error' ? 'error' : 'interrupted')
     } else if (record.type === 'compacted') {
-      this.candidate = null
+      this.supersede()
     } else if (record.type === 'response_item') {
-      this.candidate = data.type === 'message' && data.role === 'assistant' && data.phase === 'final_answer'
-        && !record.isMeta && !data.isMeta && this.current.prompts.length ? parts(data.content, 'output_text') : null
+      this.supersede()
+      if (data.type !== 'message' || data.role !== 'assistant' || record.isMeta || data.isMeta || !this.current.prompts.length) return
+      // Steering joins the running turn, so Codex answers it in commentary.
+      const text = parts(data.content, 'output_text')
+      if (data.phase === 'final_answer') this.candidate = text
+      else if (data.phase === 'commentary') progress(this.current, text)
     } else if (event && (data.type === 'exec_command_begin' || data.type === 'mcp_tool_call_begin' || data.type === 'agent_reasoning'
       || (data.type === 'agent_message' && data.phase === 'commentary')
       || (data.type === 'item_started' && item.type !== 'AgentMessage'))) {
-      this.candidate = null
+      this.supersede()
     }
   }
 }

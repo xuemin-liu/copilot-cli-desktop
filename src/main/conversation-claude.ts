@@ -1,4 +1,4 @@
-import { fields, finish, humanPrompt, identifier, parts, turn, type ConversationProjection, type RecordFields } from './conversation-records.js'
+import { fields, finish, humanPrompt, identifier, parts, progress, turn, type ConversationProjection, type RecordFields } from './conversation-records.js'
 import { conversationView, MAX_TEXT, type ConversationTurn, type ConversationView } from './conversation-view.js'
 
 type Entry =
@@ -22,7 +22,7 @@ function entry(event: RecordFields, uuid: string): Entry {
     if (!id || message.model === '<synthetic>' || event.isMeta) return { kind: 'boundary' }
     const tools = blocks.some(block => block.type === 'tool_use' || block.type === 'server_tool_use')
     return { kind: 'assistant', id, end: message.stop_reason === 'end_turn', tools: tools || message.stop_reason === 'tool_use',
-      text: tools ? '' : parts(content) }
+      text: parts(content) }
   }
   const queued = event.type === 'attachment' && attachment.type === 'queued_command'
   if (!queued && (event.type !== 'user' || message.role !== 'user')) return { kind: 'skip' }
@@ -100,8 +100,11 @@ export class ClaudeConversation implements ConversationProjection {
     let response: { id: string; texts: string[]; tools: boolean; end: boolean } | undefined
     // Wait for all records of the assistant message. A text block and
     // tool_use can share an ID and stop reason. Join each answer only once.
+    // Anything else the assistant wrote is an update on the same turn.
     const complete = () => {
-      if (current && response?.end && !response.tools) finish(current, response.texts.join('\n'))
+      const text = response?.texts.join('\n') ?? ''
+      if (current && response?.end && !response.tools) finish(current, text)
+      else progress(current, text)
       response = undefined
     }
     for (const [index, value] of path.reverse().entries()) {
@@ -120,18 +123,24 @@ export class ClaudeConversation implements ConversationProjection {
         }
       } else if (current) {
         if (value.kind === 'assistant') {
-          if (response?.id !== value.id) response = { id: value.id, texts: [], tools: false, end: false }
+          if (response?.id !== value.id) {
+            // The turn went on, so the message before this one was not final,
+            // even if it claimed to end the turn.
+            progress(current, response?.texts.join('\n') ?? null)
+            response = { id: value.id, texts: [], tools: false, end: false }
+          }
           if (value.text) response.texts.push(value.text)
           response.tools ||= value.tools
           response.end ||= value.end
         } else if (value.kind === 'tool') {
-          response = undefined
+          if (response) response.tools = true
+          complete()
         } else {
-          if (value.kind === 'boundary' || value.kind === 'meta') complete()
+          if (response && (value.kind === 'interrupt' || value.kind === 'error')) response.tools = true
+          complete()
           if (current.state === 'pending') finish(current, null,
             value.kind === 'interrupt' ? 'interrupted' : value.kind === 'error' ? 'error' : 'unconfirmed')
           current = undefined
-          response = undefined
         }
       }
     }
