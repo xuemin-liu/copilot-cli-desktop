@@ -368,8 +368,9 @@ export function wireSessionEvents(id: string, session: PtySession, options: { aw
       awaitingResumeId = false
       const other = otherCliInput.get(id)?.draft
       const draft = other ?? promptDrafts.get(id)
-      // A conversation that the person resumed is another one, not the start of this one.
-      if (!wiredTab?.lastSessionId && draft?.awaitingConversation) naming?.stop()
+      // An explicit resume rules out a fresh conversation. An ordinary edit can set the
+      // weaker "possible" flag, so let the history reader verify ownership after it settles.
+      if (!wiredTab?.lastSessionId && draft?.explicitResumePending) naming?.stop()
       if (other && !other.awaitingConversation && !firstConversations.has(session)
         && tabsState.tabs.find(candidate => candidate.id === id)?.lastSessionId === null) firstConversations.set(session, sessionId)
       draft?.conversationIdentified()

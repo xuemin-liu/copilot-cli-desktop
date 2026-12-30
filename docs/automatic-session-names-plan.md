@@ -32,8 +32,10 @@ The manual wand remains available for a different title, including optional mode
    Preserve the work signal across approval pauses. A turn too quick to observe may have to wait
    for the next one.
 2. Wait for the first conversation ID. Coalesce activity notifications, allow a short settling
-   interval and retry a missing transcript or transient binding once. A newer turn invalidates
-   the old request. Window changes and transient failures leave later turns eligible.
+   interval and retry a missing transcript or transient binding once. When an edit or recalled
+   prompt might have submitted a command, wait out the existing two-second rename guard before
+   checking the conversation. An explicit resume or changed ID ends naming. A newer turn
+   invalidates the old request. Window changes and transient failures leave later turns eligible.
 3. Verify the live tab, workspace, CLI, process and conversation before and after reading history.
    On WSL use only an existing worker for the right launch and verify linked worktree membership.
    Only the validated title returns from Linux.

@@ -1,6 +1,6 @@
 // Naming a new session in the real app: the real main process, real Copilot CLI sessions, real clicks and typing. Every way
-// to start a fresh session opens one dialog with the project's name greyed out as the default; OK keeps it, typing
-// replaces it, and a project that starts sessions in a worktree previews the worktree name. Isolated data folders.
+// to start a fresh session opens one dialog with the project's name greyed out. Leaving the field blank uses the
+// project name until a useful request finishes. A typed name takes precedence. Worktrees get a name preview.
 import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
@@ -132,7 +132,8 @@ if (!process.versions.electron) {
     let shown = await dialog()
     assert.deepEqual({ title: shown.title, value: shown.value, placeholder: shown.placeholder, focused: shown.focused, submit: shown.submit },
       { title: 'New session', value: '', placeholder: 'project', focused: true, submit: 'Start session' })
-    assert.match(shown.hint, /Leave it empty and Copilot names the session from your first prompt; until then the tab shows “project”/)
+    assert.match(shown.hint, /Leave the name blank for Desktop to name the tab from local history after a useful request finishes\./)
+    assert.match(shown.hint, /The tab follows Copilot’s own name when available\./)
     assert.doesNotMatch(shown.hint, /worktree/, 'no worktree preview for a project without worktrees')
     assert.equal(shown.worktree, false, 'the start-in choice follows the project setting: the project folder')
     assert.deepEqual(shown.startIn, ['folder', 'new'], 'no existing worktrees to offer yet')

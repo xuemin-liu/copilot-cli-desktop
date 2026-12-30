@@ -281,6 +281,11 @@ export function startAutomaticTitle(tabId: string, session: PtySession): Automat
     const result = await requestHistoryTitle(tabId, { controller })
     if (result === 'named') return 'done'
     return result === null || result === 'timeout' ? 'later' : 'retry'
+  }, () => {
+    // Backspace after a caret move can hide a command. Wait through the existing rename guard
+    // even when the reply arrives sooner, then verify the conversation and native name again.
+    const draft = otherCliInput.get(tabId)?.draft ?? promptDrafts.get(tabId)
+    return draft?.historyTitleDelayMs() ?? 0
   })
   automaticTitles.set(session, naming)
   return naming
@@ -315,7 +320,7 @@ async function requestHistoryTitle(tabId: string, source: { event: IpcMainInvoke
     const draft = otherCliInput.get(tabId)?.draft ?? promptDrafts.get(tabId)
     return session.acceptsInput && session.status === 'running'
       && (tab.cli || tab.wslDistro ? session.screenActivity : session.activity) === 'idle'
-      && !draft?.awaitingConversation && !draft?.sessionPanelOpen && draft?.canNameFromHistory() !== false
+      && !draft?.explicitResumePending && !draft?.sessionPanelOpen && draft?.canNameFromHistory() !== false
       && !renamesSent.has(tabId)
   }
   const current = () => !signal.aborted && titleRequests.get(tabId) === controller

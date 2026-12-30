@@ -130,7 +130,8 @@ export class PromptDraft {
 
   /** An unknown command may have renamed the session. Let its result settle
    * before taking the baseline for a new title, never match it to an arbitrary name. */
-  canNameFromHistory(now = Date.now()): boolean { return now - this.uncertainCommandAt >= 2_000 }
+  historyTitleDelayMs(now = Date.now()): number { return Math.max(0, Math.min(2_000, this.uncertainCommandAt + 2_000 - now)) }
+  canNameFromHistory(now = Date.now()): boolean { return this.historyTitleDelayMs(now) === 0 }
   private lastInputAt = 0
   private lastSubmitAt = 0
   private inputRevision = 0

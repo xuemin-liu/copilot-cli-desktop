@@ -6,7 +6,10 @@ export class AutomaticSessionTitle {
   private timer: NodeJS.Timeout | undefined
   private request: AbortController | undefined
 
-  constructor(private readonly generate: (request: AbortController) => Promise<'done' | 'retry' | 'later'>) {}
+  constructor(
+    private readonly generate: (request: AbortController) => Promise<'done' | 'retry' | 'later'>,
+    private readonly commandDelayMs = () => 0,
+  ) {}
 
   /** Only a sampled working frame establishes a turn on screen-tracked CLIs. */
   screen(activity: 'working' | 'idle' | 'approval-needed' | null, identified: boolean): void {
@@ -54,6 +57,6 @@ export class AutomaticSessionTitle {
       this.request = undefined
       if (result === 'done') this.stop()
       else if (result === 'retry' && !retry && !request.signal.aborted) this.schedule(true)
-    }, retry ? 1_000 : 250).unref()
+    }, (retry ? 1_000 : 250) + this.commandDelayMs()).unref()
   }
 }

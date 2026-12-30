@@ -61,6 +61,44 @@ for (const cli of ['claude', 'codex', 'antigravity'] as const) {
   }))
 }
 
+const typoCorrection = ['Fix sortinng', '\x1b[D', '\x7f', '\r']
+
+for (const [cli, action, keys] of [
+  ['claude', 'edited', typoCorrection],
+  ['codex', 'edited', typoCorrection],
+  ['claude', 'recalled', ['\x1b[A', '\r']],
+] as const) {
+  test(cli + ' can name the ' + action + ' prompt after the command settles', () => switchFixture(async (h, _root, profile) => {
+    const tab = (await h.request('desktop:create-tab', 'new', profile.id, null, { cli })).tabs[0]!
+    let reads = 0
+    h.setCloseSummaryGenerator(async () => { reads++; return { text: 'Fix sorting', source: 'local' } })
+    for (const key of keys) await h.request('desktop:write-tab', tab.id, key)
+    screenTurn(h, tab.id)
+    if (cli === 'codex') {
+      h.ownedCloseSummarySessions().add(SOURCE)
+      h.updateSessionId(tab.id, SOURCE)
+    }
+    await pause(400)
+    assert.equal(reads, 0, 'an uncertain command may still confirm a native name')
+    await waitFor(() => tabTitle(h, tab.id), name => name === 'Fix sorting', action + ' first request')
+    assert.equal(reads, 1)
+    assert.deepEqual(h.spawns[0]!.written, keys)
+  }))
+}
+
+test('an explicit resume before the first ID keeps the selected conversation out', () => switchFixture(async (h, _root, profile) => {
+  const tab = (await h.request('desktop:create-tab', 'new', profile.id, null, { cli: 'codex' })).tabs[0]!
+  let reads = 0
+  h.setCloseSummaryGenerator(async () => { reads++; return { text: 'Wrong title', source: 'local' } })
+  for (const key of ['/resume', '\r']) await h.request('desktop:write-tab', tab.id, key)
+  h.ownedCloseSummarySessions().add(SOURCE)
+  h.updateSessionId(tab.id, SOURCE)
+  screenTurn(h, tab.id)
+  await pause(450)
+  assert.equal(reads, 0)
+  assert.equal(await tabTitle(h, tab.id), tab.title)
+}))
+
 test('an explicit placeholder, a scheduled launch and a restarted tab do not request automatic titles', () => switchFixture(async (h, _root, profile) => {
   let calls = 0
   h.setCloseSummaryGenerator(async () => { calls++; return null })
@@ -163,6 +201,19 @@ for (const origin of ['internal', 'unnamed automation', 'picker', 'continue', 's
   }))
 }
 
+test('Copilot can name a completed turn after a control-key edit', () => fixture(async (h, root) => {
+  const { profile } = configure(h, root)
+  h.createTestWindow()
+  const tab = (await h.request('desktop:create-tab', 'new', profile.id)).tabs[0]!
+  const finish = await copilotLog(h, root, tab)
+  const keys = ['sorting', '\x01', 'Fix ', '\r']
+  for (const key of keys) await h.request('desktop:write-tab', tab.id, key)
+  h.setCloseSummaryGenerator(async () => ({ text: 'Fix sorting', source: 'local' }))
+  await finish()
+  await waitFor(() => tabTitle(h, tab.id), name => name === 'Fix sorting', 'edited Copilot request')
+  assert.deepEqual(h.spawns[0]!.written, keys)
+}))
+
 test('a native name arriving during generation wins over the automatic fallback', () => fixture(async (h, root) => {
   const { profile } = configure(h, root)
   h.createTestWindow()
@@ -233,6 +284,8 @@ for (const cli of ['copilot', 'claude', 'codex', 'antigravity'] as const) {
     await pause(400)
     assert.equal(requests.length, 0)
     connected = true
+    const keys = cli === 'claude' ? typoCorrection : []
+    for (const key of keys) await h.request('desktop:write-tab', tab.id, key)
     screenTurn(h, tab.id)
     await waitFor(() => tabTitle(h, tab.id), title => title === 'Linux title', 'Linux label')
     assert.equal(opens, baseline)
@@ -241,6 +294,6 @@ for (const cli of ['copilot', 'claude', 'codex', 'antigravity'] as const) {
     assert.ok(request.source.launchId)
     assert.deepEqual(request, { op: 'session-title', automaticProject: profile.wsl!.root,
       source: { cli, id: SOURCE, launchId: request.source.launchId } })
-    assert.deepEqual(h.spawns[0]!.written, [])
+    assert.deepEqual(h.spawns[0]!.written, keys)
   }))
 }
