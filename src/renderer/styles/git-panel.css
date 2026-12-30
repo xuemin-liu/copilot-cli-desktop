@@ -144,6 +144,13 @@
 .git-changes-split .git-diff-area { flex: 1 1 0; min-height: min(268px, 65%); margin-top: 0; display: flex; flex-direction: column; }
 .git-changes-split .git-diff { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .git-changes-split .git-diff-lines { flex: 1; min-height: 0; max-height: none; }
+/* Keep the retry button beside long errors. In very short panels the toolbar, code and alert can scroll together. */
+.git-changes-split .git-diff-area:has(> .git-diff-notes-error) { overflow-y: auto; scrollbar-width: thin; }
+.git-changes-split .git-diff-area:has(> .git-diff-notes-error) > .git-diff { min-height: 80px; }
+.git-diff-notes-error { display: flex; flex: none; align-items: center; gap: 8px; margin: 4px 8px 0; padding: 4px 8px; }
+.git-diff-notes-error > span { min-width: 0; max-height: 3lh; overflow-y: auto; scrollbar-width: thin; user-select: text; }
+.git-diff-notes-error > span:focus-visible { outline: 2px solid #9fc2ff; outline-offset: 1px; }
+.git-diff-notes-error > button { flex: none; white-space: nowrap; }
 /* Leave space for code even when the controls wrap on a narrow or very short panel. */
 .git-changes-split .git-diff-area:has(.git-diff-notes-bar) { min-height: min(350px, calc(100% - 70px)); overflow-y: auto; scrollbar-width: thin; }
 /* The Whole file toolbar can wrap. Let a long delivery message scroll before it pushes the footer out. */

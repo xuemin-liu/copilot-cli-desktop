@@ -2343,8 +2343,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                           }} />
                       )}
                       {!diffError && selectedEntry !== null && notesFailure && notesFailure.key === notesKey && !sameDisplay && (
-                        <p className="git-message git-message-error" role="alert">The notes could not be loaded: {notesFailure.message}{' '}
-                          <button type="button" onClick={() => { setNotesFailure(null); setNotesReload({}) }}>Try again</button></p>
+                        <div className="git-message git-message-error git-diff-notes-error" role="alert">
+                          <span>The notes could not be loaded: {notesFailure.message}</span>
+                          <button type="button" onClick={() => { setNotesFailure(null); setNotesReload({}) }}>Try again</button>
+                        </div>
                       )}
                       {!diffError && selectedEntry !== null && sameDisplay && aiNotes.full && (
                         <GitNotesLimit profileId={profileId} full={aiNotes.full} onCleared={() => setNotesReload({})}
