@@ -304,7 +304,9 @@ if (!process.versions.electron) {
       ipcMain.handle('desktop:git-drafts-read', () => null)
       ipcMain.handle('desktop:git-drafts', (_event, _profile, _tab, data) => { drafts = data })
     }
-    if (activeSession || cursorOnly) ipcMain.handle('desktop:git-notes-get', () => ({ notes: [] }))
+    if (!navigationOnly && !refreshNotes && !wslResubscribe) {
+      ipcMain.handle('desktop:git-notes-get', () => ({ notes: [], withheldReason: null }))
+    }
     if (!refreshNotes) ipcMain.handle('desktop:git-notes-overview', () => ({ repoFolder: '', files: [], moreFiles: 0, summary: null }))
     let checkRefresh
     if (refreshNotes) {
@@ -1022,6 +1024,14 @@ ${point.missing}`)
     await until('[...document.querySelectorAll(".git-entry-name")].some(element => element.innerText === "a.txt")', 'alpha files loaded')
     await clickByText('.git-entry', 'a.txt')
     await until('!!document.querySelector(".git-diff-add")', 'diff for the screenshot')
+    // The code appears before the notes read completes. A failed read adds a banner that takes space from the diff.
+    const notesOnly = '.git-diff-area .git-diff-notes-only'
+    await click(notesOnly)
+    await until(`!!document.querySelector('.git-diff-area .git-reading .git-diff-notice, .git-diff-area .git-message-error')`, 'notes read for a.txt')
+    assert.equal(await ui('document.querySelector(".git-diff-area .git-message-error")?.innerText'), undefined)
+    assert.equal(await ui('document.querySelector(".git-diff-area .git-reading .git-diff-notice").innerText'), 'No note explains this file yet.')
+    await click(notesOnly)
+    await until('!!document.querySelector(".git-diff-lines .git-diff-add") && !document.querySelector(".git-reading")', 'back to the code')
     await screenshot('panel.png')
 
     // The divider between the file list and the diff: dragging it down gives the list more of the height, and the diff the rest.
