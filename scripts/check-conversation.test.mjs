@@ -73,6 +73,23 @@ test('the isolated CLI saves the exact session and the complete history', async 
   assert.equal(JSON.parse(history.split('\n').at(-1)).type, 'session.shutdown')
 })
 
+test('Windows retains CLI discovery outside both redirected AppData folders', { skip: process.platform !== 'win32' }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'check paths-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const existing = join(root, 'bin')
+  const roaming = join(root, 'Roaming')
+  const local = join(root, 'Local')
+  const ghCli = join(local, 'GitHub CLI', 'copilot')
+  const setup = source => checkEnvironment(root, 'http://127.0.0.1:1/v1', 'test-model', source)
+  const both = await setup({ Path: existing, APPDATA: roaming, LOCALAPPDATA: local })
+  assert.deepEqual(both.Path.split(';'), [existing, join(roaming, 'npm'), ghCli])
+  assert.equal(both.PATH, undefined)
+  assert.notEqual(both.APPDATA, roaming)
+  assert.notEqual(both.LOCALAPPDATA, local)
+  const githubOnly = await setup({ PATH: existing, LOCALAPPDATA: local })
+  assert.deepEqual(githubOnly.PATH.split(';'), [existing, ghCli])
+})
+
 test('a streaming request with no tools can use the local JSON model reply', async t => {
   const server = createCheckModelServer()
   t.after(() => closeCheckServer(server))

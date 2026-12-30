@@ -34,10 +34,15 @@ export async function checkEnvironment(directory: string, baseUrl: string, model
     'NO_AT_BRIDGE', 'ELECTRON_DISABLE_SANDBOX', 'CI',
   ])
   const env = Object.fromEntries(Object.entries(source).filter(([key]) => keep.has(key.toUpperCase())))
-  // Retain Windows npm discovery after redirecting APPDATA to our empty profile.
-  if (process.platform === 'win32' && source.APPDATA) {
+  // Keep the npm and GitHub CLI executable locations when redirecting both AppData folders.
+  if (process.platform === 'win32') {
     const path = Object.keys(env).find(key => key.toUpperCase() === 'PATH') ?? 'Path'
-    env[path] = [env[path], join(source.APPDATA, 'npm')].filter(Boolean).join(delimiter)
+    const directories = [
+      env[path],
+      source.APPDATA && join(source.APPDATA, 'npm'),
+      source.LOCALAPPDATA && join(source.LOCALAPPDATA, 'GitHub CLI', 'copilot'),
+    ].filter(Boolean)
+    if (directories.length) env[path] = directories.join(delimiter)
   }
   const home = join(directory, 'home')
   const paths = {
