@@ -453,6 +453,14 @@ export function installScrollAnchor(terminal: Terminal, environment: Partial<Scr
     const prior = held && normal() && reflows && width < terminal.cols
       ? beforeNarrowing(terminal, held.marker.line, held.offset, width, Math.max(1, rows))
       : null
+    // xterm also leaves the cursor line in physical rows on widening. Its old cell offset
+    // no longer describes the same row, especially when undoing a narrowing before the frame.
+    let promptRow: number | null = null
+    if (held && held.offset && normal() && reflows && !options.reflowCursorLine && width > terminal.cols) {
+      let first = buffer.baseY + buffer.cursorY
+      while (first > held.marker.line && buffer.getLine(first)?.isWrapped) first -= 1
+      if (first === held.marker.line) promptRow = rowAtOffset(buffer, first, held.offset) - first
+    }
     originalResize.call(terminal, cols, rows)
     if (!changes || !held) return
     if (prior && normal() && terminal.cols === width && (buffer.length === prior.capacity || prior.physical !== null)) {
@@ -464,6 +472,9 @@ export function installScrollAnchor(terminal: Terminal, environment: Partial<Scr
         held.marker = marker
       }
       held.offset = offset
+    } else if (promptRow !== null && held.marker.line >= 0 && normal()) {
+      const first = held.marker.line
+      held.offset = cellOffset(buffer, first, Math.min(buffer.length - 1, first + promptRow))
     }
     const place = (): void => {
       const row = heldRow()

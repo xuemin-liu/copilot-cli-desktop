@@ -107,14 +107,30 @@ for (const tail of [['status'], [border], [border, 'status']]) {
   })
 }
 
+const longPrompt = Array.from({ length: 60 }, (_, i) => `block ${i} `.padEnd(120, 'x')).join('')
+
 for (const count of [5, 530]) {
   test(`narrowing keeps the physical row within an unbroken prompt after ${count} lines`, async t => {
     const clock = manualFrames()
     const { term, first, write } = setup(t, { cols: 120, scrollback: 600, clock })
-    const prompt = Array.from({ length: 60 }, (_, i) => `block ${i} `.padEnd(120, 'x')).join('')
-    await write(wideLog(count, 110) + '\r\n' + prompt)
+    await write(wideLog(count, 110) + '\r\n' + longPrompt)
     term.scrollToLine(count + 20)
     term.resize(50, 38)
+    clock.advance()
+    assert.match(first(), /^block 20 /)
+  })
+}
+
+for (const paint of [false, true]) {
+  test(`narrowing then widening a long prompt keeps the physical row ${paint ? 'across frames' : 'in one frame'}`, async t => {
+    const clock = manualFrames()
+    const { term, first, write } = setup(t, { cols: 120, scrollback: 600, clock })
+    await write(wideLog(5, 110) + '\r\n' + longPrompt)
+    term.scrollToLine(25)
+    term.resize(50, 30)
+    if (paint) clock.advance()
+    assert.match(first(), /^block 20 /)
+    term.resize(120, 30)
     clock.advance()
     assert.match(first(), /^block 20 /)
   })
@@ -212,8 +228,7 @@ test('narrowing accounts for the cursor moving while wrapping rows below a promp
 test('narrowing after a cursor move clamps a pending prompt row when it no longer fits', async t => {
   const clock = manualFrames()
   const { term, write, first, view } = setup(t, { cols: 120, scrollback: 600, clock })
-  const prompt = Array.from({ length: 60 }, (_, i) => `block ${i} `.padEnd(120, 'x')).join('')
-  await write(lines(470) + '\r\n' + prompt)
+  await write(lines(470) + '\r\n' + longPrompt)
   term.scrollToLine(495)
   assert.match(first(), /^block 25 /)
   term.resize(120, 55)
