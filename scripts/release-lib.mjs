@@ -130,6 +130,29 @@ export async function checkReleaseOrder({ tag, tagBase, mainSha, releaseTags, ba
   return problems
 }
 
+/**
+ * For a release of a commit that CI has just tested: main may have moved on meanwhile. Throws when the commit is no
+ * longer on main. Returns the tag that overtook it (its base is on main and already contains the commit), or null.
+ * Tags count even without a release: the draft appears only after the Windows build, and until then an older commit
+ * could take the next version number and shut the newer one out. `isAncestorOrEqual` must throw when it cannot tell.
+ */
+export async function overtakingTag({ testedSha, mainSha, tags, releases, baseOf, isAncestorOrEqual }) {
+  if (!(await isAncestorOrEqual(testedSha, mainSha))) {
+    throw new Error(`The tested commit ${testedSha} is no longer on main (${mainSha})`)
+  }
+  const published = new Set(releases.filter((release) => !release.draft).map((release) => release.tag_name))
+  const names = [...new Set([...tags, ...releases.map((release) => release.tag_name)])].filter(isVersionTag)
+  for (const name of names.sort(compareVersionTags).reverse()) {
+    const base = await baseOf(name)
+    // A base that is not on main is a problem for checkReleaseOrder to report, not a reason to stop quietly.
+    if (base && base !== testedSha && (await isAncestorOrEqual(base, mainSha)) && (await isAncestorOrEqual(testedSha, base))) {
+      return name
+    }
+    if (published.has(name)) break
+  }
+  return null
+}
+
 /** How to recover from an order refusal, printed with it. */
 export const ORDER_RECOVERY =
   'Do not delete or move tags. Unless a problem above says otherwise, cut a new release from current main ' +

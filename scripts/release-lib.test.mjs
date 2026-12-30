@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { localReleaseBase, publishRelease, releaseMain } from './release.mjs'
+import { isAncestorOrEqual as gitAncestor, localReleaseBase, publishRelease, releaseMain } from './release.mjs'
 import { test } from 'node:test'
 import {
   checkReleaseCommitShape,
@@ -17,6 +17,7 @@ import {
   highestVersionTag,
   nextVersionTag,
   onlyFinalizeFailed,
+  overtakingTag,
   parseLsRemoteTags,
   parseSha256Sums,
   parseUpdateMetadata,
@@ -162,6 +163,58 @@ test('the order rule refuses a base older than the newest release (a release wou
   const problems = await order('v0.1.199', 'm1', { 'v0.1.198': 'm2', 'v0.1.197': 'm1' })
   assert.equal(problems.length, 1)
   assert.match(problems[0], /does not contain the base of the published release v0\.1\.198/)
+})
+
+// The commit CI tested, the live main tip, each tag's base, and which tags have a published release or only a draft.
+const overtaken = (testedSha, bases, { published = [], drafts = [], mainSha = 'm3', ancestor = isAncestorOrEqual } = {}) =>
+  overtakingTag({
+    testedSha,
+    mainSha,
+    tags: Object.keys(bases),
+    releases: [...published.map((tag_name) => ({ tag_name, draft: false })), ...drafts.map((tag_name) => ({ tag_name, draft: true }))],
+    baseOf: async (name) => bases[name] ?? null,
+    isAncestorOrEqual: ancestor,
+  })
+
+test('a tested commit can be released while main is still there or has moved on, but not once it left main', async () => {
+  const last = { bases: { 'v0.1.198': 'm1' }, options: { published: ['v0.1.198'] } }
+  assert.equal(await overtaken('m3', last.bases, last.options), null)
+  assert.equal(await overtaken('m2', last.bases, last.options), null)
+  assert.equal(await overtaken('m1', last.bases, last.options), null, 'the same commit is not overtaken; tagging it again is refused elsewhere')
+  await assert.rejects(overtaken('side', last.bases, last.options), /side is no longer on main/)
+})
+
+test('an urgent release stops an older daily one, also before it has a draft', async () => {
+  const bases = { 'v0.1.199': 'm3', 'v0.1.198': 'm1' }
+  assert.equal(await overtaken('m2', bases, { published: ['v0.1.199', 'v0.1.198'] }), 'v0.1.199')
+  assert.equal(await overtaken('m2', bases, { published: ['v0.1.198'], drafts: ['v0.1.199'] }), 'v0.1.199')
+  assert.equal(await overtaken('m2', bases, { published: ['v0.1.198'] }), 'v0.1.199')
+  // Without the check the older commit gets the higher number, and the order rule accepts it while no draft exists.
+  assert.equal(nextVersionTag(Object.keys(bases)), 'v0.1.200')
+  assert.deepEqual(await order('v0.1.200', 'm2', { 'v0.1.198': 'm1' }), [])
+  // Another unfinished tag in between does not hide it, and tags below the newest published release are not looked at.
+  assert.equal(await overtaken('m2', { 'v0.1.200': 'm1', ...bases }, { published: ['v0.1.198'] }), 'v0.1.199')
+  assert.equal(await overtaken('m2', { 'v0.1.200': 'm1', ...bases }, { published: ['v0.1.200'] }), null)
+})
+
+test('a release built off main does not count as overtaking, so the order rule still reports it', async () => {
+  assert.equal(await overtaken('m1', { 'v0.1.199': 'side' }, { published: ['v0.1.199'] }), null)
+  assert.match((await order('v0.1.200', 'm1', { 'v0.1.199': 'side' })).join(), /which is not on main/)
+})
+
+test('a failed history check fails the release instead of counting as a no', async (t) => {
+  await assert.rejects(overtaken('m2', { 'v0.1.199': 'm3' }, { ancestor: async () => { throw new Error('bad object') } }), /bad object/)
+  const root = mkdtempSync(join(tmpdir(), 'release-ancestor-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: root, encoding: 'utf8', stdio: 'pipe' }).trim()
+  git('init', '--quiet')
+  const commit = () => { git('commit', '--quiet', '--allow-empty', '-m', 'c'); return git('rev-parse', 'HEAD') }
+  const first = commit()
+  const second = commit()
+  assert.equal(await gitAncestor(first, second, root), true)
+  assert.equal(await gitAncestor(second, second, root), true)
+  assert.equal(await gitAncestor(second, first, root), false)
+  await assert.rejects(gitAncestor(first, 'd'.repeat(40), root), /merge-base --is-ancestor/)
 })
 
 test('the order rule refuses a tag lower than an existing release, but ignores its own release (reruns)', async () => {
@@ -463,8 +516,8 @@ const pushed = {
 }
 const workflowContext = (changes = {}) => workflowRelease({ ...pushed, ...changes }, pushed.GITHUB_SHA, { version: V, build })
 
-test('main CI releases only the tested commit and resumes an interrupted tag without a second dispatch', async () => {
-  const env = { ...pushed, GITHUB_JOB: 'release-main', GITHUB_REF: 'refs/heads/main', GITHUB_REF_TYPE: 'branch' }
+test('a daily or requested CI run releases only the tested commit and resumes an interrupted tag without a second dispatch', async () => {
+  const env = { ...pushed, GITHUB_EVENT_NAME: 'schedule', GITHUB_JOB: 'release-main', GITHUB_REF: 'refs/heads/main', GITHUB_REF_TYPE: 'branch' }
   const head = env.GITHUB_SHA
   const target = { repo: env.GITHUB_REPOSITORY, tag: 'v1.2.3', commit: 'c'.repeat(40) }
   const cut = async options => { assert.deepEqual(options, { testedSha: head }); return target }
@@ -476,11 +529,13 @@ test('main CI releases only the tested commit and resumes an interrupted tag wit
     return '12345\n'
   }
   const start = (changes = {}, tag = cut) => releaseMain({ ...env, ...changes }, head, tag, async () => runs, send)
-  for (const changes of [{ GITHUB_EVENT_NAME: 'pull_request' }, { GITHUB_REF: 'refs/heads/other' },
+  for (const changes of [{ GITHUB_EVENT_NAME: 'push' }, { GITHUB_EVENT_NAME: 'pull_request', RELEASE_DISPATCH: 'true' },
+    { GITHUB_EVENT_NAME: 'workflow_dispatch' }, { GITHUB_EVENT_NAME: 'workflow_dispatch', RELEASE_DISPATCH: 'false' }, { GITHUB_REF: 'refs/heads/other' },
     { GITHUB_SHA: target.commit }, { GITHUB_JOB: 'test' }, { GITHUB_ACTIONS: '' }]) {
-    await assert.rejects(start(changes), /main CI push/)
+    await assert.rejects(start(changes), /daily or requested CI run/)
   }
   await start({}, async () => undefined)
+  await start({ GITHUB_EVENT_NAME: 'workflow_dispatch', RELEASE_DISPATCH: 'true' }, async () => undefined)
   assert.equal(calls.length, 0)
   runs.push({ event: 'workflow_dispatch', actor: 'person', headSha: target.commit })
   await start()

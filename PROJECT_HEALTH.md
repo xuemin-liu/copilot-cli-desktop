@@ -1,7 +1,7 @@
 # Maintainer checklist
 
 **Before merging**, check the exact revision and the [release policy](README.md#releases).
-Even a documentation change can ship. If the candidate needs manual verification,
+Everything on main ships with the next daily release. If the candidate needs manual verification,
 [hold publication](docs/release-recovery.md#stop-publication) first.
 
 ## What a green build covers
@@ -12,7 +12,7 @@ publish or hold. One person can fill all three roles.
 
 | When | Checks and limits |
 | --- | --- |
-| Every change | [CI](.github/workflows/ci.yml) uses the push for same-repository branches and the pull request for forks. All seven build and unit-test jobs (three Windows, two Linux, two macOS) must pass for automatic tagging. Check branch rules separately for merge enforcement. |
+| Every change | [CI](.github/workflows/ci.yml) uses the push for same-repository branches and the pull request for forks. All seven build and unit-test jobs (three Windows, two Linux, two macOS) must pass on the commit before a merge to main and again before the daily release. Branch protection names each job, so change its required checks together with the CI matrix. |
 | Once per OS in CI | Type checking includes import, IPC and style checks. Script tests and native file-tab clipboard tests run on each OS. macOS and Linux also build and audit unsigned packages. |
 | Optional CI trials | Windows terminal links and Linux parallel GUI sessions with a pinned Copilot CLI can fail without failing the job. Check the [pilot reports](#gui-pilot-reports). |
 | Windows release build | Tags, changes to the Windows release workflow on a PR and manual build checks exercise Windows packaging and packaged startup. The release build also runs `smoke` and `cli:smoke`. Both can skip without Copilot. The former checks terminal startup and shutdown. The latter only checks controller state and CLI discovery. |
@@ -35,7 +35,7 @@ The CLI version is the required pin. A missing report is a gap, even on a green 
 
 For each pilot, observe at least **14 days and 20 executed main pushes** before
 considering promotion. Count distinct CI run IDs on attempt one with outcome
-`success` or `failure`. Exclude PRs, forks and manual runs. List skips, cancellations,
+`success` or `failure`. Exclude PRs, forks, manual runs and the daily release run. List skips, cancellations,
 missing evidence and rerun recoveries separately. Restart the window when the
 check or its CLI pin changes. Investigate unexplained gaps or false failures and
 verify a deliberate failure before promotion. Keep Linux advisory while setup
