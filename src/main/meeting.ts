@@ -524,6 +524,14 @@ export class MeetingHub {
     return meeting?.host.tabId === hostTabId && !meeting.coWork && !meeting.chat && meeting.outcome === 'agreed' ? meeting.post : null
   }
 
+  /** A pointer to existing material only. Someone joining during the vote is a participant but did not vote. */
+  coWorkHandoffRound(id: string, tabId: string): number | null {
+    this.forgetOldMeetings()
+    const meeting = this.meetings.get(id)
+    return meeting?.coWork && !meeting.chat && meeting.outcome === 'agreed' && meeting.vote &&
+      meeting.participants.has(tabId) && meeting.replies.get(tabId)?.vote === 'agree' ? meeting.round : null
+  }
+
   views(): MeetingView[] {
     this.forgetOldMeetings()
     return [...this.meetings.values()].map((meeting) => ({

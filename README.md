@@ -696,6 +696,10 @@ Give each attendee its own work scope. By default, every session makes changes o
 
 Attendees report progress and ask each other for specific handoffs in rounds. The host relays requests that come up during discussion in the next round. Each session works within the permissions you gave it. **Transcript** shows decisions and results, and **Stop** ends the meeting.
 
+The host records unfinished assignments in the closing proposal. Before switching meetings, each attendee should keep its handoff in its own conversation, including the workspace, named skills, required reviews, progress and completion criteria. After an agreed close, attendees who voted can use the meeting tools or helper to read the closing proposal and transcript while Desktop retains the meeting. Your instructions and limits stay separate from the handoff.
+
+**You decide what the attendee may do.** If it needs permission, it should offer the whole assigned workflow and clarify an ambiguous “go ahead” before editing. For `deliver-pr`, the attendee waits for co-work to close, runs preflight and gets a separate plan approved before creating a branch or editing. Full delivery includes tests, commit and push, PR review and fixes, CI, merge and safe task branch cleanup. You can authorize local work only or ask it to stop before merge. The attendee reports local checks and remaining delivery steps separately.
+
 ## Review meetings
 
 A meeting lets several sessions review one session's plan or local changes without copying anything or pushing a branch.

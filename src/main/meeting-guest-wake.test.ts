@@ -472,6 +472,23 @@ test('over HTTP: the wake-up command waits until the seat is woken, and says wha
   } finally { await server.close() }
 })
 
+test('an existing co-work watcher points a voter to the handoff without queuing a new wake-up', async () => {
+  const { mailbox, seat, now, advance } = seated()
+  const server = new GuestMcpServer(mailbox, noDeps({
+    coWorkHandoffRound: (id, voter) => id === seat.meetingId && voter === seat.id ? 2 : null,
+  }))
+  const port = (await server.listen(0))!
+  try {
+    const waiting = post(port, `/meeting-wake/${guestWakeKey(seat)}`)
+    for (let i = 0; i < 100 && !mailbox.watching(seat.id); i++) await new Promise(resolve => setTimeout(resolve, 10))
+    assert.ok(mailbox.watching(seat.id))
+    mailbox.closeEnded(() => false)
+    assert.match((await waiting).text, /Co-work meeting K7QF is closed.*meeting_next once.*handoff/)
+    advance(GUEST_WAKE_GRACE_MS + 1)
+    assert.deepEqual(mailbox.wakeDue(now()), [])
+  } finally { await server.close() }
+})
+
 test('over HTTP: a command the agent stopped no longer counts as a way to wake it', async () => {
   const mailbox = new GuestMailbox(clock().timers)
   const { seat } = mailbox.invite('K7QF', 'Claude Code', null)
