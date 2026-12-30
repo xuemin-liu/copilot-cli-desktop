@@ -165,7 +165,8 @@ handle, only input/output/resize events.
   manual "Resume session…" action that opens `copilot --resume`'s own
   interactive picker directly inside the terminal pane.
 - Saved tabs start lazily: at launch only the tab on screen (and its side chat) starts, and every other saved tab is
-  listed as **Not running**. **Unload** (☾ in a session's actions, or File → Unload Active Session) stops a session to
+  listed as **Not running**. **Unload** (☾ in a session's actions, **Sleep** (☾) in the
+  toolbar of a [Multiple documents](#multiple-documents) window, or File → Unload Active Session) stops a session to
   free its memory but keeps its tab, also as **Not running**. Opening such a tab does not start it; **Resume this
   session** picks the conversation up again. A session taking part in a meeting that is restored at launch starts by itself.
 - In **New tab → Sessions**, choose **New collection** to group sessions from any listed workspace or CLI.
@@ -531,9 +532,9 @@ Meetings appear above the terminal in each participating session. The host windo
 
 Use **New tab** beside the CLI for that session’s tools. Git, files, folders, terminals and Chat stay with their session. Each window has its own panel width and selected tab. Browser pages open in separate browser windows. Shared workspace tabs, including Sessions, stay in the main window. **Move to workspace** moves a private tool there. Agents can use their own eligible tools but cannot access shared workspace pages or terminals in this mode.
 
-In the session toolbar, the branch icon toggles **Git**, the globe brings the session’s browser page forward, and the speech bubble opens **Chat**.
+In the session toolbar, the branch icon toggles **Git**, the globe brings the session’s browser page forward, and the speech bubble opens **Chat**. **↻** restarts the session. **☾** (Sleep) beside it stops the CLI and closes the window but keeps the session in the sidebar as **Not running**, the same as **Unload** there. Select it to reopen the window, then choose **Resume session**.
 
-With the CLI focused, **Ctrl+T** opens the new-session dialog in the main window. Click the **X** in the title bar or press **Ctrl+W** with the CLI focused to close the window and leave the CLI running. Select the session in the sidebar to reopen it. **×** (Close session) in the session toolbar stops the CLI. Switching back to **Single document** returns sessions to the main window without restarting them. Quitting the app stops all sessions.
+With the CLI focused, **Ctrl+T** opens the new-session dialog in the main window. Click the **X** in the title bar or press **Ctrl+W** with the CLI focused to close the window and leave the CLI running. Select the session in the sidebar to reopen it. **×** (Close session) in the session toolbar stops the CLI and removes the session from the sidebar. Switching back to **Single document** returns sessions to the main window without restarting them. Quitting the app stops all sessions.
 
 Run `pnpm documents:check` for the isolated Electron check of both modes, window ownership and tool state.
 

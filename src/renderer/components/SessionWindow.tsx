@@ -13,7 +13,7 @@ import { keepGoingAvailable, scheduleRecipient } from '../keep-going-format.js'
 import type { KeepGoingView } from '../../main/keep-going.js'
 import type { ScheduleView } from '../../main/workflow-schedules.js'
 
-export function SessionWindow({ active = true, focused = true, multipleDocuments, toolsControl, gitOpen = false, onToggleGit, onManageSkillPacks, tab, tabs, error, onReturn, onClose, onRestart, onShowLog, onChooseFolder, onDismissError, desktopControl, keepGoing, desktopSendAvailability, schedules = [], scheduleLimits, scheduleError = null, chatControl }: {
+export function SessionWindow({ active = true, focused = true, multipleDocuments, toolsControl, gitOpen = false, onToggleGit, onManageSkillPacks, tab, tabs, error, onReturn, onClose, onRestart, onSleep, onShowLog, onChooseFolder, onDismissError, desktopControl, keepGoing, desktopSendAvailability, schedules = [], scheduleLimits, scheduleError = null, chatControl }: {
   tab: DesktopSessionTab
   tabs?: readonly Pick<DesktopSessionTab, 'id' | 'status'>[]
   active?: boolean
@@ -34,6 +34,7 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
   onReturn: () => void
   onClose?: (options?: SessionCloseOptions) => void
   onRestart: () => void
+  onSleep?: () => void
   onShowLog: () => void
   onChooseFolder?: () => void
   onDismissError?: () => void
@@ -49,7 +50,7 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
       browserControl={(!multipleDocuments || (!tab.remote && !tab.sideChat)) && <button type="button" className="icon-button"
         aria-label="Show browser" title="Bring this session's browser page forward"
         onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setToolError(String(error))) }}><BrowserIcon /></button>}
-      chatControl={chatControl} onRestart={onRestart}
+      chatControl={chatControl} onRestart={onRestart} onSleep={multipleDocuments ? onSleep : undefined}
       desktopControl={showDesktop && <DesktopControlToggle view={desktopControl!.view} open={desktopPanel} onToggle={() => setDesktopPanel(open => !open)} />}
       keepGoingShown={keepGoingShown} onToggleKeepGoing={() => setKeepGoingPanel(open => !open)}
       onManageSkillPacks={onManageSkillPacks} onError={setToolError}
