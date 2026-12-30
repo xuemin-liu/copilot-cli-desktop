@@ -105,8 +105,9 @@ export interface DesktopConfig extends CliUpdatePreferences, ReviewerLimits, Aut
   /** From `minorFindingDeferralRounds` review rounds on, reviewers may record minor findings as follow-ups (off by default). */
   minorFindingDeferral: boolean
   minorFindingDeferralRounds: number
-  /** Automatically collect live CLI usage/quotas, color close-to-limit session titles, and show details in the session three-dot menu. */
+  /** Desktop session and reviewer launches only. Installed CLI metadata stays available. */
   disabledClis: SessionCli[]
+  /** Automatically collect live CLI usage/quotas, color close-to-limit session titles, and show details in the session three-dot menu. */
   showCliUsage: boolean
   provider: CopilotProviderConfig
 }

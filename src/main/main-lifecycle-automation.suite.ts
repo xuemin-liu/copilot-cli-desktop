@@ -366,7 +366,8 @@ for (const cli of ['copilot', 'codex'] as const) test(`a new pull request starts
   await writeFile(join(repo, 'a.txt'), 'uncommitted\n')
   const { capabilities } = configure(h, directory), profile = createWorkspaceProfile(repo, 'full-access')
   profile.otherCli = { codex: { approval: 'allow-all' } }
-  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
   h.mockSwitchClis(); h.mockOtherCliSideChat(); h.mockMeetingArgs([])
   const github = pullRequestGithub(h, () => main), rules = await h.reviewRules()
   await automaticReviews(rules, profile.id, cli, 2)
@@ -381,6 +382,13 @@ for (const cli of ['copilot', 'codex'] as const) test(`a new pull request starts
   assert.equal(worktrees(), 1)
   assert.equal(h.spawns.length, 0)
   plain(repo, 'config', '--unset', 'remote.origin.pushurl')
+  h.beforeNextReviewGitLookup(async () => {
+    await h.requestSettings('desktop-settings:update-preferences', { disabledClis: [cli] })
+  })
+  await rules.startPreview(rules.previews()[0]!.id)
+  assert.match(rules.previews()[0]!.refusal!, /is disabled/)
+  assert.deepEqual([rules.previews()[0]!.needsPerson, rules.rules()[0]!.launches, worktrees(), h.spawns.length], ['start', 0, 1, 0])
+  await h.requestSettings('desktop-settings:update-preferences', { disabledClis: [] })
   h.setReviewSkillBundled(false)
   await rules.startPreview(rules.previews()[0]!.id)
   assert.match(rules.previews()[0]!.refusal!, /needs its own review-pr skill/)

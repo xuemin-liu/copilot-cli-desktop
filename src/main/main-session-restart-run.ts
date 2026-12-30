@@ -219,7 +219,7 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
     broadcastState()
     refreshMenus()
     wireSessionEvents(tabId, session)
-    await session.start()
+    await session.start(async () => requireEnabledCli(tab.cli))
     if (catalog && session.status !== 'running' && session.status !== 'approval-needed') {
       throw new Error('The Linux CLI exited during resume.')
     }
@@ -229,7 +229,7 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
     prepared.session.removeAllListeners()
     managedTabs.delete(tabId)
     forgetSessionName(tabId)
-    setTabsState(setTabStatus(tabsState, tabId, 'crashed'))
+    setTabsState(setTabStatus(tabsState, tabId, error instanceof CliDisabledError ? 'dormant' : 'crashed'))
     setTabsState(setTabProcessId(tabsState, tabId, null))
     syncTabState()
     broadcastState()
@@ -507,12 +507,12 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
       reportOtherCliFolder(tabId, replacement, cwd)
       try {
         sessionTools?.bridge.activate()
-        await replacement.start()
+        await replacement.start(async () => requireEnabledCli(cli))
       } catch (error) {
         replacement.removeAllListeners()
         retireAndCleanupQuotaSpawn(tabId, true)
         managedTabs.delete(tabId)
-        setTabsState(setTabStatus(tabsState, tabId, 'crashed'))
+        setTabsState(setTabStatus(tabsState, tabId, error instanceof CliDisabledError ? 'dormant' : 'crashed'))
         setTabsState(setTabProcessId(tabsState, tabId, null))
         cliQuotaService?.noteRegularTabExited(cli, tabId)
         syncTabState()
@@ -729,7 +729,7 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
         if (shuttingDown()) session.cancelWorktreeStart()
         else worktreeCloses.get(tabId)?.prepare(session)
       }
-      await session.start()
+      await session.start(async () => requireEnabledCli())
       // A fresh session starts in the chosen folder; a moved one stays pending until Copilot records that folder.
       if (!resumeSessionId) {
         setTabsState({ ...tabsState, tabs: tabsState.tabs.map((candidate) => {
@@ -743,7 +743,7 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
     } catch (error) {
       await desktopControl?.unregister(tabId, 'Turned off: the session failed to start.')
       managedTabs.delete(tabId)
-      setTabsState(setTabStatus(tabsState, tabId, 'crashed'))
+      setTabsState(setTabStatus(tabsState, tabId, error instanceof CliDisabledError ? 'dormant' : 'crashed'))
       // The old process's PID is still sitting in tabsState from its own
       // last 'status' event ('stopping', emitted with the still-live PID
       // just before the kill) — its own exit is 'expected' and emits no

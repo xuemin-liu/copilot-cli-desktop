@@ -183,6 +183,7 @@ export interface Harness {
   /** After `stubWsl`: sessions can start, on an inert terminal, and nothing here ever runs wsl.exe. */
   startableWsl(connected?: boolean): void
   /** The app's own rules, without their timer. */
+  beforeNextReviewGitLookup(change: () => Promise<void>): void
   reviewRules(investigation?:boolean): Promise<import('./workflow-automations.js').WorkflowAutomations>
   reviewDelivery(tabId: string, head: string): Promise<void>
   /** Track a live delivery and signal closure of its issue and PR. */
@@ -1299,6 +1300,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             TestRelay.prototype.call = async request => {
               if (request.op === 'meeting') return '/tmp/copilot-meeting-ABC123';
               throw new Error('No other Linux helpers');
+            };
+          },
+          beforeNextReviewGitLookup(change) {
+            const lookup = meetingGitRunner;
+            meetingGitRunner = async (...args) => {
+              meetingGitRunner = lookup;
+              await change();
+              return lookup(...args);
             };
           },
           async reviewRules(investigation=false) {

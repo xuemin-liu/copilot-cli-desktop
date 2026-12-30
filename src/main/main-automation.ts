@@ -525,7 +525,7 @@ export function ruleRefused(error:unknown):AutomationLaunchRefused {
 export async function checkLocalReview(projectId:string, choice:CliRun, event:AutomationEvent, runner:GitRunner, context:CheckoutContext) {
   let profile: WorkspaceProfile
   try { profile = await checkPullReview(projectId, choice) }
-  catch (error) { throw error instanceof RuleRefusal ? error : new RuleRefusal('settings') }
+  catch (error) { throw error instanceof RuleRefusal || error instanceof AutomationLaunchRefused ? error : new RuleRefusal('settings') }
   if (!profile.path) throw new RuleRefusal('root')
   await prepareReviewSkill(choice.cli).catch(() => { throw new RuleRefusal('skill') })
   return readRuleCheckout(profile.path, runner, gitTrustStore(), event, { context })

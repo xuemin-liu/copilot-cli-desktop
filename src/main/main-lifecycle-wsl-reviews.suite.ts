@@ -1,3 +1,4 @@
+import { canOpenSessionChat } from '../renderer/session-chat-tabs.js'
 import assert from 'node:assert/strict'
 import { shardedTest as test } from './fixtures/sharded-test.js'
 import {
@@ -24,7 +25,7 @@ for (const cli of ['copilot', 'codex', 'claude', 'antigravity'] as const) test('
   const feature = { name: 'topic', path: '/home/u/repo.worktrees/topic', branch: 'topic' }
   const worktree = cli === 'copilot'
   const root = worktree ? feature.path : profile.wsl!.root
-  const config = { ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id,
+  const config = { ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [profile], activeProfileId: profile.id,
     reviewerEntries: [{ id: 'one', cli: 'codex' as const }], reviewerAllowAll: true }
   h.configure(config, EMPTY_COPILOT_CAPABILITIES)
   h.createTestWindow()
@@ -54,6 +55,13 @@ for (const cli of ['copilot', 'codex', 'claude', 'antigravity'] as const) test('
   assert.equal(calls[0]?.code?.head, head)
   assert.equal((await state()).meetings?.some(m => m.id === first.id), false)
   await assert.rejects(h.request('desktop:meeting-action', first.id, 'stop'), /Chat dialog/)
+  await h.requestSettings('desktop-settings:update-preferences', { disabledClis: ['codex'] })
+  const blocked = (await state()).tabs.find(t => t.id === tab)!.wslChat
+  assert.ok(blocked && 'problem' in blocked)
+  assert.match(blocked.problem, /Codex CLI is disabled/)
+  await assert.rejects(start(availability.target), /Codex CLI is disabled/)
+  assert.equal(canOpenSessionChat(false, await chat()), true)
+  assert.equal(canOpenSessionChat(false, { ...first, stage: 'closed' }), false)
   revision = 'e'.repeat(40)
   await h.request('desktop:session-chat-action', tab, { type: 'send', text: 'Second question', round: 1, chatId: first.id })
   await waitFor(chat, result => result?.stage === 'ready' && result.round === 2, 'follow-up Linux answer')

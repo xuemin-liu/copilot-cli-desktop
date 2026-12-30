@@ -107,9 +107,10 @@ export interface SessionStoppedNoticeProps {
 export function SessionStoppedNotice({ tab, hasText, focused, onRestart, onShowLog, onChooseFolder }: SessionStoppedNoticeProps): JSX.Element | null {
   const blocked = useDisabledClis()
   const cli = tab.cli ?? 'copilot'
-  const content: StoppedNoticeContent | null = sessionStopped(tab) && blocked.includes(cli)
-    ? { heading: 'Session paused', text: disabledCliReason(cli), action: null, showLog: false }
-    : stoppedNoticeContent(tab)
+  const base = stoppedNoticeContent(tab)
+  const content = base?.action && blocked.includes(cli)
+    ? { ...base, text: disabledCliReason(cli), action: null }
+    : base
   const rootRef = useRef<HTMLDivElement | null>(null)
   const buttonRef = useRef<HTMLButtonElement | null>(null)
   const wasFocused = useRef(false)

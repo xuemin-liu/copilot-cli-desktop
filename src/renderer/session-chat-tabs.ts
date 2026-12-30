@@ -1,3 +1,10 @@
+import type { SessionChatView } from '../main/session-chat-types.js'
+
+/** Keep running chats reachable even when the current roster cannot start a new chat. */
+export function canOpenSessionChat(canStart: boolean, chat?: SessionChatView): boolean {
+  return canStart || (chat !== undefined && chat.stage !== 'closed')
+}
+
 /** The right-hand Chat tab of each main session, kept while another session is in front. */
 export interface ChatTabState {
   /** The owner's dock selection stamp when Chat was last selected: a later tool selection takes over. Null when Chat was

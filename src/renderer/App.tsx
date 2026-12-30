@@ -44,7 +44,7 @@ import { WslFiles } from './components/WslFiles.js'
 import { WslPicker } from './components/WslPicker.js'
 import { workspaceIdentity, workspaceLabel, type WslDistribution } from '../main/wsl-location.js'
 import { isNewTabKey, isReopenKey, tabShortcutOwner } from './tab-shortcuts.js'
-import { bindChatTabSelection, editChatDraft, chatTabSelected, closeChatTab, dockToggleSendsTools, openChatTab, pruneChatTabs, replayPendingDockShow, setChatTabVisible, type ChatTabs, type ChatToolsInfo } from './session-chat-tabs.js'
+import { bindChatTabSelection, canOpenSessionChat, editChatDraft, chatTabSelected, closeChatTab, dockToggleSendsTools, openChatTab, pruneChatTabs, replayPendingDockShow, setChatTabVisible, type ChatTabs, type ChatToolsInfo } from './session-chat-tabs.js'
 import { buildSessionClosePromptContext, type SessionCloseOptions, type SessionCloseSource } from './session-close-confirm.js'
 import type { CloseSummaryPreview } from '../main/session-close-summary.js'
 
@@ -221,14 +221,14 @@ export function App(): JSX.Element {
       ?? visible(SESSION_TERMINAL_INPUT) ?? visible('.session-chat-toggle')
     target?.focus()
   }, [currentChatTab])
-  const chatControl = chatOwnerId && chatOwner && canStartChat(chatOwner) ? (
+  const chat = state.sessionChats?.find(view => view.ownerTabId === chatOwner?.id)
+  const chatControl = chatOwnerId && chatOwner && canOpenSessionChat(canStartChat(chatOwner), chat) ? (
     <button type="button" aria-expanded={chatVisible} aria-label="Open session chat"
       className="icon-button session-chat-toggle" title="Open session chat"
       aria-controls={currentChatTab ? `tool-content-${SESSION_CHAT_TOOL_ID}` : undefined} onClick={() => showChat(true)}>
       <MessageCircle size={16} aria-hidden="true" focusable="false" />
     </button>
   ) : null
-  const chat = state.sessionChats?.find(view => view.ownerTabId === chatOwner?.id)
   const chatPanel = currentChatTab && chatOwner ? (
     <SessionChatPanel draft={currentChatTab.draft?.text ?? ''}
       setDraft={text => setChatTabs(tabs => editChatDraft(tabs, chatOwner.id, text))}
