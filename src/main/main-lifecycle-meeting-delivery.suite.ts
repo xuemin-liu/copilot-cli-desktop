@@ -399,8 +399,32 @@ for (const [label, request, outcome] of [
     await writeFile(join(dirname(sessionPath(hostSessionId)), 'inuse.7700.lock'), '')
     h.configureBinding(hostId, 7700, [7700])
     await h.refreshRecords(hostId)
+    // A scheduled pump can deliver before the command returns or retry after an explicit pump.
+    // Start watching before each trigger and only reply once that particular message was submitted.
+    const waitForSubmission = async (
+      written: string[], from: number, label: string, matches: (chunk: string) => boolean, enter: 'timer' | 'deferred',
+    ): Promise<string> => {
+      const { index } = await waitFor(() => ({
+        index: written.findIndex((chunk, i) => i >= from && matches(chunk)),
+        count: written.length,
+      }), ({ index, count }) => index >= 0 && (enter === 'deferred' || count > index + 1), label)
+      if (enter === 'deferred') {
+        assert.equal(written.length, index + 1, `${label} waits for Enter`)
+        h.flushTaskEnter()
+        assert.deepEqual(written.slice(index + 1), ['\r'], `${label} gets one Enter`)
+      } else {
+        assert.equal(written[index + 1], '\r', `${label} gets its own Enter`)
+      }
+      return written[index]!
+    }
+    const addDir = (chunk: string) => chunk.startsWith('/add-dir ')
+
+    const beforeStart = hostSpawn.written.length
     assert.equal((await h.meetingCommand(hostId, 'start', hostSessionId, 'Initial plan')).ok, true)
     const meetingId = (await h.request('desktop:get-state')).meetings![0]!.id
+    const paste = (phase: string, body: string) => (chunk: string) =>
+      chunk.startsWith(`\x1b[200~[meeting ${meetingId} · ${phase} · from the desktop]\n`) &&
+      chunk.includes(body) && chunk.endsWith('\x1b[201~')
     await appendFile(sessionPath(hostSessionId),
       line('assistant.turn_start', { turnId: 'host-1' }) +
       line('assistant.message', { interactionId: 'host-start', phase: 'final_answer', content: `Meeting ${meetingId} is open.` }) +
@@ -409,6 +433,8 @@ for (const [label, request, outcome] of [
     hostSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
     await passTime(1600)
     await h.pumpMeetingDelivery()
+    // Quiet time starts at the command's Enter, even when its timer ran late.
+    await waitForSubmission(hostSpawn.written, beforeStart, 'host /add-dir', addDir, 'timer')
     await passTime(2300)
 
     const reviewer = await h.request('desktop:create-tab', 'new', profile.id)
@@ -419,6 +445,7 @@ for (const [label, request, outcome] of [
     await writeFile(join(dirname(sessionPath(reviewerSessionId)), 'inuse.7701.lock'), '')
     h.configureBinding(reviewerId, 7701, [7701])
     await h.refreshRecords(reviewerId)
+    const beforeJoin = reviewerSpawn.written.length
     assert.equal((await h.meetingCommand(reviewerId, 'join', reviewerSessionId)).ok, true)
     await appendFile(sessionPath(reviewerSessionId),
       line('assistant.turn_start', { turnId: 'rev-join-1' }) +
@@ -428,11 +455,13 @@ for (const [label, request, outcome] of [
     reviewerSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
     await passTime(1600)
     await h.pumpMeetingDelivery()
+    await waitForSubmission(reviewerSpawn.written, beforeJoin, 'reviewer /add-dir', addDir, 'timer')
     await passTime(2300)
     await h.pumpMeetingDelivery()
-    await pause(350)
+    await waitForSubmission(reviewerSpawn.written, beforeJoin, 'reviewer receives the post',
+      paste('round 1', 'Initial plan'), 'timer')
     h.deferTaskEnter()
-    // Record each offset before appending. The host can receive the digest or vote result before refreshRecords returns.
+
     const beforeDigest = hostSpawn.written.length
     await appendFile(sessionPath(reviewerSessionId),
       line('user.message', { content: `[meeting ${meetingId} · round 1 · from the desktop]\nReview`, interactionId: 'rev-r1' }) +
@@ -446,12 +475,13 @@ for (const [label, request, outcome] of [
     hostSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
     await passTime(2100)
     await h.pumpMeetingDelivery()
-    assert.ok(hostSpawn.written.slice(beforeDigest).some(chunk => chunk.includes('Looks right.')), 'the digest reaches the host')
-    h.flushTaskEnter()
+    await waitForSubmission(hostSpawn.written, beforeDigest, 'the digest reaches the host',
+      paste('round 1 · replies', 'Looks right.'), 'deferred')
     await appendFile(sessionPath(hostSessionId),
       line('user.message', { content: `[meeting ${meetingId} · round 1 · replies · from the desktop]\nLooks right.`, interactionId: 'host-digest' }) +
       line('assistant.turn_start', { turnId: 'host-digest' }))
     await h.refreshRecords(hostId)
+    const beforeVote = reviewerSpawn.written.length
     assert.equal((await h.meetingCommand(hostId, 'propose-close', hostSessionId, 'Agreed plan')).ok, true)
     await appendFile(sessionPath(hostSessionId),
       line('assistant.message', { interactionId: 'host-digest', phase: 'final_answer', content: 'Proposed to close.' }) +
@@ -460,7 +490,9 @@ for (const [label, request, outcome] of [
 
     await passTime(2100)
     await h.pumpMeetingDelivery()
-    h.flushTaskEnter()
+    await waitForSubmission(reviewerSpawn.written, beforeVote, 'reviewer receives the vote',
+      paste('round 2 · vote', 'Agreed plan'), 'deferred')
+
     const beforeClose = hostSpawn.written.length
     await appendFile(sessionPath(reviewerSessionId),
       line('user.message', { content: `[meeting ${meetingId} · round 2 · vote · from the desktop]\nVote`, interactionId: 'rev-r2' }) +
@@ -471,10 +503,9 @@ for (const [label, request, outcome] of [
     hostSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
     await passTime(2100)
     await h.pumpMeetingDelivery()
-    const deliveredCloseChunk = hostSpawn.written.slice(beforeClose).find(chunk => chunk.includes('All 1 reviewers agreed.'))
-    assert.ok(deliveredCloseChunk, 'the agreed close reaches the host')
+    const deliveredCloseChunk = await waitForSubmission(hostSpawn.written, beforeClose, 'the agreed close reaches the host',
+      paste('closed', 'All 1 reviewers agreed.'), 'deferred')
     const deliveredCloseText = deliveredCloseChunk.replace(/^\x1b\[200~/, '').replace(/\x1b\[201~$/, '')
-    h.flushTaskEnter()
     // The host's CLI records the exact agreed close text it was given, and is answering it.
     await appendFile(sessionPath(hostSessionId),
       line('user.message', { content: deliveredCloseText, interactionId: 'host-agreed' }) +
