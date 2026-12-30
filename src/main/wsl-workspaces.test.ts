@@ -90,13 +90,32 @@ test('explicit checks get fresh picker workers and discard results for a replace
   assert.deepEqual(workers.map(w => w.requests), [[{ op: 'inspect-tools' }], [{ op: 'inspect-tools' }]])
 })
 
-test('storage requests are rejected even before a WSL client exists and never wake a guest', async () => {
-  const { wsl, workers, clients } = workspaces(() => ({ repos: [] }))
-  for (const channel of ['worktree-storage', 'worktree-storage-cancel', 'worktree-storage-recover']) {
-    await assert.rejects(wsl.git(profileId, 7, channel, [profileId])!, /unavailable in WSL/)
-  }
+test('a storage report is an ordinary WSL Git read: it wakes no guest, reserves nothing, and no cache is moved', async () => {
+  const request = '11111111-2222-4333-8444-555555555555'
+  const sent: Array<[string, boolean]> = []
+  const { wsl, workers, clients } = workspaces(asked => {
+    if (asked.op !== 'git') return null
+    if (asked.channel !== 'open') sent.push([asked.channel, wsl.reservations.busy(distro.guid, '/')])
+    return asked.channel === 'open' ? { repos: [] } : asked.channel === 'worktree-storage' ? { candidates: [] } : null
+  })
+  const report = () => wsl.git(profileId, 7, 'worktree-storage',
+    [profileId, 'repo-1', request, '/home/user/project.worktrees/a', { branch: 'a', headOid: 'a'.repeat(40) }])!
+  const cancel = () => wsl.git(profileId, 7, 'worktree-storage-cancel', [profileId, 'repo-1', request])!
+  const move = () => wsl.git(profileId, 7, 'worktree-storage-recover', [profileId, 'repo-1', request, [request]])!
+  await assert.rejects(report(), (error: Error) => error.message === GIT_SUBSCRIPTION_MISSING)
+  assert.equal(await cancel(), undefined)
+  await assert.rejects(move(), /^Error: Moving caches is unavailable in WSL\.$/)
   assert.equal(clients.length, 0)
   assert.equal(workers.length, 0)
+
+  await wsl.git(profileId, 7, 'open', [profileId, true])
+  assert.deepEqual(await report(), { candidates: [] })
+  await cancel()
+  await wsl.git(profileId, 7, 'stage', [profileId, 'repo-1', ['file']])
+  await assert.rejects(move(), /^Error: Moving caches is unavailable in WSL\.$/)
+  // Unlike the write, neither read holds the distribution's checkouts. The move never reaches Linux.
+  assert.deepEqual(sent, [['worktree-storage', false], ['worktree-storage-cancel', false], ['stage', true]])
+  assert.equal(workers.length, 1)
   wsl.dispose()
 })
 

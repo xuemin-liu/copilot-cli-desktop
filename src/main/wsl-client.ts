@@ -59,7 +59,10 @@ const READ_OPS: ReadonlySet<WslRequest['op']> = new Set([
   'rule-worktree', 'issue-checkout', 'workflow-read', 'workflow-observe', 'workflow-checkout',
   'terminal-pr-origin', 'terminal-pr-list', 'terminal-pr-detail', 'terminal-pr-cancel',
 ])
-const READ_GIT = new Set([...wslTurnReads, 'status', 'diff', 'notes-diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'commit-notes-diff', 'head-commit', 'branches', 'worktrees', 'rescan'])
+const READ_GIT = new Set([...wslTurnReads, 'status', 'diff', 'notes-diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'commit-notes-diff', 'head-commit', 'branches', 'worktrees', 'rescan',
+  'worktree-storage', 'worktree-storage-cancel'])
+/** These end something the panel no longer waits for. They are dropped without a subscription and carry no session list. */
+const GIT_ENDINGS = new Set(['close', 'cancel', 'worktree-storage-cancel'])
 
 /** These reads must neither start a distribution nor extend an otherwise idle connection. */
 function passiveFileRead(request: WslRequest): boolean {
@@ -744,7 +747,7 @@ export class WslClient {
     if (!wslGitCommands.has(channel)) throw new Error('This Git operation is unavailable in WSL. Use the Linux terminal.')
     // A dropped channel leaves the panel subscribed to a client that no longer exists. Report the
     // shared marker so the panel reopens and shows the current state. Nothing is sent or replayed.
-    if ((channel === 'close' || channel === 'cancel') && !this.subscriptions.has(sender)) return
+    if (GIT_ENDINGS.has(channel) && !this.subscriptions.has(sender)) return
     if (channel !== 'open' && !this.subscriptions.has(sender)) throw new Error(GIT_SUBSCRIPTION_MISSING)
     if (channel === 'close' || channel === 'open' || channel === 'cancel') {
       for (const { request, confirmation } of this.pending.values()) {
@@ -759,7 +762,7 @@ export class WslClient {
     // JSON would turn an omitted optional argument (e.g. expected HEAD on initial commit) into null.
     while (args.length && args[args.length - 1] === undefined) args.pop()
     // Not awaited: the Git request must leave in this same turn, straight after the list, to keep its place among others.
-    if (channel !== 'close' && channel !== 'cancel') void this.syncSessionWorktrees().catch(() => {})
+    if (!GIT_ENDINGS.has(channel)) void this.syncSessionWorktrees().catch(() => {})
     try { return await this.call({ op: 'git', channel, sender, args }) }
     catch (error) {
       if (channel === 'open' && this.subscriptions.get(sender) === token) this.unsubscribe(sender)

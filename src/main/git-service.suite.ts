@@ -3687,6 +3687,94 @@ shardedTest('storage inspection keeps dirty worktrees, rechecks activity and tip
   assert.ok(!h.runs.some(run => run.kind === 'write'))
 })
 
+shardedTest('a read-only storage report lists caches, offers no move, and reads trust for the selected repository only', { skip }, async t => {
+  // What the Linux worker of a WSL workspace sets. The host answers trust questions for the workspace and its session
+  // worktrees, never for an unused linked checkout: such a question is rejected, as it is here.
+  const reason = 'Moving caches is unavailable in WSL. This report is read-only.'
+  const trustFolder = mkdtempSync(join(tmpdir(), 'git-storage-trust-'))
+  t.after(() => rmSync(trustFolder, { recursive: true, force: true }))
+  const stored = new GitTrustStore(join(trustFolder, 'trust.json'))
+  let home = ''
+  const asked: string[] = []
+  const known = <T>(folder: string, answer: () => Promise<T>): Promise<T> => {
+    asked.push(folder)
+    return folder.toLowerCase() === home.toLowerCase() ? answer() : Promise.reject(new Error('Could not access WSL Git approvals.'))
+  }
+  let sessions: Array<string | null> = []
+  const h = await harness(t, (f, project) => {
+    f.plain(project, 'init', '-q')
+    writeFileSync(join(project, '.gitignore'), 'node_modules/\n.cache/\n')
+    writeFileSync(join(project, 'package.json'), '{}')
+    f.plain(project, 'add', '.')
+    f.plain(project, 'commit', '-qm', 'initial')
+    f.plain(project, 'config', 'core.hooksPath', '.husky/_')
+    writeFileSync(join(project, '.git/extra.cfg'), '[advice]\n\tdetachedHead = false\n')
+    f.plain(project, 'config', 'include.path', 'extra.cfg')
+  }, {
+    liveSessionFolders: () => sessions, storageReadOnly: reason,
+    trustStore: {
+      isTrusted: (folder, hash) => known(folder, () => stored.isTrusted(folder, hash)),
+      areIncludesApproved: (folder, hash) => known(folder, () => stored.areIncludesApproved(folder, hash)),
+      areHooksApproved: (folder, hash) => known(folder, () => stored.areHooksApproved(folder, hash)),
+      trust: (folder, hash) => known(folder, () => stored.trust(folder, hash)),
+      approveIncludes: (folder, hash) => known(folder, () => stored.approveIncludes(folder, hash)),
+      approveHooks: (folder, hash) => known(folder, () => stored.approveHooks(folder, hash)),
+    },
+  })
+  home = realpathSync.native(h.project)
+  const root = join(realpathSync.native(h.fixture.root), 'work')
+  h.fixture.plain(h.project, 'worktree', 'add', '-qb', 'work', root)
+  const expected = { branch: 'work', headOid: h.fixture.plain(root, 'rev-parse', 'HEAD').trim() }
+  mkdirSync(join(root, 'node_modules'))
+  writeFileSync(join(root, 'node_modules/.package-lock.json'), '{}')
+  mkdirSync(join(root, '.cache'))
+  writeFileSync(join(root, '.cache/CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55\n# tool\n')
+  writeFileSync(join(root, '.cache/data'), 'x'.repeat(2048))
+  const review = repoAt(await h.service.subscribe(SUBSCRIBER, PROFILE), '.')!
+  assert.deepEqual(review.reviewItems.map(item => item.key).sort(), ['core.hookspath', 'include.path'])
+  const scan = () => h.service.inspectWorktreeStorage(SUBSCRIBER, PROFILE, review.id, 'request', root, expected)
+  await assert.rejects(scan(), /not available/)
+  // The include line is accepted first; the file it names brings in nothing more to review.
+  let repo = repoAt(await h.service.trust(SUBSCRIBER, PROFILE, review.id, review.configHash!), '.')!
+  if (repo.state === 'needs-review') repo = repoAt(await h.service.trust(SUBSCRIBER, PROFILE, repo.id, repo.configHash!), '.')!
+  assert.equal(repo.state, 'ready')
+
+  asked.length = 0
+  const report = await scan()
+  assert.deepEqual(report.candidates.map(item => [item.path, item.kind]).sort(), [['.cache', 'tagged'], ['node_modules', 'dependencies']])
+  assert.ok(report.candidates.every(item => item.bytes > 0 && !item.selectionId && !item.readOnlyReason))
+  assert.equal(report.readOnlyReason, reason)
+  assert.ok(asked.length > 0 && asked.every(folder => folder.toLowerCase() === home.toLowerCase()), 'only the selected repository is asked about')
+  const internals = h.service as unknown as { storagePreviews: Map<number, unknown> }
+  assert.equal(internals.storagePreviews.size, 0, 'nothing is kept that a move could use')
+  await assert.rejects(h.service.recoverWorktreeCaches(SUBSCRIBER, PROFILE, repo.id, 'request', ['selection']),
+    (error: Error) => error.message === reason && !(error instanceof GitStaleError))
+
+  // A session of the workspace in the checkout refuses the report. The wording does not point at WSL from inside it.
+  sessions = [root]
+  await assert.rejects(scan(), /^Error: A Desktop session or terminal uses this worktree\.$/)
+  sessions = [null]
+  await assert.rejects(scan(), /^Error: A session folder is unknown\. Wait for it or close that session\.$/)
+  sessions = [join(root, 'gone')]
+  await assert.rejects(scan(), /^Error: A session folder cannot be verified\. Wait for it or close that session\.$/)
+  sessions = []
+
+  // Another reason for a read-only report never replaces this one: no change to Git or the checkout allows a move.
+  h.fixture.plain(root, 'worktree', 'add', '-qb', 'inner', join(root, 'inner'))
+  assert.equal((await scan()).readOnlyReason, reason)
+  h.fixture.plain(root, 'worktree', 'remove', '--force', join(root, 'inner'))
+
+  // Settings of its own that nobody reviewed are not covered by the repository's trust.
+  h.fixture.plain(h.project, 'config', 'extensions.worktreeConfig', 'true')
+  h.fixture.plain(root, 'config', '--worktree', 'core.hooksPath', '.other')
+  const again = repoAt(await h.service.rescan(SUBSCRIBER, PROFILE), '.')!
+  if (again.state === 'needs-review') await h.service.trust(SUBSCRIBER, PROFILE, again.id, again.configHash!)
+  asked.length = 0
+  await assert.rejects(scan(), /^Error: Could not verify this worktree\. Its Git settings need review\.$/)
+  assert.ok(asked.every(folder => folder.toLowerCase() === home.toLowerCase()))
+  assert.ok(!h.runs.some(run => run.kind === 'write'))
+})
+
 shardedTest('a merged, unused worktree is removed after confirmation; everything else is refused with the reason and nothing is deleted', { skip }, async (t) => {
   let live: Array<string | null> = []
   let liveFn: () => Array<string | null> = () => live

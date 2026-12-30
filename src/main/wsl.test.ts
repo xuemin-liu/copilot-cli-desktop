@@ -223,11 +223,17 @@ test('unsupported actions cannot start a helper. Closed or unsubscribed clients 
   const client = new WslClient(profileId, guest)
   // Only listing goes through the subscribed Git panel. Cleanup needs a separate host authorization.
   assert.equal(wslGitWrites.has('worktrees'), false)
-  for (const action of ['sync', 'branch', 'amend', 'worktrees', 'turns', 'turn-files', 'turn-diff', 'notes-diff']) {
+  for (const action of ['sync', 'branch', 'amend', 'worktrees', 'turns', 'turn-files', 'turn-diff', 'notes-diff', 'worktree-storage']) {
     assert.ok(wslGitCommands.has(action))
     await assert.rejects(client.git(1, action, [profileId]), (error: Error) => error.message === GIT_SUBSCRIPTION_MISSING)
   }
-  for (const action of ['worktree-remove', 'worktree-cleanup', 'worktree-storage', 'worktree-storage-cancel', 'worktree-storage-recover']) {
+  // The storage report only reads. Ending one that nobody waits for is dropped, like a close. Nothing moves a cache.
+  for (const action of ['worktree-storage', 'worktree-storage-cancel']) {
+    assert.ok(wslGitCommands.has(action))
+    assert.equal(wslGitWrites.has(action), false)
+  }
+  assert.equal(await client.git(1, 'worktree-storage-cancel', [profileId]), undefined)
+  for (const action of ['worktree-remove', 'worktree-cleanup', 'worktree-storage-recover']) {
     assert.equal(wslGitCommands.has(action), false)
     await assert.rejects(client.git(1, action, [profileId]), /unavailable in WSL/)
   }

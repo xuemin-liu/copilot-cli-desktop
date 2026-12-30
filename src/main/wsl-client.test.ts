@@ -832,6 +832,9 @@ test('worktree and file read timeouts leave the shared WSL channel open', async 
     { op: 'fan-out-inspect', name },
     { op: 'worktree-prepare', name }, { op: 'worktree-evidence', attempt }, { op: 'worktree-preview', attempt },
     { op: 'git', channel: 'worktrees', sender: 1, args: [client.profileId, 'repo'] },
+    // A storage report that Linux never answers fails alone too: it changes nothing.
+    { op: 'git', channel: 'worktree-storage', sender: 1, args: [client.profileId, 'repo', 'c'.repeat(36), plan.path, { branch: name, headOid: plan.start }] },
+    { op: 'git', channel: 'worktree-storage-cancel', sender: 1, args: [client.profileId, 'repo', 'c'.repeat(36)] },
     { op: 'worktrees' }, { op: 'worktrees', path: plan.path }, { op: 'file-proof', path: 'file.txt', revision: '0'.repeat(64) },
     { op: 'file-worktree', workspace: plan.main }, { op: 'file-asset', path: 'notes.md', href: 'logo.png' },
     { op: 'quote-source', path: 'notes.md', revision: 'r1' }, { op: 'reveal-size', path: 'notes.md', revision: 'r1' },

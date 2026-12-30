@@ -1574,6 +1574,9 @@ in Windows projects use their own shell settings.
   The list shows linked folders, branches or detached commits, locks and the sessions using each folder, including
   saved tabs. **Created by Desktop** means Desktop has a verified record on this machine. An older checkout, a
   checkout created elsewhere or one with a similar name gets no cleanup permission from its name or a saved tab.
+  **Inspect storage** on an unused linked checkout lists its `node_modules` and tagged cache folders with their
+  sizes. In WSL this [report is read-only](docs/git-panel.md#inspect-storage-and-recover-selected-worktree-caches):
+  caches cannot be moved to recovery there.
 
   **When a worktree session closes** in Settings applies to a new worktree's creating session. Selecting an existing
   folder under **Start in** never grants that session permission to remove it. **Keep the worktree** skips cleanup.

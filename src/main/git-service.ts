@@ -97,6 +97,10 @@ export interface GitServiceOptions {
   storageTerminalFolders?(): readonly string[]
   /** Reviewer areas have a separate lifetime and cleanup owner. */
   storageReviewerRoot?: string
+  /** Set where caches can never be moved (the Linux worker of a WSL workspace). Every storage report then carries
+   * this reason and offers nothing to select, a move is refused outright, and trust is read for the selected
+   * repository only: an unused linked checkout is not a folder the host answers for. */
+  storageReadOnly?: string
   /** Serialize the confirmed cache operation with a session reopening in the same checkout. */
   withStorageWorktree?<T>(folder: string, operation: () => Promise<T>): Promise<T>
   /** Read-only GitHub API in the app's neutral working directory. */
@@ -1564,8 +1568,10 @@ export class GitService {
       }
     }
     stillIdle()
-    const readOnlyReason = legacy ? 'Inspection is read-only with this Git version. Moving caches requires Git 2.36 or newer.'
-      : overlap ? 'This checkout overlaps another registered worktree. This report is read-only.' : null
+    // A newer Git would not make a move possible where none is offered at all, so that reason comes first.
+    const readOnlyReason = this.options.storageReadOnly
+      ?? (legacy ? 'Inspection is read-only with this Git version. Moving caches requires Git 2.36 or newer.'
+        : overlap ? 'This checkout overlaps another registered worktree. This report is read-only.' : null)
     return { runner: runtime.runner, identity: JSON.stringify([root, local.identity, readOnlyReason]), site: storage.site, readOnlyReason, stillIdle }
   }
 
@@ -1588,7 +1594,8 @@ export class GitService {
     const inspect = async (): Promise<WorktreeStorageReport> => {
       const { identity, runner, site, readOnlyReason } = await this.checkStorage(context, repo, signal)
       const proofs = new Map<string, CacheProof>()
-      const report = await inspectStorage(runner, path, signal, undefined, proofs)
+      // Proofs exist only to move a cache later: without them no file is hashed and no folder gets a move-only note.
+      const report = await inspectStorage(runner, path, signal, undefined, this.options.storageReadOnly ? undefined : proofs)
       if (readOnlyReason) report.readOnlyReason = readOnlyReason
       else await describeRecovery(site, report, signal)
       if ((await this.checkStorage(context, repo, signal)).identity !== identity) {
@@ -1625,6 +1632,7 @@ export class GitService {
   /** The renderer selects opaque entries. Only the main process knows what can be moved and where. */
   async recoverWorktreeCaches(subscriberId: number, profileId: string, repoId: string, request: string,
     ids: string[]): Promise<GitOperationResult> {
+    if (this.options.storageReadOnly) throw new Error(this.options.storageReadOnly)
     const preview = this.storagePreviews.get(subscriberId)
     const stale = () => new GitStaleError('This selection is no longer valid. Inspect storage again.')
     if (!preview || preview.used || preview.profileId !== profileId || preview.repoId !== repoId || preview.request !== request) throw stale()
@@ -1722,6 +1730,8 @@ export class GitService {
   private async worktreeLocalCheck(profileId: string, runtime: GitRuntime, repo: RepoRuntime, view: GitWorktreeView,
     mode: 'ancestry' | 'github' | 'storage', signal: AbortSignal): Promise<WorktreeLocalCheck> {
     const storage = mode === 'storage'
+    // The Linux worker's reports: see `storageReadOnly`.
+    const readOnly = storage && !!this.options.storageReadOnly
     const protectIgnored = mode === 'github'
     const blocked = (reason: string, code: GitOperationResult['reason'] = 'failed'): WorktreeLocalCheck => ({ reason, code })
     const unknown = (reason: string): WorktreeLocalCheck => ({ reason: `Could not verify this worktree. ${reason}`, code: 'failed', unverified: true })
@@ -1744,10 +1754,15 @@ export class GitService {
       let folders = liveSet()
       for (let round = 0; ; round += 1) {
         for (const folder of folders) {
-          if (storage && (!folder || !isLocalFilesystemPath(folder) || (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(folder)))) return blocked('A session folder is unknown, possibly in WSL. Wait for it or close that session.')
+          if (storage && (!folder || !isLocalFilesystemPath(folder) || (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(folder)))) {
+            return blocked(`A session folder is unknown${readOnly ? '' : ', possibly in WSL'}. Wait for it or close that session.`)
+          }
           if (folder === null) return blocked('A session has not reported where it runs yet; it might be this worktree. Wait for it, or close it, then try again.', 'agent-working')
           const real = await realPathNative(folder).catch(() => null)
-          if (storage && !real) return blocked('A session or terminal folder cannot be verified on this host, possibly because it is in WSL.')
+          if (storage && !real) {
+            return blocked(readOnly ? 'A session folder cannot be verified. Wait for it or close that session.'
+              : 'A session or terminal folder cannot be verified on this host, possibly because it is in WSL.')
+          }
           if (real === null) return blocked('A session’s folder cannot be checked, so the worktree is not removed. Close that session, then try again.', 'agent-working')
           if (isSameOrInside(real, listed.root)) return blocked(storage
             ? 'A Desktop session or terminal uses this worktree.' : 'A session is running in this worktree. Close it first.', 'agent-working')
@@ -1763,12 +1778,14 @@ export class GitService {
         return unknown('Its linked checkout identity changed.')
       }
       const trust = this.options.trustStore
+      // Never ask the host about an unused linked checkout for a read-only report: it answers only for the workspace
+      // and its session worktrees. The effective configuration must then match the reviewed repository.
       const scan = await scanRepoConfig(runtime.runner, entry.root, signal, {
-        areIncludesApproved: async (path, ownHash) => await trust.areIncludesApproved(path, ownHash)
+        areIncludesApproved: async (path, ownHash) => (!readOnly && await trust.areIncludesApproved(path, ownHash))
           || (repo.scan?.ownHash === ownHash && await trust.areIncludesApproved(selectedRoot, ownHash)),
       })
       // Trust can be shared only for the same effective config of the same registered repository.
-      if (scan.items.length > 0 && !(await trust.isTrusted(entry.root, scan.hash))
+      if (scan.items.length > 0 && !(!readOnly && await trust.isTrusted(entry.root, scan.hash))
         && !(repo.scan?.hash === scan.hash && await trust.isTrusted(selectedRoot, scan.hash))) {
         return unknown('Its Git settings need review.')
       }
