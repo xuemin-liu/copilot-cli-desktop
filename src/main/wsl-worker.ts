@@ -198,6 +198,10 @@ const git = new GitService({
   unavailableMessage: 'Install Git in this WSL distribution to use the Git panel.',
   resolveProject: id => id === profileId && !picker ? root : null,
   sessionWorktrees: id => id === profileId && !picker ? sessionFolders : [],
+  // The storage report refuses a worktree that a session of this workspace runs in. Nothing here can move a cache:
+  // there is no confirmation, no worktree lock and no terminal list, and the report says so.
+  liveSessionFolders: id => id === profileId && !picker ? sessionFolders : [],
+  storageReadOnly: 'Moving caches is unavailable in WSL. This report is read-only.',
   sessionWorktreeOwner: sessionWorktree,
   maxSessionWorktrees: MAX_WSL_SESSION_WORKTREES,
   listWorktreesOnly: true,
@@ -221,6 +225,9 @@ registerGitIpc({
 // Internal notes read from main. The renderer still has only the ordinary display diff.
 handlers.set('desktop:git-notes-diff', (event: GitIpcEvent, ...args) => git.getNotesDiff(event.sender.id, ...gitDiffReadArgs(args)))
 handlers.set('desktop:git-commit-notes-diff', (event: GitIpcEvent, ...args) => git.getCommitNotesDiff(event.sender.id, ...gitCommitNotesReadArgs(args)))
+
+/** Storage reports that have not started yet, by sender and request. */
+const storageStarts = new Map<string, Promise<void>>()
 
 const discoveries = new LinuxDiscoveries()
 const terminalPulls = new LinuxTerminalPulls()
@@ -415,6 +422,18 @@ async function handle(request: WslRequest, id: number, checkout?: CheckoutContex
     // Register open synchronously so a close arriving during resolution cancels that exact subscription.
     if (channel === 'open') {
       if (realpathSync.native(root) !== root) throw new Error('The Linux workspace folder has changed.')
+    } else if (channel === 'worktree-storage-cancel') {
+      // The report may still be checking the folder below: wait until it has started, so this cancel finds it. The
+      // folder itself is not checked, since a report must be stoppable after the workspace folder changed.
+      await storageStarts.get(JSON.stringify([sender, args[2]]))
+    } else if (channel === 'worktree-storage') {
+      const key = JSON.stringify([sender, args[2]])
+      const checked = verifyRoot()
+      // Registered before the await below, yet it lets a waiting cancel go on only after the report was invoked.
+      const started = checked.then(() => {}, () => {})
+      storageStarts.set(key, started)
+      void started.then(() => { if (storageStarts.get(key) === started) storageStarts.delete(key) })
+      await checked
     } else if (channel !== 'close' && channel !== 'cancel') await verifyRoot()
     const result = await invoke()
     if (channel === 'turns' && typeof args[1] === 'string' && checkpoints.problem(git.repoRootFor(sender, profileId, args[1]))) {
@@ -584,11 +603,13 @@ async function handle(request: WslRequest, id: number, checkout?: CheckoutContex
             checkout?.signal ? AbortSignal.any([controller.signal, checkout.signal]) : controller.signal)
         }
         removal = { controller, sender: request.sender }
-        return await removeLinuxWorktree(root, request.attempt, request.expected, request.deleteBranch, runner, trustStore,
+        // A storage report of this checkout is stopped and drained first, and none starts until the cleanup ends.
+        return await git.withWorktreeRemoval(request.attempt.plan.path, () => removeLinuxWorktree(root, request.attempt,
+          request.expected, request.deleteBranch, runner, trustStore,
           controller.signal, () => checkGitWrite(undefined, controller.signal, id), () => {
             // Once removal has started, let Git finish even if the panel goes away.
             if (removal) removal.sender = undefined
-          })
+          }))
       } finally {
         if (request.op === 'worktree') additions.delete(controller)
         else removal = undefined

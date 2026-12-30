@@ -539,8 +539,15 @@ repository's config names programs, the worktree asks for the same review before
 
 ### Inspect storage and recover selected worktree caches
 
-Inspection and cache recovery are unavailable in WSL. An open WSL session or a session
-whose folder is unknown can also block a host check, even for a different workspace.
+In a WSL workspace, inspection is read-only and runs in Linux. It needs an open connection to the
+distribution and never starts one. Linux refuses a checkout that an open session of the same workspace
+runs in. The panel also hides the button for a checkout used by a saved tab or a session of another
+workspace. Desktop's WSL terminals are not checked for this report, and other Linux shells and programs
+cannot be detected. A linked checkout with Git settings of its own must match the reviewed repository,
+or the report asks for a review. Moving caches is unavailable in WSL.
+
+On this computer, an open WSL session or a session
+whose folder is unknown can also block a check, even for a different workspace.
 On macOS and Linux, inspection is read-only. Moving caches requires Git 2.36 or newer and
 a local fixed NTFS drive on x64 Windows. Git 2.30–2.35 still supports read-only inspection.
 A typical pnpm or workspace installation that uses junctions or

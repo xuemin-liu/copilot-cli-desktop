@@ -247,7 +247,8 @@ export class WslWorkspaces {
   git(id: string, sender: number, channel: string, args: unknown[]): Promise<unknown> | undefined {
     const target = this.options.profile(id)?.wsl
     if (!target) return undefined
-    if (channel.startsWith('worktree-storage')) return Promise.reject(new Error('Worktree storage is unavailable in WSL.'))
+    // The storage report only reads, so Linux answers it like any other read. Nothing is moved there.
+    if (channel === 'worktree-storage-recover') return Promise.reject(new Error('Moving caches is unavailable in WSL.'))
     if (channel === 'open') {
       // Only the explicit Rescan button passes true. Keep host intent out of the Linux protocol.
       const client = args[1] === true ? this.forProfile(id) : this.existing(id)
@@ -261,7 +262,7 @@ export class WslWorkspaces {
       const release = this.reservations.reserve(target.guid, '/')
       return client.git(sender, channel, args).finally(release)
     }
-    if (channel === 'close' || channel === 'cancel') return Promise.resolve()
+    if (channel === 'close' || channel === 'cancel' || channel === 'worktree-storage-cancel') return Promise.resolve()
     return Promise.reject(new Error(GIT_SUBSCRIPTION_MISSING))
   }
 

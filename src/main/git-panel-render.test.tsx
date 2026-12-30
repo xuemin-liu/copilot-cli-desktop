@@ -21,7 +21,7 @@ import type { GitResolveBarProps } from '../renderer/components/GitResolveBar.js
 import { GitSyncBar, pullBlocker, pushBlocker } from '../renderer/components/GitSyncBar.js'
 import type { GitSyncBarProps } from '../renderer/components/GitSyncBar.js'
 import { GitBranchList, upstreamLabel } from '../renderer/components/GitBranchList.js'
-import { CacheRecoveryResult, GitWorktreeList, StorageReport, removeBlocker, worktreeFlags } from '../renderer/components/GitWorktreeList.js'
+import { CacheRecoveryResult, GitWorktreeList, StorageReport, canInspect, removeBlocker, worktreeFlags } from '../renderer/components/GitWorktreeList.js'
 import type { GitBranchListProps } from '../renderer/components/GitBranchList.js'
 import { GIT_PANEL_MIN_WIDTH, ProjectDock, SESSION_MIN_WIDTH, dockLayout } from '../renderer/components/ProjectDock.js'
 import type { GitBranchView, GitDiffView as GitDiff, GitProjectView, GitRepoSummary, GitWorktreeView } from './git-types.js'
@@ -606,6 +606,40 @@ test('Remove is offered only for a merged, unlocked, unused worktree that is not
   const busy = renderToStaticMarkup(<GitWorktreeList worktrees={[main, base]} error={null} sessions={sessions} onRemove={() => undefined} locked />)
   assert.match(busy, /disabled="" aria-label="Remove worktree desktop-done-abc123"/, 'everything is locked while a write runs')
   assert.doesNotMatch(renderToStaticMarkup(<GitWorktreeList worktrees={[main, base]} error={null} sessions={sessions} />), /git-worktree-remove/, 'without a handler nothing is offered')
+})
+
+test('a Linux worktree nobody uses offers a read-only storage report, by exact path and the host’s list of users', () => {
+  const linux = { origin: 'existing' as const, distribution: 'Ubuntu', sessions: [] as string[], blocked: null }
+  const row: GitWorktreeView = { path: '/home/A/wt', branch: 'wt', head: 'a'.repeat(40), bare: false, detached: false,
+    locked: null, prunable: null, main: false, current: false, merged: null, linux }
+  const offered = (item: GitWorktreeView, sessions: Array<{ title: string; path: string }> = []) => {
+    const html = renderToStaticMarkup(<GitWorktreeList storage={{ profileId: 'profile', repoId: 'repo-1' }} worktrees={[item]}
+      error={null} sessions={sessions} onRefresh={() => assert.fail()} />)
+    assert.equal(/Inspect storage/.test(html), canInspect(item, sessions))
+    return canInspect(item, sessions)
+  }
+  assert.equal(offered(row), true)
+  // Linux names differ by case, so a session in another folder hides nothing.
+  assert.equal(offered(row, [{ title: 'Other case', path: '/home/a/wt' }]), true)
+  assert.equal(offered(row, [{ title: 'Here', path: row.path }]), false)
+  // A session of another workspace or a saved tab, which only the host knows.
+  assert.equal(offered({ ...row, linux: { ...linux, sessions: ['Saved'] } }), false)
+  for (const change of [{ main: true }, { current: true }, { head: null }, { locked: 'locked' }, { prunable: 'gone' }, { bare: true }]) {
+    assert.equal(offered({ ...row, ...change }), false)
+  }
+  // On this computer a folder name matches in any case, as before.
+  const { linux: _linux, ...local } = { ...row, path: 'D:\\One\\wt' }
+  assert.equal(offered(local), true)
+  assert.equal(offered(local, [{ title: 'Busy', path: 'd:\\one\\WT' }]), false)
+  // Without a selected repository nothing is offered, in WSL either.
+  assert.doesNotMatch(renderToStaticMarkup(<GitWorktreeList worktrees={[row]} error={null} sessions={[]} />), /Inspect storage/)
+
+  const report = renderToStaticMarkup(<StorageReport report={{ incomplete: false, excluded: [],
+    readOnlyReason: 'Moving caches is unavailable in WSL. This report is read-only.',
+    candidates: [{ path: 'node_modules', kind: 'dependencies', bytes: 42, hardLinkedBytes: 0, skippedLinks: 0 }] }} />)
+  assert.match(report, /Moving caches is unavailable in WSL\. This report is read-only\./)
+  assert.match(report, /node_modules.*42 B/)
+  assert.doesNotMatch(report, /checkbox|Move selected/)
 })
 
 test('storage preview is independent of removal eligibility and distinguishes incomplete and shared data', () => {

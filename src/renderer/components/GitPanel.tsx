@@ -2417,14 +2417,14 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                     feedback={feedbackAt('worktree')} worktrees={worktrees && worktrees.repoId === repo.id ? worktrees.items : null}
                     error={worktreeError?.repoId === repoId ? worktreeError.message : null} sessions={worktreeSessions}
                     locked={writesLocked} onRemove={removeWorktree}
+                    {...(active ? { storage: { profileId, repoId: repo.id } } : {})}
                     {...(wsl ? { onRefresh: () => setBranchReload(count => count + 1) } : {
-                      ...(active ? { storage: { profileId, repoId: repo.id } } : {}),
                       onRecover: (request: string, ids: string[]) => runWrite('worktree', { id: repo.id, key: repo.relativePath },
                         () => window.copilotDesktop.gitWorktreeStorageRecover(profileId, repo.id, request, ids),
                         { progress: 'Checking selected folders for recovery…' }),
                       onCheckGithub: (path: string) => setWorktreePriority({ repoId: repo.id, path, request: crypto.randomUUID() }),
                     })} />
-                  {wsl && <p className="git-note">Worktree storage inspection and cache cleanup are unavailable in WSL.</p>}
+                  {wsl && <p className="git-note">Cache cleanup is unavailable in WSL. Storage reports are read-only.</p>}
                 </>
               )}
 

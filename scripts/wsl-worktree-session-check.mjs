@@ -109,6 +109,20 @@ function fixture() {
     return
   }
   if (action === 'switch') return void git(feature, 'checkout', '-q', '-b', extra)
+  if (action === 'caches' || action === 'caches-done') {
+    // A reviewed Git setting, as Husky leaves one, for as long as the storage report is checked.
+    if (action === 'caches-done') return void git(root, 'config', '--unset', 'core.hooksPath')
+    git(root, 'config', 'core.hooksPath', '.husky/_')
+    fs.writeFileSync(other + '/.gitignore', 'node_modules/\n.cache/\n')
+    fs.writeFileSync(other + '/package.json', '{}\n')
+    fs.mkdirSync(other + '/node_modules/pkg', { recursive: true })
+    fs.writeFileSync(other + '/node_modules/.package-lock.json', '{}')
+    fs.writeFileSync(other + '/node_modules/pkg/index.js', Buffer.alloc(300 * 1024, 'a'))
+    fs.mkdirSync(other + '/.cache')
+    fs.writeFileSync(other + '/.cache/CACHEDIR.TAG', 'Signature: 8a477f597d28d172789f06886806bc55\n# Desktop check\n')
+    fs.writeFileSync(other + '/.cache/data', Buffer.alloc(100 * 1024, 'b'))
+    return
+  }
   if (action === 'cleanup') {
     for (const entry of running()) try { process.kill(Number(entry.pid), 'SIGKILL') } catch { /* already gone */ }
     return fs.rmSync(base, { recursive: true, force: true })
@@ -560,6 +574,53 @@ if (!process.versions.electron) {
       assert.deepEqual(after.map(row => row.path).sort(), [root, feature, other].sort())
       assert.equal((await state()).tabs.length, 2)
       console.log('Verified clean creator close and retention of existing worktrees in ' + distro.name)
+
+      // 9. The storage report of an unused linked checkout is read in Linux and is read-only, also in a repository
+      //    with a reviewed Git setting. The checkout a session runs in offers none, and Linux refuses one too.
+      linux('caches', temporary)
+      await until(async () => (await ipc('gitRescan', id)).repos.find(r => r.folder === root).state === 'needs-review',
+        'the reviewed Git setting of the repository', 60_000)
+      const gitTab = (await tools({ type: 'add', kind: 'git' })).projects.find(p => p.profileId === id).tabs.filter(t => t.kind === 'git').at(-1)
+      const shownRepo = () => ui("document.querySelector('.git-panel .git-repo-switch span')?.textContent ?? ''")
+      await element('.git-panel .git-repo-switch')
+      if (await shownRepo() !== 'repo') {
+        await click('.git-panel .git-repo-switch')
+        await ui("[...document.querySelectorAll('.git-panel .git-repos .git-repo')].find(b => b.querySelector('.git-repo-name').textContent === 'repo').click()")
+        await until(async () => await shownRepo() === 'repo', 'the workspace repository in the Git panel')
+      }
+      await click('.git-panel .git-review .primary-button:enabled')
+      await until(() => ui("Boolean(document.querySelector('.git-panel .git-tabs'))"), 'the trusted repository in the Git panel', 60_000)
+      await ui("[...document.querySelectorAll('.git-panel .git-tabs [role=tab]')].find(b => b.textContent === 'Branches').click()")
+      const rowOf = path => "[...document.querySelectorAll('.git-panel .git-worktree-row')].find(li => li.querySelector('.git-worktree-path')?.title === " + JSON.stringify(path) + ')'
+      const inspectOf = path => '[...(' + rowOf(path) + "?.querySelectorAll('.git-worktree-storage button') ?? [])].find(b => b.textContent === 'Inspect storage')"
+      await until(() => ui('Boolean(' + rowOf(other) + ')'), 'the worktrees in the Git panel', 60_000)
+      try {
+        assert.deepEqual([await ui('Boolean(' + inspectOf(other) + ')'), await ui('Boolean(' + inspectOf(feature) + ')'), await ui('Boolean(' + inspectOf(root) + ')')],
+          [true, false, false], 'only the unused linked checkout offers Inspect storage')
+        assert.match(await ui(rowOf(feature) + '.innerText'), /used by/)
+        await ui(inspectOf(other) + '.click()')
+        const shown = await until(() => ui('(() => { const li = ' + rowOf(other) + "; return li?.querySelector('.git-storage-report')?.innerText || li?.querySelector('.git-worktree-storage [role=alert]')?.innerText || '' })()"),
+          'the storage report from Linux', 90_000)
+        await capture('5-storage-report')
+        assert.match(shown, /Moving caches is unavailable in WSL\. This report is read-only\./, shown)
+        assert.match(shown, /node_modules\/ · \d[\s\S]*Reinstall with the project/)
+        assert.match(shown, /\.cache\/ · \d[\s\S]*CACHEDIR\.TAG/)
+        assert.doesNotMatch(shown, /Move selected|Inspection incomplete/)
+        assert.equal(await ui(rowOf(other) + ".querySelectorAll('input[type=checkbox]').length"), 0)
+        assert.match(await ui("document.querySelector('.git-panel').innerText"), /Cache cleanup is unavailable in WSL\. Storage reports are read-only\./)
+        // Asked directly, Linux refuses the checkout a session runs in, and nothing in WSL moves a cache.
+        const selected = (await ipc('gitRescan', id)).repos.find(r => r.folder === root)
+        const busy = (await ipc('gitWorktrees', id, selected.id)).find(r => r.path === feature)
+        const request = crypto.randomUUID()
+        await assert.rejects(ipc('gitWorktreeStorage', id, selected.id, request, feature, { branch: busy.branch, headOid: busy.head }),
+          /A Desktop session or terminal uses this worktree/)
+        await assert.rejects(ipc('gitWorktreeStorageRecover', id, selected.id, request, [crypto.randomUUID()]), /Moving caches is unavailable in WSL/)
+        await ui('[...' + rowOf(other) + ".querySelectorAll('.git-worktree-storage button')].find(b => b.textContent === 'Dismiss').click()")
+        await until(() => ui('!' + rowOf(other) + "?.querySelector('.git-storage-report')"), 'the dismissed storage report')
+        console.log('Verified the read-only storage report of ' + other + ' from Linux: ' + JSON.stringify(shown.replace(/\s+/g, ' ').slice(0, 400)))
+      } catch (error) { await capture('5-storage-failed'); throw error }
+      linux('caches-done', temporary)
+      await tools({ type: 'close', id: gitTab.id })
       app.quit()
       return
     }
