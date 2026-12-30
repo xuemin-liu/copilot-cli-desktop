@@ -3,13 +3,13 @@ import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
-import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { text } from 'node:stream/consumers'
 import test, { type TestContext } from 'node:test'
 import { setImmediate as turn, setTimeout as delay } from 'node:timers/promises'
+import { ELECTRON_INSTALL_WAIT_MS, electronExecutable } from './fixtures/electron-executable.js'
 import { startPipedProcessHere, startPipedProcessInHelper, type PipedCommand, type PipedEvent, type PipedHelper, type PipedProcess, type PipedRequest } from './piped-process.js'
 
 const node = process.execPath
@@ -318,7 +318,7 @@ test('at the end of Desktop every helper is ended and waited for, and none is st
 })
 
 test('on the Windows Desktop a CLI starts in its helper, and killing only the browser process ends it',
-  { skip: process.platform !== 'win32', timeout: 180_000 }, async t => {
+  { skip: process.platform !== 'win32', timeout: 180_000 + ELECTRON_INSTALL_WAIT_MS }, async t => {
     const root = await folder(t)
     const report = join(root, 'report.json'), main = join(root, 'main.mjs')
     const url = (name: string): string => JSON.stringify(new URL(name, import.meta.url).href)
@@ -355,7 +355,7 @@ test('on the Windows Desktop a CLI starts in its helper, and killing only the br
         }
       }).catch(error => { save({ error: String(error.stack) }); app.exit(1) })
     `)
-    const electron = spawn(createRequire(import.meta.url)('electron') as string, [main], { windowsHide: true, stdio: 'ignore' })
+    const electron = spawn(electronExecutable(), [main], { windowsHide: true, stdio: 'ignore' })
     t.after(() => { electron.kill() })
     await until(() => existsSync(report), 'the Desktop report', 120_000)
     const { browser, pid, helper, ...seen } = JSON.parse(readFileSync(report, 'utf8'))

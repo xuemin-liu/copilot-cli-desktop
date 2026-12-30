@@ -5,12 +5,12 @@ import { once } from 'node:events'
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
+import { electronExecutable } from './fixtures/electron-executable.js'
 import { summaryDevice } from './fixtures/summary-device.js'
 import { cleanCloseSummary, extractCloseSummaryContext, generateCloseSummary, generateSessionTitle } from './session-close-summary.js'
 import { SWITCH_CONTEXT_PREFIX, transferPrompt } from './session-transfer-format.js'
@@ -803,7 +803,7 @@ test('fresh close summaries verify the writable native store of the PTY process'
         app.quit()
       }).catch(error => { console.error(error); stopWindowsCloseSummaryProbes(); app.exit(1) })
     `)
-    const electron = createRequire(import.meta.url)('electron') as string
+    const electron = electronExecutable()
     for (const mode of ['verify', 'quit-during-probe']) {
       const child = spawn(electron, [electronMain, mode], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, timeout: 30_000 })
       children.push(child)
