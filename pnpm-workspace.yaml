@@ -20,6 +20,9 @@ overrides:
   # the lock resolves a fixed version. Otherwise update the selector on each parent bump.
   '@electron/universal@2.0.3>minimatch': 11.0.30
   app-builder-lib@26.18.0>minimatch: 11.0.30
+  # Remove the glob override when @electron/asar allows 15.0.5 or later and the lock
+  # resolves a fixed version. Otherwise update the selector on each parent bump.
+  '@electron/asar@4.3.4>glob': 15.0.19
 patchedDependencies:
   # Backport the node-gyp v13.2.0 download change to keep Node 24.0 support.
   # While patched, pnpm's patch_hash= in the first input can look like a
