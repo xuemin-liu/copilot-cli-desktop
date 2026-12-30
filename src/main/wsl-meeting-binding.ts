@@ -36,9 +36,11 @@ function hostPrompt(content: string, offset: number): WslHostPrompt {
 }
 
 async function logIdentity(path: string) {
-  const info = await lstat(path)
+  // Adjacent file IDs can round to the same number. Only the byte offset needs to be numeric.
+  const info = await lstat(path, { bigint: true })
   if (!info.isFile()) throw new Error('Not a regular Copilot log.')
-  return { dev: info.dev, ino: info.ino, size: info.size }
+  if (info.size < 0n || info.size > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('Invalid Copilot log size.')
+  return { dev: info.dev, ino: info.ino, size: Number(info.size) }
 }
 
 /** Only a request recorded after this launch is eligible. A large tool result can separate it from the end of the log. */

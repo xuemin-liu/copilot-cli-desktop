@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto'
 import { lstat, mkdir, readdir, readlink, realpath, stat } from 'node:fs/promises'
 import { posix } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { projectRepository, resolveProjectWorktree } from './git-discovery.js'
 import { parseWorktrees } from './git-parse.js'
 import { gitSucceeded, type GitRunner } from './git-runner.js'
@@ -21,11 +22,17 @@ const digest = (items: unknown) => createHash('sha256').update(JSON.stringify(it
 const admin = (plan: WorktreePlan) => posix.join(plan.main, '.git/worktrees', plan.name)
 const ref = (plan: WorktreePlan) => 'refs/heads/' + plan.name
 
-async function exists(path: string): Promise<boolean> {
-  return lstat(path).then(() => true, (error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return false
+const packedRefsLock = (plan: WorktreePlan) => plan.main + '/.git/packed-refs.lock'
+
+async function lstatIfPresent(path: string) {
+  return lstat(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return undefined
     throw error
   })
+}
+
+async function exists(path: string): Promise<boolean> {
+  return await lstatIfPresent(path) !== undefined
 }
 
 async function identity(path: string, directory = true) {
@@ -67,9 +74,10 @@ async function hasBranch(root: string, plan: WorktreePlan, runner: Run): Promise
   throw new Error('Could not check the Linux branch.')
 }
 
-async function hasLock(plan: WorktreePlan): Promise<boolean> {
+async function hasLock(plan: WorktreePlan, scope: 'all' | 'checkout' = 'all'): Promise<boolean> {
   const dir = admin(plan)
-  const paths = [plan.main + '/.git/' + ref(plan) + '.lock', plan.main + '/.git/packed-refs.lock', dir + '.lock']
+  const paths = [plan.main + '/.git/' + ref(plan) + '.lock', dir + '.lock']
+  if (scope === 'all') paths.push(packedRefsLock(plan))
   if ((await Promise.all(paths.map(exists))).some(Boolean)) return true
   if (!await exists(dir)) return false
   await identity(dir)
@@ -78,9 +86,36 @@ async function hasLock(plan: WorktreePlan): Promise<boolean> {
   return (await readdir(dir)).some(name => name.endsWith('.lock') || special.includes(name))
 }
 
-/** A read-only preparation. A refusal here leaves no journal entry, directory, or ref. */
-export async function prepareLinuxWorktree(root: string, request: { name: string; start?: string }, git: LinuxWorktreeGit | null,
-  trust: Trust): Promise<WorktreePlan> {
+type Preparation = { name: string; start?: string }
+
+/** Independent worktree additions can briefly hold the same packed-refs lock. Only wait while still read-only. */
+export async function prepareLinuxWorktree(root: string, request: Preparation, git: LinuxWorktreeGit | null,
+  trust: Trust, signal?: AbortSignal): Promise<WorktreePlan> {
+  let deadline: number | undefined
+  for (;;) {
+    signal?.throwIfAborted()
+    const plan = await checkPreparation(root, request, git, trust)
+    const path = packedRefsLock(plan)
+    let lock = await lstatIfPresent(path)
+    signal?.throwIfAborted()
+    if (!lock) return plan
+    // A new lock during revalidation shares the original budget.
+    deadline ??= performance.now() + 1_000
+    do {
+      const remaining = deadline - performance.now()
+      if (!lock.isFile() || remaining <= 0) {
+        throw new Error('Git packed references are locked. Check the repository before creating a worktree.')
+      }
+      try { await delay(Math.min(40, remaining), undefined, { signal }) }
+      catch (error) { signal?.throwIfAborted(); throw error }
+      lock = await lstatIfPresent(path)
+      signal?.throwIfAborted()
+    } while (lock)
+    // Recheck trust, repository identity, HEAD and all collisions after any wait.
+  }
+}
+
+async function checkPreparation(root: string, request: Preparation, git: LinuxWorktreeGit | null, trust: Trust): Promise<WorktreePlan> {
   const { target, name, runner } = await linuxWorktreeTarget(root, request, git, trust)
   const parent = posix.dirname(target)
   const main = parent.slice(0, -'.worktrees'.length)
@@ -91,7 +126,7 @@ export async function prepareLinuxWorktree(root: string, request: { name: string
   const plan = { main, path, name, start, repository: repo.proof }
   if (!validWorktreePlan(plan, root) || (request.start !== undefined && start !== request.start)) throw new Error(changed)
   if (await exists(path) || await exists(admin(plan)) || await exists(main + '/.git/' + ref(plan))
-    || await hasBranch(root, plan, runner) || await hasLock(plan)) throw new Error(collision)
+    || await hasBranch(root, plan, runner) || await hasLock(plan, 'checkout')) throw new Error(collision)
   const listing = await read(runner, root, ['worktree', 'list', '--porcelain'])
   if (parseWorktrees(listing.toString(), Infinity).some(entry => entry.path === path || entry.branch === name)) throw new Error(collision)
   return plan
@@ -100,7 +135,7 @@ export async function prepareLinuxWorktree(root: string, request: { name: string
 /** Repeat preflight after the host persisted the plan. Even a pre-existing empty directory is never adopted. */
 export async function createPreparedWorktree(root: string, request: { plan: WorktreePlan; name: string; timeoutMinutes: number; start?: string },
   git: LinuxWorktreeGit | null, trust: Trust, signal?: AbortSignal): Promise<{ path: string; proof?: string }> {
-  const plan = await prepareLinuxWorktree(root, request, git, trust)
+  const plan = await prepareLinuxWorktree(root, request, git, trust, signal)
   if (!git || !validWorktreePlan(request.plan, root) || !sameWorktreePlan(request.plan, plan)) throw new Error(changed)
   signal?.throwIfAborted()
   const parent = posix.dirname(plan.path)

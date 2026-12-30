@@ -570,7 +570,7 @@ async function handle(request: WslRequest, id: number, checkout?: CheckoutContex
       if (!runtime?.executable.supported) throw new Error('Install or update Git in this WSL distribution.')
       const { runner } = runtime
       const linuxGit = { supported: true, runner: checkout ? checkoutRunner(runner, checkout) : runner }
-      if (request.op === 'worktree-prepare') return prepareLinuxWorktree(root, request, linuxGit, trustStore)
+      if (request.op === 'worktree-prepare') return prepareLinuxWorktree(root, request, linuxGit, trustStore, checkout?.signal)
       if (request.op === 'worktree-evidence') return inspectAttempt(root, request.attempt, runner, trustStore)
       if (request.op === 'worktree-preview') return previewLinuxCleanup(root, request.attempt, runner, trustStore)
       if (stopping || removal || (request.op === 'worktree-cleanup' && (writes.size || additions.size))) {
