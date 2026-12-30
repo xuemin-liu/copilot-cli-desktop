@@ -140,7 +140,7 @@ export function App(): JSX.Element {
   }, [])
   const [inputDialog, setInputDialog] = useState<InputDialog | null>(null)
   const cloning = inputDialog?.kind === 'add-workspace' && inputDialog.mode === 'clone'
-  const clone = useWorkspaceClone(cloning, () => setInputDialog(null))
+  const clone = useWorkspaceClone(cloning, () => setInputDialog(null), isWindows)
   const [fileTarget, setFileTarget] = useState<import('../main/wsl-attachments.js').FileTarget | null>(null)
   const pickingImport = useRef(false)
   const [importNotice, setImportNotice] = useState<string | null>(null)
@@ -1354,7 +1354,7 @@ export function App(): JSX.Element {
                 <label className="input-dialog-check">
                   <input type="radio" name="workspace-type" checked={cloning} disabled={dialogPending}
                     onChange={() => setInputDialog({ ...inputDialog, mode: 'clone', value: '', distro: undefined, error: null })} />
-                  <span><strong>Clone repository…</strong><small>Download a Git repository into a new folder on this computer.</small></span>
+                  <span><strong>Clone repository…</strong><small>Download a Git repository into a new folder on this computer{isWindows ? ' or in WSL' : ''}.</small></span>
                 </label>
               </div>
             )}
