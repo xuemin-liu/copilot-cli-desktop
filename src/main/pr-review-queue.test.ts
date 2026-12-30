@@ -1,3 +1,4 @@
+import { CliDisabledError } from './session-cli.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -13,7 +14,7 @@ interface Harness {
   queue: PrReviewQueue; open: ReviewCandidate[]; started: string[]; path: string
   /** A PR opened now (after the queue was turned on, unless `at` says otherwise). */
   pr: (number: number, reason?: string | null, at?: number) => ReviewCandidate
-  advance: (ms: number) => void; failNext: () => void; failList: () => void
+  advance: (ms: number) => void; failNext: (error?: Error) => void; failList: () => void
   setOrigin: (repository: string) => void
   /** The next listing waits until `release` runs. */
   holdList: () => { release: () => void }
@@ -21,7 +22,7 @@ interface Harness {
 async function fixture(run: (h: Harness) => Promise<void>): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), 'pr-review-queue-'))
   const open: ReviewCandidate[] = [], started: string[] = []
-  let now = T0, failStart = false, failListing = false, origin = 'owner/repo', hold: Promise<void> | null = null
+  let now = T0, failStart: Error | undefined, failListing = false, origin = 'owner/repo', hold: Promise<void> | null = null
   const path = join(dir, 'queue.json')
   const queue = new PrReviewQueue(path, {
     now: () => now,
@@ -30,11 +31,11 @@ async function fixture(run: (h: Harness) => Promise<void>): Promise<void> {
       if (failListing) { failListing = false; throw new Error('GitHub is unavailable') }
       return { repository: origin, pulls: structuredClone(open) }
     },
-    start: async (target) => { if (failStart) { failStart = false; throw new Error('clone failed') } started.push(target) },
+    start: async (target) => { if (failStart) { const error = failStart; failStart = undefined; throw error } started.push(target) },
   })
   const pr = (number: number, reason: string | null = null, at = now + 1): ReviewCandidate => ({ number, title: `PR ${number}`, author: 'me', url: url(number), reason, createdAt: at })
   try {
-    await run({ queue, open, started, path, pr, advance: (ms) => { now += ms }, failNext: () => { failStart = true }, failList: () => { failListing = true },
+    await run({ queue, open, started, path, pr, advance: (ms) => { now += ms }, failNext: (error = new Error('clone failed')) => { failStart = error }, failList: () => { failListing = true },
       setOrigin: (repository) => { origin = repository },
       holdList: () => { let release!: () => void; hold = new Promise<void>((resolve) => { release = resolve }); return { release } } })
   } finally { await rm(dir, { recursive: true, force: true }) }
@@ -282,4 +283,16 @@ test('stopping discovery before an expected PR opens still reviews only that PR'
   h.open.push(h.pr(20)); await h.queue.tick()
   h.advance(1000); h.open.push(h.pr(21)); await h.queue.tick()
   assert.deepEqual(h.started, [url(20)])
+}))
+
+test('a disabled reviewer defers the PR until it can start again', () => fixture(async h => {
+  await h.queue.enable('project')
+  h.open.push(h.pr(3))
+  h.failNext(new CliDisabledError('copilot'))
+  await h.queue.tick()
+  assert.match(h.queue.views().project!.lastError ?? '', /Copilot CLI is disabled/)
+  await h.queue.tick()
+  await h.queue.tick()
+  assert.deepEqual(h.started, [url(3)])
+  assert.equal(h.queue.views().project!.lastError, null)
 }))

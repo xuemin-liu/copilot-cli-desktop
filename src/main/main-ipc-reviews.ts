@@ -9,6 +9,8 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { requireEnabledCli } from './main-cli-policy.js'
+import { validateReviewerChoices } from './session-cli.js'
 import { projectOrigin } from './pr-review-launch.js'
 import { parseGithubPullUrl } from './workflow-github.js'
 import { localFolder } from './wsl-location.js'
@@ -191,6 +193,7 @@ export function registerReviewIpc(): void {
         throw new Error(capacity)
       }
       // Reserve the slot synchronously before awaiting tab/area cleanup so a concurrent start cannot claim it mid-retry.
+      requireEnabledCli(previous.cli)
       previous.lifecycle = 'starting'
       if (group.prNumber) deliveryTiming?.mark(group.hostTabId, 'pr-retry', { pr: group.prNumber, round: group.round, reason: 'retry' })
       previous.needsAttention = false
@@ -264,6 +267,7 @@ export function registerReviewIpc(): void {
       await startTieredPrReview(url, profile, settings)
       return
     }
+    if (!profile?.wsl) requireEnabledCli()
     if (profile && !profile.wsl) {
       const runner = await meetingGitRunner()
       if (!runner) throw new Error('Git is unavailable')
@@ -295,6 +299,11 @@ export function registerReviewIpc(): void {
     let previous: TieredReviewSettings | undefined
     let applied = false
     await persistReviewerSettings(null, () => {
+      if (settings) {
+        const saved = profile?.tieredReview ?? desktopConfig.tieredReview
+        validateReviewerChoices(desktopConfig.disabledClis, settings.reviewers, saved.reviewers)
+        validateReviewerChoices(desktopConfig.disabledClis, settings.checker ? [settings.checker] : [], saved.checker ? [saved.checker] : [])
+      }
       if (settings) validateTierCapacity(settings, desktopConfig, profile ? `Tiered review for "${profile.name}"` : 'Desktop tiered review')
       if (profile) {
         assertWorkspaceListed(profile)

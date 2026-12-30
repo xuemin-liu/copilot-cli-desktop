@@ -1,3 +1,4 @@
+import { CliDisabledError } from './session-cli.js'
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID, createHash } from 'node:crypto'
 import type { ReviewerEntry } from './reviewer-settings.js'
@@ -40,6 +41,7 @@ interface Job {
 }
 
 interface Project {
+  checkReviewers?():void
   workspace:string
   settings:string
   reviewers:ReviewerEntry[]
@@ -157,7 +159,7 @@ export class LinuxReviewJobs {
     } catch (error) {
       // Stopping discovery or taking a new baseline cancels unclaimed work.
       if (!current()) return
-      if (error instanceof ReviewCapacityBusy) throw error
+      if (error instanceof ReviewCapacityBusy || error instanceof CliDisabledError) throw error
       if (error instanceof GithubReadFailed && error.rateLimited)
         throw new ReviewCapacityBusy('Waiting for the GitHub rate limit to reset.')
       if (!this.closed && !this.has(repository,number)) {
@@ -330,6 +332,7 @@ export class LinuxReviewJobs {
         if (keyOf(checked)!==key) throw new Error('PR input changed.')
         return checked
       }
+      target.checkReviewers?.()
       // Save the budget and deduplication key in the same durable claim, before opening a reviewer.
       if (job.history.length) job.headCounts={...job.headCounts,[pull.head]:count+1}
       job.history.push(key)
@@ -404,6 +407,7 @@ export class LinuxReviewJobs {
         this.save(job)
         this.note(job,'Review stopped after the claim. Check Linux reviewers and the PR. '+(job.path??''),'needs-input')
       } else if (limited) this.note(job,'GitHub rate limit reached. Review polling will resume in five minutes.','blocked')
+      else if (error instanceof CliDisabledError) this.note(job,error.message,'blocked')
       else this.note(job,'Start WSL, run gh auth login, check project trust and fetch both PR branches.','blocked')
     } finally {
       if (this.running.delete(job.id)) this.host.changed()

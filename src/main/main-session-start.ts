@@ -9,6 +9,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { requireEnabledCli } from './main-cli-policy.js'
 import type { WslRuleLaunch } from './wsl-session.js'
 import type { WslClient } from './wsl-client.js'
 import {
@@ -316,7 +317,8 @@ export async function startWslWorktreeSession(event: IpcMainInvokeEvent, source:
   // Both are spent: the session is told its folder, and takes no other worktree choice.
   const { worktree: _made, worktreePath, ...rest } = choices
   return wslWorktreeSession(source, title, worktreePath === undefined ? { purpose: 'session' } : { path: worktreePath }, {
-    check: () => assertMainWindowSender(event), derive: profile => profile,
+    check: () => { assertMainWindowSender(event); requireEnabledCli(choices.cli) },
+    derive: profile => profile,
     options: () => ({ ...dialogChoices(rest), nameFromHistory: !title, ...(files ? { wslFiles: files } : {}) }),
   })
 }

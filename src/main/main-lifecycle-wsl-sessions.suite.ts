@@ -1129,3 +1129,28 @@ test('a WSL session running in a worktree keeps its files, its Git panel, discar
   await h.request('desktop:close-tab', tabId)
   assert.deepEqual(facts().worktrees, [])
 }))
+
+test('disabling a CLI after WSL stops the old process leaves a dormant tab instead of spawning', async () => fixture(async h => {
+  const project = createWorkspaceProfile({ name: 'Ubuntu', guid: randomUUID(), root: '/home/u/project' }, 'read-only')
+  project.tabs = [{ title: 'Saved', lastSessionId: SOURCE }]
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  let launches = 0
+  h.stubWsl(async (_id, request) => {
+    if (request.op !== 'launch') return null
+    if (++launches === 3) await h.requestSettings('desktop-settings:update-preferences', { disabledClis: ['copilot'] })
+    return { program: '/bin/copilot', args: ['--resume=' + SOURCE], sessionId: SOURCE, warning: null, version: '1.2.3' }
+  }, path => path)
+  h.startableWsl(true)
+  await h.restoreSaved()
+  const current = async () => (await h.request('desktop:get-state')).tabs[0]!
+  const id = (await current()).id
+  await h.request('desktop:restart-tab', id)
+  await assert.rejects(h.request('desktop:restart-tab', id), /Copilot CLI is disabled/)
+  assert.equal(h.spawns.length, 1)
+  assert.equal((await current()).status, 'dormant')
+  assert.equal((await current()).lastSessionId, SOURCE)
+  await h.requestSettings('desktop-settings:update-preferences', { disabledClis: [] })
+  await h.request('desktop:restart-tab', id)
+  assert.equal(h.spawns.length, 2)
+}))

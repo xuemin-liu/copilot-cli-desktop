@@ -1,3 +1,4 @@
+import { CliDisabledError } from './session-cli.js'
 import { readFile } from 'node:fs/promises'
 import { writeFileAtomic } from './atomic-file.js'
 import type { ReviewCandidate } from './types.js'
@@ -202,9 +203,10 @@ export class PrReviewQueue {
         if (!started) continue
         // The save awaited: a Stop that came meanwhile wins, and a pause holds the start for the next pass.
         if (this.revision(profileId) !== revision) continue
-        const defer = async () => {
+        const defer = async (reason?: string) => {
           const wasExpected = latest.expected.find((e) => e.number === started.number)
           if (this.apply(profileId, revision, (state) => ({ ...state, seen: state.seen.filter((n) => n !== started.number),
+            ...(reason ? { lastError: reason } : {}),
             expected: wasExpected ? [...state.expected, wasExpected] : state.expected }))) await this.save()
         }
         if (this.host.paused?.(profileId)) { await defer(); continue }
@@ -216,6 +218,7 @@ export class PrReviewQueue {
             return { ...state, enabled: true, activatedAt: now, seen: listing.pulls.map(pull => pull.number).slice(-5000) }
           })) await this.save()
         } catch (error) {
+          if (error instanceof CliDisabledError) { await defer(error.message); continue }
           if (error instanceof ReviewCapacityBusy) { await defer(); continue }
           if (this.apply(profileId, revision, (state) => ({ ...state, lastError: `#${started.number}: ${message(error)}` }))) await this.save()
         }

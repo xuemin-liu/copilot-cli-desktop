@@ -9,6 +9,10 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import {
+  validateDisabledClis,
+  validateReviewerChoices,
+} from './session-cli.js'
 import { GIT_BUSY_MESSAGE } from './tool-tabs.js'
 import {
   type ScheduleLimits,
@@ -295,7 +299,7 @@ export function installApplicationMenu(): void {
         },
         {
           label: 'Resume Session…',
-          enabled: !activeWorkspaceProfile(desktopConfig)?.wsl && !installInProgress && desktopConfig.activeProfileId !== null && regularTabCount(tabsState) < desktopConfig.maxSessionTabs,
+          enabled: !desktopConfig.disabledClis.includes('copilot') && !activeWorkspaceProfile(desktopConfig)?.wsl && !installInProgress && desktopConfig.activeProfileId !== null && regularTabCount(tabsState) < desktopConfig.maxSessionTabs,
           click: () => observe(createSessionTab(undefined, 'picker'), 'Could not open session picker'),
         },
         {
@@ -534,6 +538,7 @@ function settingsPreferences(scheduleLimits = currentScheduleLimits()): DesktopP
     rereviewOnTargetAdvance: desktopConfig.rereviewOnTargetAdvance,
     minorFindingDeferral: desktopConfig.minorFindingDeferral,
     minorFindingDeferralRounds: desktopConfig.minorFindingDeferralRounds,
+    disabledClis: [...desktopConfig.disabledClis],
     showCliUsage: desktopConfig.showCliUsage,
   }
 }
@@ -653,12 +658,14 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     'rereviewOnTargetAdvance',
     'minorFindingDeferral',
     'minorFindingDeferralRounds',
+    'disabledClis',
     'showCliUsage',
   ])
   const keys = Object.keys(values)
   if (keys.length === 0 || keys.some((key) => !allowedKeys.has(key as keyof DesktopPreferences))) {
     throw new Error('Invalid desktop preferences')
   }
+  const disabledClis = 'disabledClis' in values ? validateDisabledClis(values.disabledClis) : undefined
   const validatedReviewerEntries = 'reviewerEntries' in values ? validateReviewerEntries(values.reviewerEntries) : null
   if (
     ('closeBehavior' in values && !isCloseBehavior(values.closeBehavior))
@@ -743,6 +750,7 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
       }
     }
     if (validatedReviewerEntries) {
+      validateReviewerChoices(disabledClis ?? desktopConfig.disabledClis, validatedReviewerEntries, desktopConfig.reviewerEntries)
       validateDesktopReviewerModels(validatedReviewerEntries, desktopConfig.profiles, catalogs)
       validateReviewerModelOverrides(validatedReviewerEntries, catalogs,
         reviewerWorkspaceModels(desktopConfig.workspaceDefaults.launch, desktopConfig.workspaceDefaults.otherCli), 'Desktop defaults')
@@ -821,6 +829,7 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     // Read as each new review round is sent, so it applies to running reviews and meetings from their next round.
     if (typeof values.minorFindingDeferral === 'boolean') desktopConfig.minorFindingDeferral = values.minorFindingDeferral
     if (isMinorDeferralRounds(values.minorFindingDeferralRounds)) desktopConfig.minorFindingDeferralRounds = values.minorFindingDeferralRounds
+    if (disabledClis) desktopConfig.disabledClis = disabledClis
     showCliUsageChanged = typeof values.showCliUsage === 'boolean' && desktopConfig.showCliUsage !== values.showCliUsage
     if (typeof values.showCliUsage === 'boolean') desktopConfig.showCliUsage = values.showCliUsage
     // A remembered tray action is unusable without a tray icon. Move back to
@@ -852,6 +861,7 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
   if (scheduleChanged || 'scheduleLimits' in values || overridesChanged || isReopenShortcut(values.reopenShortcut)
     || 'conversationOnly' in values || REVIEWER_LIMIT_FIELDS.some(({ key }) => key in values)) broadcastState()
   if (typeof values.multipleDocuments === 'boolean') await changeDocumentMode(values.multipleDocuments)
+  if (disabledClis) { broadcastState(); refreshMenus() }
   if (maxTabsChanged) { syncWorkspaceState(); broadcastState(); refreshMenus() }
   if (desktopControlChanged) {
     if (!desktopConfig.desktopControl) await desktopControl?.disableAll('Turned off: desktop control was turned off in Settings.')

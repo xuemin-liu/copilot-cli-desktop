@@ -9,6 +9,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { requireEnabledCli } from './main-cli-policy.js'
 import { randomUUID } from 'node:crypto'
 import type { WslLocation } from './wsl-location.js'
 import {
@@ -202,6 +203,7 @@ export async function resumeWslCatalogSession(id: string, profile: WorkspaceProf
     let entry = resolve()
     if (entry?.kind !== 'live') {
       // Don't publish or persist a new tab while the distribution, worktree and native store are still being verified.
+      requireEnabledCli(tab.cli)
       const checked = await prepareWslRestart(entry?.tab ?? tab, profile, undefined, launch)
       launch.prepared = checked.prepared
       if (checked.worktree) launch.worktree = checked.worktree
@@ -220,6 +222,7 @@ export async function resumeWslCatalogSession(id: string, profile: WorkspaceProf
     if (!entry) assertSavedTabCapacity(profile.id)
     const saved = entry?.tab ?? desktopSessionArchive().closed.find(row => row.id === id)!.tab
     const remaining = coldCatalogTabs(profile).filter(candidate => candidate !== saved)
+    requireEnabledCli(tab.cli)
     const tabId = addDormantSessionTab(profile, { ...saved, catalogId: entry?.id ?? id }, false)
     // A saved tab can be the only record of this conversation. If a user close
     // wins the race with rollback, it must still archive that tab in Sessions.

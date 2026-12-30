@@ -91,6 +91,21 @@
 .terminal-pull-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 16px; }
 .terminal-pull-details dd { margin: 0; overflow-wrap: anywhere; text-transform: capitalize; }
 .terminal-pull-details code { text-transform: none; }
+.terminal-pull-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.terminal-pull-actions > button { min-height: 40px; }
+.terminal-pull-actions > p, .terminal-pull-actions .workflow-review-start {
+  flex-basis: 100%;
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+.terminal-pull-actions > p { color: #bac4d2; }
+.terminal-pull-actions .workflow-review-start { padding: 12px; border: 1px solid #414957; border-radius: 8px; }
+.terminal-pull-actions .workflow-review-start p { margin: 8px 0; }
+.terminal-pull-actions .workflow-review-consent input { width: auto; min-height: 0; padding: 0; accent-color: #537de8; }
+.terminal-pull-actions .workflow-review-consent input:focus-visible { outline: 2px solid #94caff; outline-offset: 2px; }
+.terminal-pull-actions button[type=submit] { margin-top: 6px; }
 
 /* FitAddon subtracts padding from the xterm element, not its parent. Keeping
    terminal spacing here prevents it from allocating a row beneath the visible

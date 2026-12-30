@@ -8,6 +8,10 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import {
+  requireEnabledCli,
+  requireEnabledReviewers,
+} from './main-cli-policy.js'
 import type { FollowupGrant } from './workflow-followups.js'
 import { QUEUE_FILE } from './pr-review-queue.js'
 import {
@@ -132,6 +136,15 @@ function tieredReviewStorage(): Promise<string> {
   })
 }
 
+// Admit the entire tier together. A later per-seat refusal could silently lower coverage
+// while still satisfying quorum. Once admitted, let the run finish with its original seats.
+function enabledTierPlan(settings: TieredReviewSettings) {
+  const plan = tieredReviewPlan(settings)
+  requireEnabledReviewers(plan.reviewers)
+  if (plan.checker) requireEnabledCli(plan.checker.cli)
+  return plan
+}
+
 async function startLinuxTieredReview(profile:WorkspaceProfile,url:string,settings:TieredReviewSettings,owner?:string) {
   if (!profile.wsl || workflowsPaused(profile.id)) throw new Error('Resume automatic work in this WSL project.')
   const {repository}=parseGithubPullUrl(url)
@@ -155,7 +168,7 @@ async function startLinuxTieredReview(profile:WorkspaceProfile,url:string,settin
     signal.throwIfAborted()
   }
   try {
-    tieredReviews.start(profile.id,url,tieredReviewPlan(settings),{
+    tieredReviews.start(profile.id,url,enabledTierPlan(settings),{
       async prepare(signal) {
         signal.addEventListener('abort',()=>client.close(),{once:true})
         try {
@@ -179,11 +192,11 @@ async function startLinuxTieredReview(profile:WorkspaceProfile,url:string,settin
 }
 
 export async function startTieredPrReview(url: string, profile: WorkspaceProfile, settings: TieredReviewSettings): Promise<void> {
+  enabledTierPlan(settings)
   if (profile.wsl) return startLinuxTieredReview(profile,url,settings)
   if (profile.general || !desktopConfig.profiles.includes(profile) || shuttingDown()) throw new Error('Choose an open repository workspace')
   const pull = parseGithubPullUrl(url)
   const canonicalUrl = `https://github.com/${pull.repository.toLowerCase()}/pull/${pull.number}`
-  const plan = tieredReviewPlan(settings)
   const userData = app.getPath('userData')
   const root = await tieredReviewStorage()
   if (!desktopConfig.profiles.includes(profile) || shuttingDown()) throw new Error('Choose an open repository workspace')
@@ -192,7 +205,7 @@ export async function startTieredPrReview(url: string, profile: WorkspaceProfile
     resolve: cli => otherCliResolution(cli),
     catalog: getModelCatalog,
   })
-  tieredReviews.start(profile.id, canonicalUrl, plan, {
+  tieredReviews.start(profile.id, canonicalUrl, enabledTierPlan(settings), {
     async prepare(signal) {
       const runner = await meetingGitRunner()
       signal.throwIfAborted()
@@ -322,6 +335,7 @@ export async function startPrReview(url:string,profileId?:string,owner?:string,c
     else await jobs.start(project.id,url)
     return {profileId:project.id}
   }
+  requireEnabledCli()
   if (owner) throw new Error('Restore the original Linux workspace.')
   const controller=await openFollowups(),runner=await meetingGitRunner(),store=reviewReservations()
   if(!runner)throw new Error('Git is not available')
@@ -342,6 +356,7 @@ export async function startPrReview(url:string,profileId?:string,owner?:string,c
   const credentials=await projectCredentialSettings(runner,profile.path)
   if(credentials.length)throw new Error(`${profile.name}'s own Git config holds ${credentials.join(' and ')}, which the sandboxed reviewer could read. Move it to your global Git config or a credential manager, then ask again.`)
   // Recorded before anything is made: a second start of this review is refused, and a crash leaves nothing unaccounted for.
+  requireEnabledCli()
   const area=planReviewerArea(reviewerAreaBase()),launchId=basename(area.root)
   await clearDetachedReviewHold(store,pull.repository,pull.number,String(me.id))
   // Claimed before the record exists: `reserve` adds it, then waits for the save, and a sweep in that wait must find it ours.

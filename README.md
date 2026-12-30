@@ -143,8 +143,11 @@ handle, only input/output/resize events.
     does not change the lookup. A project opened at a subfolder without its own Git entry can still use URLs.
   - Sign in with GitHub CLI. In WSL, run `gh auth login` in the session's distribution. WSL previews use that
     distribution's account, including for links. Desktop asks before reading another repository or a URL when the
-    workspace repository is unknown. Preview reads the PR details and current-head checks without starting a review,
-    posting to GitHub or changing files.
+    workspace repository is unknown. Opening the preview only reads PR details and checks for the latest commit.
+  - For your own open PRs (including drafts) with both branches in this project's repository, choose **Start AI Review**.
+    Desktop fills in the PR and workspace. Read what the configured [review mode](#manual-pr-review-tiers) will do,
+    check the consent box and confirm to start. The default review loop can run code and post reviews on GitHub.
+    Follow progress in **Tasks** in the main window.
 - **Git panel** (Ctrl+Shift+G) shows the repositories in your project folder beside the
   session: branch, changed files, diffs and history, updated as Copilot works. It can
   add a diff, comments on its lines, or a request for a commit message, to the prompt box. It can stage and
@@ -292,6 +295,19 @@ handle, only input/output/resize events.
   platforms. Windows installers are signed when the `WINDOWS_CSC_LINK` certificate secret is set.
 
 ## Other CLIs in session tabs
+
+**Settings → Enabled CLIs** applies to every workspace, including WSL. All four CLIs start enabled.
+A disabled CLI stays visible in **New session → Run** and Auto skips it. If you disable all four,
+enable one again before starting a session. Local attachments, remote connections and fan-out require Copilot CLI.
+
+Running tabs keep working. You can resume saved tabs and restart sessions after re-enabling their CLI.
+A disabled reviewer or required checker blocks the review. Desktop keeps the list so you can change the
+assignment or enable the CLI again. New PR review rounds and retries check the assigned reviewers again.
+A tiered review already underway finishes with its original team. Queued PRs wait for the required CLI.
+For a held schedule, enable its CLI and choose **Resume**.
+
+These switches control Desktop session and review launches. They leave CLI discovery, updates, usage checks,
+model lists, generated titles and close summaries available. They do not restrict commands in a terminal.
 
 A session tab normally runs Copilot CLI. In the new-session dialog, **Run** also offers Claude Code
 (`npm install -g @anthropic-ai/claude-code`), Codex CLI (`npm install -g @openai/codex`), and Antigravity CLI (`agy`).
@@ -784,7 +800,7 @@ and uses a vote threshold. **Balanced** and **Max** use a checker to verify find
 source. Assign a Claude Code or Codex CLI model to each reviewer and checker. You can also set concurrency
 and a total timeout.
 
-Choose **Tasks → Review a PR** for an open PR you authored in the workspace's GitHub repository.
+Choose **Preview GitHub PR → Start AI Review** or **Tasks → Review a PR** for an open PR you authored in the workspace's GitHub repository.
 The tiered review sends the diff and relevant code to the selected providers for read-only analysis.
 Tasks shows reviewer progress, findings, votes, verification evidence, and usage when available.
 It marks results as stale if the PR revision changes during the review. Automatic PR watching and

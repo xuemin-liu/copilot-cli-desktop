@@ -8,6 +8,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { requireEnabledCli } from './main-cli-policy.js'
 import { randomUUID } from 'node:crypto'
 import {
   AttachmentBatch,
@@ -111,6 +112,7 @@ export function openAttachmentPicker(event: IpcMainInvokeEvent, target: FileTarg
   const sender = event.sender
   const run = 'tabId' in target ? target : null
   const created = 'profileId' in target && !run ? { id: target.profileId, title: newSessionTitle(target.title), options: newSessionOptions(target.options) } : null
+  if (created) requireEnabledCli(created.options.cli)
   const tab = run && terminalPullContext(event, run.tabId)?.tab
   const session = tab ? managedTabs.get(tab.id)?.session : undefined
   const profile = desktopConfig.profiles.find(p => p.id === (created?.id ?? tab?.workspaceProfileId))
@@ -125,6 +127,7 @@ export function openAttachmentPicker(event: IpcMainInvokeEvent, target: FileTarg
   const windows = new WindowsChoices()
   let busy = false
   const current = () => {
+    if (created) requireEnabledCli(created.options.cli)
     assertTrustedIpcSender(event)
     const now = desktopConfig.profiles.find(item => item.id === profile.id)?.wsl
     if (shuttingDown() || !now || now.name !== location.name || wslKey(now) !== wslKey(location)
@@ -239,6 +242,7 @@ export function openAttachmentPicker(event: IpcMainInvokeEvent, target: FileTarg
 export async function createSessionWithAttachments(title: string | null = null, options: NewSessionOptions = {}): Promise<DesktopState> {
   if (!mainWindow) return snapshot()
   if (activeWorkspaceProfile(desktopConfig)?.wsl) throw new Error('Windows attachments are unavailable in WSL workspaces.')
+  requireEnabledCli()
   if (options.cli) throw new Error('Attachments can only start a Copilot session')
   const selection = await dialog.showOpenDialog(mainWindow, {
     title: 'Attach files to a new Copilot session',

@@ -694,6 +694,7 @@ test('a failed preference save restores the values it changed but not a newer ch
     rereviewOnTargetAdvance: config.rereviewOnTargetAdvance,
     minorFindingDeferral: config.minorFindingDeferral,
     minorFindingDeferralRounds: config.minorFindingDeferralRounds,
+    disabledClis: config.disabledClis,
     showCliUsage: config.showCliUsage,
   })
   const before = preferences({ ...DEFAULT_DESKTOP_CONFIG, closeBehavior: 'tray', trayEnabled: true, notifications: true, showCliUsage: true })

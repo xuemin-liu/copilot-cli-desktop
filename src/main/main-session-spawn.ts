@@ -8,6 +8,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { requireEnabledCli } from './main-cli-policy.js'
 import {
   type ReviewerArea,
   type ReviewerPolicy,
@@ -164,11 +165,11 @@ export async function wslWorktreeSession(source: WorkspaceProfile, title: string
   options(worktree: SessionWorktreeInfo): SessionTabOptions
   onCreated?(tabId: string, session: PtySession): void
 }): Promise<DesktopState> {
-  starter.check()
   const target = source.wsl
   if (!target) throw new Error('Choose a WSL workspace.')
   /** The project as it is now: its settings may be edited while Linux works. */
   const ready = (): WorkspaceProfile => {
+    starter.check()
     if (shuttingDown()) throw new Error('The app is shutting down or updating.')
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
     const current = desktopConfig.profiles.find((profile) => profile.id === source.id)
@@ -184,9 +185,7 @@ export async function wslWorktreeSession(source: WorkspaceProfile, title: string
   pendingSessionCreations++
   try {
     const launch = async (path: string, owner?: string): Promise<DesktopState> => {
-      starter.check()
       const worktree = await confirmWslWorktree(ready(), path)
-      starter.check()
       const project = ready()
       if (!worktree) throw new Error(NOT_A_PROJECT_WORKTREE)
       return createSessionTab(project, 'new', null, [], null, title, {
@@ -199,7 +198,7 @@ export async function wslWorktreeSession(source: WorkspaceProfile, title: string
     }
     const name = where.name ?? worktreeNameFor(title ?? source.name)
     return await linuxWorktrees.create(source.id, target, name, where.start, desktopConfig.worktreeTimeoutMinutes,
-      where.purpose, () => { ready(); starter.check() }, launch, starter.made, starter.ruleCheckout)
+      where.purpose, () => { ready() }, launch, starter.made, starter.ruleCheckout)
   } finally {
     pendingSessionCreations--
     release()
@@ -212,6 +211,7 @@ export async function startWslTab(profile: WorkspaceProfile, request: WslSession
   onCreated?: ((tabId: string, session: PtySession) => void) | null, files?: WslLaunchFiles, rule?: RuleLaunch,
   side?: WslSideStart, owner?: string, checkTransfer?: (cwd: string) => Promise<void>, remoteId?: string | null,
   nameFromHistory = false): Promise<DesktopState> {
+  requireEnabledCli(request.cli)
   const target = profile.wsl
   if (!target) throw new Error('Choose a WSL workspace.')
   if (!!side !== !!request.side || (side && (remoteId || checkTransfer))) throw new Error('A side chat needs its restrictions.')
@@ -279,7 +279,7 @@ export async function startWslTab(profile: WorkspaceProfile, request: WslSession
       if (shuttingDown()) throw new Error('The app is shutting down or updating.')
       await files?.check(worktree)
       if (rule && !rule.authorized()) throw new Error('Automatic work was paused')
-      await session.start()
+      await session.start(async () => requireEnabledCli(request.cli))
       if (shuttingDown()) {
         await session.stop()
         throw new Error('The app is shutting down or updating.')
@@ -348,6 +348,7 @@ export async function startSessionTab(
   onCreated: ((tabId: string, session: PtySession) => void) | null = null,
 ): Promise<DesktopState> {
   if (!profile) throw new Error('Select a workspace before starting a session')
+  requireEnabledCli(sideOptions.cli)
   if (!sideOptions.reviewer && !connectSessionId) assertSavedTabCapacity(profile.id)
   if (profile.wsl) {
     const side = sideOptions.wslSide
@@ -551,7 +552,7 @@ export async function startSessionTab(
       if(sideOptions.authorizeAutomatic&&!sideOptions.authorizeAutomatic())throw new Error('Automatic work was paused')
       sessionTools?.bridge.activate()
       if (desktopEnvironment) await desktopControl!.register(id, dirname(desktopEnvironment.COPILOT_DESKTOP_CONTROL_STATE!))
-      await session.start(sideOptions.checkSwitch)
+      await session.start(async cwd => { await sideOptions.checkSwitch?.(cwd); requireEnabledCli() })
       if (shuttingDown()) {
         await session.stop()
         throw new Error('The app is shutting down or updating')

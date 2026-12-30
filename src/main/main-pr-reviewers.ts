@@ -8,6 +8,10 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import {
+  requireEnabledCli,
+  reviewerBlock,
+} from './main-cli-policy.js'
 import { randomBytes } from 'node:crypto'
 import {
   githubPullUrlKey,
@@ -751,7 +755,7 @@ async function runLinuxPullSeat(group: TempReviewerGroup, seat: TempReviewerSeat
     release = holdLinuxReviewer(group, seat)
     const { model, reasoningEffort } = seat.cli === 'copilot' ? seat.launch : seat.config
     const reviewer = { id: seat.id, cli: seat.cli, ...(model ? { model } : {}), ...(reasoningEffort ? { reasoningEffort } : {}) }
-    const path = await client.call({ op: 'reviewer-open', code: pin, reviewer }, () => { check(); sent = true })
+    const path = await client.call({ op: 'reviewer-open', code: pin, reviewer }, () => { check(); requireEnabledCli(seat.cli); sent = true })
     sent = true
     check()
     if (typeof path !== 'string' || !/^\/tmp\/copilot-local-review-[a-zA-Z0-9]{6}$/.test(path)) throw new Error('Invalid Linux reviewer checkout.')
@@ -812,6 +816,7 @@ export async function launchTempReviewerSeat(
   profile: WorkspaceProfile,
   options?: { reuseArea?: boolean },
 ): Promise<void> {
+  requireEnabledCli(seat.cli)
   assertReviewerStopped(seat)
   const { generation } = seat
   const { round } = group
@@ -941,6 +946,7 @@ export async function startTempReviewersFlow(options: {
   // A workspace whose own list is empty starts no reviewers, never the global ones; refuse before any host work. A
   // review already running for this tab still answers with its status below.
   const emptyOverride = emptyReviewerOverrideError(options.profile)
+    ?? reviewerBlock(workspaceReviewerList(options.profile, desktopConfig.reviewerEntries).entries)
   if (emptyOverride && !(options.hostTabId && tempReviewers.activeForHost(options.hostTabId))) return { ok: false, message: emptyOverride }
   let parsedPr: ReturnType<typeof parseAnyPullRequestInput> | null = null
   const rawPr = options.prInput?.trim() || options.prUrlInput?.trim() || options.askedFromPrompt?.prUrl || (options.askedFromPrompt?.number !== null && options.askedFromPrompt?.number !== undefined ? String(options.askedFromPrompt.number) : '')
@@ -1046,6 +1052,8 @@ export async function startTempReviewersFlow(options: {
   const emptyOverrideNow = emptyReviewerOverrideError(options.profile)
   if (emptyOverrideNow) return { ok: false, message: emptyOverrideNow }
   const { entries } = workspaceReviewerList(options.profile, desktopConfig.reviewerEntries)
+  const blocked = reviewerBlock(entries)
+  if (blocked) return { ok: false, message: blocked }
   const clis = entries.map((entry) => entry.cli)
   const allowAll = !options.wsl && desktopConfig.reviewerAllowAll
   if (!options.wsl && !allowAll && clis.includes('copilot') && options.profile.permissionPreset === 'read-only') {
@@ -1084,6 +1092,8 @@ export async function startTempReviewersFlow(options: {
   if (issue) return { ok: false, message: issue }
   // Checked again here, with nothing awaited before the group is recorded: another run may have taken the last free slots
   // while the pull request was being read.
+  const disabled = reviewerBlock(reviewers)
+  if (disabled) return { ok: false, message: disabled }
   const capacity = reviewerCapacityError(reviewers.length, reviewers.length, onSlotWait)
   if (capacity) return { ok: false, message: capacity }
   if (options.hostCurrent && !options.hostCurrent()) return { ok: false, message: 'The review host changed.' }
@@ -1468,6 +1478,8 @@ export async function waitMcpTempReviewers(hostKey: string | null, desktopTag: s
 }
 
 function roundCapacityError(group: TempReviewerGroup): MeetingResponse | null {
+  const blocked = reviewerBlock(group.requiredSeats.values())
+  if (blocked) return { ok: false, message: blocked }
   const additionalSlotsNeeded = [...group.requiredSeats.values()].filter(seat => !pullSeatReserved(group, seat)).length
   const capacity = reviewerCapacityError(additionalSlotsNeeded)
   if (!capacity) return null

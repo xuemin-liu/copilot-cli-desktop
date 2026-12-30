@@ -519,6 +519,17 @@ test('an admitted Linux PR round owns its slot even if it overtakes a refused Re
     if (++closes === 1) throw new Error('Disconnected')
   })
   await waitFor(usage, s => s.reviewerSlots[0]?.state === 'Active', 'first Linux PR turn')
+  await h.requestSettings('desktop-settings:update-preferences', { disabledClis: ['claude'] })
+  await assert.rejects(h.request('desktop:temp-reviewer-action', id, 'retry', 'one'), /Claude Code is disabled/)
+  const blocked = h.holdLinuxPrHandover(id)
+  try {
+    await blocked.locked
+    const result = await blocked.advance()
+    assert.equal(result.ok, false)
+    assert.match(result.message, /Claude Code is disabled/)
+    assert.equal(closes, 0)
+  } finally { blocked.unlock() }
+  await h.requestSettings('desktop-settings:update-preferences', { disabledClis: [] })
   const handover = h.holdLinuxPrHandover(id)
   await handover.locked
   const retry = h.request('desktop:temp-reviewer-action', id, 'retry', 'one')
@@ -616,6 +627,11 @@ test('Linux reviewer slots stay held through close and require independent Retry
   try {
     await waitFor(review.state, s => s.lifecycle === 'joined', 'Linux reviewer joined')
     assert.equal((await usage()).hiddenReviewerSlotsInUse, 1)
+    await h.requestSettings('desktop-settings:update-preferences', { disabledClis: ['copilot'] })
+    await assert.rejects(action('retry'), /Copilot CLI is disabled/)
+    assert.equal(review.state().lifecycle, 'joined')
+    assert.equal(closes, 0)
+    await h.requestSettings('desktop-settings:update-preferences', { disabledClis: [] })
     await assert.rejects(action('retry'), /cleanup is unconfirmed.*1\/1 hidden reviewer slots/)
     assert.equal(review.state().lifecycle, 'failed')
     assert.equal((await usage()).hiddenReviewerSlotsInUse, 1, 'a disconnect during Retry cannot release the predecessor')
