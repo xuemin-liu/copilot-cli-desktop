@@ -3,7 +3,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { checkProcess, SmokeFailure } from './package-process.js'
+import { checkProcess, SandboxUnavailable, SmokeFailure } from './package-process.js'
 import { seedSourceStore } from './usage-source-fixture.js'
 
 async function main(): Promise<void> {
@@ -78,5 +78,6 @@ async function checkLaunch(executable: string, isolatedUserData: string, isolate
 
 main().catch((error: unknown) => {
   console.error('[package-smoke] failed:', error instanceof SmokeFailure ? error.message : 'Profile, migration or backup check failed')
-  process.exitCode = 1
+  // Reserved for the disposable Linux pilot. Never retry a general crash.
+  process.exitCode = error instanceof SandboxUnavailable ? 78 : 1
 })

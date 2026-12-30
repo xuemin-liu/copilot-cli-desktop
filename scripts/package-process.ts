@@ -7,9 +7,10 @@ import { PTY_READY, smokeStages } from '../src/main/package-smoke-probe.js'
 const READY = '[package-smoke] renderer-ready'
 const REJECTION = 'Unhandled promise rejection:'
 const FORK = 'child_process.fork'
+const sandboxErrors = ['No usable sandbox!', 'The SUID sandbox helper binary was found, but is not configured correctly']
 const failures = smokeStages.map(stage => ({ stage, message: '[package-smoke] failed ' + stage }))
 const overlap = Math.max(READY.length, PTY_READY.length, REJECTION.length, FORK.length,
-  ...failures.map(f => f.message.length)) - 1
+  ...sandboxErrors.map(s => s.length), ...failures.map(f => f.message.length)) - 1
 
 /** Retain only partial markers and whether this line started a prohibited teardown message. */
 export class SmokeOutput {
@@ -18,7 +19,13 @@ export class SmokeOutput {
   ready = false
   terminal = false
   teardown = false
+  private sandboxError = false
   failed: string | undefined
+
+  sandboxAbort(signal: NodeJS.Signals | null): boolean {
+    return this.sandboxError && !this.ready && !this.terminal && !this.failed && !this.teardown &&
+      (signal === 'SIGTRAP' || signal === 'SIGABRT')
+  }
 
   read(chunk: string): void {
     const parts = chunk.split(/[\r\n\u2028\u2029]/u)
@@ -30,6 +37,7 @@ export class SmokeOutput {
       const line = this.tail + part
       this.ready ||= line.includes(READY)
       this.terminal ||= line.includes(PTY_READY)
+      this.sandboxError ||= sandboxErrors.some(s => line.includes(s))
       this.failed ??= failures.find(f => line.includes(f.message))?.stage
       const position = this.rejection ? 0 : line.indexOf(REJECTION)
       if (position >= 0) {
@@ -43,6 +51,7 @@ export class SmokeOutput {
 }
 
 export class SmokeFailure extends Error {}
+export class SandboxUnavailable extends SmokeFailure {}
 
 const limits = { startup: process.platform === 'win32' ? 25_000 : 15_000, shutdown: 5_000, cleanup: 5_000 }
 
@@ -59,7 +68,7 @@ export async function checkProcess(executable: string, args: string[], env: Node
   let timer: NodeJS.Timeout | undefined
   try {
     await new Promise<void>((resolve, reject) => {
-      const fail = (reason: string) => reject(new SmokeFailure(
+      const fail = (reason: string, Failure = SmokeFailure) => reject(new Failure(
         `${reason} (${output.failed ?? 'launch'}, code ${child.exitCode}, signal ${child.signalCode ?? 'none'}, ${Date.now() - start} ms)`))
       child.on('error', () => fail('Unable to launch or control packaged application'))
       child.stderr.on('error', () => fail('Failed to read stderr'))
@@ -80,6 +89,7 @@ export async function checkProcess(executable: string, args: string[], env: Node
       // exit can precede the last stderr bytes, including either marker or a teardown error.
       child.once('close', (code, signal) => {
         if (output.teardown) fail('PTY teardown attempted a prohibited fork')
+        else if (process.platform === 'linux' && output.sandboxAbort(signal)) fail('Chromium sandbox unavailable', SandboxUnavailable)
         else if (!exited || code !== 0 || signal || output.failed) fail('Packaged application exited unsuccessfully')
         else if (!output.ready) fail('Missing renderer-ready marker')
         else if (requirePty && !output.terminal) fail('Missing PTY marker')

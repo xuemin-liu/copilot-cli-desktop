@@ -70,6 +70,7 @@ test('release configuration keeps the GitHub updater feed, asset name, and packa
   assert.match(String(manifest.scripts?.['dist:win']), /package-smoke/)
   assert.match(String(manifest.scripts?.['dist:win']), /--publish never/)
   assert.deepEqual(manifest.build?.electronFuses, {
+    resetAdHocDarwinSignature: true,
     runAsNode: false,
     enableCookieEncryption: true,
     enableNodeOptionsEnvironmentVariable: false,
@@ -315,7 +316,7 @@ test('packaging stays mandatory and the final Unix jobs record the actual adviso
   assert.equal(launch.if, `${unix} && steps.unsigned.outcome == 'success'`)
   assert.match(launch.run!, /dbus-run-session -- xvfb-run .*node scripts\/package-pilot\.mjs/)
   assert.match(launch.run!, /else\s+node scripts\/package-pilot\.mjs/)
-  assert.equal(launch['timeout-minutes'], 4)
+  assert.equal(launch['timeout-minutes'], 5)
   assert.equal(report['timeout-minutes'], 1)
   for (const step of [launch, report]) {
     assert.equal(step['continue-on-error'], true)

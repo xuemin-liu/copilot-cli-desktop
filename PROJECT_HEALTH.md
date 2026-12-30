@@ -35,9 +35,16 @@ local fixture. `cli:smoke` neither starts a controller nor checks its liveness.
 Check the commit, runner architecture, package path and raw step result. A missing
 executable, timeout or skipped launch gives no evidence of a working package. On
 macOS the pilot inventories both apps and verifies each Electron framework signature.
+Flipping Electron fuses changes signed code. The build renews the local ad hoc
+signature before archiving. The pilot verifies both extracted ZIPs on the Mac runner.
 The inventory looks for the host's koffi files. Only a launch on matching hardware
 exercises the native terminal. An Apple Silicon pass leaves Intel launch untested.
 The check does not establish Developer ID signing, notarization or Gatekeeper acceptance.
+
+Ubuntu runners can restrict user namespaces in the unpacked build. Only when
+Chromium explicitly aborts for lack of a sandbox does the Linux CI pilot retry
+with the sandbox disabled for that test process. The summary flags this case.
+Verify the installed sandbox separately on a supported Linux desktop.
 
 After building locally, run `node dist/scripts/package-smoke.js` against the default
 unpacked app or pass its executable path. Windows packaging requires this check. Two

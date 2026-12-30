@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process'
-import { appendFileSync, existsSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -8,19 +9,26 @@ function report(line) {
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, '- ' + line + '\n')
 }
 
-function check(command, args, timeout) {
-  const result = spawnSync(command, args, { timeout, killSignal: 'SIGKILL', stdio: 'inherit' })
+function check(command, args, timeout, env = process.env) {
+  const stdio = args.includes('--deep') || command === '/usr/bin/ditto' ? 'ignore' : 'inherit'
+  const result = spawnSync(command, args, { env, timeout, killSignal: 'SIGKILL', stdio })
+  if (result.status === 78 && args[0] === 'dist/scripts/package-smoke.js') return 'sandbox unavailable'
   if (result.error?.code === 'ETIMEDOUT') return 'timeout'
   return result.status === 0 && !result.signal && !result.error ? 'passed' : 'failed'
 }
 
 /** Inventory on this host cannot prove that another CPU can load its native code. */
-export function launchPackages(platform, arch, bundles, run = check, exists = existsSync, log = report) {
+export function launchPackages(platform, arch, bundles, run = check, exists = existsSync, log = report, linuxCI = false) {
   let ok = true
   let launched = false
   const attempt = (label, command, args, timeout) => {
     const start = Date.now()
-    const outcome = run(command, args, timeout)
+    let outcome = run(command, args, timeout)
+    if (linuxCI && platform === 'linux' && outcome === 'sandbox unavailable') {
+      log('Default Chromium sandbox unavailable. Retrying with sandbox disabled for this CI launch only.')
+      outcome = run(command, args, timeout, { ...process.env, ELECTRON_DISABLE_SANDBOX: '1' })
+      label += ' (sandbox disabled, installed sandbox untested)'
+    }
     log(`${label} — ${outcome} (${Date.now() - start} ms)`)
     if (outcome !== 'passed') ok = false
   }
@@ -51,6 +59,20 @@ export function launchPackages(platform, arch, bundles, run = check, exists = ex
   return launched && ok
 }
 
+// Verify the actual downloads independently of the unpacked build folders.
+export function verifyMacArchive(zip, appName, run = check, log = report) {
+  const folder = mkdtempSync(join(tmpdir(), 'desktop-zip-'))
+  const start = Date.now()
+  try {
+    const extracted = run('/usr/bin/ditto', ['-x', '-k', zip, folder], 30_000)
+    const result = extracted === 'passed'
+      ? run('/usr/bin/codesign', ['--verify', '--deep', '--strict', join(folder, appName)], 20_000)
+      : 'extraction ' + extracted
+    log(`${zip} signature — ${result} (${Date.now() - start} ms)`)
+    return result === 'passed'
+  } finally { rmSync(folder, { recursive: true, force: true }) }
+}
+
 export function packageResult(packaging, launch) {
   if (packaging !== 'success') return `Packaging ${packaging}, launch skipped`
   return `Packaged launch step ${launch}`
@@ -64,10 +86,18 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   } else {
     const mac = process.platform === 'darwin'
     if (!mac && process.platform !== 'linux') throw new Error('Expected Linux or macOS')
+    const { version, build } = JSON.parse(readFileSync('package.json', 'utf8'))
     const roots = mac
-      ? (await import('../dist/scripts/mac-pty-audit.js')).macBundles(JSON.parse(readFileSync('package.json', 'utf8')).build)
+      ? (await import('../dist/scripts/mac-pty-audit.js')).macBundles(build)
       : ['release/linux-unpacked']
     report(host + (ELECTRON_DISABLE_SANDBOX ? ' — sandbox disabled for CI' : ' — default sandbox settings'))
-    if (!launchPackages(process.platform, process.arch, roots)) process.exitCode = 1
+    const linuxCI = process.env.GITHUB_ACTIONS === 'true' && process.env.RUNNER_OS === 'Linux'
+    if (!launchPackages(process.platform, process.arch, roots, check, existsSync, report, linuxCI)) process.exitCode = 1
+    if (mac) {
+      for (const arch of ['arm64', 'x64']) {
+        const file = join(build.directories.output, `Copilot-CLI-Desktop-${version}-${arch}.zip`)
+        if (!verifyMacArchive(file, build.productName + '.app')) process.exitCode = 1
+      }
+    }
   }
 }

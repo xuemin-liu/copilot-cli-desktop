@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { checkProcess, SmokeOutput } from '../dist/scripts/package-process.js'
 import { checkPackagedTty } from '../dist/src/main/package-smoke-probe.js'
-import { launchPackages, packageResult } from './package-pilot.mjs'
+import { launchPackages, packageResult, verifyMacArchive } from './package-pilot.mjs'
 
 const ready = '[package-smoke] renderer-ready'
 const terminal = '[package-smoke] pty-ready'
@@ -82,6 +83,27 @@ test('the packaged tty needs a device and clean exit in either order, and always
   await probe(['/dev/pts/1'], /Timed out/, 1)
 })
 
+test('a failed Mac ZIP extraction or signature check is reported and the temporary directory is released', () => {
+  for (const failure of ['ditto', 'codesign', 'none']) {
+    const calls = []
+    let folder
+    const result = verifyMacArchive('test.zip', 'Test.app', (cmd, args) => {
+      calls.push(cmd)
+      if (cmd === '/usr/bin/ditto') {
+        assert.deepEqual(args.slice(0, 3), ['-x', '-k', 'test.zip'])
+        folder = args.at(-1)
+        assert.ok(existsSync(folder))
+      } else {
+        assert.deepEqual(args, ['--verify', '--deep', '--strict', join(folder, 'Test.app')])
+      }
+      return cmd.endsWith(failure) ? 'failed' : 'passed'
+    }, () => {})
+    assert.equal(result, failure === 'none')
+    assert.equal(calls.length, failure === 'ditto' ? 1 : 2)
+    assert.equal(existsSync(folder), false)
+  }
+})
+
 test('the package pilot inventories both Mac apps and launches only the native target', () => {
   const roots = ['mac-arm64', 'mac'].map(name => join('release', name, 'Copilot CLI Desktop.app'))
   const run = (arch, missing, fail) => {
@@ -118,4 +140,31 @@ test('the package pilot inventories both Mac apps and launches only the native t
   assert.match(packageResult('failure', 'skipped'), /Packaging failure, launch skipped/)
   assert.match(packageResult('success', 'failure'), /step failure/)
   assert.match(packageResult('success', 'cancelled'), /step cancelled/)
+})
+
+test('only a known Chromium sandbox abort permits the disposable Linux CI retry', async () => {
+  const diagnostic = 'The SUID sandbox helper binary was found, but is not configured correctly'
+  const output = new SmokeOutput()
+  for (const char of diagnostic) output.read(char)
+  assert.equal(output.sandboxAbort('SIGTRAP'), true)
+  assert.equal(output.sandboxAbort('SIGABRT'), true)
+  assert.equal(output.sandboxAbort('SIGTERM'), false)
+  assert.equal(new SmokeOutput().sandboxAbort('SIGTRAP'), false)
+  output.read(ready)
+  assert.equal(output.sandboxAbort('SIGTRAP'), false)
+  const probe = (reason, ci) => {
+    const calls = []
+    const success = launchPackages('linux', 'x64', ['release/linux-unpacked'], (_cmd, _args, _timeout, env) => {
+      calls.push(env?.ELECTRON_DISABLE_SANDBOX)
+      return calls.length === 1 ? reason : 'passed'
+    }, () => true, () => {}, ci)
+    return [success, calls]
+  }
+  assert.deepEqual(probe('failed', true), [false, [undefined]])
+  assert.deepEqual(probe('sandbox unavailable', false), [false, [undefined]])
+  assert.deepEqual(probe('sandbox unavailable', true), [true, [undefined, '1']])
+  if (process.platform === 'linux') {
+    // The diagnostic alone cannot turn an unrelated nonzero exit into a retry.
+    await assert.rejects(run(write(diagnostic) + 'process.exitCode = 1'), /exited unsuccessfully/)
+  }
 })

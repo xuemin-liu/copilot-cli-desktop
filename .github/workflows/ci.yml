@@ -120,7 +120,7 @@ jobs:
         id: package_launch
         if: runner.os != 'Windows' && matrix.shard == matrix.shards && steps.unsigned.outcome == 'success'
         continue-on-error: true
-        timeout-minutes: 4
+        timeout-minutes: 5
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             NO_AT_BRIDGE=1 dbus-run-session -- xvfb-run -a -s "-screen 0 1680x1050x24 -nolisten tcp" node scripts/package-pilot.mjs
