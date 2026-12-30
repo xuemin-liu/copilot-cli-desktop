@@ -34,6 +34,7 @@ if (!process.versions.electron) {
       import { TerminalPane } from './src/renderer/components/TerminalPane';
       import { SessionStoppedNotice } from './src/renderer/components/SessionStoppedNotice';
       import { SessionWindow } from './src/renderer/components/SessionWindow';
+      import { ManualReviewProvider } from './src/renderer/components/ManualReview';
       import { SessionWorkspace } from './src/renderer/components/SessionWorkspace';
       import { ProjectDock } from './src/renderer/components/ProjectDock';
       import '@xterm/xterm/css/xterm.css';
@@ -43,6 +44,9 @@ if (!process.versions.electron) {
       function Fixture() {
         const [active, setActive] = useState(true);
         const [workspace, setWorkspace] = useState(false);
+        const [review, setReview] = useState({});
+        const [reviewError, setReviewError] = useState(null);
+        window.configureReviews = setReview;
         // The link checks show the restart notice alongside the terminal. The geometry checks toggle the real stopped state.
         const [stopped, setStopped] = useState(null);
         window.setActive = setActive;
@@ -54,8 +58,14 @@ if (!process.versions.electron) {
           const chat = <button className="icon-button session-chat-toggle" aria-label="Open session chat" title="Open session chat"><MessageCircle size={16} aria-hidden="true" /></button>;
           const tab = { ...options, id: 'tab-1', workspaceProfileId: 'fixture', lastSessionId: '11111111-1111-4111-8111-111111111111',
             status: isStopped ? 'crashed' : 'running', processId: isStopped ? null : 1, cliVersion: '1.0.129', remote: false, canFork: true, sessionPermissionPreset: 'default', sessionPermissionMode: null, permissionWarning: null, lastActivityAt: 1 };
-          if (popout) return <SessionWindow tab={tab} multipleDocuments onReturn={noop} onClose={noop} onRestart={noop} onShowLog={noop}
-            toolsControl={<button>New tab</button>} chatControl={chat} />;
+          if (popout) {
+            const profiles = [{ id: 'unrelated', name: 'Other' }, { id: 'fixture', name: 'Example', ...review.profile }];
+            return <ManualReviewProvider desktop={{ profiles, tieredReviewDefault: review.defaults }} onError={setReviewError}>
+              <SessionWindow active={active} focused={active} tab={tab} multipleDocuments error={reviewError}
+                onReturn={noop} onClose={noop} onRestart={noop} onShowLog={noop}
+                toolsControl={<button>New tab</button>} chatControl={chat} />
+            </ManualReviewProvider>;
+          }
           const side = { ...tab, id: 'tab-2', title: 'Side chat', sideChat: true, sideParentTabId: tab.id, processId: 2 };
           return <div style={{ height: '100vh', display: 'flex', flexDirection: 'column' }}>
             <ProjectDock open={!split} width={420} onWidthChange={noop} panel={() => <div>Tools panel</div>}>

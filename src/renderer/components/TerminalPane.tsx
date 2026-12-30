@@ -706,7 +706,7 @@ export function TerminalPane({ tabId, conversation, active, focused = active, se
     {active && voiceRetryNumber === null && linkPreview && <div className="terminal-link-preview" role="status">{linkPreview}</div>}
     {active && focused && actionSlot && createPortal(<button type="button" className="icon-button terminal-pull-action" onMouseDown={event => event.preventDefault()} onClick={openPullPicker}
       aria-label="Preview GitHub PR" title={`Preview GitHub PR (${isMac ? 'Cmd' : 'Ctrl'}+Shift+P)`}><GitPullRequest size={16} aria-hidden="true" /></button>, actionSlot)}
-    {active && focused && pullView && <TerminalPullPreview view={pullView} wslDistro={wslDistro} onSelect={selectPull}
+    {active && focused && pullView && <TerminalPullPreview view={pullView} workspaceId={workspaceId} wslDistro={wslDistro} onSelect={selectPull}
       onMore={loadPulls} onBack={backToPulls} onClose={() => closePull(true)} changeFocus={changePreviewFocus} />}
     <div ref={containerRef} className={`terminal-viewport${stopped ? ' terminal-viewport-stopped' : ''}`} />
     {active && conversation && <ConversationPane

@@ -1,7 +1,8 @@
 import { useState, type JSX } from 'react'
 import type { FollowupGrant,FollowupDefault } from '../../main/workflow-followups.js'
 import type { PrPostView, WorkspaceProfile } from '../../main/types.js'
-import { REVIEW_TIER_LABEL, type TieredReviewSettings } from '../../main/tiered-review-settings.js'
+import type { TieredReviewSettings } from '../../main/tiered-review-settings.js'
+import { ManualReviewForm } from './ManualReview.js'
 
 const short=(sha:string):string=>sha.slice(0,12)
 
@@ -38,32 +39,19 @@ function ReviewLoopStatus({grant}:{grant:FollowupGrant}):JSX.Element{
 export function ReviewPrForm({ profiles = [], activeProfileId, defaults }: {
   profiles?: readonly WorkspaceProfile[]; activeProfileId?: string | null | undefined; defaults?: TieredReviewSettings | undefined
 }): JSX.Element {
-  const [url,setUrl]=useState(''),[consent,setConsent]=useState(false),[error,setError]=useState<string|null>(null),[pending,setPending]=useState(false)
+  const [url, setUrl] = useState('')
   const [picked, setPicked] = useState<string>()
   const workspaces = profiles.filter(profile => !profile.general)
   const workspace = workspaces.find(profile => profile.id === (picked ?? activeProfileId)) ?? workspaces[0]
   const tier = workspace?.tieredReview?.tier ?? defaults?.tier ?? 'existing'
-  const [acceptedMode, setAcceptedMode] = useState('')
-  const mode = `${workspace?.id ?? ''}:${tier}`
-  const confirmed = consent && acceptedMode === mode
   return <details className="workflow-review-start"><summary>Review a PR</summary>
-    <form onSubmit={event=>{event.preventDefault();setPending(true);setError(null)
-      void window.copilotDesktop.startPrReview(url,confirmed,workspace?.id,tier).then(()=>{setUrl('');setConsent(false)}).catch(error=>setError(error instanceof Error?error.message:'The review could not start')).finally(()=>setPending(false))}}>
-      {workspace && <label>Workspace<select value={workspace.id} onChange={event => { setPicked(event.target.value); setConsent(false) }}>
+    <ManualReviewForm workspace={workspace} url={url} tier={tier} onStarted={() => setUrl('')}>
+      {workspace && <label>Workspace<select value={workspace.id} onChange={event => setPicked(event.target.value)}>
         {workspaces.map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
       </select></label>}
       <label>PR URL<input required type="url" value={url} onChange={event=>setUrl(event.target.value)} placeholder="https://github.com/owner/repo/pull/123" /></label>
-      {tier === 'existing'
-        ? workspace?.wsl ? <p>Linux reviewers read isolated copies in {workspace.wsl.name} and post comments through Linux gh. They review updates and marked replies.</p> : <p>The existing workflow runs in Copilot's sandbox and posts reviews through Desktop. It reviews again when the author replies or pushes.</p>
-        : <p>{REVIEW_TIER_LABEL[tier]} review runs once. Assigned providers receive the diff and, during verification, relevant source code. Results appear here in Tasks.</p>}
-      <label className="workflow-review-consent">
-        <input type="checkbox" checked={confirmed} onChange={event => { setConsent(event.target.checked); setAcceptedMode(mode) }} />
-        <span>{tier === 'existing' ? workspace?.wsl ? "Allow Linux reviewers to analyze this PR and publish comments on updates" : "Allow the reviewer to run the PR’s code in Copilot’s sandbox with network access" : 'Allow the assigned providers to analyze this PR'}</span>
-      </label>
       <p>Use an open PR you authored in the workspace's GitHub repository.</p>
-      <button disabled={pending||!confirmed} type="submit">{tier === 'existing' ? 'Start the review loop' : `Start ${REVIEW_TIER_LABEL[tier]} review`}</button>
-    </form>
-    {error&&<p role="alert">{error}</p>}
+    </ManualReviewForm>
   </details>
 }
 
