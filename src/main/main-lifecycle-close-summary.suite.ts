@@ -717,6 +717,37 @@ test('a WSL close summary keeps a note the person saved after the preview, and s
   assert.deepEqual({ status: closed?.status, summary: closed?.summary }, { status: 'closed', summary: 'Linux summary' })
 }))
 
+test('a fresh WSL Codex close summary ends with the dialog while Linux is still looking for its conversation', async t => fixture(async h => {
+  const profile = configureWsl(h)
+  h.createTestWindow()
+  let summaries = 0
+  h.stubWsl((_id, raw) => {
+    const request = raw as import('./wsl-protocol.js').WslRequest
+    if (request.op === 'launch') return { program: '/bin/codex', args: [], sessionId: null, version: '1.0.105', warning: null }
+    if (request.op === 'session-summary') summaries++
+    return undefined
+  }, path => path)
+  h.startableWsl(true)
+  const tab = (await h.request('desktop:create-tab', 'new', profile.id, null, { cli: 'codex' })).tabs[0]!
+  assert.equal(tab.lastSessionId, null)
+  // Linux does not answer which conversation this launch started until the end of the test.
+  const lookup = titleGate<void>()
+  h.holdDiscovery(tab.id, lookup.promise)
+  const prepare = (key: string) => h.request('desktop:prepare-close-summary', tab.id, key) as Promise<Preview | null>
+  const outcome = (work: Promise<Preview | null>) => Promise.race([work, new Promise<'still waiting'>(done => setTimeout(done, 2_000, 'still waiting'))])
+  try {
+    const cancelled = prepare(SOURCE)
+    await new Promise(done => setTimeout(done, 50))
+    await h.request('desktop:cancel-close-summary', SOURCE)
+    assert.equal(await outcome(cancelled), null, 'Cancel ends the request')
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal)
+    const mockedTimeout = t.mock.method(AbortSignal, 'timeout', (ms: number) => realTimeout(ms === 30_000 ? 50 : ms))
+    try { assert.equal(await outcome(prepare(FORK)), null, 'the 30 second limit ends the request') } finally { mockedTimeout.mock.restore() }
+    assert.equal(summaries, 0)
+  } finally { lookup.resolve() }
+  await h.request('desktop:close-tab', tab.id)
+}))
+
 test('a WSL close summary in a linked worktree uses that worktree\'s own connection', async () => fixture(async h => {
   const { profile, state, prepare, rows } = wslSummaries(h, () => 'Worktree summary')
   const worktree = { path: '/home/u/repo.worktrees/task', name: 'task', branch: 'task' }

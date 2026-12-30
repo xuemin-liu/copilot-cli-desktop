@@ -537,7 +537,8 @@ export async function prepareCloseSummary(sender: CloseSummarySender, tabId: str
   }
   try {
     if (session.lastSessionId === null && (tab.cli === 'codex' || tab.cli === 'antigravity')) {
-      await session.refreshDiscoveredSessionId(signal)
+      // In WSL this asks the Linux worker, which can take longer to give up than the dialog waits.
+      await untilAborted(session.refreshDiscoveredSessionId(signal), signal)
     }
     if (timeout.aborted && !request.controller.signal.aborted) { reportUnavailable('timeout'); return null }
     if (isSuppressed()) return null
