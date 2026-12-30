@@ -1776,8 +1776,8 @@ packages:
     engines: {node: ^10 || ^12 || ^13.7 || ^14 || >=15.0.1}
     hasBin: true
 
-  node-abi@4.33.0:
-    resolution: {integrity: sha512-vLBWCKb+7LWsX+TbfzWOkw0W81m377tyx3hOweBTjO43CXZnRGS1/JPWs20fr0PgZyDXk6ROYrylsEycK8raDA==}
+  node-abi@4.45.0:
+    resolution: {integrity: sha512-kg6gYHoM3asqVgzjneZMQkNaTAfOqa6RY1GoRbyjRAa1isp7bonxDff3J7doGWy+zU48GqqvUT/h0YG+9QsKbw==}
     engines: {node: '>=22.12.0'}
 
   node-addon-api@7.1.1:
@@ -2439,7 +2439,7 @@ snapshots:
     dependencies:
       '@malept/cross-spawn-promise': 2.0.0
       debug: 4.4.3
-      node-abi: 4.33.0
+      node-abi: 4.45.0
       node-api-version: 0.2.1
       node-gyp: 12.4.0(patch_hash=9840f8c4fbe72bc6e4c92ab61ca88feaf57afa22acc492b4c349ccefd1006525)
       read-binary-file-arch: 1.0.6
@@ -3911,7 +3911,7 @@ snapshots:
 
   nanoid@3.3.20: {}
 
-  node-abi@4.33.0:
+  node-abi@4.45.0:
     dependencies:
       semver: 7.8.6
 
