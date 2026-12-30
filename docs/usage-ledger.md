@@ -46,7 +46,7 @@ their own usage command in the distribution instead (`claude -p /usage`,
 `agy usage --json`), through the session's connection. This sends no prompt to
 a model. One check is four or five short processes and may take up to 45
 seconds, so it runs when a session starts, when you select **Refresh**, and
-every 15 minutes while a Desktop window is visible. Several sessions of one CLI
+every 15 minutes while the main Desktop window is visible. Several sessions of one CLI
 in a distribution share one check and one reading. A check without an answer is
 tried again after five minutes. Desktop does not watch these CLIs' account
 files: after you sign in or switch accounts inside a running session, select

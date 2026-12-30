@@ -213,7 +213,9 @@ export class WslTelemetry {
     const key = this.key(s)
     const observed = this.quotas.get(key)
     if (observed?.owner === s) {
-      const replacement = [...this.live].find(other => this.key(other) === key && other.client.started)
+      const survivors = [...this.live].filter(other => this.key(other) === key && other.client.started)
+      // A tab on the closed tab's own connection comes first: only that one can keep a running check.
+      const replacement = (checked(s.cli) ? survivors.find(other => other.client === s.client) : undefined) ?? survivors[0]
       if (checked(s.cli) && replacement && s.client.started) {
         if (replacement.client === s.client) {
           // The same connection goes on: a running check stays the one check, and its answer goes to the survivor.

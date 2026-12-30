@@ -883,6 +883,32 @@ test('timed-out reads count against the busy limit, and one more past the expire
   for (const error of await Promise.all(second)) assert.match(String(error), /WSL timed out\. Check the Linux workspace/)
 })
 
+test('a limit check leaves the last expired slots alone, so timed checks cannot close a silent channel', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, flush } = await connected(t)
+  const release = client.retainSession(() => {})
+  t.after(release)
+  const limits = { op: 'limits', cli: 'claude' } as const
+  // A worker that stopped answering: 59 reads time out, and limit checks still fit.
+  const reads = Array.from({ length: 59 }, () => client.call({ op: 'clis' }).catch((error: Error) => error))
+  await flush()
+  t.mock.timers.tick(90_000)
+  for (const error of await Promise.all(reads)) assert.ok(error instanceof WslReadTimeout)
+  const sixtieth = client.call(limits)
+  await flush()
+  t.mock.timers.tick(65_000)
+  await assert.rejects(sixtieth, WslReadTimeout)
+  // From here every further check is refused before it is sent, however many follow.
+  for (let i = 0; i < 8; i++) await assert.rejects(client.call(limits), /disconnected/)
+  assert.equal(client.closed, false)
+  // The last slots stay for reads someone asked for.
+  const asked = client.call({ op: 'clis' })
+  await flush()
+  t.mock.timers.tick(90_000)
+  await assert.rejects(asked, WslReadTimeout)
+  assert.equal(client.closed, false)
+})
+
 test('a discovery check that times out keeps its scan, so the channel does not idle out until it is cancelled', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { client, answer, flush } = await connected(t)

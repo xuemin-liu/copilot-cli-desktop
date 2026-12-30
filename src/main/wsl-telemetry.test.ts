@@ -593,6 +593,26 @@ test('a Linux Claude Code check on the closed tab\'s connection is replaced by o
   assert.equal(remaining(service, 'second'), 12, 'the answer for the closed tab is dropped')
 })
 
+test('a Linux Claude Code check stays with a later tab on the closed tab\'s connection, whatever tab was opened in between', async t => {
+  const service = new WslTelemetry(() => null, () => {})
+  let answer!: (value: unknown) => void
+  const first = limitChannel(ubuntu, () => new Promise(resolve => { answer = resolve }))
+  const second = limitChannel({ ...ubuntu, root: '/two' }, () => windows('claude', 12))
+  service.setEnabled(true)
+  const stop = service.attach('a', first.client, 'claude', null)
+  t.after(service.attach('b', second.client, 'claude', null))
+  t.after(service.attach('c', first.client, 'claude', null))
+  await tick()
+  stop()
+  await tick()
+  assert.deepEqual([first.asked.length, second.asked.length], [1, 0], 'no second set of CLI processes')
+  assert.deepEqual(service.entries().map(e => [e.tabIds, e.refreshing]), [[['b', 'c'], true]])
+  answer(windows('claude', 64))
+  await tick()
+  assert.equal(remaining(service, 'c'), 64)
+  assert.equal(service.entries()[0]?.refreshing, false)
+})
+
 test('Linux Claude Code and Antigravity are checked at a session start, on request and every 15 minutes while a window shows', async t => {
   t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.parse('2026-09-01T00:00:00Z') })
   let changes = 0
