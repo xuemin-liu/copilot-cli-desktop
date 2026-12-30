@@ -120,19 +120,23 @@ for (const count of [5, 530]) {
   })
 }
 
-test('narrowing preserves a wrapped continuation even when the start of the line drops off', async t => {
-  const clock = manualFrames()
-  const { term, first, write, view } = setup(t, { cols: 100, scrollback: 281, clock })
-  const log = Array.from({ length: 320 }, (_, i) => line(i).padEnd(100, 'x') + line(i).padEnd(70, 'y'))
-  await write(log.join('\r\n'))
-  term.scrollToLine(term.buffer.active.length - (320 - 257) * 2 + 1)
-  assert.ok(first().startsWith(line(257)))
-  term.resize(40, 30)
-  clock.advance()
-  assert.ok(term.buffer.active.getLine(0)?.isWrapped)
-  assert.equal(view().top, 1)
-  assert.match(first(), /line 257 /)
-})
+for (const wider of [false, true]) {
+  test(`narrowing keeps a clipped continuation${wider ? ' after widening in the same frame' : ''}`, async t => {
+    const clock = manualFrames()
+    const { term, first, write, view } = setup(t, { cols: 100, scrollback: 281, clock })
+    const log = Array.from({ length: 320 }, (_, i) => line(i).padEnd(100, 'x') + line(i).padEnd(70, 'y'))
+    await write(log.join('\r\n'))
+    term.scrollToLine(term.buffer.active.length - (320 - 257) * 2 + 1)
+    assert.ok(first().startsWith(line(257)))
+    // The cell offset still matters when a temporary width fits the entire line on one row.
+    if (wider) term.resize(180, 30)
+    term.resize(40, 30)
+    clock.advance()
+    assert.ok(term.buffer.active.getLine(0)?.isWrapped)
+    assert.equal(view().top, 1)
+    assert.match(first(), /line 257 /)
+  })
+}
 
 test('narrowing a repeated log holds the same occurrence, then respects a scroll gesture', async t => {
   const clock = manualFrames()
@@ -204,6 +208,37 @@ test('narrowing accounts for the cursor moving while wrapping rows below a promp
   clock.advance()
   assert.match(first(), /^line 108 /)
 })
+
+test('narrowing after a cursor move clamps a pending prompt row when it no longer fits', async t => {
+  const clock = manualFrames()
+  const { term, write, first, view } = setup(t, { cols: 120, scrollback: 600, clock })
+  const prompt = Array.from({ length: 60 }, (_, i) => `block ${i} `.padEnd(120, 'x')).join('')
+  await write(lines(470) + '\r\n' + prompt)
+  term.scrollToLine(495)
+  assert.match(first(), /^block 25 /)
+  term.resize(120, 55)
+  await write('\x1b[H')
+  term.resize(60, 15)
+  clock.advance()
+  assert.equal(view().top, 475)
+  assert.match(first(), /^block 5 /)
+})
+
+for (const mode of ['windowsMode', 'legacy ConPTY'] as const) {
+  test(`narrowing respects disabled reflow with ${mode}`, async t => {
+    const clock = manualFrames()
+    const { term, write, first, view } = setup(t, { cols: 120, scrollback: 600, clock })
+    if (mode === 'windowsMode') term.options.windowsMode = true
+    else term.options.windowsPty = { backend: 'conpty', buildNumber: 19045 }
+    await write(wideLog(50, 360) + '\r\n' + wideLog(600, 110))
+    term.scrollToLine(300)
+    assert.match(first(), /^line 270 /)
+    term.resize(40, 30)
+    clock.advance()
+    assert.equal(view().top, 300)
+    assert.match(first(), /^line 270 /)
+  })
+}
 
 test('a view at the end stays at the end', async t => {
   const { term, write, view } = setup(t)

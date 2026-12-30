@@ -153,6 +153,18 @@ function cellOffset(buffer: IBuffer, first: number, row: number): number {
   return offset
 }
 
+function rowAtOffset(buffer: IBuffer, first: number, offset: number): number {
+  let row = first
+  const cell = buffer.getNullCell()
+  while (offset > 0 && buffer.getLine(row + 1)?.isWrapped) {
+    const used = wrapWidth(buffer, row, cell)
+    if (offset < used) break
+    offset -= used
+    row += 1
+  }
+  return row
+}
+
 function lastWidth(line: IBufferLine, cell: IBufferCell): number {
   let width = line.length
   while (width > 0) {
@@ -191,7 +203,7 @@ function narrowedRows(buffer: IBuffer, first: number, last: number, cols: number
  * Count logical lines back from the bottom instead. An insertion straddling row zero can overwrite
  * the last few wrap flags in the circular buffer, so measure that short suffix in physical rows.
  */
-function beforeNarrowing(terminal: Terminal, first: number, top: number, cols: number, rows: number) {
+function beforeNarrowing(terminal: Terminal, first: number, offset: number, cols: number, rows: number) {
   const buffer = terminal.buffer.active
   const cursor = buffer.baseY + buffer.cursorY
   const tail = Math.min(buffer.length - cursor - 1, Math.max(0, rows - buffer.cursorY - 1))
@@ -224,13 +236,16 @@ function beforeNarrowing(terminal: Terminal, first: number, top: number, cols: n
     const fixed = !terminal.options.reflowCursorLine && row <= current && current <= last
     // Keep the reader's own line out of the suffix. Its leading rows may be clipped.
     if (row === first && !fixed) break
-    if (row === first) physical = top - first
+    if (row === first) {
+      // The cursor can move up between resizes. A shorter screen then drops rows below it.
+      physical = Math.min(last, rowAtOffset(buffer, first, offset)) - first
+    }
     suffix += fixed ? last - row + 1 : narrowedRows(buffer, row, last, cols, cell)
     start = row
   }
   let lines = 0
   for (let i = first; i < start; i += 1) if (i === first || !buffer.getLine(i)?.isWrapped) lines += 1
-  return { suffix, lines, tail, capacity, physical, cells: top > first ? lineCells(buffer, first) : 0 }
+  return { suffix, lines, tail, capacity, physical, cells: offset > 0 ? lineCells(buffer, first) : 0 }
 }
 
 function afterNarrowing(buffer: IBuffer, prior: NonNullable<ReturnType<typeof beforeNarrowing>>, offset: number) {
@@ -243,7 +258,7 @@ function afterNarrowing(buffer: IBuffer, prior: NonNullable<ReturnType<typeof be
   }
   if (prior.physical !== null) {
     // xterm truncates the cursor line in place, even without overflow.
-    offset = cellOffset(buffer, Math.max(0, first), Math.max(0, first + prior.physical))
+    offset = cellOffset(buffer, Math.max(0, first), Math.min(buffer.length - 1, first + prior.physical))
   } else if (first < 0) {
     offset = 0
   } else if (first === 0 && offset && buffer.getLine(0)?.isWrapped) {
@@ -302,20 +317,9 @@ export function installScrollAnchor(terminal: Terminal, environment: Partial<Scr
     held.marker.dispose()
     held = null
   }
-  const heldRow = (): number | null => {
-    if (!held || held.marker.line < 0 || !normal()) return null
-    const buffer = terminal.buffer.active
-    let row = held.marker.line
-    let left = held.offset
-    const cell = buffer.getNullCell()
-    while (left > 0 && buffer.getLine(row + 1)?.isWrapped) {
-      const used = wrapWidth(buffer, row, cell)
-      if (left < used) break
-      left -= used
-      row += 1
-    }
-    return row
-  }
+  const heldRow = (): number | null => held && held.marker.line >= 0 && normal()
+    ? rowAtOffset(terminal.buffer.active, held.marker.line, held.offset)
+    : null
   const topRow = (): number => heldRow() ?? terminal.buffer.active.viewportY
   const scrolledUp = (): boolean => normal() && topRow() < terminal.buffer.active.baseY
 
@@ -431,17 +435,23 @@ export function installScrollAnchor(terminal: Terminal, environment: Partial<Scr
   const resize = (cols: number, rows: number): void => {
     const buffer = terminal.buffer.active
     const changes = cols !== terminal.cols || rows !== terminal.rows
+    // xterm 6 disables reflow for older Windows PTYs. Track the physical row in those modes.
+    const options = terminal.options
+    const pty = options.windowsPty
+    const reflows = pty?.buildNumber
+      ? pty.backend === 'conpty' && pty.buildNumber >= 21376
+      : !('windowsMode' in options && options.windowsMode)
     if (changes && !anchor && held?.marker.line !== undefined && held.marker.line < 0) releaseHeld()
     if (changes && !anchor && !held && scrolledUp()) {
       // On the first row of the wrapped line: xterm drops the later ones when the line fits again.
       let first = buffer.viewportY
-      while (first > 0 && buffer.getLine(first)?.isWrapped) first -= 1
+      while (reflows && first > 0 && buffer.getLine(first)?.isWrapped) first -= 1
       const marker = terminal.registerMarker(first - buffer.baseY - buffer.cursorY)
       if (marker) held = { marker, offset: cellOffset(buffer, first, buffer.viewportY), frame: 0 }
     }
     const width = Math.max(2, cols)
-    const prior = held && normal() && width < terminal.cols
-      ? beforeNarrowing(terminal, held.marker.line, heldRow() ?? buffer.viewportY, width, Math.max(1, rows))
+    const prior = held && normal() && reflows && width < terminal.cols
+      ? beforeNarrowing(terminal, held.marker.line, held.offset, width, Math.max(1, rows))
       : null
     originalResize.call(terminal, cols, rows)
     if (!changes || !held) return
