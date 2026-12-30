@@ -92,7 +92,7 @@ function resolveProjectPrompt(project: ProjectTools, desktop: DesktopState, visi
   })
   // Terminals still require a host session. Files can quote into the active Linux session.
   const prompt = profile?.wsl ? null : gitSession
-  const browserPrompt = { promptTargetId: gitSession?.id ?? null, promptTextOnly: !!profile?.wsl }
+  const browserPrompt = { promptTargetId: gitSession?.id ?? null, promptWsl: !!profile?.wsl, promptAntigravity: gitSession?.cli === 'antigravity' }
   const promptTarget = gitSession ? { id: gitSession.id, title: gitSession.title, cwd: (profile?.wsl ? gitSession.wslWorktree?.path : gitSession.sessionCwd) ?? profile?.wsl?.root ?? profile?.path ?? null,
     manualOnly: !!profile?.wsl && !!gitSession.cli,
     canSendLine: !gitSession.sideChat && !gitSession.remote && gitSession.status === 'running',

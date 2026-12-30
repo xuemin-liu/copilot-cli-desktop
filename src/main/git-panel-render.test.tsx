@@ -11,7 +11,7 @@ import { GitMarkedBar, GitNotesNotice, GitPanel, RepoRow, acquireGitProjectSubsc
 import { GitRepoOverview, groupOverviewRepos, overviewBranchLabel, overviewStatus } from '../renderer/components/GitRepoOverview.js'
 import { UnsentText } from '../renderer/components/UnsentInput.js'
 import type { GitMarkedBarProps, GitPanelIpcClient } from '../renderer/components/GitPanel.js'
-import { deliverBrowserPrompt } from '../renderer/components/BrowserPanel.js'
+import { deliverBrowserPrompt, screenshotNotice, screenshotTitle } from '../renderer/components/BrowserPanel.js'
 import { markedEntries, nextMarks } from '../renderer/git-marks.js'
 import { GitCommitBox, commitBlocker } from '../renderer/components/GitCommitBox.js'
 import type { AmendState } from '../renderer/components/GitCommitBox.js'
@@ -1110,17 +1110,34 @@ test('deliverBrowserPrompt reports failure when no terminal accepts the prompt i
     error: 'Open or focus the session terminal in this window to attach browser context.',
   })
 
-  assert.match(JSON.stringify(deliverBrowserPrompt({ independent: true, textOnly: true, currentTarget: 'tab-wsl', tabId: 'tool:browser',
-    detail: { image: true }, done: '', attachImage: () => assert.fail('the Windows clipboard is not offered to a Linux CLI') })), /cannot be attached to a WSL session/)
-  assert.deepEqual(deliverBrowserPrompt({ independent: true, textOnly: true, currentTarget: 'tab-wsl', tabId: 'tool:browser',
+  // A Linux CLI reads the Windows clipboard itself, so a WSL session takes the same Alt+V as a host session.
+  const wslImages: string[] = []
+  assert.deepEqual(deliverBrowserPrompt({ independent: true, requestedTarget: 'tab-wsl', currentTarget: 'tab-wsl', tabId: 'tool:browser',
+    detail: { image: true }, done: 'Sent.', attachImage: dest => wslImages.push(dest) > 0,
+    insertText: () => assert.fail('an image is never pasted as text') }), { ok: true, notice: 'Sent.' })
+  assert.deepEqual(wslImages, ['tab-wsl'])
+  assert.deepEqual(deliverBrowserPrompt({ independent: true, currentTarget: 'tab-wsl', tabId: 'tool:browser',
     detail: { text: 'ok' }, done: 'Added.', insertText: dest => dest === 'tab-wsl' }), { ok: true, notice: 'Added.' })
+  assert.match(JSON.stringify(deliverBrowserPrompt({ independent: true, requestedTarget: 'tab-wsl', currentTarget: 'tab-windows', tabId: 'tool:browser',
+    detail: { image: true }, done: '', attachImage: () => assert.fail('another session got the WSL screenshot') })), /session in front changed/)
+
+  const host = { wsl: false, antigravity: false }, linux = { wsl: true, antigravity: false }, agy = { wsl: true, antigravity: true }
+  assert.equal(screenshotNotice(host, false), 'Screenshot placed on the clipboard and attached with Alt+V. Review the prompt, then press Enter.')
+  assert.match(screenshotNotice(host, true), /attached with Alt\+V \(form fields, .* are masked\)\. Review/)
+  // Desktop cannot see the Linux prompt: it reports what it sent, and asks the person to wait for the image.
+  assert.equal(screenshotNotice(linux, false), 'Screenshot placed on the Windows clipboard and Alt+V sent. Wait until the image appears in the prompt, then press Enter.')
+  assert.match(screenshotNotice(linux, true), /Alt\+V sent \(form fields, .* are masked\)\. Wait until/)
+  assert.doesNotMatch(screenshotNotice(linux, true) + screenshotTitle(linux), /attached|wl-clipboard/)
+  assert.match(screenshotNotice(agy, false), /press Enter\. Antigravity asks for wl-clipboard in the distribution/)
+  assert.match(screenshotTitle(agy), /reads it from the Windows clipboard\. Antigravity asks for wl-clipboard/)
+  assert.doesNotMatch(screenshotTitle(host) + screenshotNotice({ wsl: false, antigravity: true }, false), /Windows clipboard|wl-clipboard/)
 
   const late = (currentTarget: string | null) => deliverBrowserPrompt({ independent: true, requestedTarget: 'tab-windows', currentTarget,
     tabId: 'tool:browser', detail: { image: true }, done: 'Attached.', attachImage: dest => dest === 'tab-windows' || assert.fail('another session got the image') })
   assert.match(JSON.stringify(late('tab-wsl')), /session in front changed/)
   assert.deepEqual(late('tab-windows'), { ok: true, notice: 'Attached.' })
   const latePick = (currentTarget: string) => deliverBrowserPrompt({ independent: true, requestedTarget: 'tab-windows', currentTarget,
-    textOnly: currentTarget === 'tab-wsl', tabId: 'tool:browser', detail: { text: '[Browser element]' }, done: 'Added.',
+    tabId: 'tool:browser', detail: { text: '[Browser element]' }, done: 'Added.',
     insertText: dest => dest === 'tab-windows' || assert.fail('another session got the element') })
   assert.match(JSON.stringify(latePick('tab-wsl')), /session in front changed/)
   assert.deepEqual(latePick('tab-windows'), { ok: true, notice: 'Added.' })

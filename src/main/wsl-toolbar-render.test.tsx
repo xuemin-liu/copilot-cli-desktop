@@ -99,6 +99,9 @@ test('WSL helper guidance distinguishes a missing bridge, a restricted session a
     for (const cli of SESSION_CLIS) {
       for (const unavailable of [render('restart', cli), render('restricted', cli)]) assert.doesNotMatch(unavailable, /ls -A|Browser,/)
       assert.match(render('ready', cli), /inspect the page.*UI test.*Add to prompt.*recordings/)
+      assert.match(render('ready', cli), /Attach screenshot puts the page on the Windows clipboard and sends Alt\+V\. Wait for the image/)
+      assert.doesNotMatch(render('ready', cli), /Screenshots can.t be attached/)
+      assert.equal(/Antigravity asks for wl-clipboard in Rocky10/.test(render('ready', cli)), cli === 'antigravity')
       assert.match(render('ready', cli, { allowAll: true }), /ls -A/)
       assert.equal(/In Git, choose Add notes/.test(render('ready', cli)), !detached)
     }
