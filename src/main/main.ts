@@ -840,6 +840,7 @@ import {
 } from './main-ipc-session-tabs.js'
 import { registerDesktopControlIpc } from './main-ipc-desktop-control.js'
 import { registerWorkspaceIpc } from './main-ipc-workspaces.js'
+import { stopWorkspaceClone } from './main-workspace-clone.js'
 import { registerSessionTransferIpc } from './main-ipc-transfers.js'
 import { registerSessionControlIpc } from './main-ipc-session-control.js'
 import { registerSkillIpc } from './main-ipc-skills.js'
@@ -2661,6 +2662,7 @@ if (!app.requestSingleInstanceLock()) {
 
 app.on('before-quit', (event) => {
   setExplicitQuitRequested(true)
+  const cloneStopped = stopWorkspaceClone()
   cancelAllCloseSummaries()
   for (const request of titleRequests.values()) request.abort()
   followUpConfirmations.clearAll()
@@ -2694,7 +2696,7 @@ app.on('before-quit', (event) => {
   }
   clearTimeout(updateQuitTimer)
   const commandsStopped = stopBackgroundExec()
-  if (!gitShutdown && !commandsStopped && !hasWindowsPtys() && managedTabs.size === 0 && tempReviewers.list().length === 0 && !tieredReviews.hasActive() && !usageService && !cliQuotaService && !projectToolService && !desktopControl) return
+  if (!cloneStopped && !gitShutdown && !commandsStopped && !hasWindowsPtys() && managedTabs.size === 0 && tempReviewers.list().length === 0 && !tieredReviews.hasActive() && !usageService && !cliQuotaService && !projectToolService && !desktopControl) return
   event.preventDefault()
   setQuittingAllSessions(true)
   // Each stopped session's 'exit' handler persists its final resume id via
@@ -2713,7 +2715,7 @@ app.on('before-quit', (event) => {
       clearTimeout(meetingPumpTimer ?? undefined)
       meetingHub.dispose()
       // Open meetings are saved as they stand, for the next start to restore.
-      await Promise.allSettled([gitShutdown, commandsStopped, projectToolService?.dispose(), service?.stop(), quotaService?.stop(), meetingControl.close(), guestMcp.close(), ...meetingWrites.values(), guestSeatsWrite, desktopControl?.dispose()])
+      await Promise.allSettled([cloneStopped, gitShutdown, commandsStopped, projectToolService?.dispose(), service?.stop(), quotaService?.stop(), meetingControl.close(), guestMcp.close(), ...meetingWrites.values(), guestSeatsWrite, desktopControl?.dispose()])
       // After everything above, which can still use git, and inside the deadline.
       await Promise.all([stopBackgroundGit(), stopPipedProcesses(), stopWindowsPtys()])
       desktopOverlay?.dispose()

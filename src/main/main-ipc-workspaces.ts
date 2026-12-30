@@ -22,6 +22,10 @@ import {
 import type { SidebarView } from './types.js'
 import { refreshMenus } from './main-window-tray.js'
 import {
+  cancelWorkspaceClone,
+  startWorkspaceClone,
+} from './main-workspace-clone.js'
+import {
   createGeneralWorkspace,
   selectWorkspace,
 } from './main-workspaces.js'
@@ -65,6 +69,8 @@ export function registerWorkspaceIpc(): void {
     assertTrustedIpcSender(event)
     return selectWorkspace()
   })
+  ipcMain.handle('desktop:clone-workspace', startWorkspaceClone)
+  ipcMain.handle('desktop:cancel-workspace-clone', cancelWorkspaceClone)
   ipcMain.handle('desktop:wsl-distributions', event => {
     assertMainWindowSender(event)
     return listWslDistributions()

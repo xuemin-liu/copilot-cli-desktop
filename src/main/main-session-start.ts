@@ -141,7 +141,7 @@ export function assertWorkspaceListed(profile: WorkspaceProfile): void {
  * tools are open in it, or a Git change is running in its Linux folder. Making room is then the person's choice (Remove
  * workspace), not a side effect of adding one.
  */
-function workspacesInUse(): Set<string> {
+export function workspacesInUse(): Set<string> {
   return new Set([
     ...tabsState.tabs.map((tab) => tab.workspaceProfileId), ...startingWorkspaceSessions.keys(),
     ...desktopConfig.profiles.filter((profile) => profile.tabs.length > 0 || (profile.wsl && wsl.busy(profile.id))).map((profile) => profile.id),
