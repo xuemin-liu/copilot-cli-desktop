@@ -11,7 +11,25 @@ const CLEAR = '\x1b[2J\x1b[3J\x1b[H'
 const line = (index: number): string => `line ${index} ${'some output to read '.repeat(2)}`
 const lines = (count: number, from = 0): string => Array.from({ length: count }, (_, index) => line(from + index)).join('\r\n')
 
-function setup(t: TestContext, options: { cols?: number; rows?: number; scrollback?: number; frameMs?: number } = {}) {
+function manualFrames() {
+  const pending = new Map<number, () => void>()
+  let id = 0
+  let time = 0
+  return {
+    environment: {
+      requestFrame: (callback: () => void) => { pending.set(++id, callback); return id },
+      cancelFrame: (frame: number) => { pending.delete(frame) },
+      now: () => time,
+    },
+    advance() {
+      time += 16
+      for (const [frame, callback] of [...pending]) if (pending.delete(frame)) callback()
+    },
+    pending,
+  }
+}
+
+function setup(t: TestContext, options: { cols?: number; rows?: number; scrollback?: number; frameMs?: number; clock?: ReturnType<typeof manualFrames> } = {}) {
   const term = new headless.Terminal({ cols: options.cols ?? 100, rows: options.rows ?? 30, scrollback: options.scrollback ?? 1000, allowProposedApi: true })
   const target = new EventTarget()
   const frames = new Map<number, ReturnType<typeof setTimeout>>()
@@ -20,6 +38,7 @@ function setup(t: TestContext, options: { cols?: number; rows?: number; scrollba
     target,
     requestFrame: callback => { const id = ++frame; frames.set(id, setTimeout(() => { frames.delete(id); callback() }, options.frameMs ?? 5)); return id },
     cancelFrame: id => { clearTimeout(frames.get(id)); frames.delete(id) },
+    ...options.clock?.environment,
   })
   t.after(() => { anchor.dispose(); for (const timer of frames.values()) clearTimeout(timer); term.dispose() })
   const write = (data: string): Promise<void> => new Promise(done => term.write(data, done))
@@ -106,31 +125,110 @@ test('text wrapped by the CLI itself is found at another width', async t => {
   assert.ok(first().split(' ').includes(word), `${word} is in the first row: ${first()}`)
 })
 
-for (const [name, row] of [
-  ['every row repeats', (index: number) => ['Called tool({"wait":45})', '  {"done": false}', '  +1 line', ''][index % 4]!],
-  ['a long run repeats', (index: number) => index >= 120 && index < 240 ? ['Called tool({"wait":45})', '  {"done": false}', '  +1 line', ''][index % 4]! : line(index)],
+const toolRow = (index: number) => ['Called tool({"wait":45})', '  {"done": false}', '  +1 line', ''][index % 4]!
+
+for (const [name, row, prepended] of [
+  ['every row repeats', toolRow, 180],
+  ['a long run repeats', (index: number) => index >= 120 && index < 240 ? toolRow(index) : line(index), 188],
 ] as const) {
-  test(`${name}: a reprint in chunks ends on the same copy, and streaming does not move it`, async t => {
-    const { term, write, view, settle } = setup(t)
-    const rows = Array.from({ length: 400 }, (_, index) => row(index))
-    await write(rows.join('\r\n'))
-    term.scrollToLine(180)
-    await write(CLEAR)
-    for (let from = 0; from < 400; from += 10) {
-      await write((from ? '\r\n' : '') + rows.slice(from, from + 10).join('\r\n'))
-      await delay(6)
+  const rows = Array.from({ length: 400 }, (_, index) => row(index))
+  for (const early of [false, true]) {
+    test(`${name}: streaming begins ${early ? 'before' : 'after'} the final frame of a reprint`, async t => {
+      const clock = manualFrames()
+      const { term, write, view, settle } = setup(t, { clock })
+      await write(rows.join('\r\n'))
+      term.scrollToLine(180)
+      await write(CLEAR)
+      for (let from = 0; from < 400; from += 10) {
+        await write((from ? '\r\n' : '') + rows.slice(from, from + 10).join('\r\n'))
+        if (from < 390) clock.advance()
+      }
+      assert.equal(clock.pending.size, 1)
+      if (early) await write('\r\n' + rows.slice(0, 10).join('\r\n'))
+      clock.advance()
+      assert.equal(view().top, 180)
+      for (let added = early ? 10 : 0; added < 80; added += 10) {
+        await write('\r\n' + rows.slice(added, added + 10).join('\r\n'))
+        assert.equal(clock.pending.size, 0, 'xterm holds the place after restoration')
+        clock.advance()
+        assert.equal(view().top, 180, `after ${added + 10} streamed rows`)
+      }
+      await settle()
+      assert.equal(view().top, 180)
+    })
+  }
+
+  test(`${name}: new output can come before a prompt or after rewrapping`, () => {
+    const anchor = scrollAnchor([...rows, 'old prompt'], 180, 30)
+    const extra = rows.slice(0, 32)
+    for (const prompt of ['old prompt', 'updated status']) {
+      assert.equal(findScrollAnchor([...rows, ...extra, prompt], anchor).row, 180)
     }
-    await delay(20)
-    assert.equal(view().top, 180)
-    for (let added = 0; added < 80; added += 10) {
-      await write('\r\n' + rows.slice(added, added + 10).join('\r\n'))
-      await delay(10)
-      assert.equal(view().top, 180, `after ${added + 10} streamed rows`)
-    }
-    await settle()
-    assert.equal(view().top, 180)
+    const wrapped = rows.flatMap(text => [text.slice(0, 4), text.slice(4)])
+    assert.equal(findScrollAnchor([...wrapped, ...extra, 'new prompt'], anchor).row, 360)
+    // When everything repeats, prepending a whole period looks exactly like appending it.
+    assert.equal(findScrollAnchor([...rows.slice(0, 8), ...rows, 'old prompt'], anchor).row, prepended)
   })
 }
+
+// The label tells us which copy is visible but contributes no letters or digits to the match.
+const label = (index: number) => '[' + index.toString(2).padStart(11, '0').replaceAll('1', '!').replaceAll('0', '?') + ']'
+for (const [width, chunk, extra] of [[120, 10, 0], [120, 50, 32], [120, 1600, 10], [70, 1600, 32]] as const) {
+  test(`full scrollback: reprint from ${width} columns in chunks of ${chunk} with ${extra} new rows`, async t => {
+    const clock = manualFrames()
+    const { term, write, first } = setup(t, { cols: width, clock })
+    const rows = Array.from({ length: 1500 + extra }, (_, index) =>
+      label(index) + ' ' + (index >= 1100 && index < 1300 ? toolRow(index) : line(index) + ' extra characters for a wrapped line'))
+    await write(rows.slice(0, 1500).join('\r\n') + '\r\nold prompt')
+    const buffer = term.buffer.active
+    assert.equal(buffer.baseY, 1000)
+    let top = 0
+    while (top < buffer.length && !buffer.getLine(top)?.translateToString(true).startsWith(label(1200))) top += 1
+    term.scrollToLine(top)
+    assert.ok(first().startsWith(label(1200)))
+    term.resize(120, 30)
+    clock.advance()
+    rows.push('updated prompt')
+    // Print the leading rows together. Deliver frames between later chunks as old rows drop off.
+    const initial = Math.max(1000, chunk)
+    await write(CLEAR + rows.slice(0, initial).join('\r\n'))
+    clock.advance()
+    for (let from = initial; from < rows.length; from += chunk) {
+      await write('\r\n' + rows.slice(from, from + chunk).join('\r\n'))
+      clock.advance()
+    }
+    assert.ok(first().startsWith(label(1200)), `expected ${label(1200)}, saw ${first()}`)
+    await write('\r\nmore text')
+    assert.equal(clock.pending.size, 0)
+    assert.ok(first().startsWith(label(1200)))
+  })
+}
+
+test('a dropped line ending in the same text as a repeated block does not add a copy', () => {
+  const copies = Array.from({ length: 100 }, () => 'copy')
+  const anchor = scrollAnchor(['dropped copy', ...copies], 45, 10)
+  assert.equal(findScrollAnchor(copies, anchor).row, 44)
+  assert.equal(findScrollAnchor(['changed copy', ...copies], anchor).row, 45)
+})
+
+test('a full buffer with only a partial match keeps searching until the output settles', async t => {
+  const clock = manualFrames()
+  const { term, write, view, settle } = setup(t, { clock, scrollback: 70 })
+  const rows = Array.from({ length: 100 }, (_, index) => index < 10 ? line(index) : 'copy')
+  await write(rows.join('\r\n'))
+  term.scrollToLine(45)
+  // The new start matches, but the text before the first visible key changed.
+  rows.shift()
+  rows[7] = line(9) + ' changed'.repeat(6)
+  rows.push('copy')
+  await write(CLEAR + rows.join('\r\n'))
+  clock.advance()
+  await write('\r\ncopy')
+  assert.equal(clock.pending.size, 1)
+  await settle()
+  assert.equal(clock.pending.size, 0)
+  assert.equal(view().top, 45)
+})
 
 test('several clears in a row keep the first place, also with a resize during the reprint', async t => {
   const { term, write, first, settle } = setup(t)

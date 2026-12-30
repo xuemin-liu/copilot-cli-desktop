@@ -26,8 +26,10 @@ const SCAN_REST = 4
 export interface ScrollAnchor {
   /** The old view, row by row: the text from that row on, and how much text there is from its start to the end. */
   keys: { row: number; text: string; after: number }[]
-  /** All text there was. A reprint that holds as much has caught up. */
+  /** All text there was. */
   total: number
+  /** From the start of the history through the first key, so later output need not match. */
+  prefix: string
 }
 
 const letters = (row: string): string => row.replace(/[^\p{L}\p{N}]+/gu, '')
@@ -44,28 +46,58 @@ export function scrollAnchor(rows: readonly string[], top: number, height: numbe
     for (let next = row; next < texts.length && text.length < KEY_LENGTH; next += 1) text += texts[next]
     keys.push({ row: row - top, text: text.slice(0, KEY_LENGTH), after: total - starts[row]! })
   }
-  return { keys, total }
+  // Join just this part. Slicing a joined history can keep all the text below the view alive too.
+  const first = keys[0]
+  const prefix = first ? texts.slice(0, top + first.row).join('') + first.text : ''
+  return { keys, total, prefix }
+}
+
+/** A full, unique sample is needed to tell a shifted history from another copy of a repeated block. */
+function shiftedStart(text: string, within: string): number {
+  if (text.length < KEY_LENGTH) return -1
+  const sample = text.slice(0, KEY_LENGTH)
+  const at = within.indexOf(sample)
+  return at > 0 && within.indexOf(sample, at + 1) < 0 ? at : -1
+}
+
+function alignedStart(text: string, { keys, prefix, total }: ScrollAnchor): number | null {
+  const first = keys[0]
+  if (!first) return null
+  const start = total - first.after
+  // A prompt can change, or more output can arrive before the next frame. Keep the original copy.
+  if (text.length >= total && text.startsWith(prefix)) return start
+  // A full scrollback can drop the oldest rows or, on widening, show older ones again.
+  // Require all the text from the later start through the reader's first key to match.
+  const dropped = shiftedStart(text, prefix)
+  if (dropped > 0 && dropped <= start && text.startsWith(prefix.slice(dropped))) return start - dropped
+  const added = shiftedStart(prefix, text)
+  if (added > 0 && text.startsWith(prefix, added)) return start + added
+  return null
 }
 
 /** The row to put at the top of the view, or null when the text is not there. `total`: all text there is now. */
-export function findScrollAnchor(rows: readonly string[], anchor: ScrollAnchor): { row: number | null; total: number } {
+export function findScrollAnchor(rows: readonly string[], anchor: ScrollAnchor): { row: number | null; total: number; verified: boolean } {
   const texts = rows.map(letters)
   const text = texts.join('')
+  const aligned = alignedStart(text, anchor)
   for (const key of anchor.keys) {
-    // Tool calls repeat: of several copies, take the one about as far from the end as before.
-    const expected = Math.max(0, text.length - key.after)
-    const before = text.lastIndexOf(key.text, expected)
-    const after = text.indexOf(key.text, expected)
-    if (before < 0 && after < 0) continue
-    const found = before < 0 || (after >= 0 && after - expected < expected - before) ? after : before
+    let found = aligned
+    if (found === null) {
+      // Without a reliable start, take the copy about as far from the end as before.
+      const expected = Math.max(0, text.length - key.after)
+      const before = text.lastIndexOf(key.text, expected)
+      const after = text.indexOf(key.text, expected)
+      if (before < 0 && after < 0) continue
+      found = before < 0 || (after >= 0 && after - expected < expected - before) ? after : before
+    }
     let row = 0
     for (let end = 0; row < texts.length; row += 1) {
       end += texts[row]!.length
       if (end > found) break
     }
-    return { row: Math.max(0, row - key.row), total: text.length }
+    return { row: Math.max(0, row - key.row), total: text.length, verified: aligned !== null }
   }
-  return { row: null, total: text.length }
+  return { row: null, total: text.length, verified: false }
 }
 
 export interface ScrollAnchorEnvironment {
@@ -145,9 +177,11 @@ export function installScrollAnchor(terminal: Terminal, environment: Partial<Scr
   const search = (last: boolean): boolean => {
     if (!anchor) return true
     const started = now()
-    const { row, total } = findScrollAnchor(history(), anchor)
+    const { row, total, verified } = findScrollAnchor(history(), anchor)
     const { baseY } = terminal.buffer.active
-    const complete = row !== null && total >= anchor.total
+    // A full scrollback can reach the old total well before the CLI has reprinted the reader's line.
+    const full = baseY >= (terminal.options.scrollback ?? 1000)
+    const complete = row !== null && ((verified && row < baseY) || (!full && total >= anchor.total))
     if (row !== null) scrollTo(Math.min(row, last || complete ? baseY : baseY - 1))
     const ended = now()
     nextScan = ended + (ended - started) * SCAN_REST
