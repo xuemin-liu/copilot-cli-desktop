@@ -886,6 +886,22 @@ test('queued generations, split control sequences, synchronized output and alter
   await expectState(screen, 'idle')
 })
 
+// A prompt can report 'submitted' before its echo has been sampled.
+// Wait for the work to finish without waiting for a particular classification.
+async function waitForTerminal(screen: TerminalActivity, phase: 'writes' | 'sample') {
+  const deadline = performance.now() + 5_000
+  for (;;) {
+    if (screen['disposed']) assert.fail(`Terminal closed during ${phase} (${screen.diagnostic})`)
+    const written = !screen['writing'] && !screen['queue'].length
+    if (written && (phase === 'writes' || (!screen['timer'] && !screen['sampleDue']))) return
+    if (performance.now() >= deadline) assert.fail(`Timed out waiting for terminal ${phase} (${screen.diagnostic})`)
+    await delay(10)
+  }
+}
+
+const waitForSample = (screen: TerminalActivity) => waitForTerminal(screen, 'sample')
+const waitForWrites = (screen: TerminalActivity) => waitForTerminal(screen, 'writes')
+
 test('a resize cannot clear a pending submission, including history recall while oversized', async t => {
   const idle = boxFrame(['❯'], '? for shortcuts')
   const busy = boxFrame(['❯'], 'esc to interrupt')
@@ -896,10 +912,12 @@ test('a resize cannot clear a pending submission, including history recall while
     screen.resize(tooWide)
     if (keys !== 'before\r') screen.input(keys)
     screen.output(busy)
-    await delay(150)
+    await waitForSample(screen)
+    assert.equal(screen.diagnostic, 'unsupported-size')
+    assert.equal(screen.activity, null)
     screen.resize(normal)
     screen.output(idle)
-    await delay(150)
+    await waitForSample(screen)
     assert.equal(screen.diagnostic, 'submitted')
     assert.equal(screen.activity, null)
     assert.equal(screen.composer, null)
@@ -914,28 +932,31 @@ test('a resize cannot clear a pending submission, including history recall while
 test('history Enter before the first recovered classification still waits for a turn', async t => {
   const screen = new TerminalActivity('claude', tooWide, () => {})
   t.after(() => screen.dispose())
-  screen.input('\x1b[A')
-  screen.resize(normal)
-  screen.output(boxFrame(['❯ run tests'], '? for shortcuts'))
-  for (let i = 0; i < 100 && screen.diagnostic === 'updating'; i++) await delay(2)
-  screen.input('\r')
+  // Leave the cancelled timer in place so this screen cannot schedule a
+  // classification during the resize or the first asynchronous write.
+  assert.ok(screen['timer'])
+  clearTimeout(screen['timer'])
+  try {
+    screen.input('\x1b[A')
+    screen.resize(normal)
+    screen.output(boxFrame(['❯ run tests'], '? for shortcuts'))
+    await waitForWrites(screen)
+    assert.equal(screen.diagnostic, 'awaiting-redraw')
+    assert.equal(screen.activity, null)
+    assert.equal(screen.composer, null)
+    assert.equal(screen['sampleDue'], false)
+    screen.input('\r')
+  } finally {
+    screen['timer'] = undefined
+  }
   screen.output(boxFrame(['❯'], '? for shortcuts'))
-  await delay(150)
+  await waitForSample(screen)
   assert.equal(screen.diagnostic, 'submitted')
   assert.equal(screen.activity, null)
   assert.equal(screen.composer, null)
 })
 
 test('history Enter during a queued resize keeps the recovered prompt guarded', async t => {
-  // A wider screen can already report 'submitted' before the redrawn prompt is sampled.
-  const waitForSample = async (screen: TerminalActivity) => {
-    const deadline = performance.now() + 5_000
-    while (!screen['disposed'] && (screen['writing'] || screen['queue'].length || screen['timer'] || screen['sampleDue'])) {
-      if (performance.now() >= deadline) assert.fail(`Timed out waiting for a terminal sample (${screen.diagnostic})`)
-      await delay(10)
-    }
-  }
-
   for (const size of [{ cols: 72, rows: 24 }, { cols: 100, rows: 24 }, { cols: 80, rows: 30 }]) {
     const changes: (ScreenActivity | null)[] = []
     const screen = new TerminalActivity('codex', tooWide, () => { changes.push(screen.activity) })
@@ -976,18 +997,20 @@ test('a queued idle sample keeps a history submission guarded through the next w
   await expectState(screen, 'idle')
   screen.input('\x1b[A')
   screen.output(boxFrame(['❯ run tests'], '? for shortcuts', [0, 11]))
-  for (let i = 0; !screen.currentRows() && i < 100; i++) await delay(5)
+  await waitForWrites(screen)
+  assert.ok(screen.currentRows())
   // Make the timer due at the first of two write boundaries.
   screen.output('\x1b[?25h')
   screen.output('\x1b[2;12H')
   screen['sampleDue'] = true
   assert.equal(screen.composer, null)
-  for (let i = 0; !screen.currentRows() && i < 100; i++) await delay(5)
+  await waitForWrites(screen)
+  assert.ok(screen.currentRows())
   assert.equal(screen.activity, 'idle')
   assert.deepEqual(screen.composer, { state: 'text', text: 'runtests', cursorAtEnd: true })
   screen.input('\r')
   screen.output(idle)
-  await delay(150)
+  await waitForSample(screen)
   assert.equal(screen.diagnostic, 'submitted')
   assert.equal(screen.activity, null)
   assert.equal(screen.composer, null)
@@ -1119,7 +1142,7 @@ test('Codex ConPTY dividers keep both the prompt and footer separate through a t
   await expectState(screen, 'idle')
   screen.input('question\r')
   screen.output('\x1b[69;1H' + frame)
-  await delay(150)
+  await waitForSample(screen)
   assert.equal(screen.diagnostic, 'submitted', 'the echoed prompt cannot answer its own submission')
   screen.output('\x1b[67;1H' + working.padEnd(cols) + '\r\n\r\n' + frame)
   await expectState(screen, 'working')
@@ -1662,7 +1685,8 @@ test('Claude ConPTY rules keep the prompt and footer apart through a turn, with 
     const bar = '─'.repeat(cols)
     for (const top of [bar, titleRule('My named session', cols), titleRule('修复状态', cols, 8), titleRule('Fix 🚀 now', cols, 10)]) {
       for (const [afterTop, afterBottom] of [['', '\r\n'], ['\r\n', ''], ['', ''], ['\r\n', '\r\n']]) {
-        const screen = new TerminalActivity('claude', { cols, rows: 24 }, () => {})
+        const changes: (ScreenActivity | null)[] = []
+        const screen = new TerminalActivity('claude', { cols, rows: 24 }, () => { changes.push(screen.activity) })
         t.after(() => screen.dispose())
         const frame = (above: string, draft: string, footer: string) =>
           redraw + above + '\r\n' + top + afterTop + '❯\u00a0' + draft + '\r\n' + bar + afterBottom + footer
@@ -1670,14 +1694,16 @@ test('Claude ConPTY rules keep the prompt and footer apart through a turn, with 
         await expectState(screen, 'idle')
         screen.input('question\r')
         screen.output(frame('', 'question', claudeModeLine))
-        await delay(100)
+        await waitForSample(screen)
         assert.equal(screen.diagnostic, 'submitted', 'the echoed prompt cannot answer its own submission')
         screen.output(frame('❯ question\r\n· Simmering…', '', claudeBusyLine))
         await expectState(screen, 'working')
+        const draftStart = changes.length
         screen.output(frame('❯ question\r\n' + claudeProgressRow, 'my draft', claudeModeLine))
-        await delay(100)
+        await waitForSample(screen)
         assert.equal(screen.activity, 'working', 'typing a draft removes the interrupt hint, not the turn')
         assert.equal(screen.composer, null)
+        assert.deepEqual(changes.slice(draftStart), [])
         screen.output(frame('❯ question\r\n● done\r\n✻ Simmered for 16s · done 1:38 PM', 'my draft', claudeModeLine))
         await expectState(screen, 'idle')
       }
