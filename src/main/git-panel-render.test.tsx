@@ -7,7 +7,7 @@ import { GitNotesBar, GitNotesLimit, mergeNoteThreads } from '../renderer/compon
 import { GitNotesOverviewView } from '../renderer/components/GitNotesOverview.js'
 import type { GitNotesOverview as GitNotesOverviewData } from './git-notes-review.js'
 import { CommentRecovery, GitDiffView, createCommentDraft, createNoteDrafts, diffChangeSignature, diffCommentKey, diffLineKind, noteRows, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
-import { GitMarkedBar, GitNotesNotice, GitPanel, RepoRow, acquireGitProjectSubscription, applyGitNoteAskOutcome, applyGitNotesRequestOutcome, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
+import { GitMarkedBar, GitNotesNotice, GitPanel, RepoRow, acquireGitProjectSubscription, applyGitNoteAskOutcome, applyGitNotesRequestOutcome, canDiscard, draftOf, gitNotesAccess, pastedResolve, pickRepo, sessionWorktreeRepo, wslResolveOffered } from '../renderer/components/GitPanel.js'
 import { GitRepoOverview, groupOverviewRepos, overviewBranchLabel, overviewStatus } from '../renderer/components/GitRepoOverview.js'
 import { UnsentText } from '../renderer/components/UnsentInput.js'
 import type { GitMarkedBarProps, GitPanelIpcClient } from '../renderer/components/GitPanel.js'
@@ -1600,4 +1600,31 @@ test('a redacted conversation stays inline with follow-up and retry while code a
   assert.match(html, /<button type="button" title="Ask a follow-up question about this line">Ask follow-up/)
   assert.match(html, /class="git-diff-note-retry" title="Retry this question/)
   assert.match(html, /disabled="" title="Code withheld">Regenerate/)
+})
+
+test('a Git tab asks a session for notes by the same rule docked and in its own window, on this computer and in WSL', () => {
+  // What a popped-out Git tab of a WSL workspace gets from main: a Linux session that can write notes.
+  assert.deepEqual(gitNotesAccess({ gitNotesReady: true }, 'Open a session in this workspace first'), { ready: true, unavailable: undefined })
+  assert.deepEqual(gitNotesAccess(null, 'Open a session in this workspace first'), { ready: false, unavailable: 'Open a session in this workspace first' })
+  assert.deepEqual(gitNotesAccess(null), { ready: false, unavailable: 'Open or resume a session in this workspace first.' })
+  assert.match(gitNotesAccess({ gitNotesReady: false })!.unavailable!, /cannot write Git notes/)
+  const codex = gitNotesAccess({ gitNotesReady: false, gitNotesRefused: true })
+  assert.equal(codex.ready, false)
+  assert.match(codex.unavailable!, /Codex did not accept/)
+  for (const answer of [gitNotesAccess(null), gitNotesAccess({ gitNotesReady: false }), codex]) assert.doesNotMatch(answer.unavailable!, /Return this tab/)
+})
+
+test('a WSL workspace offers the resolve request to Linux Copilot only, as a paste, and a cancelled confirmation is no error', () => {
+  assert.equal(wslResolveOffered(true, { taskBlocker: null }), true)
+  assert.equal(wslResolveOffered(true, { taskBlocker: null, manualOnly: false }), true)
+  assert.equal(wslResolveOffered(true, { taskBlocker: null, manualOnly: true }), false, 'Claude Code, Codex and Antigravity')
+  assert.equal(wslResolveOffered(true, { taskBlocker: 'This session is read-only.' }), false)
+  assert.equal(wslResolveOffered(false, { taskBlocker: null }), false)
+  assert.equal(wslResolveOffered(true, null), false)
+
+  assert.deepEqual(pastedResolve(true, true), { result: 'pasted', message: 'Review the request before sending.' })
+  assert.deepEqual(pastedResolve(undefined, false), { result: 'pasted', message: 'Review the request before sending.' })
+  // The tab's own window asks first. Cancel there is the person's choice.
+  assert.deepEqual(pastedResolve(false, true), { result: 'cancelled' })
+  assert.deepEqual(pastedResolve(false, false), { result: 'refused', message: 'The session could not receive the prompt.' })
 })

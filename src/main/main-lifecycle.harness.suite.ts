@@ -94,6 +94,10 @@ export interface Harness {
   /** Wait for every application log line written so far. */
   flushAppLog(): Promise<void>
   requestIn(tabId: string, name: string, ...args: unknown[]): Promise<any>
+  /** A request from the window a tool tab was moved to. */
+  requestTool(toolTabId: string, name: string, ...args: unknown[]): Promise<any>
+  /** Whether the Linux Git panel of a tool window still shows its repository through the same connection. */
+  wslGitSelection(holds: () => boolean): void
   configureMigration(busy: boolean, exclusive: boolean): void
   configureMigrationExport(service: MigrationService, path: string, senderDestroyed?: boolean): void
   reloadMigration(config: DesktopConfig): void
@@ -167,7 +171,7 @@ export interface Harness {
   createUnnamedAutomation(): Promise<DesktopState>
   /** `worktree`: the tab runs in that Linux worktree, as one Linux has just confirmed. */
   createWslCopilot(profileId: string, intent?: WslReviewIntent, worktree?: { path: string; name: string; branch: string | null }, browserProfileId?: string): Promise<string>
-  createWslCli(profileId: string, cli: SessionCli, intent?: WslReviewIntent, worktree?: { path: string; name: string; branch: string | null }): Promise<string>
+  createWslCli(profileId: string, cli: SessionCli, intent?: WslReviewIntent, worktree?: { path: string; name: string; branch: string | null }, browserProfileId?: string): Promise<string>
   connectWslMeeting(tabId: string, policy?: 'read-only' | 'delivery' | 'review'): import('./wsl-meeting.js').WslMeeting
   startInvitationHost(tabId: string, reserved: number): string
   mockChatReviewers(reply?: string): { root: string; op: string; turn?: import('./wsl-protocol.js').LinuxReviewTurn; code?: { head: string } }[]
@@ -1147,6 +1151,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           quitCalls: () => app.quitCalls,
           windowFor: (tabId) => tabId ? sessionWindows.get(tabId) : mainWindow,
           requestIn: (tabId, name, ...args) => ipcMain.invoke(name, { senderFrame: { url: shellUrl() }, sender: sessionWindows.get(tabId).webContents }, ...args),
+          requestTool: (toolTabId, name, ...args) => ipcMain.invoke(name, { senderFrame: { url: shellUrl() }, sender: toolWindows.window(toolTabId).webContents }, ...args),
+          wslGitSelection(holds) { wsl.gitSelection = () => holds; },
           configureMigration(busy, exclusive) { setMigrationService({ busy, exclusive }); },
           reloadMigration(config) { const previous = desktopConfig; setDesktopConfig(config); reconcileMigratedWorkspaces(previous); syncWorkspaceState(); },
           assertWslRepairIdle,

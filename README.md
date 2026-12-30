@@ -1513,6 +1513,7 @@ in Windows projects use their own shell settings.
   files. [Click a diff line](docs/git-panel.md#giving-context-to-copilot) to include it with your next Copilot CLI
   question. Other WSL CLIs use **Add to prompt** beside the selected line. In any of these sessions you can use
   **+** beside a line and **Add to prompt** to review your question and the code together before pressing Enter.
+  A Git tab in its own window asks first, then adds its text to the idle Linux prompt for you to send.
   Review repository settings, includes and hooks before approving them. Approvals are separate for each
   distribution and folder. **↶ Discard** restores tracked files to the index and moves untracked items into
   [Linux recovery storage](docs/git-panel.md#discarding-changes). Find your copies under

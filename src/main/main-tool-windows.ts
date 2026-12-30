@@ -15,12 +15,14 @@ import {
   GIT_BUSY_MESSAGE,
   isTerminalKind,
   toolWindowTabTitle,
+  type ToolTabKind,
 } from './tool-tabs.js'
 import {
   fitToolWindow,
   type ToolWindowBounds,
 } from './tool-window-placement.js'
 import { randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { writeFileAtomic } from './atomic-file.js'
 import { join } from 'node:path'
 import {
@@ -86,6 +88,7 @@ import {
   activateSessionTab,
   heldInput,
   inputTransitionPending,
+  wslReviewIntents,
 } from './main-session-names.js'
 import {
   desktopSendTurns,
@@ -98,6 +101,8 @@ import {
   notePromptInput,
 } from './main-prompt-input.js'
 import { refreshMenus } from './main-window-tray.js'
+import { linuxPromptAvailable } from './main-attachments.js'
+import { linuxToolTarget } from './linux-prompt-ready.js'
 
 export function sessionForTools(profileId: string, ownerId: string) {
   return tabsState.tabs.find(tab => tab.workspaceProfileId === profileId && (tab.browserProfileId ?? tab.id) === ownerId
@@ -162,9 +167,14 @@ function toolWindowTitle(profileId: string, tabId: string): string {
   return `${tab ? toolWindowTabTitle(tab, process.platform === 'win32') : 'Tab'} — Copilot CLI Desktop`
 }
 
-function toolPromptTarget(profileId: string, ownerId: string | undefined): DesktopSessionTab | undefined {
-  const eligible = tabsState.tabs.filter(tab => tab.workspaceProfileId === profileId && !tab.wslDistro && !tab.reviewer && !tab.tempReviewer
-    && tab.status === 'running' && managedTabs.has(tab.id))
+/**
+ * The session a tool's own window adds to. A Linux session is one only for a Git tab: a terminal has no prompt target in a
+ * WSL workspace, docked or not.
+ */
+function toolPromptTarget(profileId: string, ownerId: string | undefined, kind: ToolTabKind): DesktopSessionTab | undefined {
+  const distribution = desktopConfig.profiles.find(profile => profile.id === profileId)?.wsl?.name
+  const eligible = tabsState.tabs.filter(tab => tab.workspaceProfileId === profileId && (!tab.wslDistro || linuxToolTarget(kind, tab, distribution))
+    && !tab.reviewer && !tab.tempReviewer && tab.status === 'running' && managedTabs.has(tab.id))
   if (ownerId) return eligible.find(tab => tab.browserProfileId === ownerId)
   return eligible.find(tab => tab.id === tabsState.activeTabId)
     ?? eligible.find(tab => tab.id === lastFocusedWorkspaceTab.get(profileId)) ?? eligible[0]
@@ -182,22 +192,41 @@ export async function insertToolPrompt(entry: ToolWindowEntry<BrowserWindow>, re
   const refused = (message: string): ToolPromptResult => ({ result: 'refused', message })
   const { profileId, tabId: toolId, window } = entry
   const source = projectToolService?.detachedTab(profileId, toolId)
-  const target = source && toolPromptTarget(profileId, source.ownerId)
+  const target = source && toolPromptTarget(profileId, source.ownerId, source.kind)
   const session = target && managedTabs.get(target.id)?.session
   if (!source || !target || !session || target.id !== request.tabId) return refused('The target session changed. Check the session and try again.')
   const paste = taskPasteSequence(request.text)
   if (!paste.slice(6, -6).trim()) return refused('There is no text to add to the prompt.')
   const senderId = window.webContents.id
+  const current = (): boolean => {
+    const tab = projectToolService?.detachedTab(profileId, toolId)
+    return !window.isDestroyed() && toolWindows.window(toolId) === window && tab !== null && tab !== undefined
+      && tab.ownerId === source.ownerId && toolPromptTarget(profileId, tab.ownerId, tab.kind)?.id === target.id
+  }
+  if (target.wslDistro) {
+    // Linux Git lives in the WSL connection, not in the Git service of this computer, and has no resolver claim.
+    const selected = request.repoId && wsl.repoFolder(profileId, request.repoId) ? wsl.gitSelection(profileId, senderId, request.repoId) : null
+    if (!selected?.()) return refused('The Git repository is no longer available.')
+    if (request.resolve) return refused('Add the request to the prompt of a WSL session and send it yourself.')
+    const waiting = 'Wait for an idle Linux prompt in the intended conversation.'
+    if (!linuxPromptAvailable(target.id, session)) return refused(waiting)
+    return deliverPromptToSession(window, profileId, target.id, paste, current, write => {
+      if (!selected()) return refused('The Git repository changed during confirmation. Refresh and try again.')
+      if (!linuxPromptAvailable(target.id, session)) return refused(waiting)
+      // A paste Desktop makes is not the submission a pending review launch was waiting for.
+      wslReviewIntents.get(session)?.invalidate()
+      write()
+      return null
+    }, async () => {
+      // Bringing the session forward makes its CLI draw the screen again, and for a moment no prompt can be read.
+      for (const end = performance.now() + 1_000; !linuxPromptAvailable(target.id, session) && performance.now() < end;) await delay(50)
+    })
+  }
   const git = request.repoId ? gitServiceInstance() : null
   const repo = git && request.repoId ? git.promptRepo(senderId, profileId, request.repoId) : null
   if (entry.kind === 'git' && !repo) return refused('The Git repository is no longer available.')
   const blocker = request.resolve ? toolResolveBlocker(target) : null
   if (blocker) return refused(blocker)
-  const current = (): boolean => {
-    const tab = projectToolService?.detachedTab(profileId, toolId)
-    return !window.isDestroyed() && toolWindows.window(toolId) === window && tab !== null && tab !== undefined
-      && tab.ownerId === source.ownerId && toolPromptTarget(profileId, tab.ownerId)?.id === target.id
-  }
   return deliverPromptToSession(window, profileId, target.id, paste, current, write => {
     if (git && repo && request.repoId) {
       const live = git.promptRepo(senderId, profileId, request.repoId)
@@ -231,11 +260,11 @@ export async function saveBrowserRecording(window: BaseWindow, name: string, jso
 /**
  * Put text from a tool's own window into a session's prompt box, unsent: after the person confirms in that window, and
  * once the session's window accepts it. `current` says whether the tool and what it pastes for still hold, and is asked
- * again at each step; `accept` may refuse at the last moment, and otherwise calls `write` once. One confirmation at a time
- * per window.
+ * again at each step; `accept` may refuse at the last moment, and otherwise calls `write` once. `shown`, if given, is
+ * awaited once the session is in front and before its window is asked. One confirmation at a time per window.
  */
 export async function deliverPromptToSession(window: BaseWindow, profileId: string, targetId: string, paste: string, current: () => boolean,
-  accept: (write: () => void) => ToolPromptResult | null): Promise<ToolPromptResult> {
+  accept: (write: () => void) => ToolPromptResult | null, shown?: () => Promise<void>): Promise<ToolPromptResult> {
   const refused = (message: string): ToolPromptResult => ({ result: 'refused', message })
   const target = tabsState.tabs.find(tab => tab.id === targetId)
   const session = target && managedTabs.get(target.id)?.session
@@ -257,6 +286,10 @@ export async function deliverPromptToSession(window: BaseWindow, profileId: stri
     const destination = terminalWindow(target.id)
     if (!destination || destination.isDestroyed()) return refused('The target session window is unavailable.')
     if (!sessionWindows.has(target.id)) selectSessionInMain(target.id)
+    if (shown) {
+      await shown()
+      if (!live() || destination.isDestroyed()) return refused('The tool or its target session changed during confirmation.')
+    }
     const recipient = destination.webContents
     const id = randomUUID()
     return await new Promise<ToolPromptResult>(resolve => {
@@ -322,7 +355,7 @@ export function toolWindowState(sender: Electron.WebContents): Record<string, un
   const profile = desktopConfig.profiles.find(item => item.id === entry.profileId)
   const sessions = tabsState.tabs.filter(item => item.workspaceProfileId === entry.profileId)
   const owner = tab.ownerId ? sessions.find(item => item.browserProfileId === tab.ownerId) : undefined
-  const target = (tab.kind === 'git' || isTerminalKind(tab.kind)) && toolPromptTarget(entry.profileId, tab.ownerId)
+  const target = (tab.kind === 'git' || isTerminalKind(tab.kind)) && toolPromptTarget(entry.profileId, tab.ownerId, tab.kind)
   return {
     profileId: entry.profileId, tab, folder: profile?.wsl?.root ?? profile?.path ?? null, wsl: !!profile?.wsl, general: Boolean(profile?.general),
     worktreeSessions: sessions.flatMap(item => {
@@ -332,7 +365,10 @@ export function toolWindowState(sender: Electron.WebContents): Record<string, un
     sessionWorktreePath: (profile?.wsl ? owner?.wslWorktree?.path : owner?.worktree?.path ?? owner?.launchWorktreePath) ?? null,
     ownerTitle: owner?.title ?? null,
     promptTarget: target ? { id: target.id, title: target.title, cwd: (profile?.wsl ? target.wslWorktree?.path ?? profile.wsl.root : target.sessionCwd) ?? profile?.path ?? null,
-      taskBlocker: toolResolveBlocker(target), gitNotesReady: projectToolService?.hasGitNotesBridge(target.id) ?? false } : null,
+      taskBlocker: toolResolveBlocker(target), gitNotesReady: projectToolService?.hasGitNotesBridge(target.id) ?? false,
+      // What the docked panel knows about a Linux session: only Linux Copilot gets the resolve bar.
+      ...(target.wslDistro && { manualOnly: !!target.cli,
+        gitNotesRefused: target.cli === 'codex' && (projectToolService?.codexTerminalShellOnly(target.id) ?? false) }) } : null,
   }
 }
 export function notifyToolWindows(): void {

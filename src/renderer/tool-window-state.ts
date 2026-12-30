@@ -13,7 +13,11 @@ export interface ToolWindowState {
   sessionWorktreePath: string | null
   /** The session the tab belongs to, or null for a workspace tab. */
   ownerTitle: string | null
-  promptTarget: { id: string; title: string; cwd: string | null; taskBlocker: string | null; gitNotesReady?: boolean } | null
+  promptTarget: { id: string; title: string; cwd: string | null; taskBlocker: string | null; gitNotesReady?: boolean
+    /** A Linux session of a CLI other than Copilot: it gets no resolve bar. */
+    manualOnly?: boolean
+    /** A Linux Codex that did not accept Desktop's session tools. */
+    gitNotesRefused?: boolean } | null
 }
 
 export interface ToolPromptInsert { tabId: string; text: string; repoId?: string; resolve?: true }

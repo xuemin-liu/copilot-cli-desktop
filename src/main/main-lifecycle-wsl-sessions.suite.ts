@@ -278,6 +278,97 @@ for (const cli of ['copilot', 'codex'] as const) test('WSL File quotes verify th
   }
 }))
 
+for (const cli of ['copilot', 'codex'] as const) test('a Git tab in its own window adds to the prompt of its WSL ' + cli + ' session, unsent and only at an idle Linux prompt', async () => fixture(async h => {
+  const location = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }
+  const project = createWorkspaceProfile(location, 'default', 'continue')
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  h.stubWsl((_id, request) => { throw new Error('Unexpected operation ' + request.op) }, path => path)
+  // A session owns its Git tab by this id, as every tab the app creates does.
+  const id = await h.createWslCli(project.id, cli, undefined, undefined, randomUUID())
+  const spawn = h.spawns[0]!
+  const line = '─'.repeat(32)
+  const prompt = '\x1b[?2004h\x1b[2J\x1b[H' + (cli === 'copilot' ? [line, '❯', line, '← open sidebar · Interactive · Manual Approval · / commands']
+    : [line, '›', line, '? for shortcuts']).join('\r\n')
+  spawn.emitData(prompt)
+  const activity = async () => (await h.request('desktop:get-state')).tabs.find(tab => tab.id === id)?.screenActivity
+  await waitFor(activity, value => value === 'idle', cli + ' idle')
+  h.notesRepo(id, location.root)
+  let selected = true
+  h.wslGitSelection(() => selected)
+  const action = (request: unknown) => h.request<{ projects: { tabs: { id: string; kind: string }[] }[] }>('desktop:tools-action', project.id, request)
+  const tools = await action({ type: 'add', kind: 'git' })
+  const git = tools.projects[0]!.tabs.find(tab => tab.kind === 'git')!.id
+  await action({ type: 'pop-out', id: git })
+  const state = await h.requestTool(git, 'desktop:tool-window-state')
+  assert.deepEqual([state.wsl, state.promptTarget?.id, state.promptTarget?.manualOnly, state.promptTarget?.gitNotesRefused], [true, id, cli !== 'copilot', false])
+  const insert = (request: Record<string, unknown> = {}) => h.requestTool(git, 'desktop:tool-prompt-insert', { tabId: id, text: 'Look at src/a.ts', repoId: 'repo-1', ...request })
+  /** The session's window takes the request as soon as main sends it. The test window records only the request's id. */
+  Object.assign(h.windowFor().webContents, { isLoading: () => false })
+  const accepting = () => {
+    const window = h.windowFor()
+    const seen = window.messages.length
+    return waitFor(() => window.messages.slice(seen).find(message => message.channel === 'desktop:tool-prompt-request'), Boolean, 'request to the session window')
+      .then(message => h.request<boolean>('desktop:tool-prompt-accept', message!.payload, id))
+  }
+  await pause(350)
+
+  // Cancel types nothing.
+  const cancelled = h.answerMessageBoxes(0)
+  assert.deepEqual(await insert(), { result: 'cancelled' })
+  assert.equal(cancelled[0]?.title, 'Add to session prompt')
+  // WSL has no resolver claim, and the repository must be the one this window shows through an open connection.
+  const never = h.answerMessageBoxes(1)
+  assert.match((await insert({ resolve: true })).message, /send it yourself/)
+  selected = false
+  assert.match((await insert()).message, /no longer available/)
+  selected = true
+  // A CLI that is working has no prompt to paste into.
+  spawn.emitData('\x1b[2J\x1b[H' + (cli === 'copilot' ? '● Thinking (Esc to cancel · 1.2 KiB)' : '• Working (3s • esc to interrupt)'))
+  await waitFor(activity, value => value !== 'idle', cli + ' working')
+  assert.match((await insert()).message, /Wait for an idle Linux prompt/)
+  assert.equal(never.length, 0, 'refused before any confirmation')
+  spawn.emitData(prompt)
+  await waitFor(activity, value => value === 'idle', cli + ' idle again')
+  await pause(350)
+  assert.deepEqual(spawn.written, [])
+
+  // The repository leaves the panel while the person decides.
+  h.answerMessageBoxes(1, () => { selected = false })
+  const left = accepting()
+  assert.match((await insert()).message, /Git repository changed during confirmation/)
+  assert.equal(await left, false)
+  selected = true
+  // The CLI starts working while the person decides.
+  h.answerMessageBoxes(1, () => { spawn.emitData('\x1b[2J\x1b[H' + (cli === 'copilot' ? '● Thinking (Esc to cancel · 1.2 KiB)' : '• Working (3s • esc to interrupt)')) })
+  const busy = accepting()
+  assert.match((await insert()).message, /Wait for an idle Linux prompt/)
+  assert.equal(await busy, false)
+  assert.deepEqual(spawn.written, [])
+  await waitFor(activity, value => value !== 'idle', cli + ' seen working')
+  spawn.emitData(prompt)
+  await waitFor(activity, value => value === 'idle', cli + ' idle for the paste')
+  await pause(350)
+
+  h.answerMessageBoxes(1)
+  const accepted = accepting()
+  assert.deepEqual(await insert(), { result: 'pasted' })
+  assert.equal(await accepted, true)
+  assert.deepEqual(spawn.written, ['\x1b[200~Look at src/a.ts\x1b[201~'], 'pasted once, with no Enter')
+
+  // With another session in front, its own session is brought forward first, and only that one is typed into.
+  const other = await h.createWslCli(project.id, cli, undefined, undefined, randomUUID())
+  assert.equal((await h.request('desktop:activate-tab', other)).activeTabId, other)
+  h.answerMessageBoxes(1)
+  const forward = accepting()
+  assert.deepEqual(await insert({ text: 'Second' }), { result: 'pasted' })
+  assert.equal(await forward, true)
+  assert.equal((await h.request('desktop:get-state')).activeTabId, id)
+  assert.deepEqual(spawn.written.slice(1), ['\x1b[200~Second\x1b[201~'])
+  assert.deepEqual(h.spawns[1]!.written, [])
+}))
+
 test('WSL Files follows the selected checkout and rejects stale listings and opens without falling back', async () => fixture(async h => {
   const location = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }
   const project = createWorkspaceProfile(location, 'default', 'continue')

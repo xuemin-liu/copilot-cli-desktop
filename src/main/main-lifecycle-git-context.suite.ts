@@ -126,6 +126,22 @@ for (const where of ['host', 'wsl'] as const) {
     }
   }
 
+  if (where === 'wsl') test('a Git tab in its own window gets the notes request of a WSL Copilot session to paste, and nothing is typed', async () => fixture(async (h, directory) => {
+    const { id, spawn, report, line } = await notesPanel(h, directory)
+    const noteId = await h.seedNote(id, report.profileId)
+    const own = await ownGitWindow(h, report)
+    const outcome = await own<GitNotesRequestOutcome>('desktop:git-notes-request', report, id)
+    assert.deepEqual([outcome.result, outcome.result === 'paste' && outcome.reason], ['paste', 'detached'])
+    assert.ok(outcome.result === 'paste' && outcome.prompt.includes('/home/u/repo') && outcome.prompt.includes('src/a.ts'))
+    // A follow-up on an AI Note is pasted too, once Desktop knows which Linux conversation it is.
+    const followUp = () => own<GitNoteAskOutcome>('desktop:git-notes-ask', { ...line, target: { kind: 'note', noteId, manual: true }, question: 'And why?' })
+    const pasted = await followUp()
+    assert.ok(pasted.result === 'paste' && pasted.prompt.includes('And why?'), JSON.stringify(pasted))
+    h.updateSessionId(id, null)
+    assert.match((await followUp() as { message: string }).message, /Use a docked Git panel/)
+    assert.deepEqual(spawn.written, [])
+  }))
+
   if (where === 'host') for (const [action, scenario] of [
     ['Resolve with Copilot', 'sent'],
     ['Resolve with Copilot', 'busy'],
@@ -945,8 +961,10 @@ async function otherCliPanel(h: Harness, directory: string, where: 'host' | 'wsl
   return { id, spawn, report, folder, draw, idle, redraw, working, reach, echo, typed,
     write: (data: string) => h.request('desktop:write-tab', id, data),
     approval: async () => { spawn.emitData('\x1b[2J\x1b[HAllow this command?\r\n❯ 1. Yes\r\n2. No'); await reach('approval-needed') },
-    ask: (target: unknown, question: string, fix?: true) => h.request<GitNoteAskOutcome>('desktop:git-notes-ask', { ...report, tabId: id, target, question,
-      diffHash: createHash('sha256').update(['text', '0', diff].join('\0')).digest('hex'), ...(fix && { fix }) }),
+    /** `from` asks as another window does, such as the one the Git tab was moved to. */
+    ask: (target: unknown, question: string, fix?: true, from: <T>(name: string, ...args: unknown[]) => Promise<T> = (name, ...args) => h.request(name as never, ...args as never[])) =>
+      from<GitNoteAskOutcome>('desktop:git-notes-ask', { ...report, tabId: id, target, question,
+        diffHash: createHash('sha256').update(['text', '0', diff].join('\0')).digest('hex'), ...(fix && { fix }) }),
     notes: async () => (await h.request<GitDiffNotesFileView>('desktop:git-notes-get', report.profileId, report.repoId, report.path, false, false)).notes }
 }
 
@@ -968,7 +986,29 @@ for (const cli of OTHER_CLIS) test('WSL ' + cli + ' gets Add notes sent, also af
   }
 }))
 
+/** Move the panel's Git tab to its own window, which then shows the same diff. */
+async function ownGitWindow(h: Harness, report: { profileId: string; toolTabId: string }): Promise<<T>(name: string, ...args: unknown[]) => Promise<T>> {
+  await h.request('desktop:tools-action', report.profileId, { type: 'pop-out', id: report.toolTabId })
+  await h.requestTool(report.toolTabId, 'desktop:git-diff-context', report)
+  return (name, ...args) => h.requestTool(report.toolTabId, name, ...args)
+}
+
 const newLine = { kind: 'line', side: 'new', line: 1, text: '+new' }
+test('a Git tab in its own window gets the notes request and a follow-up of a WSL claude session to paste, and nothing is typed', async () => fixture(async (h, directory) => {
+  const panel = await otherCliPanel(h, directory, 'wsl', 'claude')
+  await panel.idle()
+  const noteId = await h.seedNote(panel.id, panel.report.profileId)
+  const own = await ownGitWindow(h, panel.report)
+  const outcome = await own<GitNotesRequestOutcome>('desktop:git-notes-request', panel.report, panel.id)
+  assert.deepEqual([outcome.result, outcome.result === 'paste' && outcome.reason], ['paste', 'detached'])
+  assert.ok(outcome.result === 'paste' && outcome.prompt.includes(panel.folder) && outcome.prompt.includes('src/a.ts'))
+  // A question on a line is still asked from the docked panel only. A follow-up on a note can be pasted.
+  assert.match((await panel.ask(newLine, 'And this?', undefined, own) as { message: string }).message, /Use a docked Git panel/)
+  const followUp = await panel.ask({ kind: 'note', noteId, manual: true }, 'And why?', undefined, own)
+  assert.ok(followUp.result === 'paste' && followUp.prompt.includes('And why?'), JSON.stringify(followUp))
+  assert.deepEqual(panel.spawn.written, [])
+}))
+
 for (const where of ['host', 'wsl'] as const) for (const cli of OTHER_CLIS) {
   test(`${where} ${cli} answers questions about lines and notes, first thing in a new session`, async () => fixture(async (h, directory) => {
     const { id, spawn, report, idle, redraw, working, echo, typed, ask, notes, write, approval } = await otherCliPanel(h, directory, where, cli)
