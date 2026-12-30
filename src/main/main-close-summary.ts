@@ -13,7 +13,10 @@ import { randomUUID } from 'node:crypto'
 import { wslLaunchIds } from './wsl-session.js'
 import { wslKey } from './wsl-location.js'
 import { AutomaticSessionTitle } from './session-auto-title.js'
-import { validSavedTitle, validSessionTitle } from './session-title.js'
+import {
+  validSavedTitle,
+  validSessionTitle,
+} from './session-title.js'
 import {
   type CloseSummaryPreview,
   generateCloseSummary,
