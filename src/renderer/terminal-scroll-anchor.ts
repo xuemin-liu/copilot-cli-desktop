@@ -451,8 +451,9 @@ export function installScrollAnchor(terminal: Terminal, environment: Partial<Scr
     }
     const width = Math.max(2, cols)
     const height = Math.max(1, rows)
-    if (held && normal() && width >= terminal.cols && height < terminal.rows && Number.isInteger(cols) && Number.isInteger(rows)) {
-      // xterm drops rows below the cursor first, then trims excess history before widening.
+    const narrowsWithReflow = reflows && width < terminal.cols
+    if (held && normal() && !narrowsWithReflow && height < terminal.rows && Number.isInteger(cols) && Number.isInteger(rows)) {
+      // xterm drops rows below the cursor first, then trims excess history even without reflow.
       // Move the marker before that trim can dispose it, even on the cursor line.
       const end = Math.min(buffer.length, buffer.baseY + Math.max(buffer.cursorY + 1, height))
       const trim = end - (options.scrollback ?? 1000) - height
@@ -466,7 +467,7 @@ export function installScrollAnchor(terminal: Terminal, environment: Partial<Scr
         } else releaseHeld()
       }
     }
-    const prior = held && normal() && reflows && width < terminal.cols
+    const prior = held && normal() && narrowsWithReflow
       ? beforeNarrowing(terminal, held.marker.line, held.offset, width, height)
       : null
     // xterm also leaves the cursor line in physical rows on widening. Its old cell offset

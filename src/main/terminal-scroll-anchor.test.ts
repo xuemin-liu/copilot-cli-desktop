@@ -97,17 +97,18 @@ for (const [name, output, top, sizes, expected, text] of [
   })
 }
 
-for (const mode of ['normal', 'windowsMode', 'older ConPTY'] as const) {
-  for (const top of [1, 5]) {
-    test(`shortening a full buffer clamps only lost rows (${mode}, row ${top})`, async t => {
+for (const mode of ['normal', 'windowsMode', 'older ConPTY', 'winpty'] as const) {
+  for (const [top, cols] of [[1, 20], [5, 20], [1, 15], [5, 15]] as const) {
+    test(`shortening a full buffer clamps only lost rows (${mode}, ${cols} columns, row ${top})`, async t => {
       const clock = manualFrames()
       const { term, write, view, first } = setup(t, { cols: 20, rows: 6, scrollback: 10, clock })
       if (mode === 'windowsMode') term.options.windowsMode = true
       if (mode === 'older ConPTY') term.options.windowsPty = { backend: 'conpty', buildNumber: 19045 }
+      if (mode === 'winpty') term.options.windowsPty = { backend: 'winpty', buildNumber: 22621 }
       await write(Array.from({ length: 16 }, (_, i) => `row ${i}`).join('\r\n'))
       term.scrollToLine(top)
       assert.equal(first(), `row ${top}`)
-      term.resize(20, 3)
+      term.resize(cols, 3)
       assert.equal(view().top, Math.max(0, top - 3))
       clock.advance()
       assert.equal(first(), `row ${Math.max(3, top)}`)
