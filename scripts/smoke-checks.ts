@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { findPosixExecutable } from '../src/main/posix-executables.js'
 import { ownedProcessIds } from '../src/main/process-tree.js'
+import { enrollDescendants, windowsProcessInventory } from '../src/main/windows-process-watchdog.js'
 import type { PtySession, PtySessionExit } from '../src/main/pty-session.js'
 import { defaultExecFile, type ExecFileFn, resolveCopilotBinary } from '../src/main/resolve-copilot.js'
 import { checkEnvironment } from './check-conversation.js'
@@ -50,9 +51,11 @@ export async function resolveSmokeCli(env: NodeJS.ProcessEnv, cwd: string, allow
     }
     return exec(file, args, { ...options, cwd: options.cwd ?? cwd })
   }
-  const resolved = await resolveCopilotBinary(env, probe, platform, undefined, undefined,
-    (name, paths) => !allowWrapper && name === 'gh' ? Promise.resolve(null) : find(name, paths))
-  return resolved.version && (allowWrapper || resolved.kind === 'direct') ? resolved : null
+  try {
+    const resolved = await resolveCopilotBinary(env, probe, platform, undefined, undefined,
+      (name, paths) => !allowWrapper && name === 'gh' ? Promise.resolve(null) : find(name, paths))
+    return resolved.version && (allowWrapper || resolved.kind === 'direct') ? resolved : null
+  } catch { throw new SmokeFailure('CLI discovery failed.') }
 }
 
 export async function controllerPreflight(statePath: string, discover: () => Promise<boolean>): Promise<string> {
@@ -78,48 +81,90 @@ function alive(pid: number): boolean {
   }
 }
 
-async function bounded<T>(task: Promise<T>, ms: number, label: string): Promise<T> {
+async function bounded(task: Promise<void>, ms: number, stage: 'startup' | 'shutdown'): Promise<void> {
   let timer: NodeJS.Timeout | undefined
   try {
     const limit = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new SmokeFailure(label)), ms)
+      timer = setTimeout(() => reject(new SmokeFailure('CLI ' + stage + ' timed out.')), ms)
     })
-    return await Promise.race([task, limit])
+    await Promise.race([task, limit])
+  } catch (error) {
+    if (error instanceof SmokeFailure) throw error
+    throw new SmokeFailure('CLI ' + stage + ' failed.')
   } finally { clearTimeout(timer) }
 }
 
+// Use the same numerical inventory as the Windows PTY watchdog. This also works in a new
+// profile without starting PowerShell or depending on its CIM provider.
+export function windowsTerminalTree(pid: number, inventory = windowsProcessInventory()): Set<number> {
+  const tree = new Set<number>()
+  for (const children of inventory.values()) {
+    const root = children.find(entry => entry.pid === pid)
+    if (!root) continue
+    tree.add(pid)
+    enrollDescendants(root, () => true, () => inventory, child => {
+      if (tree.has(child.pid)) return false
+      tree.add(child.pid)
+      return true
+    })
+    break
+  }
+  return tree
+}
+
+async function terminalTree(pid: number) {
+  return process.platform === 'win32' ? windowsTerminalTree(pid) : ownedProcessIds(pid)
+}
+
 export async function checkTerminal(session: Terminal, strict: boolean, {
-  launchMs = 30_000, promptMs = 60_000, sampleMs = 2_000, stopMs = 15_000,
-  snapshot = ownedProcessIds, running = alive,
+  launchMs = 30_000, promptMs = 60_000, redrawMs = 3_000, sampleMs = 2_000, stopMs = 15_000,
+  snapshot = terminalTree, running = alive,
 } = {}): Promise<void> {
   let exited = false, expected = false
   session.once('exit', (event: PtySessionExit) => { exited = true; expected = event.expected })
-  let pid: number | null = null
-  let tree = new Set<number>()
-  let ready = false
+  const tree = new Set<number>()
+  let started = false, ready = false
   try {
-    await bounded(session.start(), launchMs, 'CLI startup timed out.')
-    pid = session.processId
+    await bounded(session.start(), launchMs, 'startup')
+    const pid = session.processId
     if (exited || pid === null || pid <= 1) throw new SmokeFailure('CLI exited during startup.')
-    if (strict) {
-      const end = performance.now() + promptMs
-      while (!exited && session.idleCopilotPrompt !== 'empty') {
-        if (performance.now() >= end) throw new SmokeFailure('No idle Copilot prompt.')
-        await delay(100)
+    started = true
+    const checkLive = () => {
+      if (exited || session.processId !== pid || !running(pid)) throw new SmokeFailure('CLI exited before shutdown.')
+    }
+    const waitForPrompt = async (end: number, message: string) => {
+      while (session.idleCopilotPrompt !== 'empty') {
+        checkLive()
+        if (performance.now() >= end) throw new SmokeFailure(message)
+        await delay(50)
       }
-    } else await delay(sampleMs)
-    if (exited) throw new SmokeFailure('CLI exited before shutdown.')
-    tree = await snapshot(pid)
-    if (!tree.has(pid)) throw new SmokeFailure('Cannot verify the CLI process tree.')
+    }
+    const deadline = performance.now() + promptMs
+    if (strict) await waitForPrompt(deadline, 'No idle Copilot prompt.')
+    else await delay(sampleMs)
+    let settleBy: number | undefined
+    for (;;) {
+      checkLive()
+      let current: Set<number>
+      try { current = await snapshot(pid) }
+      catch { throw new SmokeFailure('Cannot read the CLI process tree.') }
+      checkLive()
+      if (!current.has(pid)) throw new SmokeFailure('Cannot verify the CLI process tree.')
+      for (const child of current) tree.add(child)
+      if (!strict || session.idleCopilotPrompt === 'empty') break
+      // The idle banner can repaint while taking the snapshot. Give even a cold start
+      // one grace period, and include children started during a repaint in the next pass.
+      settleBy ??= Math.max(deadline, performance.now() + redrawMs)
+      await waitForPrompt(settleBy, 'Lost the idle Copilot prompt.')
+    }
     // On Windows node-pty can deliver the exit a second late and then label it expected.
     // Check the OS immediately before stop, with no asynchronous work in between.
-    if (exited || session.processId !== pid || !running(pid)) throw new SmokeFailure('CLI exited before shutdown.')
-    if (strict && session.idleCopilotPrompt !== 'empty') throw new SmokeFailure('Lost the idle Copilot prompt.')
+    checkLive()
     ready = true
   } finally {
-    if (!pid) session.cancelStart()
+    if (!started) session.cancelStart()
     try {
-      await bounded(session.stop(), stopMs, 'CLI shutdown timed out.')
+      await bounded(session.stop(), stopMs, 'shutdown')
     } catch (error) {
       if (ready) throw error
     }

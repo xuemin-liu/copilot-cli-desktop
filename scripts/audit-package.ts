@@ -1,25 +1,25 @@
-import { existsSync, readdirSync, statSync } from 'node:fs'
-import { basename, join, resolve } from 'node:path'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
 import { extractFile, listPackage } from '@electron/asar'
 import { FuseState, FuseV1Options, getCurrentFuseWire } from '@electron/fuses'
+import { checkMacPty, macBundles } from './mac-pty-audit.js'
 
-/**
- * Where electron-builder leaves the unpacked app on each platform: `win-unpacked` and `linux-unpacked` hold the executable
- * and a `resources` folder; on macOS it is `mac*` / `<name>.app`, with `Contents/Resources` and `Contents/MacOS/<name>`.
- */
-function defaultRoot(): string {
-  if (process.platform === 'win32') return 'release/win-unpacked'
-  if (process.platform === 'linux') return 'release/linux-unpacked'
-  for (const folder of ['mac-arm64', 'mac', 'mac-universal']) {
-    const directory = join('release', folder)
-    if (!existsSync(directory)) continue
-    const app = readdirSync(directory).find((entry) => entry.endsWith('.app'))
-    if (app) return join(directory, app)
-  }
-  throw new Error('No packaged macOS application was found under release/')
+function defaultRoots(): string[] {
+  if (process.platform === 'win32') return ['release/win-unpacked']
+  if (process.platform === 'linux') return ['release/linux-unpacked']
+  return macBundles(JSON.parse(readFileSync('package.json', 'utf8')).build)
 }
 
-const unpackedRoot = resolve(process.argv[2] ?? defaultRoot())
+const roots = process.argv[2] ? [process.argv[2]] : defaultRoots()
+for (const root of roots) {
+  const app = resolve(root)
+  if (!app.endsWith('.app')) continue
+  checkMacPty(app)
+  console.log('Packaged macOS terminal helpers verified in ' + (process.argv[2] ? 'the supplied app' : basename(dirname(app))))
+}
+
+// Keep the existing host runtime checks on the primary package.
+const unpackedRoot = resolve(roots[0]!)
 const macApp = unpackedRoot.endsWith('.app')
 const resourcesRoot = macApp ? join(unpackedRoot, 'Contents', 'Resources') : join(unpackedRoot, 'resources')
 const asarPath = join(resourcesRoot, 'app.asar')

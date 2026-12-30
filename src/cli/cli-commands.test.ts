@@ -9,7 +9,7 @@ import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { checkTerminal, controllerPreflight, describeFailure, inSmokeWorkspace, resolveSmokeCli } from '../../scripts/smoke-checks.js'
+import { checkTerminal, controllerPreflight, describeFailure, inSmokeWorkspace, resolveSmokeCli, windowsTerminalTree } from '../../scripts/smoke-checks.js'
 import type { ExecFileFn } from '../main/resolve-copilot.js'
 import { sendControl } from './control-client.js'
 import { acquireControllerLock, getCliPaths, readDaemonState } from './runtime-state.js'
@@ -281,35 +281,63 @@ test('CLI smoke fails on profile cleanup errors and keeps the original failure',
   assert.equal(describeFailure(new Error('private path')), 'Check failed.')
 })
 
+test('CLI smoke includes live Windows descendants and ignores children older than their parent', () => {
+  const rows = new Map([
+    [1, [{ pid: 10, created: 5n }]],
+    [10, [{ pid: 11, created: 6n }, { pid: 12, created: 1n }]],
+    [11, [{ pid: 13, created: 7n }]],
+  ])
+  assert.deepEqual(windowsTerminalTree(10, rows), new Set([10, 11, 13]))
+  assert.deepEqual(windowsTerminalTree(2, rows), new Set())
+})
+
 test('CLI smoke checks the prompt, OS process, exit notification, descendants and bounded shutdown separately', async () => {
-  const check = (mode: string) => {
+  const check = async (mode: string) => {
+    let snapshots = 0
     let live = true
     const stuck = new Promise<void>(() => {})
     const session = Object.assign(new EventEmitter(), {
       processId: 123 as number | null,
       idleCopilotPrompt: mode === 'no prompt' ? null : 'empty' as const,
       async start() {
+        if (mode === 'start failed') throw new Error('private startup details')
         if (mode === 'pending') return stuck
         if (mode === 'early') session.emit('exit', { expected: false, exitCode: 9 })
       },
       cancelStart() { live = false },
       async stop() {
+        if (mode === 'stop failed') throw new Error('private shutdown details')
         if (mode === 'pending' || mode === 'hung') return stuck
         live = false
         this.processId = null
         if (mode !== 'silent') session.emit('exit', { expected: mode !== 'unexpected', exitCode: 1 })
       },
     })
-    return checkTerminal(session, true, {
-      launchMs: 50, promptMs: 0, stopMs: 50,
+    await checkTerminal(session, true, {
+      launchMs: 50, promptMs: 0, redrawMs: mode === 'lost' ? 0 : 500, stopMs: 50,
       snapshot: async pid => {
+        snapshots++
         if (mode === 'died after prompt') live = false
+        if (snapshots === 1 && ['repaint', 'lost', 'interrupted', 'new child', 'old child'].includes(mode)) {
+          session.idleCopilotPrompt = null
+          if (mode === 'interrupted') live = false
+          else if (mode !== 'lost') setImmediate(() => { session.idleCopilotPrompt = 'empty' })
+        }
+        if (snapshots === 2) return new Set([pid, 789])
         return mode === 'unknown tree' ? new Set() : new Set([pid, 456])
       },
-      running: pid => live || pid === 456 && mode === 'survivor',
+      running: pid => live || pid === 456 && ['survivor', 'old child'].includes(mode) || pid === 789 && mode === 'new child',
     })
+    assert.equal(snapshots, mode === 'repaint' ? 2 : 1)
   }
   await check('normal')
+  await check('repaint') // The first prompt met the deadline with no budget left.
+  await assert.rejects(check('lost'), /Lost the idle/)
+  await assert.rejects(check('interrupted'), /exited before shutdown/)
+  await assert.rejects(check('new child'), /remained/)
+  await assert.rejects(check('old child'), /remained/)
+  await assert.rejects(check('start failed'), { message: 'CLI startup failed.' })
+  await assert.rejects(check('stop failed'), { message: 'CLI shutdown failed.' })
   await assert.rejects(check('early'), /exited during startup/)
   await assert.rejects(check('pending'), /startup timed out/)
   await assert.rejects(check('no prompt'), /No idle/)
@@ -351,15 +379,16 @@ test('CLI smoke scripts report missing CLIs, reject unknown options and catch an
       if (process.argv.includes('--version')) console.log('1.0.129')
       else {
         console.log('private-output')
-        setTimeout(() => process.exit(9), 1500)
+        process.exit(9)
       }
     `
     if (process.platform === 'win32') await writeFile(join(bin, 'node_modules', '@github', 'copilot', 'index.mjs'), source)
     else await writeFile(join(bin, 'copilot'), '#!/usr/bin/env node\n' + source)
     const path = [bin, dirname(process.execPath)].join(delimiter)
     assert.match(await runScript('cli-smoke', [], 0, path), /Direct CLI available/)
-    assert.match(await runScript('smoke', [], 1, path), /exited before shutdown|Cannot verify the CLI process tree/)
-    assert.match(await runScript('smoke', ['--require-cli'], 1, path), /exited before shutdown/)
+    const early = /CLI exited (?:during startup|before shutdown)/
+    assert.match(await runScript('smoke', [], 1, path), early)
+    assert.match(await runScript('smoke', ['--require-cli'], 1, path), early)
   })
 })
 
