@@ -95,11 +95,79 @@ test('a confirmed bare fixture clones once for each equivalent address, ignoring
   }
 })
 
+test('the isolated checkout keeps line endings, long paths and protected directory settings', { skip }, async t => {
+  const f = (await createGitFixture())!
+  t.after(() => f.cleanup())
+  const repo = f.repo('source')
+  const long = 'directory/'.repeat(29) + 'long.txt'
+  const blob = f.plain(repo, 'rev-parse', 'HEAD:a.txt').trim()
+  // Build the long path in the index, even on Windows systems with a short path limit.
+  f.plain(repo, 'update-index', '--add', '--cacheinfo', '100644,' + blob + ',' + long)
+  f.plain(repo, 'commit', '-qm', 'long path')
+  f.plain(f.root, 'config', '--global', 'core.longpaths', 'true')
+  for (const auto of [true, false]) {
+    const { host, run, target } = setup(t)
+    const bare = join(f.root, 'bare-' + auto + '.git')
+    const eol = process.platform === 'win32' ? 'lf' : 'crlf'
+    if (!auto) {
+      f.plain(f.root, 'config', '--global', 'core.autocrlf', 'false')
+      writeFileSync(join(repo, '.gitattributes'), '*.txt text\n')
+      f.plain(repo, 'add', '.gitattributes')
+      f.plain(repo, 'commit', '-qm', 'use core.eol')
+      f.plain(f.root, 'config', '--global', 'core.eol', eol)
+    }
+    f.plain(f.root, 'clone', '--bare', repo, bare)
+    f.plain(f.root, 'config', '--global', 'core.autocrlf', String(auto))
+    f.plain(f.root, 'config', '--global', 'safe.directory', shellPath(target))
+    const writes: (readonly string[])[] = []
+    host.git = async () => ({ run: async options => {
+      if (options.kind === 'write') writes.push(options.args)
+      const result = await f.runner.run(localClone(options, address, bare))
+      // Never promote a repository-local setting to command-line trust.
+      if (options.kind === 'network') f.plain(target, 'config', '--local', 'safe.directory', '*')
+      return result
+    } })
+    const result = await run()
+    assert.equal(result.status, 'added', JSON.stringify(result))
+    const expected = auto || eol === 'crlf' ? 'one\r\n' : 'one\n'
+    assert.equal(readFileSync(join(target, 'a.txt'), 'utf8'), expected)
+    assert.equal(readFileSync(join(target, long), 'utf8'), expected)
+    assert.equal(writes.length, 2)
+    for (const args of writes) {
+      assert.ok(args.includes('core.longpaths=true'))
+      assert.ok(args.includes('safe.directory=' + shellPath(target)))
+      assert.ok(!args.includes('safe.directory=*'))
+    }
+  }
+})
+
+test('case collisions are explained without forcing checkout over existing files', { skip }, async t => {
+  const f = (await createGitFixture())!
+  t.after(() => f.cleanup())
+  const repo = f.repo('source')
+  const blob = f.plain(repo, 'rev-parse', 'HEAD:a.txt').trim()
+  f.plain(repo, '-c', 'core.ignorecase=false', 'update-index', '--add', '--cacheinfo', '100644,' + blob + ',A.txt')
+  f.plain(repo, 'commit', '-qm', 'two casings')
+  const bare = join(f.root, 'bare.git')
+  f.plain(f.root, 'clone', '--bare', repo, bare)
+  const { host, run, target, registered } = setup(t)
+  host.git = async () => ({ run: options => f.runner.run(localClone(options, address, bare)) })
+  const result = await run()
+  if (existsSync(join(repo, 'A.txt'))) {
+    failed(result, /differ only by case/)
+    assert.deepEqual(registered, [])
+  } else {
+    assert.equal(result.status, 'added')
+    assert.deepEqual(readdirSync(target).sort(), ['.git', 'A.txt', 'a.txt'])
+  }
+})
+
 test('an empty bare repository is valid, but a missing default branch with other refs is not', { skip }, async t => {
   const f = (await createGitFixture())!
   t.after(() => f.cleanup())
   const bare = join(f.root, 'empty.git')
   f.plain(f.root, 'init', '--bare', bare)
+  f.plain(f.root, 'config', '--global', 'url.git@elsewhere.example:.pushInsteadOf', 'https://elsewhere.example/')
   const { host, run, registered, target, phases } = setup(t)
   host.git = async () => ({ run: options => f.runner.run(localClone(options, address, bare)) })
   assert.deepEqual(await run(), { status: 'added', notice: null })
@@ -126,6 +194,36 @@ test('an unconditional or destination-specific URL rewrite is refused before con
   assert.equal(existsSync(target), false, 'release the empty folder for a retry')
   f.plain(f.root, 'config', '--global', 'include.path', extra)
   failed(await run(), /settings change/)
+  assert.equal(contacts, 0)
+})
+
+test('destination includes and push-only rewrites are checked before any network call', { skip }, async t => {
+  const f = (await createGitFixture())!
+  t.after(() => f.cleanup())
+  const { host, run, parent, target } = setup(t)
+  let contacts = 0
+  host.git = async () => ({ run: options => {
+    if (options.kind === 'network') { contacts++; throw new Error('unexpected network') }
+    return f.runner.run(options)
+  } })
+  const push = 'url.git@github.com:.pushInsteadOf'
+  f.plain(f.root, 'config', '--global', push, 'https://github.com/')
+  failed(await run(), /settings change/)
+  f.plain(f.root, 'config', '--global', '--unset', push)
+  const extra = join(f.root, 'extra')
+  f.plain(f.root, 'config', '--global', 'includeIf.gitdir/i:' + shellPath(parent) + '/.path', 'extra')
+  for (const [key, value, reason] of [
+    ['remote.origin.url', 'https://other.example/owner/repo', /settings change/],
+    ['remote.origin.proxy', 'https://other.example/', /settings change/],
+    [push, 'https://github.com/', /settings change/],
+    ['includeIf.hasconfig:remote.*.url:https://github.com/**.path', 'nested', /conditional/],
+    ['includeIf.onbranch:main.path', 'nested', /conditional/],
+  ] as const) {
+    f.plain(f.root, 'config', '--file', extra, key, value)
+    failed(await run(), reason)
+    assert.equal(existsSync(target), false)
+    f.plain(f.root, 'config', '--file', extra, '--unset', key)
+  }
   assert.equal(contacts, 0)
 })
 
@@ -228,6 +326,7 @@ test('a changed origin or late cancellation during verification cannot register 
 function mockGit(host: CloneHost, transport: (options: GitRunOptions) => Promise<GitRunResult>, keys = '') {
   host.git = async () => ({ run: async options => {
     if (options.args[0] === 'config') return emptyResult({ exitCode: keys ? 0 : 1, stdout: Buffer.from(keys) })
+    if (options.args.includes('var')) return emptyResult({ exitCode: 0, stdout: Buffer.from(keys.replaceAll('\0', '=value\n')) })
     if (options.args.includes('--get-url')) return emptyResult({ exitCode: 0, stdout: Buffer.from(options.args.at(-1)! + '\n') })
     return transport(options)
   } })

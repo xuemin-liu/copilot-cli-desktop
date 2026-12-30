@@ -35,6 +35,55 @@ interface CloneGitOptions {
   checkTarget(): Promise<void>
 }
 
+type ReadGit = (args: string[], allowMissing?: boolean) => Promise<string | null>
+
+/** Check both the empty folder and the repository context that Git will enter during clone.
+ * Return whether we can request SSH batch mode without overriding a configured SSH command. */
+async function checkAddress(read: ReadGit, target: string, address: string): Promise<boolean> {
+  const keys = (await read(['config', '--includes', '-z', '--name-only', '--get-regexp',
+    '^(includeif\\..*|core\\.sshcommand|remote\\.origin\\..*|url\\..*\\.pushinsteadof)$'], true) ?? '').split('\0')
+  const future = ['--git-dir=' + join(target, '.git')]
+  const conditional = keys.some(key => key.startsWith('includeif.'))
+  const dynamic = /^includeif\.(?!gitdir(\/i)?:)/i
+  if (keys.some(key => dynamic.test(key))) throw new CloneProblem(CONDITIONAL)
+  if (keys.some(key => key.startsWith('remote.origin.'))) throw new CloneProblem(REWRITE)
+  if (conditional || keys.some(key => key.endsWith('.pushinsteadof'))) {
+    // "config" ignores gitdir includes until .git exists. "var -l" evaluates them with the
+    // explicit future Git directory, including relative and nested files. This output can
+    // contain secrets and multiline values. Only use it to refuse settings, never forward it.
+    const settings = await read([...future, 'var', '-l'])
+    if (!settings) throw new CloneProblem(CONDITIONAL)
+    for (const line of settings.split(/\r?\n/)) {
+      if (dynamic.test(line)) throw new CloneProblem(CONDITIONAL)
+      if (line.startsWith('remote.origin.')) throw new CloneProblem(REWRITE)
+      const push = /^url\..*\.pushinsteadof=(.*)$/.exec(line)
+      if (push && address.startsWith(push[1]!)) throw new CloneProblem(REWRITE)
+    }
+  }
+  for (const prefix of [[], future]) {
+    if (await read([...prefix, 'ls-remote', '--get-url', '--', address]) !== address) throw new CloneProblem(REWRITE)
+  }
+  return !conditional && !keys.includes('core.sshcommand')
+}
+
+/** Copy only non-program checkout preferences into the isolated commands. Preserve the
+ * precedence of repeated values. Local config must never acquire protected directory trust. */
+async function checkoutSettings(read: ReadGit): Promise<string[]> {
+  const allowed = /^(core\.(longpaths|autocrlf|eol|safecrlf|symlinks)|safe\.directory)$/
+  const result = await read(['config', '--includes', '--show-scope', '-z', '--get-regexp', allowed.source], true)
+  const records = (result ?? '').split('\0')
+  const args: string[] = []
+  for (let i = 0; i + 1 < records.length; i += 2) {
+    const scope = records[i]
+    const pair = records[i + 1]!
+    const key = pair.split('\n', 1)[0]!
+    if (!allowed.test(key)) throw new CloneProblem(VERIFY)
+    if (key === 'safe.directory' && scope !== 'system' && scope !== 'global') continue
+    args.push('-c', pair.replace('\n', '='))
+  }
+  return args
+}
+
 /** The only network operation is clone. No template, checkout, LFS or submodule content participates in it. */
 export async function cloneRepository(options: CloneGitOptions): Promise<{ lfs: boolean | null }> {
   const { runner, source, target, signal, progress, checkTarget } = options
@@ -65,15 +114,7 @@ export async function cloneRepository(options: CloneGitOptions): Promise<{ lfs: 
     return result.stdout.toString('utf8').replace(/\r?\n$/, '')
   }
 
-  // Before clone Git can see different settings outside and inside the future .git directory.
-  // --get-url does no network I/O. Dynamic conditions depending on branch or remotes cannot be predicted.
-  const keys = (await read(['config', '--includes', '-z', '--name-only', '--get-regexp', '^(includeif\\..*|core\\.sshcommand|remote\\.origin\\..*)$'], true) ?? '').split('\0')
-  const includes = keys.filter(key => key.startsWith('includeif.'))
-  if (includes.some(key => !/^includeif\.gitdir(\/i)?:/i.test(key))) throw new CloneProblem(CONDITIONAL)
-  if (keys.some(key => key.startsWith('remote.origin.'))) throw new CloneProblem(REWRITE)
-  for (const prefix of [[], ['--git-dir=' + join(target, '.git')]]) {
-    if (await read([...prefix, 'ls-remote', '--get-url', '--', address]) !== address) throw new CloneProblem(REWRITE)
-  }
+  const canUseBatchMode = await checkAddress(read, target, address)
 
   progress('cloning')
   const idle = new AbortController()
@@ -100,7 +141,7 @@ export async function cloneRepository(options: CloneGitOptions): Promise<{ lfs: 
         }
       },
       environment: {
-        sshBatchMode: protocol === 'ssh' && !includes.length && !keys.includes('core.sshcommand'),
+        sshBatchMode: protocol === 'ssh' && canUseBatchMode,
         extra: { ...ceiling, GIT_ALLOW_PROTOCOL: protocol },
       },
     })
@@ -118,9 +159,9 @@ export async function cloneRepository(options: CloneGitOptions): Promise<{ lfs: 
   if (!config || config.items.length || config.includes !== 'none') throw new CloneProblem(VERIFY)
   const root = await read(['rev-parse', '--show-toplevel'])
   if (!root || !samePath(root, target)
-    || await read(['config', '--local', '--get-all', 'remote.origin.url']) !== address
-    || await read(['remote', 'get-url', '--all', 'origin']) !== address
-    || await read(['remote', 'get-url', '--push', '--all', 'origin']) !== address) throw new CloneProblem(VERIFY)
+    || await read(['config', '--local', '--get-all', 'remote.origin.url']) !== address) throw new CloneProblem(VERIFY)
+  if (await read(['remote', 'get-url', '--all', 'origin']) !== address
+    || await read(['remote', 'get-url', '--push', '--all', 'origin']) !== address) throw new CloneProblem(REWRITE)
 
   const headArgs = ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']
   const head = await read(headArgs, true)
@@ -135,12 +176,18 @@ export async function cloneRepository(options: CloneGitOptions): Promise<{ lfs: 
   // The network step used the user's credentials. Now isolate the checkout from *all* user/system
   // filter drivers (including required LFS smudge), even conditional ones. Keep the tracking branch.
   // checkout-index without --force refuses to replace a file that appeared during the download.
+  const settings = await checkoutSettings(read)
   for (const args of [['read-tree', head], ['checkout-index', '--all', '--index']]) {
-    const result = await run(['-c', 'submodule.recurse=false', ...args], {
+    const result = await run([...settings, '-c', 'submodule.recurse=false', ...args], {
       kind: 'write',
       environment: { extra: { ...ceiling, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: '' } },
     })
-    if (!gitSucceeded(result)) throw failure(result, 'Git could not check out the files. Check disk space, folder permissions and the destination path.')
+    if (!gitSucceeded(result)) {
+      if (/already exists, no checkout/i.test(result.stderr)) {
+        throw new CloneProblem('Git could not check out the files. A file appeared in the folder or the repository contains names that differ only by case. Try a new folder on a case-sensitive file system.')
+      }
+      throw failure(result, 'Git could not check out the files. Check disk space, folder permissions and the destination path.')
+    }
   }
 
   progress('verifying')
