@@ -3,12 +3,12 @@ import { ChildProcess, spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { setImmediate as turn, setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { ELECTRON_INSTALL_WAIT_MS, electronExecutable } from './fixtures/electron-executable.js'
 import { ConsoleCheckError, observeConsole } from './fixtures/windows-pty-console.js'
 import { checkFallbackTarget, FallbackCheckError, spawnFallbackTarget } from './fixtures/windows-pty-fallback.js'
 import { PtySession } from './pty-session.js'
@@ -316,10 +316,10 @@ test('fallback preserves both the original failure and an unconfirmed cleanup', 
 })
 
 for (const mode of ['normal', 'crash'] as const) test('real Windows Electron PTY ownership: ' + mode,
-  { skip: process.platform !== 'win32', timeout: 180_000 }, async t => {
+  { skip: process.platform !== 'win32', timeout: 180_000 + ELECTRON_INSTALL_WAIT_MS }, async t => {
     const root = await mkdtemp(join(tmpdir(), 'desktop-pty-'))
     const report = join(root, 'report')
-    const electron = spawn(createRequire(import.meta.url)('electron') as string,
+    const electron = spawn(electronExecutable(),
       [fileURLToPath(new URL('./fixtures/windows-pty-electron.js', import.meta.url)), root, mode, process.execPath], { windowsHide: true, stdio: 'ignore' })
     const gone = new Promise(resolve => electron.once('exit', resolve))
     t.after(async () => {

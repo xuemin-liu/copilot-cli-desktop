@@ -3,7 +3,6 @@ import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdtemp, realpath, rm } from 'node:fs/promises'
-import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -11,6 +10,7 @@ import { setImmediate as turn, setTimeout as delay } from 'node:timers/promises'
 import { Worker } from 'node:worker_threads'
 import { BackgroundGit } from './background-exec-git.js'
 import { launchThread, type Executor } from './background-exec.js'
+import { ELECTRON_INSTALL_WAIT_MS, electronExecutable } from './fixtures/electron-executable.js'
 import { createGitFixture, findGitForTests, shellPath } from './fixtures/git-fixture.js'
 import { emptyResult, type GitProcessSpec, type GitRunResult } from './git-process.js'
 
@@ -320,7 +320,7 @@ test('stopping ends a helper that is stuck in a launch, answers everything and t
 
 const installed = await findGitForTests()
 test('on the Windows Desktop git starts in the helper, and killing only the browser process ends it all',
-  { skip: process.platform !== 'win32' || !installed, timeout: 180_000 }, async t => {
+  { skip: process.platform !== 'win32' || !installed, timeout: 180_000 + ELECTRON_INSTALL_WAIT_MS }, async t => {
     const fixture = (await createGitFixture())!
     t.after(() => fixture.cleanup())
     const repo = fixture.repo('desktop')
@@ -366,7 +366,7 @@ test('on the Windows Desktop git starts in the helper, and killing only the brow
       }).catch(error => { writeFileSync(${JSON.stringify(report)}, JSON.stringify({ error: String(error.stack) })); app.exit(1) })
     `)
     writeFileSync(join(repo, '.git', 'hooks', 'pre-commit'), `#!/bin/sh\nexec "${shellPath(node)}" "${shellPath(hook)}"\n`, { mode: 0o755 })
-    const electron = spawn(createRequire(import.meta.url)('electron') as string, [main], { env: fixture.env, windowsHide: true, stdio: 'ignore' })
+    const electron = spawn(electronExecutable(), [main], { env: fixture.env, windowsHide: true, stdio: 'ignore' })
     t.after(() => { electron.kill() })
     await until(() => existsSync(report), 'the Desktop report', 120_000)
     const seen = JSON.parse(readFileSync(report, 'utf8'))

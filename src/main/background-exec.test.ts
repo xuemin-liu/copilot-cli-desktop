@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { execFile, type ExecException } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
-import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -11,6 +10,7 @@ import { promisify } from 'node:util'
 import { Worker } from 'node:worker_threads'
 import { agentCliHelp } from './agent-cli.js'
 import { BackgroundExec, launchThread } from './background-exec.js'
+import { electronExecutable } from './fixtures/electron-executable.js'
 import { resolveWindowsCommand, tryVersion } from './resolve-copilot.js'
 import { readFailure } from './workflow-github.js'
 
@@ -281,6 +281,6 @@ test('Windows Electron isolates concurrent reads from long-lived probe and UI ch
       app.exit(1)
     })
   `)
-  const electron = createRequire(import.meta.url)('electron') as string
+  const electron = electronExecutable()
   await promisify(execFile)(electron, [main], { windowsHide: true, timeout: 90_000 })
 })
