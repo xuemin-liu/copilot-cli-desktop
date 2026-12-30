@@ -91,6 +91,30 @@ export interface GitPanelProps {
 /** What became of a task for a session. */
 export type TaskDelivery = { result: 'sent' } | { result: 'cancelled' } | { result: 'pasted'; message: string } | { result: 'refused'; message: string }
 
+type PromptTarget = NonNullable<GitPanelProps['promptTarget']>
+
+/** Whether the target session can be asked for Git notes, and what to tell the person when it cannot. The same docked and in the tab's own window, on this computer and in WSL. */
+export function gitNotesAccess(promptTarget: Pick<PromptTarget, 'gitNotesReady' | 'gitNotesRefused'> | null, promptUnavailable?: string): { ready: boolean; unavailable: string | undefined } {
+  return { ready: Boolean(promptTarget?.gitNotesReady), unavailable: !promptTarget
+    ? (promptUnavailable ?? 'Open or resume a session in this workspace first.')
+    : promptTarget.gitNotesRefused
+      ? 'This Codex did not accept Desktop’s session tools, which its notes need. Update Codex or check its MCP support, then restart the session.'
+      : !promptTarget.gitNotesReady
+      ? 'This session cannot write Git notes. Use a running session that can edit files, or restart this one.'
+      : undefined }
+}
+
+/** A WSL workspace offers the resolve request only to Linux Copilot with nothing in its way, and only as a paste the person sends. */
+export function wslResolveOffered(active: boolean, promptTarget: Pick<PromptTarget, 'taskBlocker' | 'manualOnly'> | null): boolean {
+  return active && !!promptTarget && !promptTarget.taskBlocker && !promptTarget.manualOnly
+}
+
+/** What a pasted resolve request came to. A Git tab in its own window asks first, and answers false when the person cancels there. */
+export function pastedResolve(inserted: boolean | void, detached: boolean): TaskDelivery {
+  if (inserted !== false) return { result: 'pasted', message: 'Review the request before sending.' }
+  return detached ? { result: 'cancelled' } : { result: 'refused', message: 'The session could not receive the prompt.' }
+}
+
 /** Main claims the repository, then types the task and presses Enter only at a safe moment; otherwise it is pasted for the person to send. */
 async function sendOrPaste(profileId: string, repoId: string, tabId: string, text: string, insert: NonNullable<GitPanelProps['insert']>, currentTarget: () => string | undefined): Promise<TaskDelivery> {
   const outcome = await window.copilotDesktop.gitResolve(profileId, repoId, tabId, text)
@@ -1447,21 +1471,12 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       .catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')))
   }
 
-  const canUseGitNotes = Boolean(promptTarget && promptTarget.gitNotesReady && !(detached && wsl))
-  const gitNotesUnavailable = !promptTarget
-    ? (promptUnavailable ?? 'Open or resume a session in this workspace first.')
-    : detached && wsl
-      ? 'Return this tab to the panel to send to a WSL session.'
-      : promptTarget.gitNotesRefused
-        ? 'This Codex did not accept Desktop’s session tools, which its notes need. Update Codex or check its MCP support, then restart the session.'
-        : !promptTarget.gitNotesReady
-        ? 'This session cannot write Git notes. Use a running session that can edit files, or restart this one.'
-        : undefined
+  const { ready: canUseGitNotes, unavailable: gitNotesUnavailable } = gitNotesAccess(promptTarget, promptUnavailable)
 
   const [requestingNotes, setRequestingNotes] = useState(false)
   const [askingQuestion, setAskingQuestion] = useState(false)
   const questionInFlight = useRef(false)
-  const manualNotes = canUseGitNotes && !wsl && detached
+  const manualNotes = canUseGitNotes && detached
   const canPasteNotes = canUseGitNotes && !detached && !!promptTarget?.gitNotesPaste
   const askUnavailable = gitNotesUnavailable ?? promptTarget?.questionUnavailable ??
     (!toolTabId || detached ? 'Open this file in a docked Git tab to ask inline.'
@@ -2027,7 +2042,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
 
   const resolveWithCopilot = (): void => {
     if (!repo || !repo.branch || !situation || !promptTarget || !currentStatus) return
-    if (wsl && (detached || !active || promptTarget.taskBlocker || promptTarget.manualOnly)) return
+    if (wsl && !wslResolveOffered(active, promptTarget)) return
     const target = promptTarget
     const text = composeResolvePullPrompt({
       repoName: repo.name, folder: repo.folder, branch: repo.branch, upstream: repo.upstream, ahead: repo.ahead ?? 0, behind: repo.behind ?? 0, situation,
@@ -2043,11 +2058,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     updateFeedback(owner, { area: 'sync' })
     // WSL has no native resolver claim. Only insert into the current prompt, never submit.
     const paste = async (): Promise<TaskDelivery> => {
-      if (!isCurrent() || currentPromptTarget.current?.id !== target.id || await insert(target.id, text, owner) === false) {
-        return { result: 'refused', message: 'The session could not receive the prompt.' }
-      }
-      setCursor(null)
-      return { result: 'pasted', message: 'Review the request before sending.' }
+      if (!isCurrent() || currentPromptTarget.current?.id !== target.id) return { result: 'refused', message: 'The session could not receive the prompt.' }
+      const outcome = pastedResolve(await insert(target.id, text, owner), detached)
+      if (outcome.result === 'pasted') setCursor(null)
+      return outcome
     }
     const delivery = wsl ? keepSubscribed(paste()) : deliver(owner, target.id, text)
     delivery.finally(() => { resolveInFlight.current = false; setResolveSending(false) }).then(outcome => {
@@ -2144,7 +2158,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
           )}
 
           {feedbackAt('sync')}
-          {ready && (!wsl || (active && !detached && promptTarget && !promptTarget.taskBlocker && !promptTarget.manualOnly)) && situation && repo.branch && !copilotWriting && (
+          {ready && (!wsl || wslResolveOffered(active, promptTarget)) && situation && repo.branch && !copilotWriting && (
             <GitResolveBar manual={wsl} situation={situation} branch={repo.branch} upstream={repo.upstream} folder={repo.folder} target={promptTarget}
               outside={promptTarget?.cwd ? !folderWithin(repo.folder, promptTarget.cwd, wsl) : false}
               blocker={!promptTarget && promptUnavailable ? `${promptUnavailable}.` : resolveBlocker(promptTarget, operation !== null, resolveSending)} onResolve={resolveWithCopilot} />

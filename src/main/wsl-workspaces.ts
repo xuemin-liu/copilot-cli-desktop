@@ -287,6 +287,10 @@ export class WslWorkspaces {
     }
   }
   repoFolder(id: string, repoId: string): string | null { return this.existing(id)?.repoFolder(repoId) ?? null }
+  /** Whether a Git panel still shows the same repository through the same open connection. Never opens one. */
+  gitSelection(id: string, sender: number, repoId: string): (() => boolean) | null {
+    return this.existing(id)?.gitSelection(sender, repoId) ?? null
+  }
   unsubscribe(sender: number): void { for (const client of this.projects.values()) client.unsubscribe(sender) }
   pause(paused: boolean): void {
     for (const client of this.projects.values()) if (client.started) void client.call({ op: 'pause', paused }).catch(() => {})

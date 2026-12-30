@@ -432,7 +432,17 @@ if (!process.versions.electron) {
     return { canceled: false, filePaths: [source] }
   }
   let discardAnswer
+  let promptAnswer
   dialog.showMessageBox = async (owner, options) => {
+    if (options?.title === 'Add to session prompt') {
+      assert.deepEqual(options.buttons, ['Cancel', 'Add to prompt'])
+      assert.equal(options.defaultId, 0)
+      assert.equal(options.cancelId, 0)
+      assert.ok(promptAnswer, 'Unexpected prompt confirmation')
+      const answer = promptAnswer
+      promptAnswer = null
+      return { response: answer(owner, options), checkboxChecked: false }
+    }
     if (options?.title === 'Copy Windows skills to WSL') {
       assert.equal(owner, skillAnswer.owner)
       assert.equal(options.defaultId, 1)
@@ -604,7 +614,8 @@ if (!process.versions.electron) {
       if (!win.isVisible()) win.showInactive()
       console.log('Desktop visible', win.isVisible(), 'minimized', win.isMinimized())
       if (gitPrompts) await checkGitPrompts(live)
-      else await checkSessionTools({ win, ipc, ui, until, phase, click, id, live, name, linux, temporary, processes, capture })
+      else await checkSessionTools({ win, ipc, ui, until, phase, click, id, live, name, linux, temporary, processes, capture,
+        confirmPrompt: answer => { promptAnswer = answer }, workdir })
       app.quit()
       return
     }

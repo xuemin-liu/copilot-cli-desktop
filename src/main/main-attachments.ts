@@ -85,8 +85,43 @@ import {
 } from './main-session-names.js'
 import {
   desktopSendTurns,
+  promptRelay,
   sameSessionRecipient,
 } from './main-desktop-sends.js'
+import { hasActiveReservedTurn } from './main-git-notes.js'
+import { linuxPromptReady } from './linux-prompt-ready.js'
+import { wslPromptRelays } from './wsl-desktop-send.js'
+
+/**
+ * Whether the prompt of a Linux session can take an unsent paste that comes from another window. The person is not looking
+ * at the terminal then, so everything Desktop knows about the prompt has to agree. Unlike `attachmentPrompt` it asks for no
+ * keyboard focus and no quiet screen: the tool's own window has the focus, and bringing the session forward redraws it.
+ */
+export function linuxPromptAvailable(tabId: string, session: PtySession): boolean {
+  const tab = tabsState.tabs.find(item => item.id === tabId)
+  if (!tab?.wslDistro) return false
+  const other = tab.cli ? otherCliInput.get(tabId) : undefined
+  const draft = tab.cli ? other?.draft : promptDrafts.get(tabId)
+  const relay = wslPromptRelays.get(session)
+  return linuxPromptReady({
+    tabRunning: tab.status === 'running',
+    sessionRunning: session.status === 'running',
+    acceptsInput: session.acceptsInput,
+    bracketedPaste: session.bracketedPaste,
+    transition: inputTransitionPending(tabId) || shuttingDown(),
+    heldInput: heldInput.has(tabId),
+    desktopTurn: automaticTurns.has(tabId) || desktopSendTurns.has(tabId) || meetingJournalTurns.has(tabId) || hasActiveReservedTurn(tabId),
+    screenIdle: session.screenActivity === 'idle',
+    copilot: tab.cli ? null : {
+      bound: !!tab.lastSessionId, idlePrompt: !!session.idleCopilotPrompt, dialogOpen: sessionDialogMayBeOpen(tabId),
+      trustClear: quoteTrust.get(session)?.blocked() === false, approvalOutsidePrompt: session.copilotApprovalOutsidePrompt,
+    },
+    other: tab.cli ? { sameProcess: other?.session === session, trustBlocked: other?.trust.blocked() !== false } : null,
+    draft: draft ? { beforeFirstEnter: draft.beforeFirstEnter, approvalPending: draft.approvalPending,
+      explicitResumePending: draft.explicitResumePending, panelMayBeOpen: draft.panelMayBeOpen } : null,
+    relay: relay ? { own: promptRelay(tab) === relay, connected: relay.connected, idle: relay.status?.idle } : null,
+  })
+}
 
 export interface WslLaunchFiles { attachments: SessionAttachments; check(worktree?: SessionWorktreeInfo): Promise<void> }
 

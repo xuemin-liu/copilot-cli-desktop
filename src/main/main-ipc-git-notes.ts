@@ -118,7 +118,6 @@ export function registerGitNoteIpc(): void {
       return refused('This session does not have an active Git notes bridge. Use a running session that can edit files, or restart this one.')
     }
     const detached = toolWindows.forSender(event.sender)?.kind === 'git'
-    if (detached && tab.wslDistro) return refused('Return this Git tab to the panel to send to a WSL session.')
     if (gitNotesRequests.has(tabId)) return refused('A Git diff request is already being sent to this session.')
     const senderId = event.sender.id
     const repo = gitNotesRepo(asked.profileId, senderId, asked.repoId)
@@ -176,7 +175,6 @@ export function registerGitNoteIpc(): void {
       return refused('This Git tab belongs to another session.')
     }
     const detached = toolWindows.forSender(event.sender)?.kind === 'git'
-    if (detached && tab.wslDistro) return refused('Return this Git tab to the panel to send to a WSL session.')
     if (gitNotesRequests.has(tabId)) return refused('A Git diff request is already being sent to this session.')
     const repo = gitNotesRepo(pid, event.sender.id, rid)
     if (!repo) return refused('This repository is no longer available. Rescan repositories and try again.')
@@ -349,7 +347,8 @@ export function registerGitNoteIpc(): void {
     const detached = toolWindows.forSender(event.sender)?.kind === 'git'
     const manual = target?.kind === 'note' && target.manual === true
     // Only the explicit Add to prompt action for existing AI notes can request manual insertion.
-    if (manual ? tab.cli ? detached && tab.wslDistro : tab.wslDistro || !detached
+    // A popped-out Git tab pastes for any CLI. Docked, Copilot asks directly. Linux Copilot needs its conversation to be known.
+    if (manual ? !tab.cli && (!detached || (!!tab.wslDistro && !recipientId))
       : detached || tab.remote || tab.sideChat || tab.reviewer || tab.tempReviewer || (tab.wslDistro && !tab.cli && !recipientId)) {
       return refuse('Use a docked Git panel with a session on this computer or in WSL to ask a question.')
     }
