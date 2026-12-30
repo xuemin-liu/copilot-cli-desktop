@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import fs, { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -92,6 +93,76 @@ test('Claude verifies the launch folder even when a shell tool changes directory
   await writeFile(file, changed(user) + reply)
   assert.equal((await reader.read()).kind, 'unsupported', 'a later matching directory cannot prove the launch folder')
 })
+
+// Keep the filesystem's actual identity and size. Only this log's write times
+// stay fixed, as they can for two writes close together.
+async function withFixedLogTimes(t: TestContext, check: (reader: ConversationReader, log: Awaited<ReturnType<typeof claude>>) => Promise<void>) {
+  const cwd = await folder(t)
+  const pid = process.pid
+  const log = await claude(cwd, pid)
+  const reader = new ConversationReader({ cli: 'claude', id, cwd, pid, env: { CLAUDE_CONFIG_DIR: cwd } })
+  const lstat = fs.lstat
+  const { mtimeMs, ctimeMs } = await lstat(log.file)
+  try {
+    t.mock.method(fs, 'lstat', async (...args: Parameters<typeof lstat>) => {
+      const info = await lstat(...args)
+      if (args[0] === log.file) Object.assign(info, { mtimeMs, ctimeMs })
+      return info
+    })
+    syncBuiltinESMExports()
+    await check(reader, log)
+  } finally {
+    t.mock.restoreAll()
+    syncBuiltinESMExports()
+  }
+}
+
+test('Claude rechecks the prompt and launch folder on a same-size rewrite with unchanged timestamps', t =>
+  withFixedLogTimes(t, async (reader, { file, user, reply }) => {
+    // The changed prompt sits outside the first and last 4 KiB.
+    const padding = ' '.repeat(16 * 1024)
+    const log = padding + user + padding + reply
+    await writeFile(file, log)
+    const first = await reader.read()
+    assert.deepEqual(first, ready)
+    assert.equal(await reader.read(), first)
+    await writeFile(file, log.replace('Describe', 'Rephrase'))
+    assert.deepEqual(await reader.read(), { kind: 'ready', turns: [{ ...completed, prompts: [question.replace('Describe', 'Rephrase')] }] })
+
+    const { cwd } = reader.source
+    const subfolder = join(cwd, 'src')
+    await mkdir(subfolder)
+    const changed = (record: string) => record.replace(JSON.stringify(cwd), JSON.stringify(subfolder))
+    await writeFile(file, user + changed(reply))
+    assert.deepEqual(await reader.read(), ready)
+    await writeFile(file, changed(user) + reply)
+    assert.equal((await reader.read()).kind, 'unsupported')
+  }))
+
+test('Claude notices a final newline replacing a space even when no complete records were cached', t =>
+  withFixedLogTimes(t, async (reader, { file, user, reply }) => {
+    await writeFile(file, user.slice(0, -1) + ' ')
+    assert.equal((await reader.read()).kind, 'waiting')
+    await writeFile(file, user)
+    assert.deepEqual(await reader.read(), { kind: 'ready', turns: [pending] })
+    await appendFile(file, reply.slice(0, -1) + ' ')
+    assert.deepEqual(await reader.read(), { kind: 'ready', turns: [pending] })
+    await writeFile(file, user + reply)
+    assert.deepEqual(await reader.read(), ready)
+  }))
+
+test('Claude reuses an unchanged limit result and recovers after a same-size rewrite', t =>
+  withFixedLogTimes(t, async (reader, { file, user, reply }) => {
+    const long = user.replace('Describe', 'x'.repeat(512 * 1024))
+    await writeFile(file, long)
+    const limited = await reader.read()
+    assert.equal(limited.kind, 'limit')
+    assert.equal(await reader.read(), limited)
+    await writeFile(file, user.trimEnd().padEnd(long.length - 1) + '\n')
+    assert.deepEqual(await reader.read(), { kind: 'ready', turns: [pending] })
+    await appendFile(file, reply)
+    assert.deepEqual(await reader.read(), ready)
+  }))
 
 function database(file: string, setup: (db: DatabaseSync) => void) {
   const db = new DatabaseSync(file)
