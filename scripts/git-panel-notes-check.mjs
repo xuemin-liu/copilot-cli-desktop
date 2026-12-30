@@ -261,7 +261,7 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
     await click('.git-diff-area .git-diff-notes-only')
     await until('document.querySelectorAll(".git-reading .git-reading-block").length === 2', 'only the notes')
     window.setContentSize(460, 560)
-    await until('innerHeight === 560', 'a short window')
+    await until('innerWidth === 460 && innerHeight === 560', 'notes reader at 460×560')
     await ui('document.querySelector(".git-reading-block:last-child .git-reading-code summary").click()')
     await until('!!document.querySelector(".git-reading-code .git-diff-lines")', 'the code of a note')
     const place = () => ui(`(() => {
