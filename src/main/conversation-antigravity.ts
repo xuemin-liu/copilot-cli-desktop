@@ -2,7 +2,7 @@ import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { antigravityDataRoot, parseAntigravityWorkspaceUris } from './agent-cli.js'
-import { finish, humanPrompt, turn } from './conversation-records.js'
+import { finish, humanPrompt, progress, turn } from './conversation-records.js'
 import { conversationView, MAX_TEXT, type ConversationTurn, type ConversationView } from './conversation-view.js'
 import { antigravitySteps } from './session-transcript.js'
 import { matchesWorkspace } from './session-transfer.js'
@@ -122,9 +122,14 @@ export async function antigravityConversation(id: string, cwd: string, files: Aw
     }
     // A trailing unknown step (including 132), missing final index entry or
     // pending tool must not turn earlier planner commentary into an answer.
-    const last = end === steps.length - 1
-    if (last && !idle) break
-    finish(request, completed && steps[end]!.step_type === 15 ? text.get(end) ?? null : null)
+    // Earlier planner text is an update instead.
+    const settled = end !== steps.length - 1 || idle
+    const answer = settled && completed && steps[end]!.step_type === 15 ? text.get(end) ?? null : null
+    for (let step = i + 1; step <= end; step++) {
+      if (steps[step]!.status === 3 && (step !== end || !answer)) progress(request, text.get(step) ?? null)
+    }
+    if (!settled) break
+    finish(request, answer)
   }
   return conversationView(turns)
 }

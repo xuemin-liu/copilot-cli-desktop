@@ -1743,7 +1743,7 @@ export function SettingsApp(): JSX.Element | null {
             <option value="conversation">Conversation Only</option>
           </select>
         </label>
-        <p className="settings-disclaimer">Conversation Only shows your prompts and confirmed final answers above the CLI input. Full Terminal appears for interactions or when the conversation is unavailable. Use the session toolbar to override this setting for one tab.</p>
+        <p className="settings-disclaimer">Conversation Only shows your prompts and the assistant’s replies above the CLI input. Full Terminal appears for interactions or when the conversation is unavailable. Use the session toolbar to override this setting for one tab.</p>
         <label className="settings-row settings-row-number">
           Most session tabs open at once
           <input

@@ -14,7 +14,7 @@ import type { WslRequest } from './wsl-protocol.js'
 
 const toggle = 'desktop:set-conversation-only'
 const read = 'desktop:read-conversation'
-const ready = { kind: 'ready', turns: [{ state: 'complete', prompts: ['Hi'], answer: 'Hello' }] }
+const ready = { kind: 'ready', turns: [{ state: 'complete', prompts: ['Hi'], updates: [], answer: 'Hello' }] }
 const unavailable = { kind: 'unverified' }
 
 test('conversation view uses the saved default until overridden, survives docking and leaves the draft in the same PTY', async () => fixture(async (h, directory) => {

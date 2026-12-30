@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
+import { Fragment, memo, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import type { Terminal } from '@xterm/xterm'
 import type { ConversationTurn, ConversationView } from '../../main/conversation-view.js'
@@ -109,6 +109,14 @@ const missing = {
   complete: '',
 }
 
+function Updates({ updates, after, viewer }: { updates: ConversationTurn['updates']; after: number; viewer: TextViewer | null }) {
+  const shown = updates.filter(update => update.after === after)
+  return shown.length > 0 && <div className="conversation-updates">
+    <strong className="conversation-author">Assistant</strong>
+    {shown.map(({ text }, i) => <Markdown key={i} text={text} viewer={viewer} />)}
+  </div>
+}
+
 function Messages({ turns, working, terminal }: { turns: ConversationTurn[]; working: boolean; terminal: TerminalRef }) {
   const [viewer, setViewer] = useState<TextViewer | null>(null)
   const [preview, setPreview] = useState('')
@@ -136,11 +144,14 @@ function Messages({ turns, working, terminal }: { turns: ConversationTurn[]; wor
         if (event.key === 'Enter' && url(event.target)) { event.preventDefault(); open(event.target) }
         if (event.key === 'Escape') { event.preventDefault(); terminal.current?.focus() }
       }}>
-      {turns.map(({ prompts, answer, state }, index) => <article className="conversation-turn" key={index}>
-        {prompts.map((prompt, i) => <div className="conversation-prompt" key={i}>
-          <strong className="conversation-author">You</strong>
-          <Markdown text={prompt} viewer={viewer} />
-        </div>)}
+      {turns.map(({ prompts, updates, answer, state }, index) => <article className="conversation-turn" key={index}>
+        {prompts.map((prompt, i) => <Fragment key={i}>
+          <div className="conversation-prompt">
+            <strong className="conversation-author">You</strong>
+            <Markdown text={prompt} viewer={viewer} />
+          </div>
+          <Updates updates={updates} after={i + 1} viewer={viewer} />
+        </Fragment>)}
         {answer ? <div className="conversation-answer">
           <strong className="conversation-author">Assistant</strong>
           <Markdown text={answer} viewer={viewer} />
