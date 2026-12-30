@@ -287,6 +287,19 @@ handle, only input/output/resize events.
 
 ## Other CLIs in session tabs
 
+**Settings → Enabled CLIs** applies to every workspace, including WSL. All four CLIs start enabled.
+A disabled CLI stays visible in **New session → Run** and Auto skips it. If you disable all four,
+enable one again before starting a session. Local attachments, remote connections and fan-out require Copilot CLI.
+
+Running tabs keep working. You can resume saved tabs and restart sessions after re-enabling their CLI.
+A disabled reviewer or required checker blocks the review. Desktop keeps the list so you can change the
+assignment or enable the CLI again. New PR review rounds and retries check the assigned reviewers again.
+A tiered review already underway finishes with its original team. Queued PRs wait for the required CLI.
+For a held schedule, enable its CLI and choose **Resume**.
+
+These switches control Desktop session and review launches. They leave CLI discovery, updates, usage checks,
+model lists, generated titles and close summaries available. They do not restrict commands in a terminal.
+
 A session tab normally runs Copilot CLI. In the new-session dialog, **Run** also offers Claude Code
 (`npm install -g @anthropic-ai/claude-code`), Codex CLI (`npm install -g @openai/codex`), and Antigravity CLI (`agy`).
 An uninstalled CLI appears as **not found**. The tab opens the CLI's own terminal UI. A chip on the tab and in the

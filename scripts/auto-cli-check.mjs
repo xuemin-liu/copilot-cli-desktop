@@ -88,7 +88,31 @@ if (!process.versions.electron) {
     const installed = (await api(`listSessionClis(${JSON.stringify(profile.id)})`)).filter(one => !one.error).map(one => one.cli)
     assert.ok(installed.includes(chosen.cli), 'Auto took an installed CLI')
     assert.equal(await ui(submit + '.disabled'), false, 'Start is offered')
-    if (!start) return
+    if (!start) {
+      // Toggle an actual setting while New session is open. This fixture never starts a paid turn.
+      await api('openSettings()')
+      let settings
+      for (let i = 0; i < 150 && !settings; i++) {
+        settings = BrowserWindow.getAllWindows().find(window => window.webContents.getURL().endsWith('settings.html'))
+        if (!settings) await delay(100)
+      }
+      assert.ok(settings)
+      const read = code => settings.webContents.executeJavaScript(code)
+      const boxes = "[...document.querySelectorAll('section')].find(s => s.querySelector('h2')?.textContent === 'Enabled CLIs')?.querySelectorAll('input')"
+      for (let i = 0; i < 150 && !await read('Boolean(' + boxes + ')'); i++) await delay(100)
+      assert.deepEqual(await read('Array.from(' + boxes + ', b => b.checked)'), [true, true, true, true])
+      await read(boxes + '[0].click()')
+      await until('document.querySelector("#new-session-cli option[value=copilot]").disabled', 'disabled Copilot option')
+      assert.match(await ui('document.querySelector("#new-session-cli option[value=copilot]").textContent'), /disabled/)
+      assert.equal(await ui('document.querySelector("#new-session-cli").value'), 'auto')
+      const save = list => read('window.copilotDesktopSettings.updatePreferences({disabledClis:' + JSON.stringify(list) + '}).then(() => true)')
+      await save(['copilot', 'claude', 'codex', 'antigravity'])
+      await until('Array.from(document.querySelectorAll("#new-session-cli option")).every(o => o.disabled) && ' + submit + '.disabled', 'all disabled')
+      assert.match(await ui('document.querySelector(".input-dialog").textContent'), /Enabled CLIs/)
+      await save([])
+      await until('!document.querySelector("#new-session-cli option[value=copilot]").disabled && !' + submit + '.disabled', 're-enabled')
+      return
+    }
 
     await ui(submit + '.click()')
     const tabs = async () => (await api('getState()')).tabs

@@ -10,7 +10,7 @@ import type { SessionChatView } from './session-chat-types.js'
 import type { ReviewerEntry } from './reviewer-settings.js'
 import type { TieredReviewSettings } from './tiered-review-settings.js'
 import type { TieredReviewView } from './tiered-review.js'
-import type { OtherCli, ReviewerCli } from './session-cli.js'
+import type { OtherCli, ReviewerCli, SessionCli } from './session-cli.js'
 import type { IncompatibleField, OtherCliConfig, PerCliConfig } from './agent-cli-settings.js'
 
 export type RevealPathResult =
@@ -429,6 +429,7 @@ export interface DesktopSendAvailability {
 }
 
 export interface DesktopState {
+  disabledClis?: SessionCli[]
   /** Keep going loops of open tabs (keep-going.ts). Runtime-only. */
   keepGoing?: import('./keep-going.js').KeepGoingView[]
   desktopSendAvailability?: Record<string, DesktopSendAvailability>

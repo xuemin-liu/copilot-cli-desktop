@@ -9,6 +9,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { requireEnabledCli } from './main-cli-policy.js'
 import {
   makeReviewerArea,
   planReviewerArea,
@@ -389,7 +390,7 @@ export async function launchTempReviewerSeatNow(
       wireSessionEvents(id, session)
       await queueTabTransition(id, async () => {
         if (isSeatCancelled()) throw new Error('Temporary review stopped')
-        await session.start()
+        await session.start(async () => requireEnabledCli(seat.cli))
       })
       if (useOneShotCopilot) {
         if (isSeatCancelled()) throw new Error('Temporary review stopped')
@@ -510,7 +511,7 @@ export async function launchTempReviewerSeatNow(
     reportOtherCliFolder(id, session, area.checkout)
     await queueTabTransition(id, async () => {
       if (isSeatCancelled()) throw new Error('Temporary review stopped')
-      await session.start()
+      await session.start(async () => requireEnabledCli(seat.cli))
     })
     if (isSeatCancelled()) throw new Error('Temporary review stopped')
     broadcastState()
@@ -699,7 +700,7 @@ export async function launchMeetingReviewerSeatNow(
     reportOtherCliFolder(id, session, area.checkout)
     await queueTabTransition(id, async () => {
       if (cancelled()) throw new Error('The meeting reviewer was stopped while starting')
-      await session.start()
+      await session.start(async () => requireEnabledCli(seat.cli))
     })
     if (cancelled()) throw new Error('The meeting reviewer was stopped while starting')
     // Running is not joined: the seat fails unless its agent takes it in time.
@@ -806,7 +807,7 @@ async function launchMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Extra
   wireSessionEvents(id, session)
   await queueTabTransition(id, async () => {
     if (cancelled()) throw new Error('The meeting reviewer was stopped while starting')
-    await session.start()
+    await session.start(async () => requireEnabledCli(seat.cli))
   })
   if (cancelled()) throw new Error('The meeting reviewer was stopped while starting')
   void joinMeetingCopilotSeat(group, seat, id, session, area, deterministicSessionId, cancelled).catch(async (error) => {

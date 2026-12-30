@@ -502,3 +502,68 @@ test('workspace launch switch rolls back both directions and retains future sele
   assert.equal(restored.launch.agent, 'mine')
   assert.equal(restored.inactiveLaunchPins, undefined)
 }))
+
+test('disabled CLIs persist, reject launches and reviewer changes, and roll back failed saves', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  const rows = [{ id: 'one', cli: 'claude' as const }, { id: 'two', cli: 'copilot' as const }]
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [profile], activeProfileId: profile.id, reviewerEntries: rows }, capabilities)
+  h.createTestWindow()
+  const update = (patch: object) => h.requestSettings('desktop-settings:update-preferences', patch) as Promise<typeof DEFAULT_DESKTOP_CONFIG>
+  const tab = (await h.createMain()).activeTabId!
+  const all = ['copilot', 'claude', 'codex', 'antigravity']
+  await assert.rejects(update({ disabledClis: ['bad'] }), /Invalid disabled CLI/)
+  assert.deepEqual((await update({ disabledClis: all })).disabledClis, all)
+  assert.deepEqual((await h.request('desktop:get-state')).disabledClis, all)
+  await h.flushConfig()
+  assert.deepEqual((await readDesktopConfig(join(directory, 'desktop.json'))).disabledClis, all)
+  for (const cli of all) {
+    await assert.rejects(async () => h.request('desktop:create-tab', 'new', profile.id, undefined, cli === 'copilot' ? {} : { cli }), /is disabled/)
+  }
+  await assert.rejects(async () => h.request('desktop:restart-tab', tab), /Copilot CLI is disabled/)
+  await assert.rejects(async () => h.request('desktop:fork-side-chat', tab, 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', 'side'), /Copilot CLI is disabled/)
+  assert.equal(h.spawns.length, 1)
+  assert.equal((await h.request('desktop:get-state')).tabs[0]?.status, 'running')
+  await assert.rejects(update({ reviewerEntries: [{ id: 'new', cli: 'codex' }] }), /Codex CLI is disabled/)
+  assert.deepEqual((await update({ reviewerEntries: rows })).reviewerEntries, rows)
+  const failed = Promise.reject(new Error('disk full'))
+  failed.catch(() => {})
+  h.holdConfigWrite(failed)
+  await assert.rejects(update({ disabledClis: [] }), /disk full/)
+  assert.deepEqual((await h.request('desktop:get-state')).disabledClis, all)
+  await update({ disabledClis: ['claude'] })
+  const id = h.startInvitationHost(tab, 0)
+  const helpers = h.concurrentReviewerHelpersForTest()
+  assert.match(await helpers.startMeeting(id, tab), /Claude Code is disabled/)
+  assert.equal(helpers.slotsInUse(), 0)
+  await h.request('desktop:meeting-action', id, 'stop')
+  await update({ disabledClis: [] })
+  await h.request('desktop:create-tab', 'new', profile.id)
+  assert.equal(h.spawns.length, 2)
+}))
+
+test('disabled CLIs keep saved local and WSL tabs dormant and prevent fresh WSL launches', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  const linux = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
+  for (const project of [profile, linux]) project.tabs = [{ title: 'Saved', lastSessionId: null, cli: 'codex' }]
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), disabledClis: ['codex'], trayEnabled: false, profiles: [profile, linux], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  await h.restore()
+  const saved = (await h.request('desktop:get-state')).tabs
+  assert.ok(saved.length)
+  for (const tab of saved) assert.equal(tab.status, 'dormant')
+  await assert.rejects(async () => h.request('desktop:create-tab', 'new', linux.id, undefined, { cli: 'codex', worktree: true }), /Codex CLI is disabled/)
+  assert.equal(h.spawns.length, 0)
+}))
+
+test('disabled CLI blocks the whole tier for a reviewer or active checker, before any PR lookup', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  const tieredReview = { ...DEFAULT_DESKTOP_CONFIG.tieredReview, tier: 'balanced' as const,
+    reviewers: [{ id: 'one', cli: 'claude' as const }], checker: { id: 'verify', cli: 'codex' as const } }
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), tieredReview, disabledClis: ['codex'], trayEnabled: false,
+    profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  const start = () => h.request('desktop:pr-review-start', 'https://github.com/owner/project/pull/12', true, profile.id, 'balanced')
+  await assert.rejects(start(), /Codex CLI is disabled/)
+  await h.requestSettings('desktop-settings:update-preferences', { disabledClis: ['claude'] })
+  await assert.rejects(start(), /Claude Code is disabled/)
+}))

@@ -1,3 +1,5 @@
+import { disabledCliReason } from '../../main/session-cli.js'
+import { useDisabledClis } from '../disabled-clis.js'
 import { useEffect, useRef } from 'react'
 import type { JSX } from 'react'
 import type { DesktopSessionTab, SessionFolderMissing } from '../../main/types.js'
@@ -13,7 +15,7 @@ export interface StoppedNoticeContent {
 }
 
 type NoticeTab = Pick<DesktopSessionTab, 'status' | 'remote' | 'tempReviewer' | 'reviewer'>
-  & Partial<Pick<DesktopSessionTab, 'folderMissing' | 'wslDistro' | 'wslLaunchProblem' | 'lastSessionId' | 'sideChat' | 'withholdAutoStart'>>
+  & Partial<Pick<DesktopSessionTab, 'cli' | 'folderMissing' | 'wslDistro' | 'wslLaunchProblem' | 'lastSessionId' | 'sideChat' | 'withholdAutoStart'>>
 
 /** What a tab says when the folder it would start in is missing: Check again once it is back, or replace it, and what a
  * replacement changes. The session is never started in another folder by itself. */
@@ -103,7 +105,11 @@ export interface SessionStoppedNoticeProps {
 }
 
 export function SessionStoppedNotice({ tab, hasText, focused, onRestart, onShowLog, onChooseFolder }: SessionStoppedNoticeProps): JSX.Element | null {
-  const content = stoppedNoticeContent(tab)
+  const blocked = useDisabledClis()
+  const cli = tab.cli ?? 'copilot'
+  const content: StoppedNoticeContent | null = sessionStopped(tab) && blocked.includes(cli)
+    ? { heading: 'Session paused', text: disabledCliReason(cli), action: null, showLog: false }
+    : stoppedNoticeContent(tab)
   const rootRef = useRef<HTMLDivElement | null>(null)
   const buttonRef = useRef<HTMLButtonElement | null>(null)
   const wasFocused = useRef(false)

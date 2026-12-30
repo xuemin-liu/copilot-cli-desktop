@@ -224,6 +224,7 @@ export function snapshot(windowSessionId?: string, windowData = sessionWindowDat
     profiles: state.profiles.map((profile) => ({ ...profile, tabs: profile.tabs.map((tab) => ({ ...tab })) })),
     ...sessionWindowChatState(windowSessionId ?? mainChatOwnerTabId(), windowData),
     recentLogs: [...state.recentLogs],
+    disabledClis: desktopConfig.disabledClis,
     reopenShortcut: desktopConfig.reopenShortcut,
     newSessionPrivateOverrides: desktopConfig.browserOverrides === 'private',
     // The strip's history leaves out closed meetings the person removed; other readers use meetingViews() itself.

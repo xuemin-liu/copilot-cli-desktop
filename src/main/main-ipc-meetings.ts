@@ -8,6 +8,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { meetingEntries } from './main-wsl-meetings.js'
 import {
   mkdir,
   stat,
@@ -107,6 +108,8 @@ export function registerMeetingIpc(): void {
           (host.hostTab.status !== 'running' && host.hostTab.status !== 'approval-needed')) {
           throw new Error('Start a local project session before opening a chat.')
         }
+        const entries = meetingEntries(host.profile)
+        if (typeof entries === 'string') throw new Error(entries)
         const id = meetingHub.startChat(meetingParty(tabId), action.text)
         void startMeetingReviewers({ meetingId: id, desktopTag: null, folder: null, hostTabId: tabId })
           .catch((error: unknown) => meetingHub.closeChat(id, error instanceof Error ? error.message : String(error)))

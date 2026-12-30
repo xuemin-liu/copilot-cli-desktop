@@ -9,6 +9,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { CliDisabledError } from './session-cli.js'
 import { isWslShare } from './wsl-location.js'
 import { statSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -403,6 +404,7 @@ export function startDormantTab(tabId: string): Promise<void> {
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
   if (shuttingDown() || tab?.status !== 'dormant' || tab.withholdAutoStart) return Promise.resolve()
   const waking = restartSessionTab(tabId).then(() => {}, (error) => {
+    if (error instanceof CliDisabledError) return
     void writeAppLog(`Could not start restored session ${tabId}: ${String(error)}`).catch(() => {})
     if (tabsState.tabs.find((tab) => tab.id === tabId)?.status !== 'dormant') return
     // Saved settings the installed CLI cannot apply stopped it before any process started: it stays Not running, with

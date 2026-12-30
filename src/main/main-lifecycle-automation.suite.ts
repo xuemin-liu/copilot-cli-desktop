@@ -523,6 +523,20 @@ test('an Auto schedule starts the CLI with the most limit left that can start by
   assert.equal(h.spawns.length, 1)
 }))
 
+test('Auto ignores disabled CLIs and reports when none are enabled', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.mockSwitchClis()
+  h.mockOtherCliSideChat()
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, disabledClis: ['copilot', 'claude', 'antigravity'],
+    showCliUsage: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  const auto = () => h.request('desktop:auto-cli', profile.id, true) as unknown as Promise<AutoCliAnswer>
+  assert.equal((await auto()).cli, 'codex')
+  await h.requestSettings('desktop-settings:update-preferences', { disabledClis: ['copilot', 'claude', 'codex', 'antigravity'] })
+  assert.equal((await auto()).cli, null)
+  await assert.rejects(h.scheduleBeforeRestore(profile.id, 'copilot'), /Copilot CLI is disabled/)
+}))
+
 test('Auto asks no CLI for its limits while CLI usage is off', async () => fixture(async (h, directory) => {
   const { profile, capabilities } = configure(h, directory)
   h.mockSwitchClis()

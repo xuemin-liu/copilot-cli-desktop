@@ -86,3 +86,35 @@ export interface SessionCliChoice {
   /** Why it cannot be started; null when it can. */
   error: string | null
 }
+
+/** Availability is independent of installation, model discovery and running tabs. */
+export function disabledCliList(value: unknown): SessionCli[] {
+  if (!Array.isArray(value) || value.some(cli => !SESSION_CLIS.includes(cli))) return []
+  return SESSION_CLIS.filter(cli => value.includes(cli))
+}
+
+export function validateDisabledClis(value: unknown): SessionCli[] {
+  const list = disabledCliList(value)
+  if (!Array.isArray(value) || list.length !== value.length) throw new Error('Invalid disabled CLI list')
+  return list
+}
+
+export function disabledCliReason(cli: SessionCli): string {
+  return sessionCliLabel(cli) + ' is disabled. Enable it in Settings → Enabled CLIs.'
+}
+
+export class CliDisabledError extends Error {
+  constructor(cli: SessionCli) { super(disabledCliReason(cli)) }
+}
+
+export function defaultSessionCli(choices: readonly SessionCliChoice[], disabled: readonly SessionCli[]): SessionCli | undefined {
+  return SESSION_CLIS.find(cli => !disabled.includes(cli) && choices.some(choice => choice.cli === cli && !choice.error))
+}
+
+/** Keep saved rows editable, including ones restored from an inactive workspace override. */
+export function validateReviewerChoices(disabled: readonly SessionCli[], entries: readonly { id: string; cli: ReviewerCli }[],
+  previous: readonly { id: string; cli: ReviewerCli }[]): void {
+  for (const { id, cli } of entries) {
+    if (disabled.includes(cli) && !previous.some(row => row.id === id && row.cli === cli)) throw new CliDisabledError(cli)
+  }
+}

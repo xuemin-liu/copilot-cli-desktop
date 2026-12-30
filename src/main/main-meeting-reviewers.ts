@@ -9,6 +9,10 @@
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
 import {
+  requireEnabledCli,
+  reviewerBlock,
+} from './main-cli-policy.js'
+import {
   removeReviewerAreaDetailed,
   type ReviewerArea,
   type ReviewerAreaRemovalResult,
@@ -503,6 +507,8 @@ export async function startMeetingReviewers(options: { meetingId: string; deskto
     return refuse(error instanceof Error ? error.message : String(error))
   }
   const { reviewers, allowAll } = roster
+  const blocked = reviewerBlock(reviewers)
+  if (blocked) return refuse(blocked)
   if (!meetingHub.isOpen(meetingId)) { meetingHub.release(meetingId); return 'The meeting closed before its reviewers could start.' }
   const limit = meetingCapacityError(reviewers.length, meetingReviewerPlacesUsed(meetingId), resolved.hostTab?.id)
   if (limit) return refuse(limit)
@@ -555,6 +561,7 @@ async function runMeetingReviewers(group: MeetingReviewerGroup, profile: Workspa
 }
 
 async function launchMeetingReviewerSeat(group: MeetingReviewerGroup, seat: MeetingReviewerSeat, profile: WorkspaceProfile): Promise<void> {
+  requireEnabledCli(seat.cli)
   const controller = new AbortController()
   const generation = seat.generation
   const run = launchMeetingReviewerSeatNow(group, seat, profile, controller.signal)
@@ -608,6 +615,7 @@ export async function launchLinuxReviewer(group: MeetingReviewerGroup, seat: Mee
   const reviewer = { id: seat.id, cli: seat.cli, ...(model ? { model } : {}), ...(reasoningEffort ? { reasoningEffort } : {}) }
   const path = await client.call('code' in review ? { op: 'reviewer-open', code: review.code, reviewer, ...(hostHead ? { hostHead } : {}) }
     : { op: 'reviewer-open', pin: review.pin, local: local!, reviewer }, () => {
+    requireEnabledCli(seat.cli)
     if (cancelled() || signal.aborted) throw new Error('Linux reviewer startup cancelled.')
     sent = true
   })
@@ -843,6 +851,7 @@ function retryMeetingReviewer(group: MeetingReviewerGroup, seatId: string, calle
   if (!profile) throw new Error('Workspace profile is no longer available')
   // Peek can outlive its process. Claim any additional capacity before replacing the seat.
   const current = group.seats.get(seatId)
+  if (current) requireEnabledCli(current.cli)
   if (current && current.lifecycle !== 'starting') {
     const error = reviewerCapacityError(reviewerSeatReserved(current) ? 0 : 1)
       ?? (current.lifecycle === 'joined' ? null : meetingPlaceProblem(group.meetingId))
