@@ -68,6 +68,193 @@ for (const [name, cols, rows] of [['narrower', 60, 30], ['wider', 140, 30], ['sh
   })
 }
 
+const wideLog = (count: number, width: number): string =>
+  Array.from({ length: count }, (_, i) => line(i).padEnd(width, 'x')).join('\r\n')
+
+for (const count of [600, 800]) {
+  test(`narrowing ${count} lines keeps the top row through a clear before the next frame`, async t => {
+    const clock = manualFrames()
+    const { term, first, write } = setup(t, { cols: 120, clock })
+    const log = wideLog(count, 85)
+    await write(log)
+    term.scrollToLine(count / 2)
+    const expected = line(count / 2)
+    // The first resize has not yet been painted. Scrolling in the browser can lag the buffer resize.
+    term.resize(110, 30)
+    const scroll = term.scrollToLine.bind(term)
+    term.scrollToLine = () => {}
+    term.resize(70, 30)
+    term.scrollToLine = scroll
+    await write(CLEAR + log)
+    clock.advance()
+    assert.ok(first().startsWith(expected), first())
+  })
+}
+
+const border = '-'.repeat(110)
+for (const tail of [['status'], [border], [border, 'status']]) {
+  test(`narrowing keeps the same line above a prompt followed by ${tail.map(row => row.length).join(' and ')} cells`, async t => {
+    const clock = manualFrames()
+    const { term, first, write } = setup(t, { cols: 120, scrollback: 600, clock })
+    await write([wideLog(700, 110), '> prompt', ...tail].join('\r\n') + `\x1b[${tail.length}A`)
+    term.scrollToLine(term.buffer.active.length - (700 - 599) - 1 - tail.length)
+    assert.ok(first().startsWith(line(599)))
+    term.resize(50, 30)
+    assert.ok(first().startsWith(line(599)), first())
+    clock.advance()
+    assert.ok(first().startsWith(line(599)))
+    assert.equal(term.markers.length, 0)
+  })
+}
+
+const longPrompt = Array.from({ length: 60 }, (_, i) => `block ${i} `.padEnd(120, 'x')).join('')
+
+for (const count of [5, 530]) {
+  test(`narrowing keeps the physical row within an unbroken prompt after ${count} lines`, async t => {
+    const clock = manualFrames()
+    const { term, first, write } = setup(t, { cols: 120, scrollback: 600, clock })
+    await write(wideLog(count, 110) + '\r\n' + longPrompt)
+    term.scrollToLine(count + 20)
+    term.resize(50, 38)
+    clock.advance()
+    assert.match(first(), /^block 20 /)
+  })
+}
+
+for (const paint of [false, true]) {
+  test(`narrowing then widening a long prompt keeps the physical row ${paint ? 'across frames' : 'in one frame'}`, async t => {
+    const clock = manualFrames()
+    const { term, first, write } = setup(t, { cols: 120, scrollback: 600, clock })
+    await write(wideLog(5, 110) + '\r\n' + longPrompt)
+    term.scrollToLine(25)
+    term.resize(50, 30)
+    if (paint) clock.advance()
+    assert.match(first(), /^block 20 /)
+    term.resize(120, 30)
+    clock.advance()
+    assert.match(first(), /^block 20 /)
+  })
+}
+
+for (const wider of [false, true]) {
+  test(`narrowing keeps a clipped continuation${wider ? ' after widening in the same frame' : ''}`, async t => {
+    const clock = manualFrames()
+    const { term, first, write, view } = setup(t, { cols: 100, scrollback: 281, clock })
+    const log = Array.from({ length: 320 }, (_, i) => line(i).padEnd(100, 'x') + line(i).padEnd(70, 'y'))
+    await write(log.join('\r\n'))
+    term.scrollToLine(term.buffer.active.length - (320 - 257) * 2 + 1)
+    assert.ok(first().startsWith(line(257)))
+    // The cell offset still matters when a temporary width fits the entire line on one row.
+    if (wider) term.resize(180, 30)
+    term.resize(40, 30)
+    clock.advance()
+    assert.ok(term.buffer.active.getLine(0)?.isWrapped)
+    assert.equal(view().top, 1)
+    assert.match(first(), /line 257 /)
+  })
+}
+
+test('narrowing a repeated log holds the same occurrence, then respects a scroll gesture', async t => {
+  const clock = manualFrames()
+  const { term, write, view, wheel } = setup(t, { cols: 120, clock })
+  await write(Array(800).fill('x'.repeat(85)).join('\r\n'))
+  term.scrollToLine(400)
+  term.resize(70, 30)
+  // 399 two-row copies and the single unreflowed cursor line still follow the reader.
+  assert.equal(view().top, term.buffer.active.length - 400 * 2 + 1)
+  wheel()
+  term.scrollToLine(12)
+  clock.advance()
+  assert.equal(view().top, 12)
+})
+
+test('narrowing clamps a lost line to the oldest retained row', async t => {
+  const clock = manualFrames()
+  const { term, write, view } = setup(t, { cols: 120, clock })
+  await write(wideLog(800, 85))
+  term.scrollToLine(170)
+  term.resize(70, 30)
+  clock.advance()
+  assert.equal(view().top, 0)
+})
+
+test('narrowing never places a pending normal marker on the alternate screen', async t => {
+  const clock = manualFrames()
+  const { term, write, view, first } = setup(t, { cols: 120, clock })
+  await write(wideLog(800, 85))
+  term.scrollToLine(400)
+  term.resize(70, 30)
+  await write('\x1b[?1049h')
+  term.resize(60, 30)
+  assert.equal(view().top, 0)
+  await write('\x1b[?1049l')
+  clock.advance()
+  assert.ok(first().startsWith(line(400)), first())
+})
+
+test('narrowing over a wide glyph skips the empty cell left at each wrap', async t => {
+  const clock = manualFrames()
+  const { term, write, first } = setup(t, { cols: 91, clock })
+  await write('漢'.repeat(45) + '字'.repeat(80) + '\r\n' + lines(100))
+  term.scrollToLine(1)
+  term.resize(31, 30)
+  clock.advance()
+  assert.ok(first().startsWith('字'), first())
+})
+
+test('narrowing keeps a place deep inside a line larger than the remaining history', async t => {
+  const clock = manualFrames()
+  const { term, first, write } = setup(t, { cols: 100, scrollback: 150, clock })
+  const long = Array.from({ length: 72 }, (_, i) => `block ${i} `.padEnd(100, 'u')).join('')
+  await write([lines(5), long, ...Array<string>(32).fill('tail')].join('\r\n'))
+  term.scrollToLine(35)
+  assert.match(first(), /^block 30 /)
+  term.resize(40, 30)
+  clock.advance()
+  assert.match(first(), /^block 30 /)
+})
+
+test('narrowing accounts for the cursor moving while wrapping rows below a prompt', async t => {
+  const clock = manualFrames()
+  const { term, first, write } = setup(t, { cols: 103, scrollback: 260, clock })
+  const rule = '-'.repeat(103)
+  await write([wideLog(182, 82), '> prompt', rule, rule, rule].join('\r\n') + '\x1b[3A')
+  term.scrollToLine(108)
+  term.resize(45, 30)
+  clock.advance()
+  assert.match(first(), /^line 108 /)
+})
+
+test('narrowing after a cursor move clamps a pending prompt row when it no longer fits', async t => {
+  const clock = manualFrames()
+  const { term, write, first, view } = setup(t, { cols: 120, scrollback: 600, clock })
+  await write(lines(470) + '\r\n' + longPrompt)
+  term.scrollToLine(495)
+  assert.match(first(), /^block 25 /)
+  term.resize(120, 55)
+  await write('\x1b[H')
+  term.resize(60, 15)
+  clock.advance()
+  assert.equal(view().top, 475)
+  assert.match(first(), /^block 5 /)
+})
+
+for (const mode of ['windowsMode', 'legacy ConPTY'] as const) {
+  test(`narrowing respects disabled reflow with ${mode}`, async t => {
+    const clock = manualFrames()
+    const { term, write, first, view } = setup(t, { cols: 120, scrollback: 600, clock })
+    if (mode === 'windowsMode') term.options.windowsMode = true
+    else term.options.windowsPty = { backend: 'conpty', buildNumber: 19045 }
+    await write(wideLog(50, 360) + '\r\n' + wideLog(600, 110))
+    term.scrollToLine(300)
+    assert.match(first(), /^line 270 /)
+    term.resize(40, 30)
+    clock.advance()
+    assert.equal(view().top, 300)
+    assert.match(first(), /^line 270 /)
+  })
+}
+
 test('a view at the end stays at the end', async t => {
   const { term, write, view } = setup(t)
   await write(lines(400))
