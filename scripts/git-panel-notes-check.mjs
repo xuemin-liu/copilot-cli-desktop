@@ -108,6 +108,26 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
     const messages = () => ui(`document.querySelectorAll('${thread} .git-diff-note-thread .git-diff-note-msg').length`)
     assert.equal(await messages(), 20)
     const sizes = []
+    // The outer diff must fit without scrolling, including during confirmation.
+    const checkBar = async count => {
+      const layout = await ui(`(() => {
+        const area = document.querySelector('.git-diff-area')
+        const bar = area.querySelector('.git-diff-notes-bar')
+        const frame = area.getBoundingClientRect(), bounds = bar.getBoundingClientRect()
+        const buttons = [...bar.querySelectorAll('button')].map(button => {
+          const r = button.getBoundingClientRect()
+          const x = r.left + r.width / 2, y = r.top + r.height / 2
+          const points = [[x, y], [r.left + 1, y], [r.right - 1, y], [x, r.top + 1], [x, r.bottom - 1]]
+          const inside = r.left >= bounds.left && r.right <= bounds.right && r.top >= bounds.top && r.bottom <= bounds.bottom
+          return { label: button.innerText, height: r.height, visible: inside && points.every(([x, y]) => button.contains(document.elementFromPoint(x, y))) }
+        })
+        return { width: innerWidth, buttons, overflow: area.scrollHeight - area.clientHeight,
+          fits: bounds.left >= Math.max(0, frame.left) && bounds.right <= Math.min(innerWidth, frame.right) &&
+            bounds.top >= Math.max(0, frame.top) && bounds.bottom <= Math.min(innerHeight, frame.bottom - 1) }
+      })()`)
+      assert.ok(layout.fits && layout.overflow === 0 && layout.buttons.length === count &&
+        layout.buttons.every(button => button.visible && button.height >= 24), JSON.stringify(layout))
+    }
     const checkLayout = async (width, height, view) => {
       window.setContentSize(width, height)
       await until(`innerWidth === ${width} && innerHeight === ${height}`, 'size updated')
@@ -133,8 +153,10 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
       await screenshot(view + '-' + width + '.png')
       assert.deepEqual(size.scroll, [30, 500])
       assert.ok(size.code >= 65 && size.code > size.notes && size.footer <= height && size.visible, JSON.stringify(size))
+      await checkBar(3)
     }
     await checkLayout(460, 900, 'expanded')
+    await checkLayout(320, 560, 'expanded')
     await checkLayout(360, 560, 'expanded')
 
     window.setContentSize(460, 900)
@@ -173,6 +195,44 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
       await clickByText('.git-diff-notes-unanchored summary', 'Archive · missing code (36)')
     }
     await checkLayout(460, 900, 'whole')
+    await checkLayout(320, 560, 'whole')
+    for (const [action, prompt] of [
+      ['Clear notes and questions', 'Clear 39 current threads'],
+      ['Clear working tree notes (1)', 'Clear 1 working tree thread'],
+    ]) {
+      await clickByText('.git-diff-notes-bar button', action)
+      await until(`document.querySelector('.git-diff-notes-bar').innerText.includes('${prompt}')`, 'confirm the intended threads')
+      await checkBar(2)
+      await clickByText('.git-diff-notes-bar button', 'Cancel')
+      await until('!!document.querySelector(".git-refresh-notes")', 'notes actions restored')
+      assert.equal(await ui('document.querySelector(".git-diff-comment-input")?.value'), 'Keep this draft')
+      await checkBar(3)
+    }
+
+    // A shorter count can fit a clear action beside Refresh and leave the other on its own row.
+    const store = gitDiffNotesStorePath(directory, profileId)
+    const original = await readFile(store, 'utf8')
+    const small = JSON.parse(original)
+    const staged = Object.values(small.buckets).find(bucket => bucket.staged)
+    staged.notes = staged.notes.filter(note => ['n-00000001', 'n-00000080', 'n-00000081'].includes(note.id))
+    const question = staged.notes.find(note => note.id === 'n-00000081')
+    question.kind = 'question'
+    question.body = ''
+    question.thread = [{ id: 'q-00000099', role: 'user', text: 'Why?', status: 'answered', createdAt: question.createdAt }]
+    const showNotes = async (contents, label) => {
+      await writeFile(store, contents)
+      notes.invalidateWorkspace(profileId)
+      window.webContents.send('desktop:git-notes-changed', { profileId, repoFolder: staged.repoFolder, path: 'b.txt', staged: true })
+      await until(`document.querySelector('.git-diff-notes-count')?.textContent === '${label}'`, label)
+    }
+    await showNotes(JSON.stringify(small), '4 threads')
+    for (const width of [328, 330, 364]) {
+      window.setContentSize(width, 560)
+      await until(`innerWidth === ${width} && innerHeight === 560`, 'short thread count layout')
+      await checkBar(3)
+    }
+    await showNotes(original, '40 AI notes')
+    assert.equal(await ui('document.querySelector(".git-diff-comment-input")?.value'), 'Keep this draft')
     await checkLayout(360, 560, 'whole')
     await click(next)
     await until(`document.querySelector('.git-change-count')?.innerText === '1 of 1' &&
@@ -194,7 +254,6 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
     assert.equal(await ui('document.querySelectorAll(".git-diff-note").length'), 39)
 
     // Five other files fill the workspace with conversations. Clearing one of them makes room, and the panel says so at once.
-    const store = gitDiffNotesStorePath(directory, profileId)
     const saved = JSON.parse(await readFile(store, 'utf8'))
     const { repoFolder } = Object.values(saved.buckets)[0]
 
