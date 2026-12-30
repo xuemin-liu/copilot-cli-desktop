@@ -1,4 +1,5 @@
 // Runs in the per-launch Linux relay. Never send a filename to the Desktop command handler.
+import { validateReviewerOverrides } from './reviewer-settings.js'
 import { validVerification, validWslLocalReview } from './wsl-local-review.js'
 import { realpath, statfs } from 'node:fs/promises'
 import { resolve, sep } from 'node:path'
@@ -27,6 +28,16 @@ async function post(root: string, file: string | undefined): Promise<string> {
     })
   } catch {
     throw new WslCommandError('Use a regular UTF-8 file you own, without links, up to ' + MAX_MEETING_POST_CHARS + ' characters.')
+  }
+}
+
+async function reviewerOptions(root: string, options: Map<string, string>) {
+  const file = options.get('-ReviewersFile')
+  if (!file) return {}
+  const contents = await post(root, file)
+  try { return { reviewerOverrides: validateReviewerOverrides(JSON.parse(contents)) } }
+  catch (error) {
+    throw new WslCommandError(error instanceof SyntaxError ? 'Invalid JSON in -ReviewersFile.' : (error as Error).message)
   }
 }
 
@@ -66,9 +77,9 @@ export async function parseWslMeetingCommand(root: string, args: string[], text:
     const params = args.slice(2)
     if (action === 'before-push' && prompt && params.length === 1) return { command, action, prompt }
     if (action === 'start' && prompt) {
-      const options = flags(params, ['-Pr', '-Head', '-Base', '-RetryOf'])
+      const options = flags(params, ['-Pr', '-Head', '-Base', '-RetryOf', '-ReviewersFile'])
       const retryOf = options.get('-RetryOf')
-      return { command, action, pr: options.get('-Pr') ?? '', head: options.get('-Head') ?? '', base: options.get('-Base') ?? '', prompt,
+      return { command, action, ...await reviewerOptions(root, options), pr: options.get('-Pr') ?? '', head: options.get('-Head') ?? '', base: options.get('-Base') ?? '', prompt,
         ...(retryOf !== undefined ? { retryOf } : {}) }
     }
     if (action === 'round') {
@@ -106,7 +117,10 @@ export async function parseWslMeetingCommand(root: string, args: string[], text:
     return { command, name, round: number('-Round', '1'), offset, ...(verifySnapshot ? { verifySnapshot } : {}) }
   }
   if (command === 'start' && prompt) {
-    const options = flags(args, ['-File', '-Topic', '-LocalReview'], ['-Changes', '-Reviewers', '-CoWork', '-RequireCode'])
+    const options = flags(args, ['-File', '-Topic', '-LocalReview', '-ReviewersFile'], ['-Changes', '-Reviewers', '-CoWork', '-RequireCode'])
+    if (options.has('-ReviewersFile') && (!options.has('-Reviewers') || options.has('-CoWork'))) {
+      throw new WslCommandError('Use -ReviewersFile only with start -Reviewers or pr-reviewers -Action start.')
+    }
     if (options.has('-RequireCode') && (!options.has('-Reviewers') || options.has('-CoWork') || prompt.intent === 'deliver-pr')) {
       throw new WslCommandError('Use -RequireCode only with -Reviewers for a review meeting.')
     }
@@ -116,7 +130,7 @@ export async function parseWslMeetingCommand(root: string, args: string[], text:
       throw new WslCommandError('Invoke review-and-fix-local explicitly. Use -Reviewers -RequireCode -LocalReview without -Changes.')
     }
     if (!file && prompt.intent === 'review-and-fix-local') throw new WslCommandError('This review requires -LocalReview.')
-    return { command, ...(file ? { localReview: await descriptor(root, file) } : {}), topic: options.get('-Topic') ?? '', text: await post(root, options.get('-File')),
+    return { command, ...await reviewerOptions(root, options), ...(file ? { localReview: await descriptor(root, file) } : {}), topic: options.get('-Topic') ?? '', text: await post(root, options.get('-File')),
       ...(options.has('-RequireCode') ? { requireCode: true } : {}),
       reviewers: options.has('-Reviewers'), changes: options.has('-Changes'), coWork: options.has('-CoWork'), prompt }
   }

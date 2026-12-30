@@ -867,6 +867,8 @@ test('a relay start the helper disconnected from, or that waits for its retry, n
   await new Promise(resolve => setTimeout(resolve, 20))
   cutAgain.abort()
   assert.equal((await first).ok, false, 'the disconnected call itself starts nothing')
+  const changed = await hosts.start('tab-a', review.owner, tab, { topic: 'Review', text: 'Check', localReview, reviewerOverrides: [{ cli: 'claude' }] })
+  assert.equal(changed.ok, false)
   const retry = hosts.start('tab-a', review.owner, tab, { topic: 'Review', text: 'Check', localReview })
   await new Promise(resolve => setTimeout(resolve, 20))
   const asked = state.seats.length

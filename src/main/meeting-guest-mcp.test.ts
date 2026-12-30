@@ -1486,6 +1486,39 @@ test('meeting_start again after its meeting opened: the same post gets its id an
   assert.deepEqual(await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v2', folder: ATTACH }), { text: 'You are already in meeting K7QF. Close it with meeting_end first.', isError: true })
 })
 
+test('only reviewer starts accept explicit seats, and a replay cannot substitute another list', async () => {
+  const { mailbox, deps } = meeting()
+  const prepared = held<string>()
+  const seen: unknown[] = []
+  const desk = starts(mailbox, { ...deps,
+    prepareReview: async (_tag, _folder, _local, overrides) => {
+      seen.push(overrides)
+      return { tag: 'fixture', current: () => true }
+    },
+    startReviewers: (_seat, _tag, _changes, overrides) => { seen.push(overrides); return prepared.promise },
+    prReviewersStart: async options => { seen.push(options.reviewerOverrides); return { ok: true, message: 'started' } },
+  })
+  const host = await desk.open()
+  const choices = [{ cli: 'codex', model: 'astra', reasoningEffort: 'high' }, { cli: 'claude' }]
+  const args = { topic: 'Check', post: 'Plan', folder: ATTACH, reviewers: true, reviewer_overrides: choices }
+  for (const bad of [{ reviewers: choices }, { reviewers: false }, { coWork: true }, { reviewer_overrides: [] }]) {
+    assert.equal((await desk.call(host, 'meeting_start', { ...args, ...bad })).isError, true)
+  }
+  for (const name of ['meeting_round', 'pr_reviewers_round', 'pr_reviewers_wait']) {
+    assert.equal((await desk.call(host, name, { reviewer_overrides: choices })).isError, true)
+  }
+  assert.equal((await desk.call(host, 'pr_reviewers_start', { reviewer_overrides: [{ cli: 'codex', id: 'x' }] })).isError, true)
+  assert.equal((await desk.call(host, 'pr_reviewers_start', { reviewer_overrides: choices })).isError, false)
+  assert.equal((await desk.call(host, 'meeting_start', args)).isError, false)
+  const replay = () => desk.call(host, 'meeting_start', { ...args, reviewer_overrides: [{ cli: 'copilot' }] })
+  assert.equal((await replay()).isError, true)
+  prepared.settle('Reviewers started')
+  await soon(20)
+  await desk.call(host, 'meeting_status')
+  assert.equal((await replay()).isError, true)
+  assert.deepEqual(seen, [choices, choices, choices])
+})
+
 test('hidden reviewers prepared past the limit: the meeting id comes at once, and their result later (#314)', async () => {
   const { mailbox, deps } = meeting()
   const prepared = held<string>()

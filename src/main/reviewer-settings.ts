@@ -18,16 +18,50 @@ export function reviewerEfforts(cli: ReviewerCli): readonly string[] {
   return cli === 'copilot' ? REASONING_EFFORTS.filter((effort) => effort !== 'default') : otherCliReasoningEfforts(cli)
 }
 
-function validReviewerEntry(value: unknown): ReviewerEntry | null {
+/** Only seat choices cross the start boundary. IDs and permissions belong to Desktop. */
+export type ReviewerOverrides = readonly Omit<ReviewerEntry, 'id'>[]
+
+export function validateReviewerOverrides(value: unknown): ReviewerOverrides {
+  if (!Array.isArray(value) || !value.length || value.length > MAX_REVIEWER_ENTRIES) {
+    throw new Error(`Choose between 1 and ${MAX_REVIEWER_ENTRIES} reviewers.`)
+  }
+  return value.map((item, index) => {
+    const row = validReviewerChoice(item)
+    if (!row || ('model' in item && !row.model)
+      || Object.keys(item).some(key => !['cli', 'model', 'reasoningEffort'].includes(key))) {
+      throw new Error(`Invalid reviewer ${index + 1}. Use cli, optional nonempty model and supported reasoningEffort only.`)
+    }
+    return row
+  })
+}
+
+export function validReviewerOverrides(value: unknown): value is ReviewerOverrides {
+  // The WSL relay already normalizes the list. Only accept that form on the wire.
+  try { return sameReviewerOverrides(validateReviewerOverrides(value), value as ReviewerOverrides) }
+  catch { return false }
+}
+
+export function sameReviewerOverrides(a?: ReviewerOverrides, b?: ReviewerOverrides): boolean {
+  return a === b || (!!a && !!b && a.length === b.length && a.every(({ cli, model, reasoningEffort }, index) =>
+    cli === b[index]!.cli && model === b[index]!.model && reasoningEffort === b[index]!.reasoningEffort))
+}
+
+function validReviewerChoice(value: unknown): Omit<ReviewerEntry, 'id'> | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
-  const { id, cli, model: rawModel, reasoningEffort } = value as Partial<ReviewerEntry>
-  if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id) || !isReviewerCli(cli)) return null
+  const { cli, model: rawModel, reasoningEffort } = value as Partial<ReviewerEntry>
+  if (!isReviewerCli(cli)) return null
   if (rawModel !== undefined && (typeof rawModel !== 'string' || /[\x00-\x1f\x7f]/.test(rawModel))) return null
   const model = rawModel?.trim() || undefined
   if (model && (model.length > 200 || model.startsWith('-'))) return null
   const efforts = reviewerEfforts(cli)
   if (reasoningEffort !== undefined && (!efforts.length || (reasoningEffort !== 'default' && !efforts.includes(reasoningEffort)))) return null
-  return { id, cli, ...(model === undefined ? {} : { model }), ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
+  return { cli, ...(model === undefined ? {} : { model }), ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
+}
+
+function validReviewerEntry(value: unknown): ReviewerEntry | null {
+  const choice = validReviewerChoice(value)
+  const id = (value as Partial<ReviewerEntry> | null)?.id
+  return choice && typeof id === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(id) ? { id, ...choice } : null
 }
 
 export function normalizeReviewerEntries(value: unknown, legacy: unknown, fallback: readonly ReviewerCli[]): ReviewerEntry[] {
@@ -96,6 +130,11 @@ export function workspaceReviewerList(
   global: readonly ReviewerEntry[],
 ): { entries: readonly ReviewerEntry[]; source: 'workspace' | 'global' } {
   return profile.reviewerOverride ? { entries: profile.reviewerEntries ?? [], source: 'workspace' } : { entries: global, source: 'global' }
+}
+
+export function reviewStartList(profile: WorkspaceReviewerFields, global: readonly ReviewerEntry[], overrides?: ReviewerOverrides) {
+  if (!overrides) return workspaceReviewerList(profile, global)
+  return { source: 'request', entries: overrides.map((row, index) => ({ ...row, id: `run-${index + 1}` })) }
 }
 
 /** Why a workspace's reviewers cannot start: its override is on with no reviewers. Null when they can. */
@@ -301,7 +340,7 @@ export async function resolveReviewerEntries(
     if (model && effort && effort !== 'default') {
       const error = reviewerModelEffortError(model, effort, await getCatalog(cli))
       if (error) {
-        if (entry.reasoningEffort) throw new Error(`${name}: ${error} Edit this reviewer in Settings.`)
+        if (entry.reasoningEffort) throw new Error(`${name}: ${error} Choose another effort or use the model default.`)
         effort = 'default'
         inheritedEffortUnavailable = true
       }

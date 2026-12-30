@@ -8,6 +8,9 @@ import {
   cleanGuestName, GUEST_MATERIAL, GUEST_MCP_SERVER_NAME, GUEST_MCP_WAIT_SECONDS, GUEST_STAY_IN_TURN, guestWakeKey, handleGuestRequest, MAX_GUEST_NAME_CHARS, startOutcome,
   type GuestCommand, type GuestDeps, type GuestMailbox, type GuestSeat,
 } from './meeting-guests.js'
+import { MAX_REVIEWER_ENTRIES } from './reviewer-capacity.js'
+import { sameReviewerOverrides, validateReviewerOverrides, type ReviewerOverrides } from './reviewer-settings.js'
+import { SUPPORTED_REVIEWER_CLIS } from './session-cli.js'
 import { PR_WAKE_CHECK } from './pr-review-wake.js'
 import { prWakeRequest, CODEX_THREAD_PATTERN, GUEST_WAKE_PATH, guestStartWakeRequest, guestWakeCommand, guestWakeRequest, guestWatchText, isClaudeCodeClient, isCodexClient } from './meeting-guest-wake.js'
 
@@ -40,6 +43,19 @@ export function guestMcpInstructions(client: string | null): string {
     + ' For PR reviews, run the offered background wake-up while waiting. On wake, check pr_reviewers_wait for allSeatsSettledForRound and verify verdicts separately on the host.'
   return GUEST_MCP_INSTRUCTIONS
 }
+
+const REVIEWER_OVERRIDES_PROPERTY = {
+  type: 'array', minItems: 1, maxItems: MAX_REVIEWER_ENTRIES,
+  description: 'Only when the person explicitly chooses reviewers. Replace the saved list for this run only. For meetings also set reviewers: true. Omitted model and effort follow the workspace.',
+  items: {
+    type: 'object', required: ['cli'], additionalProperties: false,
+    properties: {
+      cli: { type: 'string', enum: SUPPORTED_REVIEWER_CLIS },
+      model: { type: 'string', minLength: 1, maxLength: 200, description: 'Exact CLI model ID.' },
+      reasoningEffort: { type: 'string', description: 'Supported effort or default for model default. Omit for Antigravity.' },
+    },
+  },
+} as const
 
 const LOCAL_REVIEW_PROPERTY = {
   type: 'object', description: 'Only for review-and-fix-local. Attach verified staged, unstaged and combined layers instead of changes.',
@@ -101,7 +117,8 @@ export const GUEST_MCP_TOOLS = [
         local_review: LOCAL_REVIEW_PROPERTY,
         changes: { type: 'boolean', description: 'Attach the uncommitted changes of the project folder.' },
         coWork: { type: 'boolean', description: 'Start a co-work meeting directly with manual invitations. Review meetings are the default.' },
-        reviewers: { type: 'boolean', description: 'Have the desktop start hidden reviewer sessions for this meeting, one per reviewer entry chosen in its settings; needs folder. Configured reviewers receive requested source and patches automatically from a running Desktop project tab. Round 1 opens once each has joined or failed.' },
+        reviewer_overrides: REVIEWER_OVERRIDES_PROPERTY,
+        reviewers: { type: 'boolean', description: 'Have the desktop start hidden reviewer sessions for this meeting, using saved reviewers unless reviewer_overrides is supplied; needs folder. Configured reviewers receive requested source and patches automatically from a running Desktop project tab. Round 1 opens once each has joined or failed.' },
         name: NAME_PROPERTY,
         invitation: { type: 'string', description: 'A 64-character host invitation token, if the person gave you one: its folder is the one the person picked.' },
       },
@@ -135,7 +152,7 @@ export const GUEST_MCP_TOOLS = [
   },
   {
     name: 'pr_reviewers_start',
-    description: 'Start hidden temporary PR reviewer sessions (configured in Desktop Settings) in isolated detached Git worktrees for a pull request / merge request on any remote Git host (GitHub, Gitea/Forgejo, GitLab, Bitbucket, Azure DevOps). Each reviewer runs review-pr and posts its comments and approvals directly onto the PR. Returns JSON status (including expectedReviewerTags) and a private hostKey.',
+    description: 'Start hidden temporary PR reviewer sessions (use saved reviewers unless the person specifies reviewer_overrides) in isolated detached Git worktrees for a pull request / merge request on any remote Git host (GitHub, Gitea/Forgejo, GitLab, Bitbucket, Azure DevOps). Each reviewer runs review-pr and posts its comments and approvals directly onto the PR. Returns JSON status (including expectedReviewerTags) and a private hostKey.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -145,6 +162,7 @@ export const GUEST_MCP_TOOLS = [
         head: { type: 'string', description: 'Optional full head commit SHA or ref (defaults to HEAD in folder).' },
         base: { type: 'string', description: 'Optional base commit SHA or target branch ref. Pass the PR\'s actual target branch or SHA when known.' },
         context: { type: 'string', description: 'Optional PR title or context note.' },
+        reviewer_overrides: REVIEWER_OVERRIDES_PROPERTY,
         retry_of: { type: 'string', description: 'After fixing verified blockers, start one fresh run using the first round-limit note ID. Never repeat this retry or replace it with an unlinked start.' },
       },
       additionalProperties: false,
@@ -237,6 +255,7 @@ interface PendingStart {
   openText: string | null
   topic: unknown
   localReview: unknown
+  reviewerOverrides: ReviewerOverrides | undefined
   post: unknown
   coWork: boolean
   /** Started with the person's invitation, which is its own key: no seat key to promise. */
@@ -604,7 +623,7 @@ async function startOpen(session: Session, mailbox: GuestMailbox, deps: GuestDep
     pending.stage = null
   }
   const binding = args.reviewers === true && deps.prepareReview
-    ? await deps.prepareReview(session.desktopTag, folder, args.local_review !== undefined) : undefined
+    ? await deps.prepareReview(session.desktopTag, folder, args.local_review !== undefined, pending.reviewerOverrides) : undefined
   if (typeof binding === 'string') return toolText(binding, true)
   const { seat, token } = mailbox.invite('', agentName(args.name, session.client), null, { kind: 'host', folder, granted: false })
   if (binding) seat.configuredHost = binding
@@ -636,7 +655,7 @@ async function startedReviewers(session: Session, deps: GuestDeps, seat: GuestSe
   if (args.reviewers !== true || seat.meetingId === '') return ''
   if (!deps.startReviewers) return ' Hidden reviewers are unavailable in this desktop build.'
   pending.stage = 'the desktop to prepare the hidden reviewers'
-  try { return ` ${await deps.startReviewers(seat, session.desktopTag, args.changes === true || args.local_review !== undefined)}` }
+  try { return ` ${await deps.startReviewers(seat, session.desktopTag, args.changes === true || args.local_review !== undefined, pending.reviewerOverrides)}` }
   catch (error) { return ` Hidden reviewers could not be started: ${error instanceof Error ? error.message : String(error)}` }
   finally { pending.stage = null }
 }
@@ -645,11 +664,11 @@ async function startedReviewers(session: Session, deps: GuestDeps, seat: GuestSe
  * Starts `run` in the background, with its session reserved from before its first wait until it has its answer. The
  * start goes on when the call that asked for it gets no answer in time, or its client goes away.
  */
-function beginStart(session: Session, mailbox: GuestMailbox, args: Record<string, unknown>, byInvitation: boolean, run: (pending: PendingStart) => Promise<unknown>): PendingStart {
+function beginStart(session: Session, mailbox: GuestMailbox, args: Record<string, unknown>, byInvitation: boolean, reviewerOverrides: ReviewerOverrides | undefined, run: (pending: PendingStart) => Promise<unknown>): PendingStart {
   let finish!: () => void
   const pending: PendingStart = {
     done: new Promise<void>((resolveDone) => { finish = resolveDone }), settled: false, answer: null, delivered: false, claimedBy: null,
-    stage: null, seatId: null, ownSeatKey: null, openText: null, topic: args.topic, localReview: args.local_review, post: args.post, coWork: args.coWork === true, byInvitation, wake: null,
+    stage: null, seatId: null, ownSeatKey: null, openText: null, topic: args.topic, localReview: args.local_review, post: args.post, coWork: args.coWork === true, byInvitation, reviewerOverrides, wake: null,
   }
   replaceStart(session, pending)
   session.starting = true
@@ -876,6 +895,17 @@ async function callTool(
   sessions: GuestMcpSessions, session: Session, mailbox: GuestMailbox, deps: GuestDeps, name: string, args: Record<string, unknown>,
   signal: AbortSignal | undefined, call: CallContext, antigravityTabTag?: () => Promise<string | null>,
 ): Promise<unknown> {
+  if (args.reviewers !== undefined && (name !== 'meeting_start' || typeof args.reviewers !== 'boolean')) {
+    return toolText('reviewers is a meeting_start boolean. Use reviewer_overrides for an explicit list.', true)
+  }
+  let reviewerOverrides: ReviewerOverrides | undefined
+  if (args.reviewer_overrides !== undefined) {
+    if (name !== 'pr_reviewers_start' && !(name === 'meeting_start' && args.reviewers === true && !args.coWork)) {
+      return toolText('Use reviewer_overrides only on meeting_start with reviewers: true or pr_reviewers_start.', true)
+    }
+    try { reviewerOverrides = validateReviewerOverrides(args.reviewer_overrides) }
+    catch (error) { return toolText((error as Error).message, true) }
+  }
   // Antigravity uses a shared URL. Resolve its OS peer before any configured review reads a folder.
   if (session.desktopTag === null && antigravityTabTag &&
       (name === 'pr_reviewers_start' || (name === 'meeting_start' && args.reviewers === true) || name === 'meeting_round')) {
@@ -897,6 +927,7 @@ async function callTool(
     session.prStarting = true
     try {
       const answer = await deps.prReviewersStart({
+        ...(reviewerOverrides && { reviewerOverrides }),
         ...(args.retry_of !== undefined ? { retryOf: args.retry_of } : {}),
         desktopTag: session.desktopTag,
         ...(folder !== undefined ? { folder } : {}),
@@ -977,9 +1008,10 @@ async function callTool(
       ? pending !== null && pending.byInvitation && named !== null && named.id === pending.seatId
       : true
     if (pending && name === 'meeting_start' && sameStart && (pending.coWork !== (args.coWork === true)
+      || !sameReviewerOverrides(pending.reviewerOverrides, reviewerOverrides)
       || JSON.stringify(pending.localReview) !== JSON.stringify(args.local_review))
       && (session.starting || !pending.delivered || startOpened(mailbox, pending))) {
-      return toolText('The earlier start used a different meeting mode. Call meeting_status for its result.', true)
+      return toolText('The earlier start used a different meeting mode or reviewers. Call meeting_status for its result.', true)
     }
     // One start at a time: another start or a join waits, and hears what this one waits on. One with another invitation
     // hears only that it has to wait, not the earlier start's meeting.
@@ -1002,7 +1034,7 @@ async function callTool(
       }
       const occupied = busy(mailbox, deps, session)
       if (occupied) return toolText(occupied, true)
-      const started = beginStart(session, mailbox, args, false, (current) => startOpen(session, mailbox, deps, args, current))
+      const started = beginStart(session, mailbox, args, false, reviewerOverrides, (current) => startOpen(session, mailbox, deps, args, current))
       return answerStart(sessions, session, mailbox, started, call, signal)
     }
     // Seats are not restored yet, so a seat key would look unknown and the agent would take a second seat by id.
@@ -1046,10 +1078,10 @@ async function callTool(
     // invitation: that binds the new session to its open meeting, and is no error.
     if (seat.kind === 'host' && seat.meetingId !== '') return toolText(joinedText(seat, deps))
     if (name === 'meeting_start') {
-      const started = beginStart(session, mailbox, args, true, async (current) => {
+      const started = beginStart(session, mailbox, args, true, reviewerOverrides, async (current) => {
         current.seatId = seat.id
         const binding = args.reviewers === true && deps.prepareReview
-          ? await deps.prepareReview(session.desktopTag, seat.folder, false) : undefined
+          ? await deps.prepareReview(session.desktopTag, seat.folder, false, current.reviewerOverrides) : undefined
         if (typeof binding === 'string') return toolText(binding, true)
         // Another session can claim this invitation while its host is being checked.
         if (seat.meetingId || seat.closed !== null || mailbox.startRunning(seat.id)) {

@@ -1,3 +1,4 @@
+import { validateReviewerOverrides, type ReviewerOverrides } from './reviewer-settings.js'
 import { supportsTaskReporting, type TaskReportingCapability } from './workflow-capabilities.js'
 import { randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
@@ -39,6 +40,7 @@ param(
   [int]$Wait = 0,
   [switch]$Force,
   [switch]$Reviewers,
+  [string]$ReviewersFile = '',
   [switch]$CoWork,
   [switch]$ConfirmedRemoteTags,
   [string]$RecordId = '',
@@ -103,6 +105,14 @@ try {
       $meetingBody.verifySnapshot = $VerifySnapshot
     }
   } elseif ($Name -or $Round -ne 0 -or $Offset -ne 0 -or $VerifySnapshot) { throw 'Only show takes -Name, -Round, -Offset and -VerifySnapshot.' }
+  if ($PSBoundParameters.ContainsKey('ReviewersFile')) {
+    if (!(($Command -eq 'start' -and $Reviewers -and !$CoWork) -or ($Command -eq 'pr-reviewers' -and $meetingBody.action -eq 'start'))) {
+      throw 'Use -ReviewersFile only with start -Reviewers or pr-reviewers -Action start.'
+    }
+    $list = Get-Item -LiteralPath $ReviewersFile
+    if ($list -isnot [System.IO.FileInfo] -or $list.Length -gt 65536) { throw '-ReviewersFile requires a JSON file up to 64 KB.' }
+    $meetingBody.reviewer_overrides = [System.IO.File]::ReadAllText($list.FullName, [System.Text.UTF8Encoding]::new($false, $true))
+  }
   if ($LocalReview) {
     if (($Command -ne 'start' -and $Command -ne 'round') -or $Changes -or $CoWork -or ($Command -eq 'start' -and !$Reviewers)) {
       throw 'Use -LocalReview <descriptor.json> only with start -Reviewers or round, without -Changes.'
@@ -240,7 +250,7 @@ quote() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr '\r\n\t' '
 command=status
 seat_id=''
 if [ $# -gt 0 ]; then command=$1; shift; fi
-retry_of=''; blocking_head=''
+retry_of=''; blocking_head=''; reviewers_file=''
 topic=''; file=''; changes=0; force=0; reviewers=0; co_work=0; confirmed_remote_tags=0; record_id=''; confirmed_remote_record=0; to=''; page=''; action=''; pr=''; head_rev=''; base_rev=''; wait_sec=''
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -250,6 +260,7 @@ while [ $# -gt 0 ]; do
     -Changes) changes=1; shift ;;
     -Force) force=1; shift ;;
     -Reviewers) reviewers=1; shift ;;
+    -ReviewersFile) [ $# -ge 2 ] && [ -n "$2" ] && [ -z "$reviewers_file" ] || fail 'Usage: -ReviewersFile <path>'; reviewers_file=$2; shift 2 ;;
     -CoWork) co_work=1; shift ;;
     -ConfirmedRemoteTags) confirmed_remote_tags=1; shift ;;
     -RecordId) [ $# -ge 2 ] || fail 'Usage: -RecordId <note id>'; record_id=$2; shift 2 ;;
@@ -384,6 +395,12 @@ if [ -n "$seat_id" ]; then printf 'form-string = "seatId=%s"\n' "$seat_id" >> "$
 if [ -n "$file" ]; then
   cp -- "$file" "$work/text" || fail 'Could not read the file.'
   printf 'form = "text=<%s"\n' "$(quote "$work/text")" >> "$work/config"
+fi
+if [ -n "$reviewers_file" ]; then
+  { [ "$command" = start ] && [ "$reviewers" -eq 1 ]; } || { [ "$command" = pr-reviewers ] && [ "$action" = start ]; } || fail 'Use -ReviewersFile only with start -Reviewers or pr-reviewers -Action start.'
+  [ -f "$reviewers_file" ] && [ "$(wc -c < "$reviewers_file")" -le 65536 ] || fail '-ReviewersFile requires a JSON file up to 64 KB.'
+  cp -- "$reviewers_file" "$work/reviewers" || fail 'Could not read the reviewer list.'
+  printf 'form = "reviewer_overrides=<%s"\n' "$(quote "$work/reviewers")" >> "$work/config"
 fi
 if [ "$command" = start ]; then printf 'form-string = "topic=%s"\n' "$(quote "$topic")" >> "$work/config"; fi
 if [ "$command" = pr-reply ]; then printf 'form-string = "to=%s"\n' "$to" >> "$work/config"; fi
@@ -563,6 +580,7 @@ export interface MeetingRequest extends PrReviewerFinishOptions { changesRoot?: 
   action?: string; pr?: string; head?: string; base?: string; wait?: number; force?: boolean
   /** start: have the desktop start hidden reviewer sessions for the meeting. */
   reviewers?: boolean
+  reviewerOverrides?: ReviewerOverrides
   coWork?: boolean
   /** show: which material and page. `verifySnapshot` asks for a local review's delivery receipt instead. */
   show?: { name: string; round: number; offset: number; verifySnapshot?: string }
@@ -693,6 +711,15 @@ export class MeetingControlServer {
             send(400, { ok: false, message: 'Start a co-work meeting with manual invitations.' })
             return
           }
+          let reviewerOverrides: ReviewerOverrides | undefined
+          if (body.reviewer_overrides !== undefined) {
+            if (!(command === 'start' && reviewers) && !(command === 'pr-reviewers' && text('action').toLowerCase() === 'start')) {
+              send(400, { ok: false, message: 'Only reviewer starts take -ReviewersFile.' })
+              return
+            }
+            try { reviewerOverrides = validateReviewerOverrides(descriptor(body.reviewer_overrides)) }
+            catch (error) { send(400, { ok: false, message: (error as Error).message }); return }
+          }
           const whole = (value: unknown, fallback: number): number => value === undefined ? fallback
             : typeof value === 'string' && /^\d{1,9}$/.test(value) ? Number(value) : typeof value === 'number' && Number.isSafeInteger(value) ? value : -1
           const show = command === 'show' ? { name: text('name'), round: whole(body.round, 1), offset: whole(body.offset, 0),
@@ -719,6 +746,7 @@ export class MeetingControlServer {
             ...(body.retry_of !== undefined ? { retryOf: text('retry_of') } : {}),
             ...(body.blocking_head !== undefined ? { blockingHead: text('blocking_head') } : {}),
             ...(coWork ? { coWork: true } : {}), ...(show ? { show } : {}),
+            ...(reviewerOverrides && { reviewerOverrides }),
             ...(body.localReview !== undefined ? { localReview: descriptor(body.localReview) } : {}) }, gone.signal, startReceipt)
           const rawJsonCommand = command === 'pr-read' || command === 'pr-reviewers'
           if (rawJsonCommand && body.format === 'pr-json' && answer.ok) {

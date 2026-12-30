@@ -190,6 +190,15 @@ test('WSL host files stay on Linux and argument parsing refuses links, oversized
   assert.deepEqual(await parse(...start, path), {
     command: 'start', topic: 'Check', text: 'Opening ✓', changes: true, coWork: false, reviewers: true, prompt,
   })
+  const reviewerOverrides = [{ cli: 'codex', model: 'astra' }]
+  const list = join(dir, 'reviewers.json')
+  await writeFile(list, JSON.stringify(reviewerOverrides))
+  assert.deepEqual(await parse(...start, path, '-ReviewersFile', list), { ...await parse(...start, path), reviewerOverrides })
+  const prStart = ['pr-reviewers', '-Action', 'start', '-Pr', '42']
+  assert.deepEqual(await parse(...prStart, '-ReviewersFile', list), { ...await parse(...prStart), reviewerOverrides })
+  await assert.rejects(parse(...prStart, '-ReviewersFile', 'linked'))
+  await assert.rejects(parse('start', '-File', path, '-ReviewersFile', list))
+  await assert.rejects(parse('round', '-File', path, '-ReviewersFile', list))
   assert.deepEqual(await parse(...start, path, '-RequireCode'), { ...await parse(...start, path), requireCode: true })
   await assert.rejects(parse('start', '-RequireCode', '-File', path))
   await assert.rejects(parse(...start, path, '-RequireCode', '-CoWork'))

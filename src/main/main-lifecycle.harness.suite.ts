@@ -360,12 +360,12 @@ export interface Harness {
     answerNativeDelivery(tabId: string, text: string): void
   }
   concurrentReviewerHelpersForTest(): {
-    canStartReview(tag: string | null, folder: string): Promise<boolean>
+    canStartReview(tag: string | null, folder: string, reviewerOverrides?: import('./reviewer-settings.js').ReviewerOverrides): Promise<boolean>
     resolveMcp(desktopTag: string | null, folder?: string, purpose?: 'pr'): Promise<{ ok: boolean; hostTabId: string | null; checkoutFolder?: string; profileId?: string }>
     roundFromParent(groupId: string, tag: string, parent: string): Promise<MeetingResponse>
     consentGranted(id: string): boolean
     onNextForgeRead(action: () => Promise<void>): void
-    startMeeting(meetingId: string, hostTabId: string): Promise<string>
+    startMeeting(meetingId: string, hostTabId: string, reviewerOverrides?: import('./reviewer-settings.js').ReviewerOverrides): Promise<string>
     slotsInUse(): number
     reviewerContact(id: string, state: 'quiet' | 'connected' | 'left'): void
     reviewerOutcome(groupId: string, outcome: 'failed' | 'approved'): void
@@ -378,7 +378,7 @@ export interface Harness {
     finishTempGroup(groupId: string, outcome?: 'approved' | 'stopped'): Promise<MeetingResponse>
     advanceTempRound(groupId: string, head: string, base?: string, options?: { force: boolean }): Promise<{ ok: boolean; message: string }>
     writeCopilotBrief(groupId: string, nextRound: boolean): Promise<number>
-    startUrlOnlyPrOnHost(hostTabId: string | null, profileId: string, projectPath: string, prUrl: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
+    startUrlOnlyPrOnHost(hostTabId: string | null, profileId: string, projectPath: string, prUrl: string, head: string, base: string, reviewerOverrides?: import('./reviewer-settings.js').ReviewerOverrides): Promise<{ ok: boolean; message: string }>
   }
   meetingGitRunner(): Promise<import('./git-runner.js').GitRunner | null>
   captureMeetingStart(tabId: string, sessionHint?: string): MeetingStartReceipt
@@ -2476,7 +2476,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             },
           }),
           concurrentReviewerHelpersForTest: () => ({
-            async canStartReview(tag, folder) { return typeof await prepareMcpReview(tag, folder, false) !== 'string'; },
+            async canStartReview(tag, folder, reviewerOverrides) { return typeof await prepareMcpReview(tag, folder, false, reviewerOverrides) !== 'string'; },
             async resolveMcp(desktopTag, folder, purpose) {
               const result = await resolveMcpWorkspaceAndTab(desktopTag, folder, purpose);
               return result.ok
@@ -2498,8 +2498,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
                 return read(...args);
               };
             },
-            startMeeting(meetingId, hostTabId) {
-              return startMeetingReviewers({ meetingId, hostTabId, folder: null, desktopTag: null });
+            startMeeting(meetingId, hostTabId, reviewerOverrides) {
+              return startMeetingReviewers({ reviewerOverrides, meetingId, hostTabId, folder: null, desktopTag: null });
             },
             slotsInUse() {
               return hiddenReviewerSlotsInUse();
@@ -2578,10 +2578,11 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               const brief = await withTempSeatArea(seat, () => writeTempReviewerBrief(group, seat, seat.area, group.round));
               return brief.timeoutMs;
             },
-            startUrlOnlyPrOnHost(hostTabId, profileId, projectPath, prUrl, head, base) {
+            startUrlOnlyPrOnHost(hostTabId, profileId, projectPath, prUrl, head, base, reviewerOverrides) {
               const profile = desktopConfig.profiles.find((p) => p.id === profileId);
               if (!profile) throw new Error('Unknown profile');
               return startTempReviewersFlow({
+                reviewerOverrides,
                 hostTabId,
                 hostSessionId: null,
                 profile,

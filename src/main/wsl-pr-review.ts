@@ -1,4 +1,5 @@
 import { deliveryStartAllowed, readDeliveryTarget, type DeliveryGrant, type DeliveryTarget } from './deliver-pr.js'
+import { validReviewerOverrides } from './reviewer-settings.js'
 import { parseAnyPullRequestInput } from './pr-temp-reviewers.js'
 import { isBlockingHead, isPrReviewRecordId } from './pr-review-limit.js'
 import { pauseAdvice, pauseNextStep, UNCHECKED_MERGE, type ReviewPauseView } from './pr-review-pause.js'
@@ -21,6 +22,7 @@ export function wslPull(pr: string) {
 }
 
 export function validWslPr(action: WslPrAction, validPost: (text: unknown) => boolean): boolean {
+  if ('reviewerOverrides' in action && (action.action !== 'start' || !validReviewerOverrides(action.reviewerOverrides))) return false
   switch (action.action) {
     case 'before-push': return action.prompt?.intent === 'deliver-pr' && Number.isSafeInteger(action.prompt.offset) && action.prompt.offset >= 0
     case 'start': {
@@ -98,12 +100,14 @@ function safePause(value?: ReviewPauseView) {
   return { ...pause, advice: pauseAdvice(pause), nextStep: pauseNextStep(pause) }
 }
 
+export const WSL_REVIEWER_NOTICE = 'WSL does not check model availability or model-specific effort support. Verify the selected Linux CLIs support these choices.'
+
 /** Exclude Windows paths, host credentials, tab references and free-form diagnostics. */
-export function wslPrStatus(payload: string): string {
+export function wslPrStatus(payload: string, overrides = false): string {
   const { done, outcome, retryOf, roundLimit, dismissedReviewerTags, allSeatsSettledForRound, allApprovedCurrentHead,
     skippedSeatsForHead, expectedReviewerTags, requireExactReviewerTags, minorDeferral, obsolete, rereviewOnTargetAdvance, retainedReview, group } = JSON.parse(payload)
   const { repository, prLabel, prNumber, prUrl, head, base, stage, round, seats, awaitingConsent } = group as TempReviewerGroupView
-  return JSON.stringify({ done, outcome, retryOf, roundLimit, dismissedReviewerTags, allSeatsSettledForRound, allApprovedCurrentHead,
+  return JSON.stringify({ ...(overrides && { reviewerNotice: WSL_REVIEWER_NOTICE }), done, outcome, retryOf, roundLimit, dismissedReviewerTags, allSeatsSettledForRound, allApprovedCurrentHead,
     skippedSeatsForHead, expectedReviewerTags, requireExactReviewerTags, minorDeferral, obsolete: Boolean(obsolete),
     rereviewOnTargetAdvance: rereviewOnTargetAdvance === true, retainedReview: retained(retainedReview),
     group: { repository, prLabel, prNumber, prUrl, head, base, stage, round, outcome, awaitingConsent, pause: safePause(group.pause),

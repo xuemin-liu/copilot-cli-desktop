@@ -870,6 +870,24 @@ in a meeting"** or `/review-meeting`. The bundled `review-meeting` skill starts 
 desktop starts one hidden session for each row under **Settings → Reviewers**. A workspace can choose its own list.
 Each row follows that workspace's model and reasoning settings unless you choose overrides. You can add the same CLI more than once.
 
+#### Choose reviewers for one run
+
+Name the reviewers in your request to replace the saved list for that run. For example,
+
+- `/review-meeting Review the migration plan with Codex CLI (gpt-6.3-astra, high effort) and Claude Code (claude-fable-5-2).`
+- `/review-and-fix-pr 42 with Codex CLI gpt-6.3-astra high`
+- `/deliver-pr Add a CSV export. Use Claude Code for the plan meeting and two Codex CLI reviewers for the PR.`
+
+Each phase you leave unspecified uses its saved list. This also works for an explicit `/review-and-fix-local`. Desktop keeps Settings unchanged. Requested reviewers get the same access to review material as saved reviewers. CLI availability, permissions and capacity limits still apply.
+
+For MCP, add `reviewer_overrides` to `meeting_start` (keep `reviewers: true`) or `pr_reviewers_start`. For the shell helper, add `-ReviewersFile <path>` to the corresponding start command. The value or UTF-8 JSON file holds the entire ordered list, for example
+
+```json
+[{"cli":"codex","model":"gpt-6.3-astra","reasoningEffort":"high"},{"cli":"claude","model":"claude-fable-5-2"}]
+```
+
+Use exact IDs supported by your installed CLIs. Omitted model and effort follow the workspace. A known unsupported inherited effort falls back to the model default. Desktop cannot verify unknown models or check model-specific effort support in WSL. Rounds and seat retries keep their selections. A linked PR blocker retry inherits the original override.
+
 #### Reviewer capacity
 
 To try limiting **local builds, Electron or WSL tests** across worktrees, see the

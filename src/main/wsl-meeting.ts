@@ -1,4 +1,5 @@
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
+import { validReviewerOverrides } from './reviewer-settings.js'
 import { validVerification, validWslLocalReview } from './wsl-local-review.js'
 import { MEETING_ID_PATTERN } from './meeting.js'
 import { GUEST_MATERIAL, handleGuestRequest, type GuestDeps, type GuestMailbox, type GuestSeat } from './meeting-guests.js'
@@ -18,6 +19,8 @@ interface ReviewConsent { share: boolean; current(): boolean }
 function validRequest(value: unknown): value is WslMeetingRequest {
   if (!value || typeof value !== 'object') return false
   const request = value as WslMeetingRequest
+  if ('reviewerOverrides' in request && request.command !== 'pr-reviewers'
+    && (request.command !== 'start' || !request.reviewers || !validReviewerOverrides(request.reviewerOverrides))) return false
   if ('localReview' in request && (request.command !== 'start' && request.command !== 'round'
     || !validWslLocalReview(request.localReview) || request.changes !== false)) return false
   if ('verifySnapshot' in request && (request.command !== 'show'

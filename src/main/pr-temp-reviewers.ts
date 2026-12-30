@@ -19,7 +19,7 @@ import { sessionCliLabel, type ReviewerCli } from './session-cli.js'
 import { minorDeferralActive, prReviewerDeferralSection, prReviewerPendingFollowUpsSection } from './review-deferral.js'
 import type { RetainedReview } from './pr-review-retention.js'
 import { DEFAULT_PR_REVIEW_ROUNDS, isBlockingHead, isPrReviewRecordId, type PrReviewerFinishOutcome } from './pr-review-limit.js'
-import type { ResolvedReviewer } from './reviewer-settings.js'
+import { sameReviewerOverrides, type ReviewerOverrides, type ResolvedReviewer } from './reviewer-settings.js'
 import { DEFAULT_PR_VERIFICATION, followUpReview, prVerificationInstructions, type PrVerificationMode } from './pr-verification.js'
 import type {
   TempReviewerGroupView,
@@ -157,6 +157,20 @@ export function repositoryLabelFromOrigin(origin: string | null | undefined, fal
   return fallbackName
 }
 
+// Ignore reviewer counts and model versions only for PR target recognition.
+// Actual reviewer choices always come from the structured start request.
+function withoutReviewerClause(remainder: string): string {
+  const clause = /(?:^|\s)(?:with|using)\s+(.+)$/i.exec(remainder)
+  if (!clause) return remainder
+  for (const seat of clause[1]!.split(/\s*(?:,\s*(?:and\s+)?|\band\b|\+)\s*/i)) {
+    const cli = /^(?:\d{1,2}\s+)?(?:codex|copilot|claude(?:\s+code)?|antigravity)\b/i.exec(seat)
+    if (!cli) return remainder
+    const choices = seat.replace(/^\d{1,2}\s+/, '').split(/\s+/)
+    if (choices.some(word => !/^(?:[a-z][\w.-]*|\d+\.\d+)?$/i.test(word) || /^(?:pr|mr|pull|merge)$/i.test(word))) return remainder
+  }
+  return remainder.slice(0, clause.index).trim()
+}
+
 /**
  * Parses an explicit human prompt asking to run the combined temporary-reviewers + fix-pr workflow
  * (e.g. `/review-and-fix-pr`, `"review and fix PR 42"`, `"review and fix http://omaha:3001/org/repo/pulls/12"`,
@@ -193,7 +207,7 @@ export function prReviewAndFixRequest(text: string): PrReviewAndFixRequest | nul
   const prefixMatch = slashMatch ?? phraseMatch
   if (!prefixMatch) return null
 
-  const remainder = command.slice(prefixMatch[0].length).trim()
+  const remainder = withoutReviewerClause(command.slice(prefixMatch[0].length).trim())
   const singleUrl = parsedUrls[0] ?? null
   const urlNumber = singleUrl?.number ?? null
 
@@ -795,6 +809,7 @@ export interface TempReviewerGroup {
   blockingHead?: string
   /** Note ID from the first run. A linked run cannot itself have a successor. */
   retryOf?: string
+  reviewerOverrides?: ReviewerOverrides
   dismissedReviewerTags: string[]
   notice: string | null
   /** When the run first ended; kept if it is ended again, so the strip's display expiry does not restart. */
@@ -951,6 +966,15 @@ export class TempReviewerRegistry {
     return [...this.groups.values()].find((g) => g.hostTabId === hostTabId && g.stage !== 'ended') ?? null
   }
 
+  /** A linked run reuses the first run's explicit choices. createGroup rechecks the handoff after async work. */
+  retryReviewerOverrides(hostTabId: string, requested?: ReviewerOverrides): ReviewerOverrides | undefined {
+    const original = this.latestForHost(hostTabId)?.reviewerOverrides
+    if (requested && !sameReviewerOverrides(original, requested)) {
+      throw new Error('A linked retry must use the original reviewer list.')
+    }
+    return original
+  }
+
   latestForHost(hostTabId: string): TempReviewerGroup | null {
     const all = [...this.groups.values()].filter((g) => g.hostTabId === hostTabId)
     return all.find((g) => g.stage !== 'ended') ?? all.at(-1) ?? null
@@ -1013,6 +1037,7 @@ export class TempReviewerRegistry {
     deliveryTarget?: DeliveryTarget
     refs?: ReviewRefs
     retryOf?: string | undefined
+    reviewerOverrides?: ReviewerOverrides | undefined
   }): { group: TempReviewerGroup; hostKey: string } {
     if (init.reviewers.length === 0) throw new Error('Choose at least one PR reviewer')
     if (!init.origin.trim()) {
@@ -1038,6 +1063,7 @@ export class TempReviewerRegistry {
         || (prior.hostSessionId !== init.hostSessionId && !(prior.hostSessionId === null && prior.hostLaunch))
         || prior.profileId !== init.profileId
         || prior.projectPath !== projectPath || !!prior.wsl !== !!init.wsl
+        || !sameReviewerOverrides(prior.reviewerOverrides, init.reviewerOverrides)
         || prior.deliveryTarget !== init.deliveryTarget || !sameRetryPull(prior, init)) {
         throw new Error('Retry requires the first verified blocker handoff for this PR in the same session.')
       }
@@ -1112,6 +1138,7 @@ export class TempReviewerRegistry {
       hostKeyHash: hashHostKey(hostKey),
       profileId: init.profileId,
       projectPath,
+      ...(init.reviewerOverrides && { reviewerOverrides: init.reviewerOverrides }),
       ...(init.retryOf ? { retryOf: init.retryOf } : {}),
       ...(init.wsl ? { wsl: true } : {}),
       repository: init.repository,

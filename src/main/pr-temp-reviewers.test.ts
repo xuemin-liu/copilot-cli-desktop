@@ -322,6 +322,18 @@ test('a failed verification folder discloses the limitation and keeps reporting 
   assert.match(brief, /0123456789abcdef report/)
 })
 
+test('reviewer model versions and counts do not become PR targets', () => {
+  for (const clause of ['with codex gpt-6.3-astra high and claude code cli with fable 5.2', 'with 2 codex reviewers', 'using claude-sonnet-4-6']) {
+    assert.deepEqual(prReviewAndFixRequest('review and fix PR 42 ' + clause), { number: 42, repository: null })
+    assert.deepEqual(prReviewAndFixRequest('/review-and-fix-pr ' + clause), { number: null, repository: null })
+    assert.deepEqual(prReviewAndFixRequest('review and fix my PR ' + clause), { number: null, repository: null })
+    assert.deepEqual(prReviewAndFixRequest('review and fix https://github.com/o/r/pull/42 ' + clause), { number: 42, repository: 'o/r' })
+  }
+  for (const text of ['PR 42 with codex and PR 43', 'PR 42 with codex 43', 'PR 42 43 with codex', 'PR 42 with codex, not claude']) {
+    assert.equal(prReviewAndFixRequest('review and fix ' + text), null)
+  }
+})
+
 test('parseAnyPullRequestInput, repositoryLabelFromOrigin, and prReviewAndFixRequest work across Gitea, GitLab, GitHub, and plain numbers', () => {
   assert.deepEqual(
     parseAnyPullRequestInput('http://omaha:3001/daq/daq-service/pulls/12'),
@@ -918,6 +930,22 @@ test('retry accepts the first discovered conversation on the same launch and equ
   }
 })
 
+test('a linked review inherits the ordered override and rejects substitutions even at group creation', () => {
+  const registry = new TempReviewerRegistry()
+  const reviewerOverrides = [{ cli: 'copilot', model: 'review-model' }] as const
+  const init = { ...blockerReview(), reviewerOverrides }
+  const first = registry.createGroup(init).group
+  settleFindings(first)
+  registry.finishByHost(first.id, 'round-limit', '41', HEAD)
+  const retry = { ...init, retryOf: '41', head: HEAD2 }
+  const changed = [{ cli: 'copilot', model: 'replacement' }] as const
+  assert.deepEqual(registry.retryReviewerOverrides('host'), reviewerOverrides)
+  assert.deepEqual(registry.retryReviewerOverrides('host', structuredClone(reviewerOverrides)), reviewerOverrides)
+  assert.throws(() => registry.retryReviewerOverrides('host', changed), /original reviewer list/)
+  assert.throws(() => registry.createGroup({ ...retry, reviewerOverrides: changed }), /handoff/)
+  assert.deepEqual(registry.createGroup(retry).group.reviewerOverrides, reviewerOverrides)
+})
+
 test('a linked retry spends the native prompt even if stopped or its last failed seat is dismissed', () => {
   for (const end of ['stop', 'dismiss', 'failed'] as const) {
     const registry = new TempReviewerRegistry()
@@ -955,7 +983,7 @@ test('a verified blocker handoff allows one linked review of the fix, even at a 
   assert.equal(JSON.parse(registry.statusPayload(first)).roundLimit.blockingHead, HEAD2)
   assert.equal(registry.finishByHost(first.id, 'round-limit', '41', HEAD2).seats.length, 0)
   assert.throws(() => registry.finishByHost(first.id, 'round-limit', '41', HEAD), /cannot be changed/)
-  for (const mismatch of [{ retryOf: '42' }, { hostTabId: 'other' }, { hostSessionId: 'other' },
+  for (const mismatch of [{ reviewerOverrides: [{ cli: 'claude' as const }] }, { retryOf: '42' }, { hostTabId: 'other' }, { hostSessionId: 'other' },
     { profileId: 'other' }, { projectPath: '/other' }, { prNumber: 52 }, { prUrl: init.prUrl + '2' },
     { origin: 'other' }, { wsl: true }, { deliveryTarget: { repository: init.repository, head: 'fix', base: 'main' } }]) {
     assert.throws(() => registry.createGroup({ ...fix, ...mismatch }), /handoff/)

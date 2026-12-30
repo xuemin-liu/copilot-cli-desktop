@@ -1,3 +1,4 @@
+import type { ReviewerOverrides } from './reviewer-settings.js'
 import type { DeliveryTarget } from './deliver-pr.js'
 import { normalizeMeetingRoundTimeoutMinutes } from './meeting-settings.js'
 import type { TerminalPullDiscovery, TerminalPullPage, TerminalPullPreview } from './terminal-pr-preview-types.js'
@@ -172,7 +173,7 @@ export interface WslHostPrompt {
 
 export type WslPrAction =
   | { action: 'before-push'; prompt: WslHostPrompt }
-  | { action: 'start'; pr: string; head: string; base: string; prompt: WslHostPrompt; retryOf?: string }
+  | { action: 'start'; pr: string; head: string; base: string; prompt: WslHostPrompt; reviewerOverrides?: ReviewerOverrides; retryOf?: string }
   | { action: 'round'; head: string; base: string; text: string }
   | { action: 'status' | 'finish' | 'stop' }
   | { action: 'wait'; seconds: number }
@@ -193,7 +194,7 @@ export type WslMeetingRequest =
   | { command: 'status' | 'next' | 'leave' | 'end' }
   | { command: 'reply'; text: string }
   | { command: 'show'; name: string; round: number; offset: number; verifySnapshot?: string }
-  | { command: 'start'; topic: string; text: string; changes: boolean; coWork: boolean; reviewers: boolean; requireCode?: boolean; localReview?: LocalReview; prompt: WslHostPrompt }
+  | { command: 'start'; topic: string; text: string; changes: boolean; coWork: boolean; reviewers: boolean; reviewerOverrides?: ReviewerOverrides; requireCode?: boolean; localReview?: LocalReview; prompt: WslHostPrompt }
   | { command: 'round' | 'propose-close'; text: string; changes: boolean; localReview?: LocalReview }
   | { command: 'retry-reviewer'; seatId: string }
 

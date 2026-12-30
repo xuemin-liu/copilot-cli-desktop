@@ -1927,7 +1927,7 @@ export const guestDeps: GuestDeps = {
     return reviewers ? `${meetingStatus(seat.id)}\n${reviewers}` : meetingStatus(seat.id)
   },
   prepareReview: prepareMcpReview,
-  startReviewers: (seat, desktopTag) => startMeetingReviewers({ meetingId: seat.meetingId, desktopTag, folder: seat.folder }),
+  startReviewers: (seat, desktopTag, _changes, reviewerOverrides) => startMeetingReviewers({ reviewerOverrides, meetingId: seat.meetingId, desktopTag, folder: seat.folder }),
   retryReviewer: (seat, seatId) => retryHostedReviewer(seat.id, seatId),
   waitingOn: (seat) => {
     const view = meetingHub.views().find((meeting) => meeting.id === seat.meetingId)
@@ -1974,7 +1974,7 @@ export const nativeHosts: NativeLocalHosts = new NativeLocalHosts(guestMailbox, 
   current: (tabId, owner) => !shuttingDown() && managedTabs.get(tabId)?.session === owner.session && (owner.session as PtySession).status === 'running'
     && tabsState.tabs.find((tab) => tab.id === tabId)?.lastSessionId === owner.sessionId,
   askSharing: async (_tab, _seat, _local, wanted, current) => wanted() && current(),
-  startReviewers: (tabId, seat) => startMeetingReviewers({ meetingId: seat.meetingId, desktopTag: null, folder: null, hostTabId: tabId,
+  startReviewers: (tabId, seat, reviewerOverrides) => startMeetingReviewers({ reviewerOverrides, meetingId: seat.meetingId, desktopTag: null, folder: null, hostTabId: tabId,
     ...(seat.folder ? { checkout: seat.folder } : {}), localReview: true }),
   changed: () => broadcastState(),
 })
