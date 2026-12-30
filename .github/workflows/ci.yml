@@ -136,6 +136,123 @@ jobs:
           LAUNCH_OUTCOME: ${{ steps.package_launch.outcome }}
         run: node scripts/package-pilot.mjs --report
 
+  # Keep the skipped same-repository matrix from reporting a second CI summary on the same SHA.
+  result:
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && 'Merge lockfile check' || 'CI summary' }}
+    needs: test
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    env:
+      MERGE_CHECK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      # Full matrix including forks. Never check out project code on this path.
+      - name: Verify all seven test jobs
+        id: summary
+        if: env.MERGE_CHECK == 'false' && !cancelled()
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module <<'NODE'
+          const { TEST_RESULT, GITHUB_EVENT_NAME, PR_HEAD, GITHUB_SHA, GITHUB_API_URL, GITHUB_REPOSITORY,
+            GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GH_TOKEN } = process.env
+          if (TEST_RESULT !== 'success') throw new Error(`Test matrix result was ${TEST_RESULT}`)
+          const sha = GITHUB_EVENT_NAME === 'pull_request' ? PR_HEAD : GITHUB_SHA
+          if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error('Missing head SHA')
+          const required = [
+            'test (windows-latest, 1, 3)', 'test (windows-latest, 2, 3)', 'test (windows-latest, 3, 3)',
+            'test (ubuntu-latest, 1, 2)', 'test (ubuntu-latest, 2, 2)',
+            'test (macos-latest, 1, 2)', 'test (macos-latest, 2, 2)',
+          ]
+          const run = `${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}`
+          const url = `${run}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100`
+          for (let retry = 0; ; retry++) {
+            const response = await fetch(url, {
+              headers: { Authorization: `Bearer ${GH_TOKEN}` },
+              signal: AbortSignal.timeout(10000), redirect: 'error',
+            })
+            if (!response.ok) throw new Error(`Cannot read test jobs (HTTP ${response.status})`)
+            const { total_count, jobs } = await response.json()
+            // At most seven shards, this job and release-main. A second page is unexpected.
+            if (!Array.isArray(jobs) || jobs.length !== total_count || response.headers.get('link')?.includes('rel="next"')) {
+              throw new Error('Incomplete job list')
+            }
+            const allowed = new Set([...required, 'release-main', 'CI summary'])
+            const missing = new Set(required)
+            for (const job of jobs) {
+              if (job.run_id !== Number(GITHUB_RUN_ID) || job.run_attempt !== Number(GITHUB_RUN_ATTEMPT) || job.head_sha !== sha) {
+                throw new Error('Job belongs to another run, attempt or head')
+              }
+              if (!allowed.delete(job.name)) throw new Error('Unexpected or duplicate job')
+              if (!missing.has(job.name) || job.status !== 'completed') continue
+              if (job.conclusion !== 'success') throw new Error(`${job.name} ended with ${job.conclusion}`)
+              missing.delete(job.name)
+            }
+            if (!missing.size) break
+            if (retry === 2) throw new Error(`Missing or unfinished jobs: ${[...missing].join(', ')}`)
+            await new Promise(resolve => setTimeout(resolve, 2000))
+          }
+          console.log(`All seven test jobs passed for ${sha} on attempt ${GITHUB_RUN_ATTEMPT}`)
+          NODE
+      # Same-repository PRs already have a push run. Check only the combined package inputs.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: env.MERGE_CHECK == 'true' && !cancelled()
+        with:
+          ref: refs/pull/${{ github.event.number }}/merge
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /package.json
+            /pnpm-lock.yaml
+            /pnpm-workspace.yaml
+            /patches/
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        if: env.MERGE_CHECK == 'true' && success() && !cancelled()
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Verify the merged lockfile
+        id: lock
+        if: env.MERGE_CHECK == 'true' && success() && !cancelled()
+        run: |
+          set -euo pipefail
+          # Read actual parents even in a shallow checkout. A rerun can see a newer merge ref.
+          mapfile -t parents < <(git cat-file commit HEAD | sed -n '1,/^$/s/^parent //p')
+          if [[ ${#parents[@]} != 2 || ${parents[1]} != "$PR_HEAD" ]]; then
+            echo 'Expected a merge of the pull request head for this run' >&2
+            exit 1
+          fi
+          merge=$(git rev-parse HEAD)
+          {
+            echo "Checked out merge $merge of base ${parents[0]} and head $PR_HEAD (event $GITHUB_SHA)."
+            echo 'The merge ref can lag behind the base. Recheck changed package inputs before merging.'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          for input in package.json pnpm-lock.yaml pnpm-workspace.yaml; do
+            if [[ ! -f "$input" || -L "$input" ]]; then
+              echo "Missing or invalid merged input $input" >&2
+              exit 1
+            fi
+          done
+          corepack pnpm install --lockfile-only --frozen-lockfile --ignore-scripts
+          changes=$(git status --porcelain)
+          if [[ -e node_modules || -L node_modules || -n "$changes" ]]; then
+            echo 'The frozen check changed the checkout' >&2
+            exit 1
+          fi
+      - name: Fail if the selected check did not pass
+        if: >-
+          always() && (cancelled() || !(
+            (env.MERGE_CHECK == 'true' && needs.test.result == 'skipped' && steps.lock.outcome == 'success') ||
+            (env.MERGE_CHECK == 'false' && steps.summary.outcome == 'success')))
+        run: |
+          echo 'The expected CI check did not complete successfully' >&2
+          exit 1
+
   # Only the tested main commit can cut a tag. No dependency install or artifact from the test jobs
   # runs with write access. The release command explicitly dispatches the new tag because a push
   # made with GITHUB_TOKEN does not start another push workflow.
