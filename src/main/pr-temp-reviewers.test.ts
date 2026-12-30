@@ -323,13 +323,20 @@ test('a failed verification folder discloses the limitation and keeps reporting 
 })
 
 test('reviewer model versions and counts do not become PR targets', () => {
-  for (const clause of ['with codex gpt-6.3-astra high and claude code cli with fable 5.2', 'with 2 codex reviewers', 'using claude-sonnet-4-6']) {
+  for (const clause of [
+    'with codex gpt-6.3-astra high and claude code cli with fable 5.2', 'with 2 codex reviewers', 'using claude-sonnet-4-6',
+    'with Codex CLI (gpt-6.3-astra, high effort)', 'with Claude Code (claude-fable-5-2)',
+    'with Codex CLI (gpt-6.3-astra, high effort), Claude Code (claude-fable-5-2)',
+  ]) {
     assert.deepEqual(prReviewAndFixRequest('review and fix PR 42 ' + clause), { number: 42, repository: null })
     assert.deepEqual(prReviewAndFixRequest('/review-and-fix-pr ' + clause), { number: null, repository: null })
     assert.deepEqual(prReviewAndFixRequest('review and fix my PR ' + clause), { number: null, repository: null })
     assert.deepEqual(prReviewAndFixRequest('review and fix https://github.com/o/r/pull/42 ' + clause), { number: 42, repository: 'o/r' })
   }
-  for (const text of ['PR 42 with codex and PR 43', 'PR 42 with codex 43', 'PR 42 43 with codex', 'PR 42 with codex, not claude']) {
+  for (const text of [
+    'PR 42 with codex and PR 43', 'PR 42 with codex 43', 'PR 42 43 with codex', 'PR 42 with codex, not claude',
+    'PR 42 with Codex CLI (PR 43)', 'PR 42 with Claude Code (43)', 'PR 42 with Codex CLI (gpt-6.3-astra, 43)',
+  ]) {
     assert.equal(prReviewAndFixRequest('review and fix ' + text), null)
   }
 })

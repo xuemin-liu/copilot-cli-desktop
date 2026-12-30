@@ -162,7 +162,10 @@ export function repositoryLabelFromOrigin(origin: string | null | undefined, fal
 function withoutReviewerClause(remainder: string): string {
   const clause = /(?:^|\s)(?:with|using)\s+(.+)$/i.exec(remainder)
   if (!clause) return remainder
-  for (const seat of clause[1]!.split(/\s*(?:,\s*(?:and\s+)?|\band\b|\+)\s*/i)) {
+  // Desktop labels put a comma between model and effort. Keep both in
+  // the same seat and still check every word for another PR target.
+  const labels = clause[1]!.replace(/\(([^()]+)\)/g, (_match, details: string) => ' ' + details.replaceAll(',', ' ') + ' ')
+  for (const seat of labels.trim().split(/\s*(?:,\s*(?:and\s+)?|\band\b|\+)\s*/i)) {
     const cli = /^(?:\d{1,2}\s+)?(?:codex|copilot|claude(?:\s+code)?|antigravity)\b/i.exec(seat)
     if (!cli) return remainder
     const choices = seat.replace(/^\d{1,2}\s+/, '').split(/\s+/)
