@@ -161,7 +161,15 @@ test('Claude names a chat from a typed skill or its saved title, but not from lo
     [[ai(saved, randomUUID()), custom('Another chat', randomUUID())], 'Fix login redirect'],
     [[{ ...ai(saved), isSidechain: true }, { ...custom('Helper name'), agentId: 'child' }], 'Fix login redirect'],
   ] as const) assert.equal((await names(request, ...entries))[0], expected, JSON.stringify(entries))
-  assert.equal((await names(record('what can you do?'), ai(saved)))[0], null, 'a greeting waits for real work')
+  for (const greeting of ['hello there', 'what can you do?', 'hey, how are you?', 'look into why', '谢谢', '123']) {
+    assert.equal((await names(record(greeting), ai(saved)))[0], null, 'waits for real work: ' + greeting)
+    const later = [record(greeting), ai('Friendly greeting'), request, ai('Friendly greeting')]
+    assert.equal((await names(...later))[0], 'Fix login redirect', 'a title made up earlier is not for the task: ' + greeting)
+    assert.equal((await names(...later, ai(saved)))[0], saved, 'a new title after the task is: ' + greeting)
+  }
+  assert.equal((await names(ai(saved), request))[0], saved, 'a title saved just before the first prompt is for it')
+  assert.equal((await names(ai(saved), skill('#123')))[0], saved, 'also for a skill')
+  assert.equal((await names(ai('Friendly greeting'), record('hello there'), request))[0], 'Fix login redirect', 'but not for a later task')
   assert.equal((await names(record('hello there'), custom('My own login name')))[0], 'My own login name')
 
   // A rewind leaves the abandoned skill on disk. Only the active branch counts.
@@ -172,6 +180,11 @@ test('Claude names a chat from a typed skill or its saved title, but not from lo
   assert.deepEqual(await names(...abandoned), ['Fix login redirect', 'Fix login redirect'])
   assert.equal((await names(...abandoned, ai(saved), node(record('hello there'), 'd', null), node(reply, 'e', 'd')))[0], null)
   assert.equal((await names(...abandoned, ai(saved), node(record('hello there'), 'd', 'c'), node(reply, 'e', 'd')))[0], saved)
+  const restarted = [node(record('Export the monthly report'), 'd', null), node(reply, 'e', 'd')]
+  assert.equal((await names(...abandoned, ai(saved), ...restarted, ai(saved)))[0], 'Export monthly report', 'the title was for the rewound request')
+  assert.equal((await names(ai(saved), ...abandoned, ...restarted))[0], 'Export monthly report', 'nor for a task after a rewind')
+  assert.equal((await names(node(record('hello there'), 'a', null), ai('Friendly greeting'), node(reply, 'b', 'a'),
+    node(skill('#123'), 'c', 'b'), node(reply, 'd', 'c')))[0], null, 'a greeting title is not for a later skill either')
 })
 
 test('Claude titles keep the main linked goal across a long tool turn and a verification request', async t => {

@@ -18,12 +18,12 @@ export function validSessionTitle(value: unknown): value is string {
     && value.split(/\s+/).length <= 3 && /[\p{L}\p{N}]/u.test(value) && redactDiagnosticText(value) === value
 }
 
-const pathToken = /^["'(\[{]*(?:\.{0,2}|~|[a-z]:)\/|\/.*\//i
+const joinedWords = /^[^/]*[\p{L}\p{N}]\/[\p{L}\p{N}][^/]*$/u
 
 /** A name the CLI saved for its own session. It can be longer than Desktop's, and a slash can join two words as in CI/CD. */
 export function validSavedTitle(value: unknown): value is string {
   return typeof value === 'string' && value.length <= 80 && value.trim() === value && !unsafe.test(value.replaceAll('/', ' '))
-    && !value.split(/\s+/).some(token => pathToken.test(token))
+    && value.split(/\s+/).every(token => !token.includes('/') || joinedWords.test(token))
     && /[\p{L}\p{N}]/u.test(value) && redactDiagnosticText(value) === value
 }
 
@@ -75,23 +75,19 @@ const generic = /^(?:there|what|when|where|why|who|which|are|am|was|were|have|ha
 export interface TitleSource {
   request?: string
   candidates?: string[]
-  /** The person typed a skill. Its arguments may hold no usable words, such as a URL or nothing at all. */
-  skill?: boolean
-  /** The last name chosen with the CLI's own rename, and the last one the CLI made up. */
+  /** The last name chosen with the CLI's own rename. */
   customTitle?: string
+  /** The last name the CLI made up, if it did so for a task and not for a greeting. */
   aiTitle?: string
 }
 
-/** The name the CLI saved wins over words taken from a request. A made-up one waits for a real task,
- * since a chat that opens with a greeting would otherwise keep the greeting's name. */
+/** A name the CLI saved wins over words taken from a request. */
 export function automaticSessionTitle(local: TitleSource): string | null {
-  const custom = savedTitle(local.customTitle)
-  if (custom) return custom
-  const words = requestTitle(local)
-  return (words || local.skill ? savedTitle(local.aiTitle) : null) ?? words
+  return savedTitle(local.customTitle) ?? savedTitle(local.aiTitle) ?? requestTitle(local)
 }
 
-function requestTitle(local: TitleSource): string | null {
+/** Words from the best request, or null while the chat holds only small talk and fragments. */
+export function requestTitle(local: Pick<TitleSource, 'request' | 'candidates'>): string | null {
   // A greeting can outrank a later short request. Try the remaining redacted requests newest first.
   for (const excerpt of [local.request, ...(local.candidates ?? []).slice().reverse()]) {
     if (!excerpt || smallTalk.test(excerpt.split('\n', 1)[0]!.trim())) continue

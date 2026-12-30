@@ -21,18 +21,19 @@ test('automatic titles defer greetings and weak fragments without changing the e
 })
 
 test('names a CLI saved can be longer and join words with a slash, but hold no paths or private text', () => {
-  for (const title of ['Sleep button in session toolbar', 'Fix CI/CD pipeline', '修复登录问题', 'x'.repeat(80), 'Track TCP/IP and I/O errors']) {
+  for (const title of ['Sleep button in session toolbar', 'Fix CI/CD pipeline', '修复登录问题', 'x'.repeat(80), 'Track TCP/IP and I/O errors', 'Build (C/C++) tests']) {
     assert.equal(validSavedTitle(title), true, title)
   }
   for (const title of [
     '', ' ', '...', ' padded', 'padded ', 'x'.repeat(81), 'two\nlines', 'line\u2028separator', 'hidden\u200bmark', 'half \ud800',
     'Read /etc', 'Read (/etc)', 'Open ./notes', 'Open ../notes', 'Open ~/notes', 'Open C:/notes', 'Open C:\\notes', 'Edit src/main/app',
+    'Read `/etc` config', 'Open `./notes`', 'Open `C:/notes`', 'Clean dist/', 'Open “/etc”', 'Open file:/etc', 'Fix a / b',
     'See https://example.org', 'See www.example.org', 'Call 12345678', 'Use [REDACTED]', 'a <b> c', 'mail me@example.org', null, 7,
   ]) assert.equal(validSavedTitle(title), false, JSON.stringify(title))
   assert.equal(validSessionTitle('Sleep button in session toolbar'), false, 'the wand and model output keep three words')
 })
 
-test('automatic titles take a chosen name first, then a made-up one once there is a task, then words from the request', () => {
+test('automatic titles take a chosen name first, then a made-up one, then words from the request', () => {
   const request = 'Fix the login redirect loop'
   const aiTitle = 'Login page redirects in a loop'
   for (const [source, expected] of [
@@ -43,12 +44,9 @@ test('automatic titles take a chosen name first, then a made-up one once there i
     [{ request, aiTitle, customTitle: '' }, aiTitle],
     [{ request, aiTitle, customTitle: 'Open /etc/passwd' }, aiTitle],
     [{ request, aiTitle: 'Open /etc/passwd' }, 'Fix login redirect'],
-    [{ skill: true, aiTitle }, aiTitle],
-    [{ skill: true, request: '123', aiTitle }, aiTitle],
-    [{ skill: true, request: '123' }, null],
-    [{ request: '123', aiTitle }, null],
-    [{ aiTitle }, null],
-    ...['hello there', 'what can you do?', 'hey, how are you?', 'look into why', '谢谢'].map(text => [{ request: text, aiTitle }, null] as const),
+    [{ aiTitle }, aiTitle],
+    [{ request: '123' }, null],
+    [{}, null],
   ] as const) assert.equal(automaticSessionTitle(source), expected, JSON.stringify(source))
 })
 
