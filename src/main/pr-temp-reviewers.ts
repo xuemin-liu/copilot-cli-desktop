@@ -164,7 +164,8 @@ function withoutReviewerClause(remainder: string): string {
   if (!clause) return remainder
   // Desktop labels put a comma between model and effort. Keep both in
   // the same seat and still check every word for another PR target.
-  const labels = clause[1]!.replace(/\(([^()]+)\)/g, (_match, details: string) => ' ' + details.replaceAll(',', ' ') + ' ')
+  const labels = clause[1]!.replace(/[.,!?]+$/, '')
+    .replace(/\(([^()]+)\)/g, (_match, details: string) => ' ' + details.replaceAll(',', ' ') + ' ')
   for (const seat of labels.trim().split(/\s*(?:,\s*(?:and\s+)?|\band\b|\+)\s*/i)) {
     const cli = /^(?:\d{1,2}\s+)?(?:codex|copilot|claude(?:\s+code)?|antigravity)\b/i.exec(seat)
     if (!cli) return remainder
