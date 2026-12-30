@@ -286,8 +286,9 @@ export class WslMeeting implements WslRelayEndpoint {
     const tab = this.current()
     if (!tab || this.disposed || signal.aborted) return refuse('This WSL session is no longer available. Restart the tab.')
     if (value.command === 'accept') {
-      if (!this.deps.ready() || !this.invitation || this.host?.external || this.seat?.closed === null
-        || this.starting || value.offset <= this.consumed) return refuse('No live invitation. Stop and ask the host to retry in Desktop.')
+      // Claude Code, Codex and Antigravity have no message offsets. Their invitation is bound to this launch and used once.
+      if (!this.deps.ready() || !this.invitation || this.seat?.closed === null
+        || this.starting || (!this.host?.external && value.offset <= this.consumed)) return refuse('No live invitation. Stop and ask the host to retry in Desktop.')
       const error = this.invitation.accept(value.invitation, value.offset, (id, role) => this.join(tab, id, role, value.offset, true))
       return error ? refuse(error) : this.joined(this.seat!)
     }

@@ -2,10 +2,15 @@ import assert from 'node:assert/strict'
 import { shardedTest as test } from './fixtures/sharded-test.js'
 import { DEFAULT_DESKTOP_CONFIG } from './desktop-config.js'
 import { EMPTY_COPILOT_CAPABILITIES } from './copilot-command.js'
-import { fixture } from './main-lifecycle.harness.suite.js'
+import { randomUUID } from 'node:crypto'
+import {
+  fixture,
+  type Harness,
+} from './main-lifecycle.harness.suite.js'
 import {
   configure,
   meetingProject,
+  passTime,
   pause,
   SOURCE,
   waitFor,
@@ -223,4 +228,244 @@ for (const reason of ['takeover', 'unanswered', 'switch before Enter'] as const)
   const meeting = (await state()).meetings!.find(m => m.id === id)!
   assert.equal(meeting.canInviteWsl, true)
   assert.equal(meeting.participants.length, 0)
+}))
+
+const CLI_SCREENS = {
+  claude: { name: 'Claude Code', glyph: '❯', idle: '  ⏸ manual mode on · ? for shortcuts', working: ['· Hatching…', '  ⏸ manual mode on · esc to interrupt'] },
+  codex: { name: 'Codex CLI', glyph: '›', idle: '  ? for shortcuts', working: ['• Working (3s • esc to interrupt)', '  ? for shortcuts'] },
+  antigravity: { name: 'Antigravity CLI', glyph: '>', idle: ' auto · Gemini 4 Neon · high', working: ['', ' esc to cancel'] },
+} as const
+type InvitedCli = keyof typeof CLI_SCREENS
+
+/**
+ * A Windows Copilot tab that hosts a meeting, and an idle Claude Code, Codex or Antigravity in a WSL project. The terminal
+ * screen is all that Desktop knows of such a session. `conversation`: whether it already has a conversation ID.
+ */
+async function cliInvitation(h: Harness, directory: string, cli: InvitedCli, conversation = true) {
+  const project = meetingProject()
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [profile, project], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  h.stubWsl(() => { throw new Error('Unexpected Linux operation') }, path => path)
+  const hostTab = (await h.createMain()).activeTabId!
+  const id = h.startInvitationHost(hostTab, 0)
+  const tab = await h.createWslCli(project.id, cli)
+  if (!conversation) h.wslTools(tab, { sessionId: null })
+  const endpoint = h.connectWslMeeting(tab)
+  const spawn = h.spawns.at(-1)!
+  const screen = CLI_SCREENS[cli]
+  let cols = 120
+  // ConPTY lets Claude's full rules wrap into the next row.
+  const rule = () => '─'.repeat(cols) + (cli === 'claude' ? '' : '\r\n')
+  const draw = (rows: string[], footer: string = screen.idle, above = '') => spawn.emitData('\x1b[2J\x1b[H' + above + '\r\n' + rule() + [screen.glyph + ' ' + (rows[0] ?? ''),
+    ...rows.slice(1).map(row => '  ' + row), rule() + footer].join('\r\n') + (rows.length ? '\x1b[?25l' : '\x1b[?25h\x1b[3;3H'))
+  const state = () => h.request('desktop:get-state')
+  const reach = (wanted: string) => waitFor(async () => (await state()).tabs.find(t => t.id === tab)?.screenActivity,
+    value => value === wanted, cli + ' ' + wanted)
+  const working = async () => { draw([], screen.working[1], screen.working[0]); await reach('working') }
+  /** Desktop waits for a settled screen, and for two seconds after the last key. */
+  const idle = async () => { draw([]); await reach('idle'); await passTime(2_100); spawn.written.length = 0 }
+  /** After a command that starts no turn, such as /clear: the prompt box is drawn again, and the screen reports nothing. */
+  const redrawn = async () => { draw([]); await passTime(2_100); spawn.written.length = 0 }
+  const pasted = () => /\x1b\[200~([\s\S]*)\x1b\[201~/.exec(spawn.written.join(''))?.[1]
+  /** The CLI shows what was pasted into its prompt box. */
+  const echo = () => draw(pasted()!.match(/.{1,70}/g)!)
+  spawn.emitData('\x1b[?1049h\x1b[?2004h')
+  await h.request('desktop:resize-tab', tab, cols, 40)
+  draw([])
+  await reach('idle')
+  cols = 80
+  await h.request('desktop:resize-tab', tab, cols, 40)
+  await idle()
+  const view = async () => (await state()).meetings!.find(m => m.id === id)!
+  const target = async () => (await state()).tabs.find(t => t.id === tab)!.wslInvite
+  const invite = (key: string, role?: string) => h.request('desktop:meeting-action', id, 'invite-wsl', tab, role, key)
+  /** Answer the dialog with Send, show the paste in the prompt box, and wait for the invitation to be handed over. */
+  const send = async (key: string, shown = true) => {
+    const questions = h.answerMessageBoxes(1)
+    const sent = invite(key)
+    const prompt = (await Promise.race([sent.then(() => assert.fail('Nothing was typed')), waitFor(pasted, Boolean, 'the invitation is typed')]))!
+    if (shown) echo()
+    return { questions, prompt, sent, accept: { command: 'accept', invitation: prompt.match(/accept ([0-9a-f]{32}) now/)![1]!, offset: 0 } }
+  }
+  return { id, tab, hostTab, endpoint, spawn, screen, draw, idle, redrawn, working, reach, pasted, echo, view, target, invite, send, state,
+    invitation: async () => (await view()).wslInvitations?.find(i => i.tabId === tab)?.state,
+    write: (data: string) => h.request('desktop:write-tab', tab, data) }
+}
+
+for (const cli of ['claude', 'codex', 'antigravity'] as const) test('direct WSL meeting invitation to ' + cli, async () => fixture(async (h, directory) => {
+  // Codex and Antigravity get their conversation ID only with the first prompt, which here is the invitation itself.
+  const fresh = cli !== 'claude'
+  const s = await cliInvitation(h, directory, cli, !fresh)
+  const signal = new AbortController().signal
+  const destination = (await waitFor(s.target, Boolean, 'the launch is offered'))!
+  assert.match(destination.label, new RegExp('^' + s.screen.name + ' · Ubuntu · /home/u/repo · WSL ' + cli + ' · '
+    + (fresh ? 'new conversation' : 'started as [0-9a-f-]{36}') + '$'))
+  const unasked = h.answerMessageBoxes(1)
+  await assert.rejects(s.invite(destination.target), /Only the host/)
+  await h.request('desktop:activate-tab', s.hostTab)
+  await assert.rejects(s.invite('wrong'), /changed or is busy/)
+  // A busy session is still listed, and refused with the reason before the person is asked anything.
+  await s.working()
+  assert.equal((await s.target())?.target, destination.target)
+  await assert.rejects(s.invite(destination.target), new RegExp(s.screen.name + ' is busy'))
+  s.draw(['my own draft'])
+  await s.reach('idle')
+  await passTime(2_100)
+  await assert.rejects(s.invite(destination.target), /prompt already contains text/)
+  assert.equal(unasked.length, 0)
+  assert.equal(await s.invitation(), undefined, 'a refusal reserves nothing')
+  assert.deepEqual(s.spawn.written, [])
+  await s.idle()
+  const declined = h.answerMessageBoxes(0)
+  await s.invite(destination.target, '  schema\n[tester]\u202e ')
+  assert.equal(declined.length, 1)
+  assert.equal(declined[0]!.message, 'Send a meeting invitation to this WSL session?')
+  assert.match(declined[0]!.detail, /schema tester/)
+  assert.match(declined[0]!.detail, /the conversation now on screen in this session to join as a reviewer/)
+  assert.ok(declined[0]!.detail.includes('Session: ' + destination.label))
+  assert.equal(await s.invitation(), 'declined')
+  assert.deepEqual(s.spawn.written, [])
+
+  const { questions, prompt, sent, accept } = await s.send(destination.target, false)
+  // Opening the invited tab to watch it must not revoke the confirmed invitation, also before Enter.
+  await h.request('desktop:activate-tab', s.tab)
+  s.echo()
+  assert.equal(prompt, 'Copilot CLI Desktop meeting invitation. Run sh "$COPILOT_DESKTOP_MEETING_HELPER" accept ' + accept.invitation + ' now.'
+    + (cli === 'codex' ? ' It needs to run outside the shell sandbox, like every command of this helper: request approval for that.' : '')
+      + ' If the helper refuses, stop. Otherwise stay in this turn and follow the helper until the meeting closes.')
+  await sent
+  assert.equal(s.spawn.written.at(-1), '\r', 'Enter comes once the prompt box shows the invitation')
+  assert.equal(await s.invitation(), 'waiting')
+  assert.equal((await s.view()).participants.length, 0)
+  assert.equal(await s.target(), undefined, 'a pending invitation takes the launch')
+  // A join by ID would ask the person a second time. It is refused while the invitation is pending.
+  assert.equal((await s.endpoint.request({ command: 'join', id: s.id, role: null, offset: 0 }, signal)).ok, false)
+  if (fresh) {
+    // The invitation started the conversation. Its first ID is no other conversation.
+    h.wslTools(s.tab, { sessionId: randomUUID() })
+    h.desktopSendTick()
+    assert.equal(await s.invitation(), 'waiting')
+  }
+  await s.working()
+  await passTime(60_000)
+  h.desktopSendTick()
+  assert.equal(await s.invitation(), 'waiting')
+  assert.equal((await s.endpoint.request({ ...accept, invitation: '0'.repeat(32) }, signal)).ok, false)
+  const joined = await s.endpoint.request(accept, signal)
+  assert.ok(joined.ok, joined.message)
+  assert.match(joined.message, /Joined meeting .* as a reviewer/)
+  assert.equal((await s.endpoint.request(accept, signal)).ok, false)
+  assert.equal(questions.length, 1, 'the host confirmed once, and the join asks nothing')
+  const after = await s.view()
+  assert.equal(after.wslInvitations![0]?.state, 'joined')
+  assert.equal(after.participants.length, 1)
+  assert.equal(after.participants[0]?.desktopTabId, s.tab)
+  s.endpoint.close()
+  assert.equal(await s.invitation(), 'disconnected')
+  assert.equal((await s.view()).participants.length, 0)
+  await h.request('desktop:meeting-action', s.id, 'stop')
+}))
+
+test('a WSL Claude Code invitation that gets no answer can be retried, and one left in the prompt box waits for Enter', async () => fixture(async (h, directory) => {
+  const s = await cliInvitation(h, directory, 'claude')
+  const signal = new AbortController().signal
+  await h.request('desktop:activate-tab', s.hostTab)
+  const destination = (await waitFor(s.target, Boolean, 'the launch is offered'))!
+
+  // Enter, but no turn: Desktop cannot tell what happened to the prompt.
+  const lost = await s.send(destination.target)
+  await lost.sent
+  await passTime(29_000)
+  h.desktopSendTick()
+  assert.equal(await s.invitation(), 'waiting')
+  await passTime(1_100)
+  h.desktopSendTick()
+  assert.equal(await s.invitation(), 'failed')
+  assert.equal((await s.endpoint.request(lost.accept, signal)).ok, false)
+
+  // A turn that ends without the helper leaves it unanswered. The same launch is offered again, so Retry is shown.
+  await s.working()
+  await s.idle()
+  const ignored = await s.send(destination.target)
+  await ignored.sent
+  assert.notEqual(ignored.accept.invitation, lost.accept.invitation)
+  await s.working()
+  s.draw([])
+  await s.reach('idle')
+  await passTime(2_000)
+  await s.working()
+  await passTime(2_000)
+  h.desktopSendTick()
+  assert.equal(await s.invitation(), 'waiting', 'an idle prompt between two steps does not end the turn')
+  s.draw([])
+  await s.reach('idle')
+  await passTime(3_100)
+  h.desktopSendTick()
+  assert.equal(await s.invitation(), 'unanswered')
+  assert.equal((await s.endpoint.request(ignored.accept, signal)).ok, false)
+  assert.equal((await s.target())?.target, destination.target)
+
+  // The paste is not seen in the prompt box in time: Enter is withheld, and the person is asked to press it.
+  await s.idle()
+  const left = await s.send(destination.target, false)
+  await passTime(15_100)
+  await left.sent
+  assert.ok(!s.spawn.written.includes('\r'))
+  assert.equal(await s.invitation(), 'pasted')
+  assert.equal(await s.target(), undefined)
+  await passTime(60_000)
+  h.desktopSendTick()
+  assert.equal(await s.invitation(), 'pasted')
+  s.echo()
+  await s.working()
+  assert.equal(await s.invitation(), 'waiting', 'the person pressed Enter')
+  const joined = await s.endpoint.request(left.accept, signal)
+  assert.ok(joined.ok, joined.message)
+  assert.equal(await s.invitation(), 'joined')
+  assert.equal(lost.questions.length + ignored.questions.length + left.questions.length, 3)
+  await h.request('desktop:meeting-action', s.id, 'stop')
+}))
+
+test('a WSL Claude Code session with a menu that may be open is not typed into, and one after /clear is', async () => fixture(async (h, directory) => {
+  const s = await cliInvitation(h, directory, 'claude')
+  const destination = (await waitFor(s.target, Boolean, 'the launch is offered'))!
+  const unasked = h.answerMessageBoxes(1)
+  // /model opens a picker. No turn follows, so Desktop cannot rule out that it is still open.
+  await s.write('/model\r')
+  await s.redrawn()
+  await h.request('desktop:activate-tab', s.hostTab)
+  await assert.rejects(s.invite(destination.target), /A menu may be open in Claude Code\. Press Esc in that session/)
+  assert.equal(unasked.length, 0)
+  assert.deepEqual(s.spawn.written, [])
+  await h.request('desktop:activate-tab', s.tab)
+  await s.write('\x1b')
+  await s.write('/clear\r')
+  await s.redrawn()
+  await h.request('desktop:activate-tab', s.hostTab)
+  const { sent, accept } = await s.send(destination.target)
+  await sent
+  assert.equal(s.spawn.written.at(-1), '\r')
+  await s.working()
+  assert.ok((await s.endpoint.request(accept, new AbortController().signal)).ok)
+  await h.request('desktop:meeting-action', s.id, 'stop')
+}))
+
+test('WSL launches that cannot run the meeting helper are not offered a direct invitation', async () => fixture(async (h, directory) => {
+  const s = await cliInvitation(h, directory, 'codex')
+  await waitFor(s.target, Boolean, 'Codex with its own settings is offered')
+  const offered = async (config: Record<string, string>) => { h.wslTools(s.tab, { config }); return !!await s.target() }
+  // Never prompting, Codex cannot ask to leave the sandbox that blocks the helper's socket.
+  assert.equal(await offered({ approval: 'never', sandbox: 'workspace-write' }), false)
+  assert.equal(await offered({ approval: 'never' }), false)
+  assert.equal(await offered({ approval: 'never', sandbox: 'danger-full-access' }), true)
+  assert.equal(await offered({ approval: 'on-request', sandbox: 'workspace-write' }), true)
+  assert.equal(await offered({ approval: 'allow-all' }), true)
+  assert.equal(await offered({ sandbox: 'read-only' }), false)
+  assert.equal(await offered({ approval: 'on-request' }), true)
+  // Without an open meeting nothing is offered.
+  await h.request('desktop:activate-tab', s.hostTab)
+  await h.request('desktop:meeting-action', s.id, 'stop')
+  assert.equal(await s.target(), undefined)
 }))

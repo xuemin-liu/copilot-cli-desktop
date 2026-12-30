@@ -35,6 +35,7 @@
     "wsl:check": "npm run build && node scripts/wsl-workspace-check.mjs",
     "wsl:worktree-check": "npm run build && node scripts/wsl-worktree-session-check.mjs",
     "wsl:clone-check": "npm run build && node scripts/wsl-clone-check.mjs",
+    "wsl:cli-invite-check": "npm run build && node scripts/wsl-cli-invite-check.mjs",
     "wsl:side-chat-check": "npm run build && node scripts/wsl-side-chat-check.mjs",
     "dialog:check": "npm run build && node scripts/add-workspace-dialog-check.mjs",
     "close-confirm:check": "npm run build && node scripts/session-close-confirm-check.mjs",

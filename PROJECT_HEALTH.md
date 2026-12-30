@@ -176,12 +176,12 @@ publication remain separate.
 ## Selecting checks
 
 Use the report to check the inventory, then run the affected scenarios separately.
-On December 30, 2026, [package.json](package.json) had 60 scenarios with 80 distinct
+On December 30, 2026, [package.json](package.json) had 61 scenarios with 81 distinct
 entry files. The count covers `smoke`, `:smoke`, `:check` and `wsl:*-check`.
 Flags can select different cases in one file. The report traces compiled entries
 back to source and checks the Vitest configuration. It does not follow imports
 or enumerate every standalone script. In particular, package and CI helpers and
-live reviews can run outside those 60 commands.
+live reviews can run outside those 61 commands.
 
 The change author owns targeted checks. Build first for desktop checks that
 use `dist/` and omit a build. Use disposable profiles and workspaces. Keep
@@ -192,7 +192,7 @@ reference evidence or instructions. Collect fresh results for each revision.
 | --- | --- | --- | --- |
 | Session lifecycle, targeted | Author on CLI changes | Direct CLI on each affected OS. Use `smoke --require-cli` for prompt and shutdown. Verify resume separately. Use `fork:smoke` with a local model for independent fork. | [Strict smoke](https://github.com/xuemin-liu/copilot-cli-desktop/pull/967), [fork and pop-out](https://github.com/xuemin-liu/copilot-cli-desktop/pull/961) |
 | Crash recovery and migration, targeted | Author on window or storage changes | Display for `window-recovery:check` and `renderer-recovery:check`. Verify restored tabs and a decision after repeated failure. Use `migration:smoke` and `migration:check` to verify settings, usage and destination. | [Migration](https://github.com/xuemin-liu/copilot-cli-desktop/pull/959), [recovery instructions](docs/release-recovery.md) |
-| Git and WSL, manual | Author on workspace changes | Check `git:check` and `wsl:worktree-check` on Windows with a registered distribution. Match the tab, shell and Git panel to the same worktree. `wsl:clone-check` needs network. Run `scripts/wsl-live-review-check.mjs` only with explicit approval for live use. | [Setup](README.md#development), [clone coverage](https://github.com/xuemin-liu/copilot-cli-desktop/pull/973) |
+| Git and WSL, manual | Author on workspace changes | Check `git:check` and `wsl:worktree-check` on Windows with a registered distribution. Match the tab, shell and Git panel to the same worktree. `wsl:clone-check` needs network. `wsl:cli-invite-check` needs a Linux Claude Code or Codex and uses a stand-in model. Run `scripts/wsl-live-review-check.mjs` only with explicit approval for live use. | [Setup](README.md#development), [clone coverage](https://github.com/xuemin-liu/copilot-cli-desktop/pull/973) |
 | Input and window focus, targeted and advisory | Author on UI changes, maintainer weekly | Run `paste:check` and `popout:check` with a display. Check the paste target, focus and terminal identity. Inspect Windows links and Linux parallel sessions via `gui-pilot-report.mjs`. | [Pilot reports](#gui-pilot-reports), [December 30 run](https://github.com/xuemin-liu/copilot-cli-desktop/actions/runs/52853752034) |
 | Packaged launch, Windows required and Unix advisory in CI | Release owner on each candidate | Review `audit-package.ts` and `package-smoke.ts` results on matching hardware. Inspect `package-pilot.mjs` for macOS and Linux. Require separate evidence for an installed upgrade. | [Packaged launch](#packaged-launch), [upgrade exercise](docs/release-recovery.md#rehearse-without-publishing) |
 

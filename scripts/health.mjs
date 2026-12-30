@@ -6,7 +6,7 @@ import { regularFile, reportGrowth } from './health-growth.mjs'
 // Groups describe where to start. Some desktop checks also need a CLI or Git.
 const scenarios = {
   'Windows with WSL': [
-    'wsl:check', 'wsl:worktree-check', 'wsl:clone-check', 'wsl:side-chat-check',
+    'wsl:check', 'wsl:worktree-check', 'wsl:clone-check', 'wsl:cli-invite-check', 'wsl:side-chat-check',
   ],
   'CLI or local fixtures': [
     'smoke', 'cli:smoke', 'fork:smoke', 'other-cli:check', 'review-meeting-copilot:check',

@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { execFile, spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
-import { appendFile, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, truncate, writeFile } from 'node:fs/promises'
+import { appendFile, chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, truncate, writeFile } from 'node:fs/promises'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -601,6 +601,8 @@ test('Linux sh helper requires the bound caller and private socket, forwards no 
       await assert.rejects(promisify(execFile)('/bin/sh', [helper, 'join'], { env: { ...env, COPILOT_AGENT_SESSION_ID: foreign } }))
     }
     await assert.rejects(run('join', 'K7QF'))
+    // Copilot's invitation is read from its own log. An ID on the command line is never taken from it.
+    await assert.rejects(run('accept', 'a'.repeat(32)), /Accept takes no arguments/)
     await assert.rejects(run('start'))
     await assert.rejects(run('pr-start'))
     await assert.rejects(run('reply', '-File', 'C:\\example'))
@@ -689,4 +691,63 @@ test('Linux sh helper requires the bound caller and private socket, forwards no 
     await rm(file)
     await symlink(file + '.old', file)
     await assert.rejects(new WslJoinLog(file).snapshot(), /regular/)
+  })
+
+test('other Linux CLIs hand in the one-time ID of a direct invitation, and only in the exact command', { skip: process.platform !== 'linux' }, async t => {
+  const root = await directory(t)
+  const invitation = 'a1b2c3d4'.repeat(4)
+  for (const cli of ['claude', 'codex', 'antigravity'] as const) {
+    const seen: WslMeetingRequest[] = []
+    const relay = new LinuxSessionRelay(root, cli === 'claude' ? randomUUID() : null, (value) => {
+      const { id, request } = value as { id: number; request: WslMeetingRequest }
+      seen.push(request)
+      relay.answer(id, { ok: true, message: 'received' })
+    }, cli)
+    const dir = await relay.open()
+    try {
+      const run = (...args: string[]) => promisify(execFile)('sh', [join(dir, 'meeting.sh'), ...args], { cwd: root, env: { PATH: process.env.PATH } })
+      // Before the launch is known, nobody can accept.
+      await assert.rejects(run('accept', invitation))
+      await writeFile(join(dir, 'pid'), String(process.pid))
+      for (const bad of [[], ['A1B2C3D4'.repeat(4)], [invitation.slice(1)], [invitation + '0'], [invitation, invitation], [invitation, '-Role', 'host'], ['K7QF']]) {
+        await assert.rejects(run('accept', ...bad), /Run the exact accept command of the Desktop invitation/)
+      }
+      assert.deepEqual(seen, [])
+      assert.equal((await run('accept', invitation)).stdout.trim(), 'received')
+      assert.deepEqual(seen, [{ command: 'accept', invitation, offset: 0 }])
+      // The launch folder was replaced: the same check as for a manual join.
+      const moved = root + '-moved'
+      await rename(root, moved)
+      try {
+        await symlink(moved, root)
+        await assert.rejects(promisify(execFile)('sh', [join(dir, 'meeting.sh'), 'accept', invitation], { cwd: moved, env: { PATH: process.env.PATH } }))
+      } finally {
+        await rm(root, { force: true })
+        await rename(moved, root)
+      }
+      assert.equal(seen.length, 1)
+    } finally { await relay.close() }
+  }
+})
+
+test('the helper names a shell sandbox that blocks its socket, and not a lost Desktop',
+  { skip: process.platform !== 'linux' || process.getuid?.() === 0 }, async t => {
+    const root = await directory(t)
+    const relay = new LinuxSessionRelay(root, null, () => assert.fail('nothing reaches Desktop'), 'codex')
+    const dir = await relay.open()
+    try {
+      await writeFile(join(dir, 'pid'), String(process.pid))
+      const run = (...args: string[]) => promisify(execFile)('sh', [join(dir, 'meeting.sh'), ...args], { cwd: root, env: { PATH: process.env.PATH } })
+      // Codex's sandbox answers the connection with EPERM. A socket without permissions answers EACCES here.
+      await chmod(join(dir, 'socket'), 0)
+      for (const args of [['accept', 'a'.repeat(32)], ['join', 'K7QF'], ['next']]) {
+        await assert.rejects(run(...args), (error: { stderr: string }) => {
+          assert.equal(error.stderr.trim(), "This CLI's shell sandbox blocked the meeting helper. Run the same command outside the sandbox, with the person's approval.")
+          return true
+        })
+      }
+      // A socket that is gone is a lost relay, as before.
+      await rm(join(dir, 'socket'))
+      await assert.rejects(run('join', 'K7QF'), /The WSL meeting helper disconnected/)
+    } finally { await relay.close() }
   })

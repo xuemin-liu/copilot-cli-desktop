@@ -43,7 +43,7 @@ The host closes with `meeting_propose_close` or `propose-close -File <summary.md
 
 ### WSL sessions
 
-The person can use **Add session…** in the host’s meeting strip to invite a verified, idle WSL Copilot conversation with an optional role. Desktop asks for confirmation. On a direct invitation in the target conversation, run `sh "$COPILOT_DESKTOP_MEETING_HELPER" accept` with no arguments. If accepted, follow the helper’s instructions for `next` and `reply`. If refused, stop and tell the host to check Desktop. Never substitute a join by ID. Joining leaves any approval for sharing changes separate.
+The person can use **Add session…** in the host’s meeting strip to invite a verified, idle WSL Copilot conversation, or an idle WSL Claude Code, Codex or Antigravity session, with an optional role. Desktop asks for confirmation. On a direct invitation in the target conversation, Copilot runs `sh "$COPILOT_DESKTOP_MEETING_HELPER" accept` with no arguments. Claude Code, Codex and Antigravity run the exact `accept` command that the invitation gives, with its one-time ID. If the shell sandbox of Codex or Antigravity blocks the helper, run the same command outside the sandbox with the person’s approval. If accepted, stay in the turn and follow the helper’s instructions for `next` and `reply` until the meeting closes. If refused, stop and tell the host to check Desktop. Never substitute a join by ID. Joining leaves any approval for sharing changes separate.
 
 Prefer the Linux helper in WSL. Copilot reads the meeting ID from the person's join request. Claude Code, Codex and Antigravity attendees run `sh "$COPILOT_DESKTOP_MEETING_HELPER" join K7QF` with the host's ID, optionally adding `-Role "<role>"`, and wait for Desktop confirmation.
 

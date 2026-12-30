@@ -172,6 +172,44 @@ test('Add session binds the role and target to the live conversation and shows p
   assert.doesNotMatch(renderToStaticMarkup(replaced), /Retry invitation/)
 })
 
+test('Add session offers the WSL Claude Code, Codex and Antigravity launches that Desktop published, and says what the person has to do', () => {
+  const invite = { target: 'launch-target', label: 'Claude Code · Ubuntu · /repo · Sam · started as conversation-1' }
+  const calls: unknown[][] = []
+  const view = { ...meeting, canInviteWsl: true }
+  // These launches have no Copilot permission preset. Only main knows whether one can be invited.
+  const claude = (extra: Partial<DesktopSessionTab> = {}) => tab('tab-claude', 'Claude', { wslDistro: 'Ubuntu', cli: 'claude', sessionPermissionPreset: null, ...extra })
+  const tree = (current: MeetingView, tabs: DesktopSessionTab[]) => MeetingDetails({
+    meeting: current, meetings: [current], tabs, activeTabId: 'tab-host', focusedPeekTabId: null, now: 0, toolsUrl: null, toolsFallback: false,
+    drafts, actions: { ...actions, meeting: (_meeting, ...args) => calls.push(args) },
+  })
+  const menu = tree(view, [claude({ wslInvite: invite })])
+  const html = renderToStaticMarkup(menu)
+  assert.match(html, /<option value="launch-target">Claude Code · Ubuntu · \/repo · Sam · started as conversation-1<\/option>/)
+  assert.doesNotMatch(html, /Copy WSL join request/, 'the typed join request is read from Copilot’s log only')
+  elements(menu).find(item => item.type === 'select')!.props.onChange({ target: { value: invite.target } })
+  assert.deepEqual(calls, [['invite-wsl', 'tab-claude', undefined, invite.target]])
+  for (const hidden of [claude(), claude({ wslInvite: invite, status: 'approval-needed' }), claude({ wslInvite: invite, status: 'completed' })]) {
+    assert.doesNotMatch(renderToStaticMarkup(tree(view, [hidden])), /launch-target|Add session/)
+  }
+  for (const cli of ['codex', 'antigravity'] as const) {
+    assert.match(renderToStaticMarkup(tree(view, [claude({ cli, wslInvite: invite })])), /<option value="launch-target">/)
+  }
+  assert.doesNotMatch(renderToStaticMarkup(tree({ ...view, canInviteWsl: false }, [claude({ wslInvite: invite })])), /Add session/)
+  const reservation = { ...invite, tabId: 'tab-claude', role: null }
+  // The prompt is in the box and the invitation still holds the launch, so the tab is not offered a second time.
+  const pasted = renderToStaticMarkup(tree({ ...view, wslInvitations: [{ ...reservation, state: 'pasted' }] }, [claude({ wslInvite: invite })]))
+  assert.match(pasted, /started as conversation-1 · Check the prompt in that tab and press Enter\./)
+  assert.doesNotMatch(pasted, /Add session|Retry invitation/)
+  // These CLIs can ask the person before they run the helper. A Copilot invitation needs no such answer.
+  const waiting = (tab: DesktopSessionTab) => renderToStaticMarkup(tree({ ...view, wslInvitations: [{ ...reservation, state: 'waiting' }] }, [tab]))
+  assert.match(waiting(claude({ wslInvite: invite })), /Waiting for the session to join\. If it asks to run the meeting helper, answer in that tab\./)
+  assert.doesNotMatch(waiting(tab('tab-claude', 'Copilot', { wslDistro: 'Ubuntu', wslInvite: invite })), /answer in that tab/)
+  const refused = tree({ ...view, wslInvitations: [{ ...reservation, state: 'refused' }] }, [claude({ wslInvite: invite })])
+  assert.match(renderToStaticMarkup(refused), /Not sent: the session was busy, its prompt was not empty, or it could not be verified\. Retry when it is idle\./)
+  elements(refused).find(item => item.props.children === 'Retry invitation')!.props.onClick()
+  assert.deepEqual(calls.at(-1), ['invite-wsl', 'tab-claude', undefined, invite.target])
+})
+
 test('Copy WSL join request shows for an eligible WSL tab, copies only text, and never joins for the tab', () => {
   const render = (tabs: DesktopSessionTab[], view: MeetingView = meeting, state: Partial<StripDrafts> = {}): string => renderToStaticMarkup(
     <MeetingDetails meeting={view} meetings={[view]} tabs={tabs} activeTabId="tab-host" focusedPeekTabId={null}
