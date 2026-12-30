@@ -62,6 +62,34 @@ for (const cli of ['claude', 'codex', 'antigravity'] as const) {
 }
 
 const typoCorrection = ['Fix sortinng', '\x1b[D', '\x7f', '\r']
+const longTitle = 'Sleep button in session toolbar'
+
+for (const [cli, first, expected] of [
+  ['claude', longTitle, longTitle],
+  ['claude', 'Open /etc/passwd', 'Later work'],
+  ['codex', longTitle, 'Later work'],
+] as const) {
+  test(cli + ' automatic naming ' + (first === expected ? 'takes' : 'refuses') + ' "' + first + '"', () => switchFixture(async (h, _root, profile) => {
+    const tab = (await h.request('desktop:create-tab', 'new', profile.id, null, { cli })).tabs[0]!
+    let reads = 0
+    h.setCloseSummaryGenerator(async () => ({ text: reads++ ? 'Later work' : first, source: 'local' }))
+    if (cli === 'codex') {
+      h.ownedCloseSummarySessions().add(SOURCE)
+      h.updateSessionId(tab.id, SOURCE)
+    }
+    screenTurn(h, tab.id)
+    await waitFor(() => tabTitle(h, tab.id), title => title === expected, 'automatic label')
+    assert.equal(reads, first === expected ? 1 : 2)
+    assert.deepEqual(h.spawns[0]!.written, [])
+  }))
+}
+
+test('the wand keeps its three-word limit for Claude', () => switchFixture(async (h, _root, profile) => {
+  const tab = (await h.request('desktop:create-tab', 'new', profile.id, 'Mine', { cli: 'claude' })).tabs[0]!
+  h.setCloseSummaryGenerator(async () => ({ text: longTitle, source: 'model' }))
+  assert.match((await h.request('desktop:rename-from-history', tab.id))!, /No usable chat history/)
+  assert.equal(await tabTitle(h, tab.id), 'Mine')
+}))
 
 for (const [cli, action, keys] of [
   ['claude', 'edited', typoCorrection],
@@ -262,6 +290,7 @@ for (const cli of ['copilot', 'claude', 'codex', 'antigravity'] as const) {
     h.createTestWindow()
     let connected = true
     let opens = 0
+    const title = cli === 'claude' ? longTitle : 'Linux title'
     const requests: unknown[] = []
     h.stubWsl((_id, raw) => {
       const request = raw as import('./wsl-protocol.js').WslRequest
@@ -272,7 +301,7 @@ for (const cli of ['copilot', 'claude', 'codex', 'antigravity'] as const) {
       if (request.op === 'session-name') return { value: null, stamp: 10, ageMs: 10, idle: null }
       if (request.op === 'session-title') {
         requests.push(request)
-        return 'Linux title'
+        return title
       }
     }, path => path, () => connected, { opened: () => opens++ })
     h.startableWsl(true)
@@ -287,7 +316,7 @@ for (const cli of ['copilot', 'claude', 'codex', 'antigravity'] as const) {
     const keys = cli === 'claude' ? typoCorrection : []
     for (const key of keys) await h.request('desktop:write-tab', tab.id, key)
     screenTurn(h, tab.id)
-    await waitFor(() => tabTitle(h, tab.id), title => title === 'Linux title', 'Linux label')
+    await waitFor(() => tabTitle(h, tab.id), name => name === title, 'Linux label')
     assert.equal(opens, baseline)
     assert.equal(requests.length, 1)
     const request = requests[0] as { source: { launchId: string } }

@@ -13,7 +13,7 @@ import { randomUUID } from 'node:crypto'
 import { wslLaunchIds } from './wsl-session.js'
 import { wslKey } from './wsl-location.js'
 import { AutomaticSessionTitle } from './session-auto-title.js'
-import { validSessionTitle } from './session-title.js'
+import { validSavedTitle, validSessionTitle } from './session-title.js'
 import {
   type CloseSummaryPreview,
   generateCloseSummary,
@@ -414,7 +414,8 @@ async function requestHistoryTitle(tabId: string, source: { event: IpcMainInvoke
     if (!matches()) return null
     const existing = nativeName()
     if (existing) return applyAutomatic(existing)
-    if (!validSessionTitle(title)) return 'empty'
+    // Only Claude's automatic name can be one the CLI saved itself, which may be longer than Desktop's three words.
+    if (!title || !(automatic && cli === 'claude' ? validSavedTitle(title) : validSessionTitle(title))) return 'empty'
     if (automatic) return applyAutomatic(title)
     titleRequests.delete(tabId)
     renameSessionTab(tabId, title, cli === 'copilot'
