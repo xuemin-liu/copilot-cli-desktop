@@ -8,17 +8,39 @@ import { CloneProblem, type ClonePhase, type CloneSource } from './workspace-clo
 
 const REWRITE = 'Git settings change this repository address. Use a direct clone URL that Git will leave unchanged.'
 const VERIFY = 'Git could not verify the cloned repository.'
-const CONDITIONAL = 'Git cannot confirm this address with your conditional Git settings. Clone it separately and open the project folder.'
+/** The phrases that name a place to look. The default is this computer's. A WSL clone names the distribution instead. */
+export interface CloneWording {
+  exists: string
+  changed: string
+  local: string
+  noGit: string
+  /** Follows "Clone completed at <folder>." and what happened to the workspace. */
+  open: string
+  hostKey: string
+  signIn: string
+  conditional: string
+}
+
+export const HOST_CLONE_WORDING: CloneWording = {
+  exists: 'That destination already exists. Choose a new folder name or use Project folder to open an existing repository.',
+  changed: 'The destination changed. Choose a local folder again.',
+  local: 'Choose a local parent folder on this computer. To clone into WSL, choose WSL under Clone into. Network shares are not supported.',
+  noGit: 'Could not find a supported local Git. Check your Git installation.',
+  open: 'Use Project folder to open it if needed.',
+  hostKey: 'SSH could not verify the host. Check the host key with your local SSH client.',
+  signIn: 'Git could not sign in. Check repository access and your local Git credentials or SSH key, then try again.',
+  conditional: 'Git cannot confirm this address with your conditional Git settings. Clone it separately and open the project folder.',
+}
 const FIVE_MINUTES = 5 * 60_000
 
 /** Git diagnostics can contain credentials, arbitrary remote messages and terminal escapes. Only return fixed text. */
-function failure(result: GitRunResult, fallback: string): CloneProblem {
+function gitFailure(result: GitRunResult, fallback: string, wording: CloneWording): CloneProblem {
   if (result.timedOut) return new CloneProblem('Git timed out. Check the connection and try again.')
   if (/filename too long|file name too long/i.test(result.stderr)) return new CloneProblem('A file path is too long. Choose a shorter destination path.')
   if (/redirect|returned error: 3\d\d/i.test(result.stderr)) return new CloneProblem('This address redirects. Use the direct clone URL, usually ending in .git.')
-  if (/host key verification|host identification has changed/i.test(result.stderr)) return new CloneProblem('SSH could not verify the host. Check the host key with your local SSH client.')
+  if (/host key verification|host identification has changed/i.test(result.stderr)) return new CloneProblem(wording.hostKey)
   if (/authentication|permission denied|could not read (username|password)|terminal prompts disabled|returned error: (401|403)/i.test(result.stderr)) {
-    return new CloneProblem('Git could not sign in. Check repository access and your local Git credentials or SSH key, then try again.')
+    return new CloneProblem(wording.signIn)
   }
   if (/could not (resolve|connect)|failed to connect|connection (timed out|refused)|network is unreachable/i.test(result.stderr)) {
     return new CloneProblem('Git could not reach the host. Check the address and network connection.')
@@ -33,28 +55,29 @@ interface CloneGitOptions {
   signal: AbortSignal
   progress(phase: ClonePhase, percent?: number): void
   checkTarget(): Promise<void>
+  wording?: CloneWording
 }
 
 type ReadGit = (args: string[], allowMissing?: boolean) => Promise<string | null>
 
 /** Check both the empty folder and the repository context that Git will enter during clone.
  * Return whether we can request SSH batch mode without overriding a configured SSH command. */
-async function checkAddress(read: ReadGit, target: string, address: string): Promise<boolean> {
+async function checkAddress(read: ReadGit, target: string, address: string, conditionalProblem: string): Promise<boolean> {
   const keys = (await read(['config', '--includes', '-z', '--name-only', '--get-regexp',
     '^(includeif\\..*|core\\.sshcommand|remote\\.origin\\..*|url\\..*\\.pushinsteadof)$'], true) ?? '').split('\0')
   const future = ['--git-dir=' + join(target, '.git')]
   const conditional = keys.some(key => key.startsWith('includeif.'))
   const dynamic = /^includeif\.(?!gitdir(\/i)?:)/i
-  if (keys.some(key => dynamic.test(key))) throw new CloneProblem(CONDITIONAL)
+  if (keys.some(key => dynamic.test(key))) throw new CloneProblem(conditionalProblem)
   if (keys.some(key => key.startsWith('remote.origin.'))) throw new CloneProblem(REWRITE)
   if (conditional || keys.some(key => key.endsWith('.pushinsteadof'))) {
     // "config" ignores gitdir includes until .git exists. "var -l" evaluates them with the
     // explicit future Git directory, including relative and nested files. This output can
     // contain secrets and multiline values. Only use it to refuse settings, never forward it.
     const settings = await read([...future, 'var', '-l'])
-    if (!settings) throw new CloneProblem(CONDITIONAL)
+    if (!settings) throw new CloneProblem(conditionalProblem)
     for (const line of settings.split(/\r?\n/)) {
-      if (dynamic.test(line)) throw new CloneProblem(CONDITIONAL)
+      if (dynamic.test(line)) throw new CloneProblem(conditionalProblem)
       if (line.startsWith('remote.origin.')) throw new CloneProblem(REWRITE)
       const push = /^url\..*\.pushinsteadof=(.*)$/.exec(line)
       if (push && address.startsWith(push[1]!)) throw new CloneProblem(REWRITE)
@@ -87,6 +110,8 @@ async function checkoutSettings(read: ReadGit): Promise<string[]> {
 /** The only network operation is clone. No template, checkout, LFS or submodule content participates in it. */
 export async function cloneRepository(options: CloneGitOptions): Promise<{ lfs: boolean | null }> {
   const { runner, source, target, signal, progress, checkTarget } = options
+  const wording = options.wording ?? HOST_CLONE_WORDING
+  const failure = (result: GitRunResult, fallback: string) => gitFailure(result, fallback, wording)
   const { address, protocol } = source
   const ceiling = { GIT_CEILING_DIRECTORIES: dirname(target) }
   const gitDirectory = () => lstat(join(target, '.git'), { bigint: true }).catch(() => undefined)
@@ -114,7 +139,7 @@ export async function cloneRepository(options: CloneGitOptions): Promise<{ lfs: 
     return result.stdout.toString('utf8').replace(/\r?\n$/, '')
   }
 
-  const canUseBatchMode = await checkAddress(read, target, address)
+  const canUseBatchMode = await checkAddress(read, target, address, wording.conditional)
 
   progress('cloning')
   const idle = new AbortController()

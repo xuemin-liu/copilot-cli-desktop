@@ -6,7 +6,7 @@ import { isLocalFilesystemPath } from './external-targets.js'
 import type { GitRunner } from './git-runner.js'
 import { samePath } from './host-path.js'
 import { realPathNative } from './real-path.js'
-import { cloneRepository } from './workspace-clone-git.js'
+import { cloneRepository, HOST_CLONE_WORDING, type CloneWording } from './workspace-clone-git.js'
 import { CloneProblem, parseCloneSource, type ClonePhase } from './workspace-clone-source.js'
 
 export type CloneResult =
@@ -23,32 +23,31 @@ export interface CloneHost {
   check(target?: string): void
   projectPaths(): string[]
   register(target: string): Promise<void>
+  /** Only a clone that runs somewhere else, such as in a WSL distribution, names other places to look. */
+  wording?: CloneWording
 }
 
-const EXISTS = 'That destination already exists. Choose a new folder name or use Project folder to open an existing repository.'
 const DUPLICATE = 'That folder is already a workspace. Choose another name or remove the old workspace first.'
-const CHANGED = 'The destination changed. Choose a local folder again.'
-const LOCAL = 'Choose a local parent folder on this computer. Cloning into a WSL or network share is not supported.'
 
-function checkPath(path: string): void {
+function checkPath(path: string, problem: string): void {
   if (!isAbsolute(path) || !isLocalFilesystemPath(path) || path.includes(delimiter)
-    || /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(path)) throw new CloneProblem(LOCAL)
+    || /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(path)) throw new CloneProblem(problem)
 }
 
-async function directory(path: string, expected?: BigIntStats): Promise<BigIntStats> {
+async function directory(changed: string, path: string, expected?: BigIntStats): Promise<BigIntStats> {
   const stats = await lstat(path, { bigint: true })
   if (!stats.isDirectory() || !samePath(await realPathNative(path), path)
-    || (expected && (stats.dev !== expected.dev || stats.ino !== expected.ino))) throw new CloneProblem(CHANGED)
+    || (expected && (stats.dev !== expected.dev || stats.ino !== expected.ino))) throw new CloneProblem(changed)
   return stats
 }
 
-async function ensureMissing(path: string): Promise<void> {
+async function ensureMissing(path: string, exists: string): Promise<void> {
   try { await lstat(path) }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
     throw new CloneProblem('Could not check the destination. Choose a different parent folder.')
   }
-  throw new CloneProblem(EXISTS)
+  throw new CloneProblem(exists)
 }
 
 /** A profile can refer to a missing folder through an alias of the parent. Do not restore its saved tabs. */
@@ -63,7 +62,7 @@ async function checkAliases(paths: string[], target: string): Promise<void> {
 }
 
 /** The native folder picker has no signal. On teardown drop its result without holding up quit. */
-async function dialogResult<T>(choice: Promise<T>, signal: AbortSignal): Promise<T> {
+export async function dialogResult<T>(choice: Promise<T>, signal: AbortSignal): Promise<T> {
   let abort!: () => void
   const cancelled = new Promise<never>((_, reject) => { abort = () => reject(signal.reason) })
   signal.addEventListener('abort', abort, { once: true })
@@ -77,16 +76,17 @@ export async function cloneWorkspace(input: unknown, folder: unknown, host: Clon
   let identity: BigIntStats | undefined
   let verified = false
   let registering = false
+  const wording = host.wording ?? HOST_CLONE_WORDING
   try {
     const source = parseCloneSource(input, folder)
     signal.throwIfAborted()
     host.check()
     const selected = await dialogResult(host.pickParent(), signal)
     if (!selected) return { status: 'cancelled' }
-    checkPath(selected)
+    checkPath(selected, wording.local)
     const parent = await realPathNative(selected)
-    checkPath(parent)
-    const parentId = await directory(parent)
+    checkPath(parent, wording.local)
+    const parentId = await directory(wording.changed, parent)
     const target = join(parent, source.folder)
     const check = () => {
       signal.throwIfAborted()
@@ -96,8 +96,8 @@ export async function cloneWorkspace(input: unknown, folder: unknown, host: Clon
     const ready = async () => {
       check()
       await checkAliases(host.projectPaths(), target)
-      await ensureMissing(target)
-      await directory(parent, parentId)
+      await ensureMissing(target, wording.exists)
+      await directory(wording.changed, parent, parentId)
       check()
     }
     await ready()
@@ -105,20 +105,20 @@ export async function cloneWorkspace(input: unknown, folder: unknown, host: Clon
     check()
     host.progress('checking')
     const runner = await host.git()
-    if (!runner) throw new CloneProblem('Could not find a supported local Git. Check your Git installation.')
+    if (!runner) throw new CloneProblem(wording.noGit)
     await ready()
     try { await mkdir(target, { mode: 0o700 }) }
     catch (error) {
-      throw new CloneProblem((error as NodeJS.ErrnoException).code === 'EEXIST' ? EXISTS : 'Could not create the folder. Check the parent folder and permissions.')
+      throw new CloneProblem((error as NodeJS.ErrnoException).code === 'EEXIST' ? wording.exists : 'Could not create the folder. Check the parent folder and permissions.')
     }
     created = target
-    identity = await directory(target)
+    identity = await directory(wording.changed, target)
     const checkTarget = async () => {
-      await directory(parent, parentId)
-      await directory(target, identity)
+      await directory(wording.changed, parent, parentId)
+      await directory(wording.changed, target, identity)
       check()
     }
-    const { lfs } = await cloneRepository({ runner, source, target, signal, progress: host.progress, checkTarget })
+    const { lfs } = await cloneRepository({ runner, source, target, signal, progress: host.progress, checkTarget, wording })
     signal.throwIfAborted()
     verified = true
     await checkAliases(host.projectPaths(), target)
@@ -136,13 +136,13 @@ export async function cloneWorkspace(input: unknown, folder: unknown, host: Clon
   } catch (error) {
     if (verified) {
       const detail = registering ? 'Desktop could not finish saving the workspace. Check the workspace list.' : 'No workspace was added.'
-      return { status: 'failed', message: 'Clone completed at ' + created + '. ' + detail + ' Use Project folder to open it if needed.' }
+      return { status: 'failed', message: 'Clone completed at ' + created + '. ' + detail + ' ' + wording.open }
     }
     let location = ''
     if (created) {
       // Only the empty directory that we exclusively created is eligible. Git and the user own any contents.
       if (identity?.ino) {
-        try { await directory(created, identity); await rmdir(created) } catch { /* A partial clone must stay on disk. */ }
+        try { await directory(wording.changed, created, identity); await rmdir(created) } catch { /* A partial clone must stay on disk. */ }
       }
       const remains = await lstat(created).then(() => true, e => (e as NodeJS.ErrnoException).code !== 'ENOENT')
       if (remains) location = ' Check for partial files at ' + created + '. No workspace was added.'

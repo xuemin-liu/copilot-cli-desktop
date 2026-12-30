@@ -57,7 +57,7 @@
 .input-dialog:has(.wsl-picker, .wsl-fan-out-preview) .input-dialog-error { overflow-wrap: anywhere; line-height: 1.45; }
 .wsl-path { display: flex; gap: 6px; }
 .wsl-path input { min-width: 0; font-family: var(--font-mono, monospace); }
-.wsl-path button { display: flex; align-items: center; padding: 0 9px; }
+.wsl-path button { display: flex; align-items: center; padding: 0 9px; overflow-wrap: normal; white-space: nowrap; }
 .wsl-folders {
   margin-top: 8px;
   max-height: min(26vh, 220px);
@@ -148,6 +148,7 @@
 .workspace-clone textarea { display: block; resize: vertical; padding: 8px 10px; font: 13px/1.45 var(--font-mono, monospace); }
 .workspace-clone p { margin: 6px 0 12px; font-size: 13px; line-height: 1.45; }
 .workspace-clone #clone-hint { color: #b8c0cc; }
+.workspace-clone label[for="clone-where"] { margin-top: 12px; }
 .workspace-clone [role="status"] { color: #a8ceff; }
 
 .recent-sessions {

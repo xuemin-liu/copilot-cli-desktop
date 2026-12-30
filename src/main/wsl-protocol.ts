@@ -256,6 +256,27 @@ export interface WslProfileCheck {
   linked: string[]
 }
 
+/** What Linux reports while it clones. Choosing and adding the workspace happen on the host. */
+export const WSL_CLONE_PHASES = ['checking', 'cloning', 'resolving', 'checkout', 'verifying'] as const
+export type WslClonePhase = typeof WSL_CLONE_PHASES[number]
+
+export interface WslCloneRequest {
+  /** What the person typed. Linux parses it again and compares the result with what they confirmed. */
+  input: string
+  folder: string
+  /** The address and new folder that the person confirmed on the host. */
+  address: string
+  target: string
+}
+
+export function validCloneResult(value: unknown): value is import('./workspace-clone.js').CloneResult {
+  if (!value || typeof value !== 'object') return false
+  const { status, notice, message } = value as Record<string, unknown>
+  if (status === 'cancelled') return true
+  if (status === 'added') return notice === null || typeof notice === 'string'
+  return status === 'failed' && typeof message === 'string'
+}
+
 export type WslRequest =
   | WslProbe
   | { op: 'terminal-pr-origin'; key: string }
@@ -271,6 +292,10 @@ export type WslRequest =
   | { op: 'attachment-remove'; key: string }
   | { op: 'browse'; path: string | null }
   | { op: 'profile-check'; worktrees: string[] }
+  /** Only on a `clone` connection, whose root is the parent folder of the new clone. */
+  | ({ op: 'clone' } & WslCloneRequest)
+  /** Stops that connection's clone. The clone request itself answers what is left on disk. */
+  | { op: 'clone-cancel' }
   | { op: 'tools'; cli: SessionCli; sessionId: string | null; bundle: WslToolBundle; launchId?: string }
   | { op: 'desktop-current' }
   /** One explicit inline Ask. No prompt, watcher, nonce or delivery recovery. */
@@ -363,6 +388,8 @@ interface Responses {
   'attachment-remove': null
   browse: WslDirectory
   'profile-check': WslProfileCheck
+  clone: import('./workspace-clone.js').CloneResult
+  'clone-cancel': null
   tools: WslToolFolder
   'desktop-current': WslDesktopProof
   'git-question-readiness': Pick<WslPromptStatus, 'identity' | 'idle'> | 'partial' | 'more' | null

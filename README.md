@@ -1333,7 +1333,7 @@ also works. This mode never asks `gh` to install one. Both modes use a temporary
 profile, point the model at loopback and send no questions. They exercise `node-pty` under Node.
 The packaged Windows terminal uses a separate Electron helper.
 
-On Windows, `corepack pnpm wsl:check Rocky10` runs an opt-in Electron check in a disposable Linux project. `corepack pnpm wsl:worktree-check Rocky10` checks, the same way, that a session started in an existing Linux worktree is a tab of the workspace it was started from.
+On Windows, `corepack pnpm wsl:check Rocky10` runs an opt-in Electron check in a disposable Linux project. `corepack pnpm wsl:worktree-check Rocky10` checks, the same way, that a session started in an existing Linux worktree is a tab of the workspace it was started from. `corepack pnpm wsl:clone-check Rocky10` clones one small public repository into a disposable Linux folder through **Add workspace → Clone repository…**, with a disposable Linux home, and checks the confirmation, the added workspace, the refusals, **Cancel clone** and quitting during a download. It needs network access.
 Replace `Rocky10` with your registered distribution name. It requires Linux Node.js 24+, Git and Copilot CLI.
 It tests the Node.js version warning, picker retries, folder selection, file previews, Git approvals and
 commits, terminal and CLI working folders, restart, restoration and process cleanup. It uses temporary
@@ -1416,8 +1416,25 @@ when you're ready.
 Desktop uses local Git and your existing sign-in or SSH key. Use a direct URL without redirects or
 Git address rewrites. If you cancel or the clone fails, check the reported folder for partial files
 before retrying. Desktop leaves those files in place. It skips submodules, hooks and checkout
-filters, so Git LFS files remain pointers. For a WSL project, clone inside your distribution first,
-then open it with **Add workspace → WSL**.
+filters, so Git LFS files remain pointers.
+
+On Windows, **Clone into** chooses where the new folder goes. **This computer** is the default. **WSL**
+clones inside a distribution: choose the distribution and a Linux parent folder, review the source and
+the new Linux folder, then choose **Clone**. The verified clone appears as a WSL workspace with no
+session started. Git, the download and the checkout all run in Linux, so this needs Linux Node.js 24
+or later and a Git version Desktop supports in that distribution.
+
+- **Sign-in is Linux Git's.** The clone uses whatever credential helper or SSH key Git in the
+  distribution is configured with, and Git cannot ask for a password. If that helper is the Windows
+  credential manager, a Windows sign-in window may appear. Desktop starts Git without a login shell,
+  so an SSH agent or proxy that only a shell profile exports is not seen, and a key with a passphrase
+  usually fails. Sign in from a terminal in the distribution first.
+- The new folder is created with access for your Linux user only (mode 0700).
+- A parent folder whose path contains a colon or a control character is refused.
+- **Cancel clone** asks Linux to stop and reports any folder with partial files. If the WSL connection
+  is lost, Desktop cannot tell what is on disk: it names the folder to check and adds no workspace. If
+  you quit Desktop during a clone, a partial folder may remain and nothing reports it.
+- One clone runs at a time, whether on this computer or in WSL.
 
 ## WSL workspaces
 

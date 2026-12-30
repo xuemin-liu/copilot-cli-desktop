@@ -187,6 +187,9 @@ export interface Harness {
   /** Answers in place of a Linux worker and the WSL folder picker, which no test machine is asked to have. `root` is
    * set when the request went through a session's connection rooted in a worktree. */
   stubWsl(call: (profileId: string, request: { op: string; path?: string }, root?: string) => unknown, browse: (path: string) => string, connected?: () => boolean, options?: { existing?: () => boolean; opened?: () => void }): void
+  /** Answers in place of the connection that clones in Linux. */
+  stubWslClone(clone: (parent: string, request: { input: string; folder: string; address: string; target: string }, signal: AbortSignal,
+    progress: (phase: 'checking' | 'cloning' | 'resolving' | 'checkout' | 'verifying', percent?: number) => void) => Promise<unknown>): void
   /** After `stubWsl`: sessions can start, on an inert terminal, and nothing here ever runs wsl.exe. */
   startableWsl(connected?: boolean): void
   /** The app's own rules, without their timer. */
@@ -1308,6 +1311,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             };
             wsl.browse = async (distribution, path) => { const folder = browse(path); return { path: folder, folders: [], truncated: false, target: { ...distribution, root: folder } }; };
           },
+          stubWslClone(clone) { wsl.clone = (_distribution, parent, request, signal, progress) => clone(parent, request, signal, progress); },
           startableWsl(connected = false) {
             removeWsl();
             // The fixture's app folder has no resources: these are the repository's own skills.
