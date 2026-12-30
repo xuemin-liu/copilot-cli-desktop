@@ -295,6 +295,40 @@ test('GUI pilots report raw outcomes only on the final Windows and Linux shards 
   assert.ok(manifest.scripts['test:scripts'].includes('scripts/gui-pilot-report.test.mjs'))
 })
 
+test('packaging stays mandatory and the final Unix jobs record the actual advisory launch result', async () => {
+  type Step = ReleaseStep & {
+    id?: string
+    run?: string
+    env?: Record<string, string>
+    'timeout-minutes'?: number
+    'continue-on-error'?: boolean
+  }
+  const ci = load(await readFile('.github/workflows/ci.yml', 'utf8')) as { jobs: { test: { steps: Step[] } } }
+  const steps = ci.jobs.test.steps
+  const [pack, launch, report] = steps.slice(steps.findIndex(step => step.id === 'unsigned'))
+  assert.ok(pack && launch && report)
+  const unix = "runner.os != 'Windows' && matrix.shard == matrix.shards"
+  assert.equal(pack.if, unix)
+  assert.equal(pack['continue-on-error'], undefined)
+  assert.equal(pack.run, "corepack pnpm ${{ runner.os == 'macOS' && 'dist:mac' || 'dist:linux' }}")
+  assert.equal(launch.id, 'package_launch')
+  assert.equal(launch.if, `${unix} && steps.unsigned.outcome == 'success'`)
+  assert.match(launch.run!, /dbus-run-session -- xvfb-run .*node scripts\/package-pilot\.mjs/)
+  assert.match(launch.run!, /else\s+node scripts\/package-pilot\.mjs/)
+  assert.equal(launch['timeout-minutes'], 4)
+  assert.equal(report['timeout-minutes'], 1)
+  for (const step of [launch, report]) {
+    assert.equal(step['continue-on-error'], true)
+    assert.doesNotMatch(step.run!, /\$\{\{|--legacy|--no-sandbox/)
+  }
+  assert.equal(report.if, `always() && ${unix} && steps.checkout.outcome == 'success' && steps.node.outcome == 'success'`)
+  assert.equal(report.run, 'node scripts/package-pilot.mjs --report')
+  assert.deepEqual(report.env, { PACKAGE_OUTCOME: '${{ steps.unsigned.outcome }}', LAUNCH_OUTCOME: '${{ steps.package_launch.outcome }}' })
+  const manifest = JSON.parse(await readFile('package.json', 'utf8'))
+  assert.ok(manifest.scripts['test:scripts'].split(' ').includes('scripts/package-smoke.test.mjs'))
+  for (const script of ['dist:win', 'pack:win']) assert.doesNotMatch(manifest.scripts[script], /--legacy/)
+})
+
 test('automatic publication is confined to pushed tags or exact CI dispatches and follows the verified builds', async () => {
   type Job = {
     needs: string

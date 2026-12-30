@@ -111,10 +111,30 @@ jobs:
           if-no-files-found: error
           retention-days: 21
       - name: Package (unsigned)
+        id: unsigned
         if: runner.os != 'Windows' && matrix.shard == matrix.shards
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: corepack pnpm ${{ runner.os == 'macOS' && 'dist:mac' || 'dist:linux' }}
+      - name: Packaged launch and smoke exit (pilot)
+        id: package_launch
+        if: runner.os != 'Windows' && matrix.shard == matrix.shards && steps.unsigned.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 4
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            NO_AT_BRIDGE=1 dbus-run-session -- xvfb-run -a -s "-screen 0 1680x1050x24 -nolisten tcp" node scripts/package-pilot.mjs
+          else
+            node scripts/package-pilot.mjs
+          fi
+      - name: Record packaged launch outcome
+        if: always() && runner.os != 'Windows' && matrix.shard == matrix.shards && steps.checkout.outcome == 'success' && steps.node.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          PACKAGE_OUTCOME: ${{ steps.unsigned.outcome }}
+          LAUNCH_OUTCOME: ${{ steps.package_launch.outcome }}
+        run: node scripts/package-pilot.mjs --report
 
   # Only the tested main commit can cut a tag. No dependency install or artifact from the test jobs
   # runs with write access. The release command explicitly dispatches the new tag because a push

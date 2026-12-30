@@ -175,6 +175,11 @@ import './file-clipboard.js'
 import './wsl-file-copy.js'
 import { pruneEmailAttachments } from './email-attachment-staging.js'
 import { spawnNodePty } from './node-pty-backend.js'
+import {
+  checkPackagedTty,
+  PTY_READY,
+  type SmokeStage,
+} from './package-smoke-probe.js'
 import './git-service.js'
 import './git-branch.js'
 import {
@@ -2570,12 +2575,15 @@ if (!app.requestSingleInstanceLock()) {
       ? {
         didFinishLoad: () => {
           // Loading the renderer alone cannot detect a worker missing from app.asar.
+          let stage: SmokeStage = 'usage'
           void (async () => {
             await usageService?.collect()
             await usageService?.stop()
             setUsageService(null)
+            stage = 'quota'
             await cliQuotaService?.stop()
             setCliQuotaService(null)
+            stage = 'pty-spawn'
             // Desktop control's workers load koffi's native addon from app.asar.unpacked.
             if (process.platform === 'win32') {
               // Resolve the cache recovery bindings (including NtSetInformationFile) in the packaged main process.
@@ -2584,6 +2592,7 @@ if (!app.requestSingleInstanceLock()) {
               const terminal = await spawnNodePty(windowsSystemExecutable('cmd.exe'), ['/d', '/q', '/k', 'echo', 'pty-ready'], {
                 cwd: windowsSystemDirectory(), env: process.env, cols: 80, rows: 24,
               })
+              stage = 'pty-output'
               try {
                 await new Promise<void>((resolve, reject) => {
                   let output = ''
@@ -2597,12 +2606,14 @@ if (!app.requestSingleInstanceLock()) {
                   terminal.onData(data => {
                     output += data
                     if (!stopping && output.includes('pty-ready')) {
+                      stage = 'pty-exit'
                       stopping = true
                       terminal.kill()
                     }
                   })
                 })
               } finally { terminal.dispose?.() }
+              stage = 'windows-workers'
               // Exercise a real worker launch from app.asar without requiring a CLI installation.
               await runProbe(windowsSystemExecutable('where.exe'), ['where.exe'], {
                 cwd: windowsSystemDirectory(), env: process.env, windowsHide: true, timeout: 8_000,
@@ -2613,16 +2624,21 @@ if (!app.requestSingleInstanceLock()) {
               const monitor = new WindowsDesktopInputMonitor()
               await monitor.start(() => {})
               await monitor.stop()
+            } else {
+              const tty = await spawnNodePty('/usr/bin/tty', [], {
+                cwd: '/', env: { PATH: '/usr/bin:/bin' }, cols: 80, rows: 24,
+              })
+              await checkPackagedTty(tty, name => { stage = name })
             }
+            process.stderr.write(`${PTY_READY}\n`)
             process.stderr.write(`${PACKAGE_SMOKE_READY_MARKER}\n`)
             setTimeout(() => app.exit(0), 250)
-          })().catch((error) => {
-            process.stderr.write(`[package-smoke] usage-worker-failed: ${String(error)}\n`)
-            app.exit(1)
+          })().catch(() => {
+            process.stderr.write(`[package-smoke] failed ${stage}\n`, () => app.exit(1))
           })
         },
-        didFailLoad: (description) => {
-          process.stderr.write(`[package-smoke] renderer-load-failed: ${description}\n`)
+        didFailLoad: () => {
+          process.stderr.write('[package-smoke] failed renderer\n')
           setTimeout(() => app.exit(1), 250)
         },
       }
