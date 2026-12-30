@@ -8,6 +8,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { realpathSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import {
   dirname,
@@ -478,6 +479,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           async dispose() { const work = disposeWork; disposeWork = null; disposeStarted?.(); disposeStarted = null; await work; }
         }
       `,
+      // Under Node, electron-store sees no app or IPC. With our normal mock it would call the missing ipcMain.on.
+      'store-electron': 'module.exports = {}',
       electron: `
         import { EventEmitter } from 'node:events';
         import { dirname } from 'node:path';
@@ -2785,6 +2788,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
     // Parts of main.ts live in main-*.ts and import shared state back from './main.js'. Build from the real file and
     // serve the test source for it, so those imports reach this one instance and never a second, untouched main.js.
     const entry = realpathSync.native(mainPath)
+    const storeEntry = realpathSync.native(createRequire(import.meta.url).resolve('electron-store'))
+    const confEntry = createRequire(storeEntry).resolve('conf')
     const bundle = await build({
       entryPoints: [mainPath],
       bundle: true, platform: 'node', format: 'esm', packages: 'external', write: false, metafile: true,
@@ -2794,6 +2799,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       plugins: [{ name: 'inert-os-boundaries', setup(builder) {
         // The temporary ESM entry is outside node_modules' search path.
         builder.onResolve({ filter: /^(@xterm\/headless|js-yaml|jsonc-parser)$/ }, args => ({ path: import.meta.resolve(args.path), external: true }))
+        // Bundle the store so its require('electron') cannot install Electron. Keep its own
+        // transitive Conf as an external CommonJS require, which needs a filesystem path.
+        builder.onResolve({ filter: /^electron-store$/ }, () => ({ path: storeEntry }))
+        builder.onResolve({ filter: /^(electron|conf)$/, namespace: 'file' }, args => {
+          if (realpathSync.native(args.importer) !== storeEntry) return
+          if (args.path === 'electron') return { path: 'store-electron', namespace: 'test-boundary' }
+          return { path: confEntry, external: true }
+        })
         builder.onResolve({ filter: /^(electron|electron-updater|\.\/(switch-destination|agent-cli|codex-side-chat|codex-npm-update|antigravity-fork|antigravity-mcp|pr-workflow-skills|browser-debug|browser-session-root|background-exec-git|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|wsl-process|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
         builder.onLoad({ filter: /.*/, namespace: 'test-boundary' }, (args) => ({ contents: mocks[args.path]!, loader: 'js', resolveDir: dirname(mainPath) }))
         builder.onLoad({ filter: /[\\/]main\.js$/ }, (args) => realpathSync.native(args.path) === entry ? { contents: harnessSource, loader: 'js', resolveDir: dirname(mainPath) } : null)
@@ -2805,6 +2818,13 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
     // The same goes for main-variables.js, which holds the variables themselves.
     const variableCopies = Object.keys(bundle.metafile.inputs).filter((input) => /(^|[\\/])src[\\/]main[\\/]main-variables\.js$/.test(input))
     assert.equal(variableCopies.length, 1, `main-variables.js must be in the lifecycle bundle exactly once, found: ${variableCopies.join(', ') || 'none'}`)
+    const external = Object.values(bundle.metafile.outputs).flatMap(output => output.imports)
+    assert.ok(!external.some(item => item.external && /^(electron|electron-store)(\/|$)/.test(item.path)), 'external Electron import in lifecycle bundle')
+    const stores = Object.entries(bundle.metafile.inputs).filter(([name]) => /(^|[\\/])electron-store[\\/]index\.js$/.test(name))
+    assert.equal(stores.length, 1, 'bundle electron-store once')
+    const imports = stores[0]![1].imports
+    assert.ok(imports.some(item => item.path === 'test-boundary:store-electron'), 'electron-store needs an inert Electron module')
+    assert.ok(imports.some(item => item.external && item.kind === 'require-call' && item.path === confEntry), 'electron-store needs its real Conf dependency')
     lifecycleBundle = bundle.outputFiles[0]!.contents
   }
   return lifecycleBundle
