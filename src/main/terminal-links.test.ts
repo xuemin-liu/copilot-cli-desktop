@@ -602,7 +602,8 @@ test('a link that Copilot, Claude Code, Codex or Antigravity broke over rows is 
       '         gment/fourth-segment/fifth-segment/page?query=END',
       '         /home/user/projects/first-folder/second-folder/third-folder/fo',
       '         urth-folder/fifth-folder/target-END.ts',
-    ], [[0, [LONG_URL]], [1, [LONG_URL]], [2, [LONG_PATH]], [3, [LONG_PATH]]]],
+    // Its address rows come with a hyperlink that has the whole address, so only the path is joined here.
+    ], [[2, [LONG_PATH]], [3, [LONG_PATH]]]],
     ['Copilot with a scroll bar', [
       ' │ https://example.com/first-segment/second-segment/third-segment/fourth-s     ┃',
       ' │ egment/fifth-segment/page?query=END                                         ┃',
@@ -635,12 +636,21 @@ test('a link that Copilot, Claude Code, Codex or Antigravity broke over rows is 
     ], [[0, ['/home/user/projects/sample/config/settings.json']],
       [1, ['/home/user/projects/sample/config/settings.json', 'D:/work/sample-project/src/renderer/components/TerminalPane.tsx']],
       [2, ['D:/work/sample-project/src/renderer/components/TerminalPane.tsx']]]],
+    ['Antigravity prompt box', [
+      '  https://example.com/first-segment/second-segment/third-segment/fourth-segment',
+      '  /fifth-segment/page?query=END',
+      '  and the file',
+      '  /home/user/projects/first-folder/second-folder/third-folder/fourth-folder/fif',
+      '  th-folder/target-END.ts',
+      '  today',
+    ], [[0, [LONG_URL]], [1, [LONG_URL]], [2, []], [3, [LONG_PATH]], [4, [LONG_PATH]], [5, []]]],
+    // Its address comes with a hyperlink, as in Copilot's header.
     ['Antigravity reply', [
       '  https://example.com/first-segment/second-segment/third-segment/fourth-segme   ',
       '  nt/fifth-segment/page?query=END and the file /home/user/projects/first-',
       '  folder/second-folder/third-folder/fourth-folder/fifth-folder/target-END.ts',
       '  today',
-    ], [[0, [LONG_URL]], [1, [LONG_URL, LONG_PATH]], [2, [LONG_PATH]], [3, []]]],
+    ], [[2, [LONG_PATH]], [3, []]]],
   ]
   for (const [name, rows, expected] of cases) {
     for (const [row, texts] of expected) assert.deepEqual(textsAt(80, rows, row), texts, `${name}, row ${row}`)
@@ -671,6 +681,24 @@ test('rows that only look alike are not joined into an address', () => {
     rows.forEach((_, row) => assert.ok(findLinksAtRow(screen(cols, rows), cols, row).every(link => !link.joined || link.type === 'path'), `${name}, row ${row}`))
     const shown = rows.findIndex(row => row.includes('https://example.com/guide'))
     assert.equal(textsAt(cols, rows, shown)[0], scanLineForLinks(rows[shown]!)[0]!.text, name)
+  }
+})
+
+test('a whole address is not joined to the next line of output, at any width', () => {
+  const url = 'https://github.com/xuemin-liu/copilot-cli-desktop/pull/960'
+  const next = ['5bdc5cb4 Open the whole link', '5bdc5cb4d38dd946e14c2a15aaec8f762aab2847', '2026-12-30T10:52:00Z started', 'src/renderer/terminal-links.ts', '/home/user/notes.md', 'v2.1', 'done']
+  for (const [first, rest, full] of [[' │ ', ' │ ', 6], ['  ⎿ \u00a0', '     ', 1], ['  ', '  ', 1], ['', '', 1]] as const) {
+    for (const line of next) {
+      const rows = [first + url, rest + line]
+      for (let cols = rows[0]!.length; cols < rows[0]!.length + 20; cols++) {
+        // Where the row is exactly full, a file or a version may be the rest of the address: nothing on screen tells.
+        const free = cols - rows[0]!.length
+        if ((free === full || (full === 1 && free === 0)) && /[/.]/.test(line)) continue
+        const links = findLinksAtRow(screen(cols, rows), cols, 0)
+        assert.deepEqual(links.map(link => link.text), [url], `${cols} columns, then ${line}`)
+        assert.equal(isCutOffHyperlink(links, 0, { target: url, start: first.length, end: rows[0]!.length }, () => undefined), false)
+      }
+    }
   }
 })
 

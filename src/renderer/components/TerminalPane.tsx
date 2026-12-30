@@ -384,11 +384,10 @@ export function TerminalPane({ tabId, conversation, active, focused = active, se
         let result = await openTarget(link, reveal)
         for (const reading of shorter) {
           if (request !== linkRequestRef.current) return
-          if (!result || result.ok || result.reason !== 'missing' || performance.now() - started > LINK_RETRY_MS) break
+          if (!result || result.ok || result.reason === 'limit' || performance.now() - started > LINK_RETRY_MS) break
           const next = await openTarget(reading, reveal)
-          // A shorter reading that leads out of the workspace says nothing about the path that was clicked.
-          if (next && !next.ok && next.reason === 'outside-workspace') break
-          result = next
+          // A shorter reading that does not open either says nothing new: the notice is about the whole path.
+          if (!next || next.ok || next.reason === 'limit') result = next
         }
         if (request !== linkRequestRef.current) return
         if (result && !result.ok) {

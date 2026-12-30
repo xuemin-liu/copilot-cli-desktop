@@ -652,6 +652,14 @@ const BORDER_CHAR = /^[\u2502\u2503\u2551\u2588\u258c\u258e\u258f\u2590]$/
 const BULLET_CHAR = /^[\u2022\u25cf]$/
 const LIST_MARKER = /^(?:[-*+\u2022\u25cf]|\d+[.)])$/
 const STARTS_NEW_LINK = /^(?:https?:\/\/|file:\/\/|[A-Za-z]:[\\/]|\.{1,2}[\\/])/i
+/**
+ * Columns a CLI leaves free after a full row, as measured in recordings from 80 to 200 columns. An address is joined only
+ * at exactly these: it cannot be checked, and a whole one is often followed by another line of output. Rows that end
+ * elsewhere (Copilot's header and replies, Claude Code's output) come with a hyperlink that has the whole address.
+ */
+const FREE_IN_BORDER = 6, FREE_IN_PROMPT = 1, FREE_ABOVE_BORDER = 2
+/** A commit, or a date: the start of a log line, not the rest of an address. */
+const LOG_LINE = /^(?:[0-9a-f]{40}|(?=[0-9a-f]*\d)[0-9a-f]{7,12}(?= )|\d{4}-\d{2}-\d{2}\S*)(?: |$)/
 const ADDRESS_CHAR = /[\\/?=&%#_~\d]/
 
 /** How sure it is that a row's last word goes on in the next row. */
@@ -755,7 +763,12 @@ export function findLinksAtRow(getLine: (row: number) => BufferLineLike | undefi
     }
     if (fitsOneRow) return PATH_ONLY
     const address = ADDRESS_CHAR.test(below.first)
-    if (!atEdge) return !address ? SEPARATE : /^[\\/~.]/.test(below.first) ? PATH_ONLY : ADDRESS
+    if (!atEdge && !address) return SEPARATE
+    const free = cols - above.end
+    const full = above.border !== '' ? free === FREE_IN_BORDER && atEdge
+      : below.border !== '' ? free >= FREE_ABOVE_BORDER && free - piece < FREE_ABOVE_BORDER
+        : free <= FREE_IN_PROMPT
+    if (!full || LOG_LINE.test(below.cells.map(cell => cell.chars).join(''))) return PATH_ONLY
     if (address) return ADDRESS
     return edgeSeen && !/[.,;:!?)\]]$/.test(above.last) ? AT_EDGE : PATH_ONLY
   }

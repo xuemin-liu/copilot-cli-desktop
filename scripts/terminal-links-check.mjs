@@ -144,6 +144,7 @@ if (!process.versions.electron) {
     ipcMain.handle('desktop:open-file', async (_event, source, text, location) => {
       calls.push({ type: 'path', tabId: source.tabId, text, ...(location && Object.keys(location).length ? { location } : {}) })
       if (mode === 'missing') return { ok: false, reason: 'missing' }
+      if (mode === 'outside-above' && text !== 'src/renderer/app.ts') return { ok: false, reason: text.startsWith('/usr/') ? 'outside-workspace' : 'missing' }
       if (mode === 'outside') return { ok: false, reason: 'outside-workspace' }
       if (mode === 'throw') throw new Error('Fixture reveal failure')
       // An answered error whose text happens to end the way a progress notice does.
@@ -545,7 +546,8 @@ if (!process.versions.electron) {
       // Links the CLI itself broke over rows, each with its border: xterm sees separate lines.
       {
         const broken = (text, width) => Array.from({ length: Math.ceil(text.length / width) }, (_, index) => text.slice(index * width, (index + 1) * width))
-        const width = wrapCols - 8
+        // As Copilot's output box ends its full rows: after the border, with six columns free.
+        const width = wrapCols - 9
         const url = 'https://example.com/' + 'segment-one/'.repeat(Math.ceil(width * 1.5 / 12)) + 'page?query=1'
         const path = '/home/user/' + 'folder_one/'.repeat(Math.ceil(width * 1.5 / 11)) + 'target.ts'
         const urlRows = broken(url, width), pathRows = broken(path, width)
@@ -594,6 +596,25 @@ if (!process.versions.electron) {
         assert.equal(await notice(), 'File or folder not found or inaccessible: ' + path + '×')
         await ui('document.querySelector(".terminal-link-error button").click()')
         await until(async () => (await notice()) === null, 'dismissed joined-path notice')
+        // The path above lies outside the workspace: the clicked row's own path still opens.
+        {
+          const outside = '/usr/lib/' + 'm'.repeat(width - 14) + '.d.ts', inside = 'src/renderer/app.ts'
+          await show(bordered([outside, inside]), 4.15)
+          mode = 'outside-above'
+          await clickLink(inside)
+          assert.deepEqual(calls.splice(0).map(call => call.text), [outside + inside, inside])
+          assert.equal(await notice(), null)
+          // Three rows: the whole path is missing and the reading in between lies outside the workspace.
+          const above = '/home/user/' + 'n'.repeat(width - 11), between = '/usr/' + 'p'.repeat(width - 5)
+          await show(bordered([above, between, inside]), 4.16)
+          await clickLink(inside)
+          assert.deepEqual(calls.splice(0).map(call => call.text), [above + between + inside, between + inside, inside])
+          assert.equal(await notice(), null)
+        }
+        // A whole address, linked by the CLI, is followed by another line of output.
+        await show(['', '', ' │ ' + hyperlink('https://github.com/org/repo/pull/960', 'https://github.com/org/repo/pull/960'), ' │ 5bdc5cb4 Open the whole link'], 4.18)
+        await clickLink('https://github.com/org/repo/pull/960')
+        assert.deepEqual(calls.splice(0), [{ type: 'url', text: 'https://github.com/org/repo/pull/960' }])
         mode = 'success'
         // Copilot links each row after breaking it, so the first row's own target is cut off.
         await show(['', ' │ ' + hyperlink(urlRows[0], urlRows[0]), ...bordered(urlRows.slice(1))], 4.2)
@@ -809,7 +830,7 @@ if (!process.versions.electron) {
       {
         const cols = Number(sizes.at(-1).split('x')[0])
         const url = 'https://example.com/' + 'segment-one/'.repeat(Math.ceil(cols / 12)) + 'page?query=1'
-        const rows = [url.slice(0, cols - 8), url.slice(cols - 8)]
+        const rows = [url.slice(0, cols - 9), url.slice(cols - 9)]
         window.webContents.send('desktop:tab-output', { tabId: 'tab-1', sequence: 100, data: '\u001bc' + ['', '', '', ...rows.map(row => ' │ ' + row)].join('\r\n') })
         await until(() => ui(`document.querySelector('.xterm-rows')?.textContent.includes(${JSON.stringify(rows[1])})`), 'broken link without the adapter')
         for (const row of rows) {
