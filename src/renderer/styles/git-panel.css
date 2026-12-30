@@ -272,8 +272,8 @@
 .git-reading-missing { border-left: 3px solid #3a4a66; }
 .git-diff-notes-bar { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 4px 8px; border-top: 1px solid #252a33; font-size: 11px; color: #929baa; }
 .git-diff-notes-bar button { min-height: 24px; padding: 2px 9px; font-size: 11px; line-height: 1.2; }
-/* Let the two clear actions share a row when both sides have notes. */
-.git-diff-notes-bar:has(> button:nth-of-type(3)) button:not(.git-refresh-notes) { max-width: calc(50% - 4px); text-wrap: balance; }
+/* Fit both clear actions on one row. A button alone on its row can grow to its label width. */
+.git-diff-notes-bar:has(> button:nth-of-type(3)) button:not(.git-refresh-notes) { flex: 1 1 calc(50% - 4px); max-width: max-content; text-wrap: balance; }
 .git-notes-overview { padding: 6px 8px; border-bottom: 1px solid #252a33; font-size: 12px; }
 .git-notes-overview button { padding: 3px 8px; font-size: 11px; }
 .git-notes-overview-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
