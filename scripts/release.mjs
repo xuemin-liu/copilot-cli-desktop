@@ -213,7 +213,7 @@ async function tagCommand(options) {
       releaseTags,
       baseOf: baseOfTag,
       isDraft: (name) => drafts.has(name),
-      isAncestorOrEqual: (a, b) => (a === b ? true : gitOk(['merge-base', '--is-ancestor', a, b], { cwd: root })),
+      isAncestorOrEqual: (a, b) => isAncestorOrEqual(a, b, root),
     })
     if (problems.length > 0) throw new Error(`${problems.join('; ')}. ${ORDER_RECOVERY}`)
 
