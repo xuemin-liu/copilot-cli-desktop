@@ -53,11 +53,13 @@ export function selectChecks(argv, platform = process.platform) {
 }
 
 /** End a check and everything it started. A check can put Electron in its own process group, so find the children first. */
-async function endTree(pid) {
+async function endTree(child) {
   const { killProcessTree, ownedProcessIds } = await import('../dist/src/main/process-tree.js')
-  const owned = await ownedProcessIds(pid)
-  await killProcessTree(pid)
-  if (process.platform === 'win32') return
+  const running = () => child.exitCode === null && child.signalCode === null
+  // Windows finds the children itself.
+  const owned = process.platform === 'win32' ? [] : await ownedProcessIds(child.pid)
+  // Once the check has exited, its process ID can belong to something else.
+  if (running()) await killProcessTree(child.pid)
   for (const id of owned) for (const target of [-id, id]) {
     try { process.kill(target, 'SIGKILL') } catch { /* already gone, or not the leader of a group */ }
   }
@@ -67,19 +69,20 @@ function runCheck(check, env, folder) {
   return new Promise(resolve => {
     const start = performance.now()
     let timer
-    const finish = result => {
+    let ending
+    const finish = async result => {
       clearTimeout(timer)
+      // The next check must not start beside what is left of this one.
+      await ending
       resolve({ title: title(check), result, seconds: Math.round((performance.now() - start) / 1000) })
     }
     const child = spawn(process.execPath, [join(folder, check.script), ...(check.args ?? [])], {
       env, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true, detached: process.platform !== 'win32',
     })
-    let timedOut = false
     child.once('error', () => finish('could not start'))
-    child.once('exit', (code, signal) => finish(timedOut ? `timed out after ${check.minutes} min` : code === 0 ? 'passed' : `failed (${signal ?? 'exit ' + code})`))
-    timer = setTimeout(async () => {
-      timedOut = true
-      await endTree(child.pid).catch(error => console.error(`Could not end ${title(check)}: ${error.message}`))
+    child.once('exit', (code, signal) => finish(ending ? `timed out after ${check.minutes} min` : code === 0 ? 'passed' : `failed (${signal ?? 'exit ' + code})`))
+    timer = setTimeout(() => {
+      ending = endTree(child).catch(error => console.error(`Could not end ${title(check)}: ${error.message}`))
     }, check.minutes * 60_000)
   })
 }
