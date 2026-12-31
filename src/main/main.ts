@@ -868,10 +868,6 @@ import {
   registerMigrationIpc,
   registerUsageIpc,
 } from './main-ipc-usage-migration.js'
-// For branches opened before these variables moved to main-variables.ts: they still import them from './main.js'.
-// New code imports from './main-variables.js'. Remove this line once those branches have merged (#872).
-export * from './main-variables.js'
-
 
 let usageQuitCleanupComplete = false
 
