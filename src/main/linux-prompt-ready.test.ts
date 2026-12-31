@@ -2,16 +2,25 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { linuxPromptReady, linuxToolTarget, type LinuxPromptState } from './linux-prompt-ready.js'
 
-test('only a Git tab adds to a Linux session, and only to an ordinary one of its own distribution', () => {
-  const tab = { wslDistro: 'Ubuntu', remote: false }
-  assert.equal(linuxToolTarget('git', tab, 'Ubuntu'), true)
-  for (const kind of ['wsl', 'powershell', 'cmd', 'gitbash', 'file', 'browser'] as const) assert.equal(linuxToolTarget(kind, tab, 'Ubuntu'), false, kind)
-  assert.equal(linuxToolTarget('git', tab, 'Debian'), false, 'a tab of a distribution the workspace no longer names')
-  assert.equal(linuxToolTarget('git', tab, undefined), false, 'not a WSL workspace')
-  assert.equal(linuxToolTarget('git', { remote: false }, undefined), false, 'not a Linux session')
-  assert.equal(linuxToolTarget('git', { ...tab, remote: true }, 'Ubuntu'), false)
-  assert.equal(linuxToolTarget('git', { ...tab, sideChat: true }, 'Ubuntu'), false)
-  assert.equal(linuxToolTarget('git', { ...tab, invalidWslWorktree: true }, 'Ubuntu'), false)
+test('a Linux prompt accepts a Git window or its own terminal window in the same distribution', () => {
+  const ownerId = 'owner'
+  const tab = { wslDistro: 'Ubuntu', browserProfileId: ownerId, remote: false }
+  const shell = { kind: 'wsl', ownerId, terminal: { distro: 'Ubuntu' } } as const
+  for (const source of [{ kind: 'git' }, shell, { kind: 'local', windowsShell: true, ownerId }, { kind: 'ssh', ownerId }] as const) {
+    assert.equal(linuxToolTarget(source, tab, 'Ubuntu'), true)
+    assert.equal(linuxToolTarget(source, tab, 'Debian'), false)
+    assert.equal(linuxToolTarget(source, tab, undefined), false)
+    assert.equal(linuxToolTarget(source, { remote: false }, 'Ubuntu'), false)
+    assert.equal(linuxToolTarget(source, { ...tab, remote: true }, 'Ubuntu'), false)
+    assert.equal(linuxToolTarget(source, { ...tab, sideChat: true }, 'Ubuntu'), false)
+    assert.equal(linuxToolTarget(source, { ...tab, invalidWslWorktree: true }, 'Ubuntu'), false)
+    if (source.kind !== 'git') {
+      assert.equal(linuxToolTarget({ ...source, ownerId: undefined }, tab, 'Ubuntu'), false)
+      assert.equal(linuxToolTarget(source, { ...tab, browserProfileId: 'other' }, 'Ubuntu'), false)
+    }
+  }
+  assert.equal(linuxToolTarget({ ...shell, terminal: { distro: 'Debian' } }, tab, 'Ubuntu'), false)
+  for (const kind of ['wsl', 'local', 'file', 'browser'] as const) assert.equal(linuxToolTarget({ kind, ownerId }, tab, 'Ubuntu'), false)
 })
 
 const draft = { beforeFirstEnter: false, approvalPending: false, explicitResumePending: false, panelMayBeOpen: false }

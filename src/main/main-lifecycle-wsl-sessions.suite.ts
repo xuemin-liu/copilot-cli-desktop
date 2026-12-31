@@ -21,9 +21,13 @@ import type {
 import { workspaceIdentity } from './wsl-location.js'
 import type { SessionTransfer } from './session-transfer-format.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
+import { terminalQuote } from './terminal-quote.js'
+import { taskPasteSequence } from './session-task.js'
+import type { SessionCli } from './session-cli.js'
 import {
   fixture,
   FORK,
+  type Harness,
 } from './main-lifecycle.harness.suite.js'
 import {
   checkoutGate,
@@ -367,6 +371,209 @@ for (const cli of ['copilot', 'codex'] as const) test('a Git tab in its own wind
   assert.equal((await h.request('desktop:get-state')).activeTabId, id)
   assert.deepEqual(spawn.written.slice(1), ['\x1b[200~Second\x1b[201~'])
   assert.deepEqual(h.spawns[1]!.written, [])
+}))
+
+async function terminalWindowFixture(h: Harness, cli: SessionCli, documents = false) {
+  const project = configureWsl(h)
+  if (documents) h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, profiles: [project],
+    activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  h.skipWslDistributionCheck()
+  h.stubWsl(() => { throw new Error('Unexpected Linux operation') }, path => path)
+  const intent = new WslReviewIntent()
+  const id = await h.createWslCli(project.id, cli, intent, undefined, randomUUID())
+  if (documents) await h.request('desktop:activate-tab', id)
+  const owner = h.spawns[0]!
+  const unbound = cli === 'codex' || cli === 'antigravity'
+  if (unbound) h.updateSessionId(id, null)
+  const line = '─'.repeat(32)
+  const glyph = cli === 'codex' ? '›' : cli === 'antigravity' ? '>' : '❯'
+  const footer = cli === 'copilot' ? '← open sidebar · Interactive · Manual Approval · / commands'
+    : cli === 'antigravity' ? 'auto · Gemini 4 Neon · high' : '? for shortcuts'
+  const screen = (enabled: boolean) => owner.emitData((enabled ? '\x1b[?2004h' : '\x1b[?2004l')
+    + '\x1b[2J\x1b[H' + [line, glyph, line, footer].join('\r\n') + '\x1b[2;3H')
+  const idle = () => waitFor(async () => (await h.request('desktop:get-state')).tabs.find(tab => tab.id === id)?.screenActivity,
+    value => value === 'idle', cli + ' idle')
+  screen(true)
+  await idle()
+  const act = (action: object): Promise<ToolsState> => documents
+    ? h.requestIn(id, 'desktop:tools-action', project.id, action) : h.request('desktop:tools-action', project.id, action)
+  // All PTYs in this harness are inert. A native SSH tab also works on non-Windows CI.
+  const source = process.platform === 'win32' && cli === 'copilot' ? { kind: 'wsl' }
+    : process.platform === 'win32' && cli === 'codex' ? { kind: 'local', windowsShell: true }
+    : { kind: 'ssh', terminal: { host: 'test.invalid' } }
+  const tools = await act({ type: 'add', ...source })
+  const terminal = tools.projects[0]!.tabs.find(t => t.kind === source.kind)!
+  await act({ type: 'pop-out', id: terminal.id })
+  const state = () => h.requestTool(terminal.id, 'desktop:tool-window-state')
+  const recipient = (await state()).promptTarget?.terminalRecipient
+  assert.ok(recipient)
+  const text = 'ok\x1b[201~\nsecond line'
+  const request = { tabId: id, text, terminal: { recipient, excerpt: 'selection' } }
+  const insert = async (change = {}) => h.requestTool(terminal.id, 'desktop:tool-prompt-insert', { ...request, ...change })
+  await pause(300)
+  return { project, id, owner, terminal, intent, unbound, screen, idle, act, state, recipient, text, request, insert }
+}
+
+for (const cli of ['copilot', 'codex', 'claude', 'antigravity'] as const) test('a terminal window quotes only to its WSL ' + cli + ' owner without submitting', async () => fixture(async h => {
+  const { project, id, owner, terminal, intent, unbound, screen, idle, state, recipient, text, request, insert } = await terminalWindowFixture(h, cli)
+  const other = await h.createWslCli(project.id, cli, undefined, undefined, randomUUID())
+  const second = h.spawns.at(-1)!
+  await h.request('desktop:activate-tab', other)
+  assert.equal((await state()).promptTarget.terminalRecipient, recipient, 'another session does not change the recipient')
+  const cancelled = h.answerMessageBoxes(0)
+  for (const invalid of [{ resolve: true }, { repoId: 'repo-1' }, { terminal: { recipient, excerpt: 'invalid' } }]) {
+    await assert.rejects(insert(invalid), /Invalid tool prompt request/)
+  }
+  for (const invalid of [{ tabId: other }, { terminal: undefined }, { terminal: { ...request.terminal, recipient: randomUUID() } },
+    { text: 'TOKEN=example' }, { text: 'x'.repeat(11001) }]) assert.equal((await insert(invalid)).result, 'refused')
+  screen(false)
+  assert.equal((await insert()).result, 'refused')
+  assert.equal(cancelled.length, 0)
+  screen(true)
+  await idle()
+  await pause(300)
+  assert.deepEqual(await insert(), { result: 'cancelled' })
+  assert.equal(cancelled[0]?.defaultId, 0)
+  assert.equal(cancelled[0]?.cancelId, 0)
+  assert.ok(cancelled[0]?.message.includes((await state()).ownerTitle))
+  assert.equal(cancelled[0]?.detail.includes('cannot verify'), unbound)
+  const held = h.holdMessageBoxes()
+  const pending = insert()
+  await waitFor(() => held.length, count => count === 1, 'open dialog')
+  assert.match((await insert()).message, /already open/)
+  held[0]!.answer(0)
+  assert.deepEqual(await pending, { result: 'cancelled' })
+
+  const window = h.windowFor()
+  Object.assign(window.webContents, { isLoading: () => false })
+  const accept = async (during?: () => void) => {
+    const start = window.messages.length
+    const result = insert()
+    const message = await waitFor(() => window.messages.slice(start).find(event => event.channel === 'desktop:tool-prompt-request'),
+      Boolean, 'destination acknowledgment')
+    assert.equal(await h.request<boolean>('desktop:tool-prompt-accept', message!.payload, other), false)
+    during?.()
+    const written = await h.request<boolean>('desktop:tool-prompt-accept', message!.payload, id)
+    assert.equal(await h.request<boolean>('desktop:tool-prompt-accept', message!.payload, id), false)
+    assert.equal(written, !during)
+    return result
+  }
+  h.answerMessageBoxes(1)
+  assert.equal((await accept(() => screen(false))).result, 'refused')
+  screen(true)
+  await idle()
+  await pause(300)
+  assert.deepEqual(owner.written, [])
+  const review = intent.capture('review-meeting')!
+  assert.deepEqual(await accept(), { result: 'pasted' })
+  assert.equal(review.current(), false, 'terminal output cannot authorize a pending review launch')
+  assert.deepEqual(owner.written, [taskPasteSequence(terminalQuote(terminal, 'selection', text).quote)])
+  assert.deepEqual(second.written, [])
+  assert.equal((await insert()).result, 'refused', 'no second paste into the existing draft')
+}))
+
+test('WSL terminal window refuses changed input, launch, conversation and ownership during confirmation', async () => fixture(async h => {
+  const { id, owner, terminal, act, state, recipient, insert } = await terminalWindowFixture(h, 'copilot')
+  const draft = h.promptDraft(id)
+  const asked = h.answerMessageBoxes(1)
+  draft.note('draft', Date.now() - 3000)
+  assert.equal((await insert()).result, 'refused')
+  draft.confirmEmptyInput()
+  h.setDesktopSendStarting(id, true)
+  assert.equal((await insert()).result, 'refused')
+  h.setDesktopSendStarting(id, false)
+  assert.equal(asked.length, 0)
+
+  const changeDuringConfirmation = async (change: () => void | Promise<void>) => {
+    const current = (await state()).promptTarget.terminalRecipient
+    const dialogs = h.answerMessageBoxes(1, change)
+    assert.equal((await insert({ terminal: { recipient: current, excerpt: 'recent' } })).result, 'refused')
+    assert.equal(dialogs.length, 1)
+    assert.deepEqual(owner.written, [])
+  }
+  // An edit followed by a clear still requires a new confirmation.
+  await changeDuringConfirmation(() => { draft.note('x', Date.now() - 3000); draft.confirmEmptyInput() })
+  await changeDuringConfirmation(() => h.prepareLinuxTab(id))
+  assert.notEqual((await state()).promptTarget.terminalRecipient, recipient)
+  assert.equal((await insert()).result, 'refused', 'stale preview')
+  await changeDuringConfirmation(() => h.updateSessionId(id, randomUUID()))
+  await changeDuringConfirmation(async () => { await act({ type: 'promote', id: terminal.id }) })
+  assert.equal((await state()).promptTarget, null, 'no active-session fallback for a shared terminal')
+}))
+
+test('WSL terminal window refuses busy prompts, pending bindings and duplicate owners', async () => fixture(async h => {
+  const { id, project, owner, terminal, state, screen, idle, insert } = await terminalWindowFixture(h, 'copilot')
+  const asked = h.answerMessageBoxes(1)
+  owner.emitData('\x1b[2J\x1b[H● Thinking (Esc to cancel · 1.2 KiB)')
+  await waitFor(async () => (await h.request('desktop:get-state')).tabs[0]?.screenActivity, value => value !== 'idle', 'busy')
+  assert.equal((await insert()).result, 'refused')
+  screen(true)
+  await idle()
+  await pause(300)
+  h.updateSession(id, 'pending')
+  assert.equal((await insert()).result, 'refused')
+  await h.createWslCli(project.id, 'copilot', undefined, undefined, terminal.ownerId)
+  assert.equal((await state()).promptTarget, null)
+  assert.equal((await insert()).result, 'refused')
+  assert.equal(asked.length, 0)
+  assert.deepEqual(owner.written, [])
+}))
+
+test('WSL terminal window loses the request when its owner closes during confirmation', async () => fixture(async h => {
+  const { id, owner, insert } = await terminalWindowFixture(h, 'copilot')
+  const held = h.holdMessageBoxes()
+  const result = insert()
+  await waitFor(() => held.length, count => count === 1, 'confirmation')
+  h.answerMessageBoxes(1)
+  await h.request('desktop:close-tab', id)
+  held[0]!.answer(1)
+  assert.equal((await result).result, 'refused')
+  assert.deepEqual(owner.written, [])
+}))
+
+test('WSL terminal window reopens its own document and checks the recipient at acknowledgment', async () => fixture(async h => {
+  const { id, owner, terminal, text, insert } = await terminalWindowFixture(h, 'copilot', true)
+  h.windowFor(id).close()
+  h.answerMessageBoxes(1)
+  const result = insert()
+  const document = await waitFor(() => h.windowFor(id), Boolean, 'reopened document')
+  const message = () => document.messages.find(event => event.channel === 'desktop:tool-prompt-request')
+  assert.equal(message(), undefined)
+  document.webContents.emit('did-finish-load')
+  const token = (await waitFor(message, Boolean, 'document request'))!.payload
+  assert.equal(await h.request('desktop:tool-prompt-accept', token, id), false)
+  assert.equal(await h.requestIn(id, 'desktop:tool-prompt-accept', token, id), true)
+  assert.deepEqual(await result, { result: 'pasted' })
+  assert.deepEqual(owner.written, [taskPasteSequence(terminalQuote(terminal, 'selection', text).quote)])
+}))
+
+test('WSL terminal window refuses late acknowledgments after input, restart, or return to the panel', async () => fixture(async h => {
+  const { id, project, owner, terminal, state, insert } = await terminalWindowFixture(h, 'copilot')
+  const window = h.windowFor()
+  Object.assign(window.webContents, { isLoading: () => false })
+  h.answerMessageBoxes(1)
+  const refuse = async (change: () => void | Promise<void>) => {
+    const start = window.messages.length
+    const recipient = (await state()).promptTarget.terminalRecipient
+    const result = insert({ terminal: { recipient, excerpt: 'split-selection' } })
+    const message = await waitFor(() => window.messages.slice(start).find(event => event.channel === 'desktop:tool-prompt-request'),
+      Boolean, 'pending paste')
+    await change()
+    assert.equal(await h.request('desktop:tool-prompt-accept', message!.payload, id), false)
+    assert.equal((await result).result, 'refused')
+    assert.deepEqual(owner.written, [])
+  }
+  await refuse(() => h.promptDraft(id).confirmEmptyInput())
+  await refuse(() => h.prepareLinuxTab(id))
+  await refuse(() => h.updateSessionId(id, randomUUID()))
+  await refuse(() => h.setDesktopSendStarting(id, true))
+  h.setDesktopSendStarting(id, false)
+  await refuse(async () => { await h.requestTool(terminal.id, 'desktop:tools-action', project.id, { type: 'return', id: terminal.id }) })
+  await h.request('desktop:tools-action', project.id, { type: 'pop-out', id: terminal.id })
+  await refuse(() => h.seedHeldInputForTest(id, ['\r']))
+  assert.deepEqual(h.readHeldInputForTest(id), ['\r'], 'a pending Enter was neither sent nor consumed')
 }))
 
 test('WSL Files follows the selected checkout and rejects stale listings and opens without falling back', async () => fixture(async h => {

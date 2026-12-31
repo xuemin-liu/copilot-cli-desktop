@@ -5,4 +5,10 @@
 .tool-window-owner { color:#9aa4b2; font-size:12px; white-space:nowrap; }
 .tool-window-body { position:relative; display:flex; flex:1; min-height:0; min-width:0; }
 .tool-window-body > .git-panel, .tool-window-body > .file-panel, .tool-window-body > .tool-terminal-host { flex:1; }
+.input-dialog.terminal-quote { width:min(660px, calc(100% - 32px)); max-height:calc(100vh - 32px); color:inherit; overflow:auto; overflow-wrap:anywhere; }
+.terminal-quote::backdrop { background:rgb(0 0 0 / 55%); }
+.terminal-quote pre { max-height:45vh; overflow:auto; margin:12px 0; padding:12px; border:1px solid #3a404c; border-radius:6px; background:#10151e; white-space:pre-wrap; unicode-bidi:plaintext; line-height:1.45; }
+.terminal-quote small { color:#b8c2d0; }
+.terminal-quote [role="alert"] { color:#ffb4aa; }
+.terminal-quote .input-dialog-actions { margin-top:16px; }
 

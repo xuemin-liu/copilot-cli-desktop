@@ -48,7 +48,7 @@ export function fixBlocker(tab: { cli?: OtherCli | undefined; sessionPermissionP
   return readsOnly ? 'This session can only read files. Switch to a session that can edit them to ask for a fix.' : undefined
 }
 
-const MAX_TASK_CHARS = 12_000
+export const MAX_TASK_CHARS = 12_000
 const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g
 
 // Terminal-generated attributes, status, cursor, focus and colour replies cannot type a prompt or choose a session.

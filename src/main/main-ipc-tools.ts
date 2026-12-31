@@ -20,6 +20,7 @@ import {
   ipcMain,
 } from 'electron'
 import { isSessionTabId } from './external-targets.js'
+import { MAX_TASK_CHARS } from './session-task.js'
 import type { ToolPromptInsert } from '../renderer/tool-window-state.js'
 import {
   insertToolPrompt,
@@ -86,7 +87,10 @@ export function registerToolTabIpc(): void {
     const entry = toolWindows.forSender(event.sender)
     const request = input as Partial<ToolPromptInsert> | null
     if (!entry || (!isTerminalKind(entry.kind) && entry.kind !== 'git') || !request || !isSessionTabId(request.tabId)
-      || typeof request.text !== 'string' || !request.text.trim() || request.text.length > 12_000
+      || typeof request.text !== 'string' || !request.text.trim() || request.text.length > MAX_TASK_CHARS
+      || (request.terminal !== undefined && (!isTerminalKind(entry.kind) || !request.terminal
+        || typeof request.terminal.recipient !== 'string' || request.terminal.recipient.length !== 36
+        || !['selection', 'split-selection', 'recent'].includes(request.terminal.excerpt)))
       || (entry.kind === 'git' ? (typeof request.repoId !== 'string' || !/^repo-[1-9]\d{0,8}$/.test(request.repoId)) : request.repoId !== undefined)
       || (request.resolve !== undefined && (request.resolve !== true || entry.kind !== 'git'))) throw new Error('Invalid tool prompt request')
     return insertToolPrompt(entry, request as ToolPromptInsert)
