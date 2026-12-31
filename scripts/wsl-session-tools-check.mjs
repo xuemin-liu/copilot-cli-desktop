@@ -177,10 +177,10 @@ function serve(reply) {
   model.listen(0, '127.0.0.1', () => console.log(model.address().port))
   process.stdin.resume().once('end', () => { model.closeAllConnections(); model.close() })
 }
-export async function startToolsModel(distro, reply) {
+export async function startToolsModel(distro, reply, root = '/') {
   const source = await readFile(new URL('./check-model-server.mjs', import.meta.url), 'utf8')
   const script = reply ? ';(' + serve + ')(' + reply + ')' : probe + '\n' + probePane + '\n;(' + serve + ')()'
-  const launch = wslLaunch({ ...distro, root: '/' }, 'node', ['--input-type=module', '-e', source + '\n' + script])
+  const launch = wslLaunch({ ...distro, root }, 'node', ['--input-type=module', '-e', source + '\n' + script])
   const child = spawn(launch.file, launch.args, { cwd: launch.cwd, env: launch.env, windowsHide: true })
   const exited = once(child, 'exit')
   try {

@@ -698,6 +698,23 @@ for (const cli of ['copilot', 'claude', 'codex', 'antigravity'] as const) {
     const [closed] = await rows()
     assert.deepEqual({ status: closed?.status, summary: closed?.summary }, { status: 'closed', summary: preview!.text })
   }))
+
+  test('closing a WSL ' + cli + ' tab before its preview returns keeps the existing note', async () => fixture(async h => {
+    const linux = titleGate<string>()
+    const { profile, state, rows, prepare } = wslSummaries(h, () => linux.promise)
+    const tabId = await h.createWslCli(profile.id, cli)
+    await h.request('desktop:save-session-summary', (await rows())[0]!.id, 'Keep this note')
+    const pending = prepare(tabId, SOURCE)
+    try {
+      await waitFor(() => state.requests.length, count => count === 1, 'the Linux summary request')
+      // No preview token. Both the close and the preview IPC must settle while Linux is still busy.
+      const result = Promise.all([h.request('desktop:close-tab', tabId), pending])
+      const timeout = new Promise<never>((_, reject) => setTimeout(reject, 8_000, Error('Close waited for Linux')).unref())
+      const [, preview] = await Promise.race([result, timeout])
+      assert.equal(preview, null)
+    } finally { linux.resolve('Late answer') }
+    assert.deepEqual((await rows()).map(row => [row.status, row.summary]), [['closed', 'Keep this note']])
+  }))
 }
 
 test('a WSL close summary keeps a note the person saved after the preview, and survives a CLI that exits first', async () => fixture(async h => {

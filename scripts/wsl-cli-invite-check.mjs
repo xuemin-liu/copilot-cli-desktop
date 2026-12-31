@@ -5,6 +5,7 @@
 // prove that a real model follows the invitation, or that a real Codex model asks to leave its sandbox: a stand-in that
 // follows the helper's output hid that a real model ends its turn after `accept` unless the prompt asks it to stay.
 // The CLI runs in a private home without the person's settings or sign-in. Codex keeps its default sandbox and approval.
+// Append --session-history to exercise offline names and close previews instead of sending a meeting invitation.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -13,8 +14,12 @@ import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { listWslDistributions, wslLaunch } from '../dist/src/main/wsl-process.js'
+import { checkSessionHistory, historyPrompt } from './wsl-session-history-check.mjs'
+import { taskPasteSequence } from '../dist/src/main/session-task.js'
 
 const [name, cli, workdir, temporary, port] = process.argv.slice(2)
+const mode = (process.versions.electron ? process.argv[7] : workdir) ?? ''
+const historyOnly = mode === '--session-history'
 assert.equal(process.platform, 'win32', 'This check needs Windows and a local WSL distribution.')
 assert.ok(['claude', 'codex'].includes(cli), 'Pass a distribution and claude or codex.')
 const distro = (await listWslDistributions()).find(d => d.name === name)
@@ -27,7 +32,7 @@ const REPLY = 'wsl-invite-reply'
 function fixture() {
   const fs = require('node:fs')
   const { execFileSync } = require('node:child_process')
-  const [, action, cli, base, program, port, key] = process.argv
+  const [, action, cli, base, program, port, key, mode] = process.argv
   if (action === 'create') return process.stdout.write(fs.mkdtempSync('/tmp/desktop-cli-invite-'))
   if (!/^\/tmp\/desktop-cli-invite-[a-zA-Z0-9]{6}$/.test(base) || fs.lstatSync(base).isSymbolicLink()) throw Error('Invalid test directory.')
   if (action === 'cleanup') return fs.rmSync(base, { recursive: true, maxRetries: 10, retryDelay: 300 })
@@ -52,7 +57,7 @@ function fixture() {
       customApiKeyResponses: { approved: [key.slice(-20)], rejected: [] },
       projects: { [root]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } } }))
     // The person allowed the shell. Auto mode would ask a real server whether each command is safe.
-    write(base + '/.claude/settings.json', JSON.stringify({ permissions: { defaultMode: 'default', allow: ['Bash'] } }))
+    write(base + '/.claude/settings.json', JSON.stringify({ permissions: { defaultMode: 'default', allow: mode === '--session-history' ? [] : ['Bash'] } }))
   } else {
     // No sandbox or approval setting: a trusted project gets Codex's own defaults, which block the helper's socket.
     write(base + '/.codex/config.toml', `model = "gpt-5-codex"\nmodel_provider = "check"\ncheck_for_update_on_startup = false\n`
@@ -65,7 +70,7 @@ function fixture() {
 function serveModel() {
   const { createServer } = require('node:http')
   const { appendFileSync } = require('node:fs')
-  const [, cli, log, post, reply] = process.argv
+  const [, cli, log, post, reply, mode] = process.argv
   const helper = 'sh "$COPILOT_DESKTOP_MEETING_HELPER" '
   const invited = /Copilot CLI Desktop meeting invitation\. Run (sh "\$COPILOT_DESKTOP_MEETING_HELPER" accept [0-9a-f]{32}) now\./
   const blocked = /shell sandbox blocked the meeting helper/
@@ -128,10 +133,15 @@ function serveModel() {
       const answers = url.endsWith('/messages') || url.endsWith('/responses')
       if (!answers) return json(url.endsWith('count_tokens') ? { input_tokens: 10 } : { object: 'list', data: [], models: [] })
       let answer
-      try { answer = (cli === 'claude' ? claude : codex)(body) } catch (error) { answer = { text: 'CHECK-FAILED: ' + error.stack } }
-      const outputs = (body.input ?? []).filter(item => item.type === 'function_call_output').map(item => textOf(item.output?.content ?? item.output).slice(0, 1500))
-      // The one-time ID stays out of the log.
-      appendFileSync(log, JSON.stringify({ url, answer, output: outputs.at(-1) }).replace(/accept [0-9a-f]{32}/g, 'accept <id>') + '\n')
+      if (mode === '--session-history') {
+        appendFileSync(log, '.')
+        answer = { text: 'The timer stops after one tick.' }
+      } else {
+        try { answer = (cli === 'claude' ? claude : codex)(body) } catch (error) { answer = { text: 'CHECK-FAILED: ' + error.stack } }
+        const outputs = (body.input ?? []).filter(item => item.type === 'function_call_output').map(item => textOf(item.output?.content ?? item.output).slice(0, 1500))
+        // The one-time ID stays out of the log.
+        appendFileSync(log, JSON.stringify({ url, answer, output: outputs.at(-1) }).replace(/accept [0-9a-f]{32}/g, 'accept <id>') + '\n')
+      }
       const id = 'check' + ++calls
       if (cli === 'claude') {
         const block = answer.tool ? { type: 'tool_use', ...answer.tool } : { type: 'text', text: answer.text }
@@ -176,7 +186,7 @@ if (!process.versions.electron) {
   const base = linux('create')
   let model
   try {
-    const launch = node(serveModel, cli, base + '/model.log', POST, REPLY)
+    const launch = node(serveModel, cli, base + '/model.log', POST, REPLY, mode)
     model = spawn(launch.file, launch.args, { cwd: launch.cwd, env: launch.env, windowsHide: true })
     // A stand-in that exits first closes its output without data, and the timer alone does not keep Node running.
     const listening = String((await Promise.race([
@@ -184,14 +194,14 @@ if (!process.versions.electron) {
       once(model, 'exit').then(([code]) => { throw Error('The stand-in model exited early: ' + code) }),
     ]))[0]).trim()
     assert.match(listening, /^\d+$/)
-    linux('setup', cli, base, process.env.WSL_CHECK_CLI ?? '', listening, KEY)
+    linux('setup', cli, base, process.env.WSL_CHECK_CLI ?? '', listening, KEY, mode)
     const env = { ...process.env }
     delete env.ELECTRON_RUN_AS_NODE
     const electron = (await import('electron')).default
-    const child = spawn(electron, [fileURLToPath(import.meta.url), name, cli, directory, base, listening], { env, stdio: 'inherit', windowsHide: true })
+    const child = spawn(electron, [fileURLToPath(import.meta.url), name, cli, directory, base, listening, mode], { env, stdio: 'inherit', windowsHide: true })
     const timer = setTimeout(() => { console.error('Timed out'); child.kill() }, 240_000)
     try { assert.equal((await once(child, 'exit'))[0], 0) } finally { clearTimeout(timer) }
-    console.log(`PASS: direct meeting invitation to ${cli} in ${name}`)
+    console.log('PASS:', historyOnly ? 'offline name and close preview for' : 'direct meeting invitation to', cli, 'in', name)
   } catch (error) {
     console.error('The model saw: ' + linux('log', cli, base).trim().split('\n').slice(-4).join('\n'))
     throw error
@@ -290,7 +300,7 @@ if (!process.versions.electron) {
     win.setContentSize(1360, 900)
     await until(() => ui('!!document.querySelector(".workspace-new-session:enabled")'), 'the workspace')
     const profile = (await ipc('getState')).profiles.find(entry => entry.wsl?.root === root)
-    await ipc('createTab', null, profile.id, null, { cli, worktree: false })
+    await ipc('createTab', null, profile.id, historyOnly ? 'Original label' : null, { cli, worktree: false })
     tabId = (await until(async () => (await ipc('getState')).tabs.find(entry => entry.workspaceProfileId === profile.id && entry.status === 'running'), cli + ' tab', 90_000)).id
     const { managedTabs } = await import('../dist/src/main/main-state.js')
     const { sessionLastOutputAt } = await import('../dist/src/main/main-meeting-delivery.js')
@@ -310,6 +320,18 @@ if (!process.versions.electron) {
     }, 'the first prompt box')
     await idle('at the start')
     console.log('Started', cli, (await tab()).cliVersion, 'conversation known:', !!session.lastSessionId)
+
+    if (historyOnly) {
+      await ipc('writeTab', tabId, taskPasteSequence(historyPrompt))
+      await until(() => session.composer?.state === 'text', 'the prompt in the composer')
+      await ipc('writeTab', tabId, '\r')
+      // Claude can draw spaces by moving the cursor.
+      await until(async () => (await screen()).replace(/\s/g, '').includes('Thetimerstopsafteronetick.'), 'loopback reply')
+      await idle('after the reply')
+      await until(async () => (await tab())?.lastSessionId, 'the Linux conversation ID')
+      const calls = () => linux('log', cli, temporary).length
+      return checkSessionHistory({ ipc, ui, until, click, id: profile.id, cli, live: tab, calls, capture })
+    }
 
     // An outside agent hosts, through the meeting tools. Its meeting is shown above any tab of the main window.
     const url = await until(async () => (await ipc('getState')).meetingToolsUrl, 'the meeting tools')

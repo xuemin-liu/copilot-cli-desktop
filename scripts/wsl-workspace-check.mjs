@@ -15,6 +15,7 @@ import { localReviewProvider } from './wsl-local-review-check.mjs'
 import { startReviewForge } from './wsl-pr-check.mjs'
 import { checkDiffQuestions, diffQuestionReply } from './git-questions-check.mjs'
 import { checkSessionTools, startToolsModel } from './wsl-session-tools-check.mjs'
+import { checkCopilotHistory, historyReply } from './wsl-session-history-check.mjs'
 
 const [name, phase, workdir, temporary] = process.argv.slice(2)
 const chatOnly = phase === '--meeting-chat' || process.argv[7] === '--meeting-chat'
@@ -22,7 +23,8 @@ const localReview = phase === '--local-review' || process.argv[7] === '--local-r
 const reviewOnly = localReview || chatOnly || phase === '--review-meetings' || process.argv[7] === '--review-meetings'
 const gitQuestions = phase === '--git-questions' || process.argv[7] === '--git-questions'
 const gitPrompts = gitQuestions || phase === '--git-prompts' || process.argv[7] === '--git-prompts'
-const toolsOnly = gitPrompts || phase === '--tools' || process.argv[7] === '--tools'
+const historyOnly = phase === '--session-history' || process.argv[7] === '--session-history'
+const toolsOnly = historyOnly || gitPrompts || phase === '--tools' || process.argv[7] === '--tools'
 assert.equal(process.platform, 'win32', 'This check needs Windows and a local WSL distribution.')
 assert.ok(name, 'Pass the distribution name, for example Rocky10.')
 const distro = (await listWslDistributions()).find(d => d.name === name)
@@ -48,6 +50,7 @@ function fixture() {
     const store = base + '/copilot-home/session-state/'
     return process.stdout.write(JSON.stringify(fs.readdirSync(store).filter(id => fs.existsSync(store + id + '/events.jsonl'))))
   }
+  if (action === 'model-calls') return process.stdout.write(String(fs.statSync(base + '/model-calls').size))
   if (action === 'tools-home') {
     const bin = base + '/.local/bin'
     fs.mkdirSync(bin, { recursive: true })
@@ -307,13 +310,15 @@ async function runWorkspaceCheck(afterSlash = false) {
   let model
   try {
     linux('tools-home', base, process.env.WSL_CHECK_COPILOT ?? '')
-    if (toolsOnly) {
+    if (historyOnly) {
+      model = await startToolsModel(distro, historyReply, base)
+    } else if (toolsOnly) {
       model = await startToolsModel(distro, gitQuestions ? diffQuestionReply : undefined)
     }
     if (phase === '--meetings' || reviewOnly) {
       model = await startMeetingModel(distro, localReview ? localReviewProvider : undefined)
     }
-    for (const step of gitPrompts || reviewOnly ? ['open'] : toolsOnly ? ['open', 'restore', 'restricted'] : ['open', 'restore', 'unavailable']) {
+    for (const step of historyOnly || gitPrompts || reviewOnly ? ['open'] : toolsOnly ? ['open', 'restore', 'restricted'] : ['open', 'restore', 'unavailable']) {
       if (step === 'unavailable') linux('move', base, await readFile(join(directory, 'session-id'), 'utf8'))
       const args = [fileURLToPath(import.meta.url), name, step, directory, base, model?.port ?? '', phase ?? '']
       if (afterSlash) args.push('after-slash')
@@ -328,7 +333,7 @@ async function runWorkspaceCheck(afterSlash = false) {
       finally {
         clearTimeout(timer)
         // A failing renderer check can exit while Copilot is still flushing its last log.
-        if (toolsOnly && !gitPrompts && step !== 'restricted') {
+        if (toolsOnly && !historyOnly && !gitPrompts && step !== 'restricted') {
           const key = step === 'open' ? 'restart' : 'restore'
           const data = linux('tools-result', base, 'wsl-tools-' + key)
           if (data) {
@@ -339,7 +344,8 @@ async function runWorkspaceCheck(afterSlash = false) {
         await until(() => JSON.parse(linux('processes', base)).length === 0, 'Linux session and helper shutdown', 15_000)
       }
     }
-    if (localReview) console.log('PASS: WSL local review with native Copilot reviewers in ' + name)
+    if (historyOnly) console.log('PASS: offline WSL session names and close summaries in ' + name)
+    else if (localReview) console.log('PASS: WSL local review with native Copilot reviewers in ' + name)
     else if (chatOnly) console.log('PASS: WSL reviewer Chat and direct invitation in ' + name)
     else if (reviewOnly) console.log('PASS: WSL review meetings in ' + name)
     else if (afterSlash) console.log('PASS: Repeated Git questions after slash completion in ' + name)
@@ -385,7 +391,7 @@ if (!process.versions.electron) {
       if (isPicker) picker.inject?.(actual.args, index)
       const home = args[1] === 'worker' && !isPicker ? [${JSON.stringify('HOME=' + temporary)}] : []
       actual.args.splice(index + 1, 0, '/usr/bin/env', ...home, 'COPILOT_DISABLE_KEYTAR=1', ${JSON.stringify('COPILOT_HOME=' + temporary + '/copilot-home')}, ...${JSON.stringify(provider)})
-      if (${Boolean(port) && !restricted && (!gitPrompts || gitQuestions)} && args[2]?.some(a => /^--(session-id|resume)=/.test(a))) actual.args.push('--allow-tool=shell', '--allow-tool=write')
+      if (${Boolean(port) && !restricted && !historyOnly && (!gitPrompts || gitQuestions)} && args[2]?.some(a => /^--(session-id|resume)=/.test(a))) actual.args.push('--allow-tool=shell', '--allow-tool=write')
       return actual
     }`
   const isolatedUrl = 'data:text/javascript,' + encodeURIComponent(isolated)
@@ -415,7 +421,7 @@ if (!process.versions.electron) {
     ? [{ id: 'one', cli: 'copilot' }, { id: 'two', cli: 'copilot', model: 'ui-check-model' }]
     : [{ id: 'fixture', cli: 'codex' }]
   if (phase === 'open' || restricted) await writeDesktopConfig(join(data, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG,
-    ...(toolsOnly ? { profiles: [{ ...createWorkspaceProfile({ ...distro, root: location(temporary) }), manualSessionStart: true, permissionPreset: restricted ? 'read-only' : 'default' }] }
+    ...(toolsOnly ? { profiles: [{ ...createWorkspaceProfile({ ...distro, root: location(temporary) }, restricted || historyOnly ? 'read-only' : 'default'), manualSessionStart: true }] }
       : port ? { reviewerEntries, reviewerStartPrompt: true } : {}),
     closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false, openFilesOutsideWorkspace: true })
   dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
@@ -613,7 +619,8 @@ if (!process.versions.electron) {
       if (win.isMinimized()) win.restore()
       if (!win.isVisible()) win.showInactive()
       console.log('Desktop visible', win.isVisible(), 'minimized', win.isMinimized())
-      if (gitPrompts) await checkGitPrompts(live)
+      if (historyOnly) await checkCopilotHistory({ ipc, ui, until, click, id, live, linux, temporary, capture })
+      else if (gitPrompts) await checkGitPrompts(live)
       else await checkSessionTools({ win, ipc, ui, until, phase, click, id, live, name, linux, temporary, processes, capture,
         confirmPrompt: answer => { promptAnswer = answer }, workdir })
       app.quit()
