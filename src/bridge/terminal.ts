@@ -28,6 +28,8 @@ export interface TerminalBridge {
   readClipboardText(): Promise<string>
   copyText(text: string): Promise<void>
   showTerminalContextMenu(text: string): Promise<void>
+  /** A native menu at the pointer, or at `position` when it was opened with the keyboard. Answers with the chosen id, or null. */
+  showItemMenu(items: import('../main/native-item-menu.js').ItemMenuEntry[], position: { x: number; y: number } | null): Promise<string | null>
   listTerminalPulls(tabId: string, id: string, page: import('../main/terminal-pr-preview-types.js').TerminalPullPage | null, processId: number | null): Promise<import('../main/terminal-pr-preview-types.js').TerminalPullDiscovery>
   previewTerminalPull(tabId: string, id: string, url: string, processId: number | null): Promise<import('../main/terminal-pr-preview-types.js').TerminalPullPreview>
   cancelTerminalPullPreview(tabId: string, id: string): Promise<void>
@@ -50,6 +52,7 @@ export const terminalBridge = ({ ipcRenderer }: DesktopBridgeParts): TerminalBri
   showSessionLog: (tabId) => ipcRenderer.invoke('desktop:show-session-log', tabId),
   readClipboardText: () => ipcRenderer.invoke('desktop:read-clipboard-text'),
   copyText: (text) => ipcRenderer.invoke('desktop:copy-text', text),
+  showItemMenu: (items, position) => ipcRenderer.invoke('desktop:show-item-menu', items, position),
   showTerminalContextMenu: (text) => ipcRenderer.invoke('desktop:show-terminal-context-menu', text),
   listTerminalPulls: (tabId, id, page, processId) => ipcRenderer.invoke('desktop:terminal-pr-list', tabId, id, page, processId),
   previewTerminalPull: (tabId, id, url, processId) => ipcRenderer.invoke('desktop:terminal-pr-preview', tabId, id, url, processId),

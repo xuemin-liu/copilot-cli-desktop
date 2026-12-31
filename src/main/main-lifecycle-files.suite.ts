@@ -46,6 +46,20 @@ test('file links reveal existing workspace files, report missing targets, and re
   })
 })
 
+test('a workspace folder is revealed by its profile only, from the main window', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.createTestWindow()
+  await h.createMain()
+  await h.request('desktop:reveal-workspace', profile.id)
+  assert.deepEqual(h.shellCalls, [{ action: 'reveal', target: profile.path }])
+  for (const id of ['unknown', profile.path, null]) await assert.rejects(async () => h.request('desktop:reveal-workspace', id), /Invalid workspace profile/)
+  await assert.rejects(async () => h.requestSettings('desktop:reveal-workspace', profile.id))
+  await assert.rejects(async () => h.requestSettings('desktop:show-item-menu', [{ id: 'a', label: 'A', enabled: true }], null))
+  profile.path = join(directory, 'gone')
+  await assert.rejects(async () => h.request('desktop:reveal-workspace', profile.id), /missing or its drive/)
+  assert.equal(h.shellCalls.length, 1)
+}))
+
 test('terminal PR discovery rejects unowned, inactive and stale sessions before any lookup', async () => fixture(async (h, directory) => {
   configure(h, directory)
   h.createTestWindow()

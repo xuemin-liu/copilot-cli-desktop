@@ -3,7 +3,7 @@ import { ProjectSchedules } from './ProjectSchedules.js'
 import { sessionStatus } from './SessionStatus.js'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import type { JSX, KeyboardEvent as ReactKeyboardEvent, ReactNode, RefObject } from 'react'
+import type { JSX, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode, RefObject } from 'react'
 import type { DesktopSessionTab, SessionLifecycleStatus, WorkspaceProfile } from '../../main/types.js'
 import type { MeetingView } from '../../main/meeting.js'
 import { PERMISSION_PRESET_INFO } from '../../main/permission-presets.js'
@@ -22,6 +22,12 @@ import { DeliveryQueue } from './WorkflowDeliveries.js'
 import type { WorkflowDelivery } from '../../main/workflow-deliveries.js'
 import type { WorkflowTask } from '../../main/workflow-types.js'
 import { sessionCloseButtonTitle, shouldSkipCloseConfirm, type SessionCloseOptions } from '../session-close-confirm.js'
+import type { ItemMenuEntry } from '../../main/native-item-menu.js'
+import { errorMessage } from '../errors.js'
+import { isMac, isWindows } from '../platform.js'
+import { matchesSessionId, sessionActions, sessionMenu, workspaceActions, workspaceMenu, type Available, type DesktopPlatform, type SessionAction, type WorkspaceAction } from '../sidebar-menus.js'
+
+const PLATFORM: DesktopPlatform = isMac ? 'mac' : isWindows ? 'windows' : 'other'
 
 /** Statuses of a tab with a process, which keeps the version it started with until it is restarted. */
 const LIVE_STATUSES: ReadonlySet<SessionLifecycleStatus> = new Set(['starting', 'running', 'approval-needed', 'stopping'])
@@ -72,6 +78,11 @@ function useFlyoutDismiss(open: boolean, popover: RefObject<HTMLElement | null>,
       window.removeEventListener('resize', close)
     }
   }, [open, popover, button, close])
+}
+
+/** Copying an ID from a menu should not take the keyboard away from the terminal. */
+function keepFocusOnRightClick(event: ReactMouseEvent): void {
+  if (event.button === 2) event.preventDefault()
 }
 
 interface HeaderAction {
@@ -134,6 +145,9 @@ export interface SidebarProps {
   onRestartTab: (tabId: string) => void
   onUnloadTab: (tabId: string) => void
   onSwitchAgent?: (tabId: string) => void
+  onShowLog?: (tabId: string) => void
+  /** A right-click menu or one of its own actions (copy, reveal) failed. */
+  onMenuError?: (message: string) => void
   onCreateTab: (profileId: string) => void
   onCreateTabWithAttachments: () => void
   onFanOut: () => void
@@ -179,6 +193,8 @@ export function Sidebar({
   onRestartTab,
   onUnloadTab,
   onSwitchAgent,
+  onShowLog,
+  onMenuError,
   onCreateTab,
   onCreateTabWithAttachments,
   onFanOut,
@@ -380,6 +396,60 @@ export function Sidebar({
     { label: 'Session history', icon: '◷', title: 'Find a closed session by its prompts and reopen it (Ctrl+Shift+H)', run: onOpenHistory },
     { label: 'Connect to remote', icon: '⇄', title: 'Connect to a remote Copilot session', disabled: activeProfile?.wsl ? !canOpenWslTab : noProject, run: onConnectRemote },
   ]
+  const actionsFor = (tab: DesktopSessionTab): Available<SessionAction> =>
+    sessionActions(tab, { popOut: !!onPopOutTab, switchAgent: !!onSwitchAgent, showLog: !!onShowLog })
+  const workspaceActionsFor = (profile: WorkspaceProfile): Available<WorkspaceAction> => workspaceActions(profile, {
+    newSession: profile.wsl ? canOpenWslTab : canOpenTab,
+    remove: !tabs.some((tab) => tab.workspaceProfileId === profile.id),
+    platform: PLATFORM,
+  })
+  const runSessionAction = (tabId: string, action: SessionAction): void | Promise<void> => {
+    const tab = tabs.find((candidate) => candidate.id === tabId)
+    if (!tab || actionsFor(tab)[action] !== true) return
+    setOpenActionsTabId(null)
+    switch (action) {
+      case 'rename': return onRenameTab(tab.id, tab.title)
+      case 'copy-session-id': return window.copilotDesktop.copyText(tab.lastSessionId!)
+      case 'show-log': return onShowLog?.(tab.id)
+      case 'pop-out': return onPopOutTab?.(tab.id)
+      case 'switch-agent': return onSwitchAgent?.(tab.id)
+      case 'restart': return onRestartTab(tab.id)
+      case 'unload': return onUnloadTab(tab.id)
+      case 'close': return onCloseTab(tab.id, { source: 'sidebar' })
+    }
+  }
+  const runWorkspaceAction = (profileId: string, action: WorkspaceAction): void | Promise<void> => {
+    const profile = profiles.find((candidate) => candidate.id === profileId)
+    if (!profile || workspaceActionsFor(profile)[action] !== true) return
+    if (projectsOpen) closeProjects()
+    switch (action) {
+      case 'new-session': return onCreateTab(profile.id)
+      case 'copy-path': return window.copilotDesktop.copyText(profile.wsl ? profile.wsl.root : profile.path)
+      case 'reveal': return window.copilotDesktop.revealWorkspace(profile.id)
+      case 'remove': return onRemoveProfile(profile)
+    }
+  }
+  // The state can change while a menu is open, so a choice runs against the latest render, which checks it again.
+  const runMenuAction = useRef({ session: runSessionAction, workspace: runWorkspaceAction })
+  useLayoutEffect(() => { runMenuAction.current = { session: runSessionAction, workspace: runWorkspaceAction } })
+  const openRowMenu = (event: ReactMouseEvent, entries: ItemMenuEntry[], run: (id: string) => void | Promise<void>): void => {
+    event.preventDefault()
+    // The pointer's own place is exact at any zoom. The keyboard has none, so the menu opens at the row.
+    const position = event.button === 2 ? null : { x: event.clientX, y: event.clientY }
+    void window.copilotDesktop.showItemMenu(entries, position)
+      .then((id) => id === null ? undefined : run(id))
+      .catch((error: unknown) => onMenuError?.(errorMessage(error)))
+  }
+  const sessionRowMenu = (tab: DesktopSessionTab) => ({
+    onMouseDown: keepFocusOnRightClick,
+    onContextMenu: (event: ReactMouseEvent) => openRowMenu(event, sessionMenu(tab, actionsFor(tab)),
+      (id) => runMenuAction.current.session(tab.id, id as SessionAction)),
+  })
+  const workspaceRowMenu = (profile: WorkspaceProfile) => ({
+    onMouseDown: keepFocusOnRightClick,
+    onContextMenu: (event: ReactMouseEvent) => openRowMenu(event, workspaceMenu(workspaceActionsFor(profile), PLATFORM),
+      (id) => runMenuAction.current.workspace(profile.id, id as WorkspaceAction)),
+  })
   const workspaceName = (tab: DesktopSessionTab): string | undefined => profiles.find((profile) => profile.id === tab.workspaceProfileId)?.name
   const removeProfileButton = (profile: WorkspaceProfile, className = 'icon-button'): JSX.Element => {
     const open = tabs.filter((tab) => tab.workspaceProfileId === profile.id).length
@@ -391,7 +461,7 @@ export function Sidebar({
       onClick={() => { closeProjects(); onRemoveProfile(profile) }}><RemoveIcon /></button>
   }
   const workspaceRow = (profile: WorkspaceProfile, grouped: boolean, disclosure?: JSX.Element): JSX.Element => (
-    <div key={profile.id} className={`workspace-heading${grouped ? ' workspace-heading-grouped' : ''}`}>
+    <div key={profile.id} className={`workspace-heading${grouped ? ' workspace-heading-grouped' : ''}`} {...workspaceRowMenu(profile)}>
       {disclosure}
       <button type="button" className="workspace-row"
         aria-label={profile.wsl ? profile.name + ', WSL ' + profile.wsl.name : profile.general ? `${profile.name}, general workspace` : profile.name}
@@ -485,21 +555,21 @@ export function Sidebar({
       ? `${quotaAlert.window.label} limit ${Math.round(quotaAlert.window.usedPercent)}% used${formatQuotaReset(quotaAlert.window.resetsAt, quotaNow) ? `, resets ${formatQuotaReset(quotaAlert.window.resetsAt, quotaNow)}` : ''}`
       : null
     const label = `${compactIndex !== undefined ? `${compactIndex + 1}: ` : ''}${tab.title}${cliLabel && cliLabel !== tab.title ? ` (${cliLabel})` : ''}${worktreeLabel ? ` (worktree ${worktreeLabel})` : ''}${fanOutLabel ? ` [${fanOutLabel}]` : ''}${meetingLabel ? ` [${meetingLabel}]` : ''} — ${statusLabel}${secondary ? ` · ${secondary}` : ''}${versionLabel ? ` — ${versionLabel}` : ''}${quotaAlertSummary ? ` — ${quotaAlertSummary}` : ''}${workspaceName ? ` — ${workspaceName}` : ''}`
-    const busy = tab.status === 'starting' || tab.status === 'stopping'
+    const available = actionsFor(tab)
     const isCurrent = tab.tempReviewer ? tab.id === peekTabId : tab.id === activeTabId
     const actionsButtons = (
       <div className="sidebar-session-actions" role="group" aria-label={`Actions for ${tab.title}`}>
-        {onSwitchAgent && !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer && (
+        {onSwitchAgent && available['switch-agent'] !== undefined && (
           <button type="button" className="icon-button session-switch-agent" aria-haspopup="dialog"
-            disabled={busy || !!tab.folderMissing || !!tab.otherCliBlocked || tab.moveOnResume}
+            disabled={!available['switch-agent']}
             aria-label={`Switch AI agent for ${tab.title}`} title={`Switch AI agent for ${tab.title}`}
             onClick={() => { setOpenActionsTabId(null); onSwitchAgent(tab.id) }}>↔</button>
         )}
-        {onPopOutTab && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button" aria-label={`Open ${tab.title} in new window`} title="Open in new window"
+        {onPopOutTab && available['pop-out'] && <button type="button" className="icon-button" aria-label={`Open ${tab.title} in new window`} title="Open in new window"
           onClick={() => { setOpenActionsTabId(null); onPopOutTab(tab.id) }}>↗</button>}
-        {!tab.remote && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button session-restart" disabled={busy}
+        {available.restart !== undefined && <button type="button" className="icon-button session-restart" disabled={!available.restart}
           aria-label={`Restart ${tab.title}`} title="Restart session" onClick={() => { setOpenActionsTabId(null); onRestartTab(tab.id) }}>↻</button>}
-        {!tab.remote && !tab.tempReviewer && !tab.reviewer && tab.status !== 'dormant' && <button type="button" className="icon-button session-unload" disabled={busy}
+        {available.unload !== undefined && <button type="button" className="icon-button session-unload" disabled={!available.unload}
           aria-label={`Unload ${tab.title}`} title="Unload session: stop it to free its memory and keep the tab to resume later"
           onClick={() => { setOpenActionsTabId(null); onUnloadTab(tab.id) }}>☾</button>}
         <button type="button" className="icon-button session-close" aria-label={`Close ${tab.sideChat ? 'side chat ' : ''}${tab.title}`}
@@ -523,7 +593,7 @@ export function Sidebar({
         />
       </div>
     ) : null
-    return <div key={tab.id} className="sidebar-session-row">
+    return <div key={tab.id} className="sidebar-session-row" {...sessionRowMenu(tab)}>
     <button
       type="button"
       className={`sidebar-session${compactIndex !== undefined ? ' sidebar-session-compact' : ''}${isCurrent ? ' sidebar-session-active' : ''}`}
@@ -727,7 +797,7 @@ export function Sidebar({
             <button type="button" className="icon-button" aria-label="Close projects" title="Close projects" onClick={closeProjects}>×</button>
           </div>
           <nav className="sidebar-projects-list" aria-label="Projects">
-            {profiles.map((profile) => <div key={profile.id} className="sidebar-project-row">
+            {profiles.map((profile) => <div key={profile.id} className="sidebar-project-row" {...workspaceRowMenu(profile)}>
               <button type="button" className="sidebar-project-choice" aria-label={profile.name}
                 title={`${profile.name} — ${workspaceLabel(profile)}`} aria-current={profile.id === activeProfileId ? 'true' : undefined}
                 onClick={() => { closeProjects(); onActivateProfile(profile.id) }}>
@@ -773,7 +843,7 @@ export function Sidebar({
             <section className="workspace-group">
               <div className="workspace-sessions workspace-sessions-flat" aria-label="All sessions">
                 {orderTabs(regularTabs.filter((tab) => {
-                  if (!normalizedQuery) return true
+                  if (!normalizedQuery || matchesSessionId(tab, normalizedQuery)) return true
                   const profile = profiles.find((item) => item.id === tab.workspaceProfileId)
                   return `${tab.title}\n${profile?.name ?? ''}\n${profile ? workspaceLabel(profile) : ''}`.toLowerCase().includes(normalizedQuery)
                 })).map((tab) => renderSessionWithReviewers(tab, workspaceName(tab)))}
@@ -791,7 +861,7 @@ export function Sidebar({
           ))
           const profileMatches = `${profile.name}\n${workspaceLabel(profile)}`.toLowerCase().includes(normalizedQuery)
           const filteredProfileTabs = normalizedQuery && !profileMatches
-            ? allProfileTabs.filter((tab) => tab.title.toLowerCase().includes(normalizedQuery))
+            ? allProfileTabs.filter((tab) => tab.title.toLowerCase().includes(normalizedQuery) || matchesSessionId(tab, normalizedQuery))
             : allProfileTabs
           const profileTabs = orderTabs(filteredProfileTabs)
           if (normalizedQuery && !profileMatches && profileTabs.length === 0 && standaloneReviewers.length === 0) return null

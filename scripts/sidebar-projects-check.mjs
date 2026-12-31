@@ -25,7 +25,7 @@ if (!process.versions.electron) {
       permissionPreset: 'default', defaultResumeMode: 'new', launch: {}, tabs: []
     }));
     const noop = () => {};
-    window.fixture = { calls: [], openChanges: [], errors: [], views: [] };
+    window.fixture = { calls: [], openChanges: [], errors: [], views: [], menus: [], menuErrors: [], menuChoice: null };
     // Stands in for the preload bridge: the View menu's sidebar choices arrive and are reported here.
     window.copilotDesktop = {
       startPrReview: async (...args) => { window.fixture.calls.push({ kind: 'review', args }); },
@@ -36,6 +36,10 @@ if (!process.versions.electron) {
       deliveryAction:(id,action)=>{window.fixture.calls.push(action+':'+id);return Promise.resolve();},
       pauseAutomatic:(paused,projectId)=>{window.fixture.calls.push({kind:'pauseAutomatic',paused,projectId:projectId??null});return Promise.resolve();},
       configureAutomation:(projectId,repository,template,actors,id)=>{window.fixture.calls.push({kind:'configureAutomation',projectId,repository,template,actors,id:id??null});return Promise.resolve();},
+      // Stands in for the native menu, which input events cannot reach: it answers with the choice set by the check.
+      showItemMenu: (items, position) => { window.fixture.menus.push({ items, position }); const choice = window.fixture.menuChoice; window.fixture.beforeChoice?.(); return new Promise(resolve => setTimeout(() => resolve(choice), 30)); },
+      copyText: text => { window.fixture.calls.push('copy:' + text); return window.fixture.failCopy ? Promise.reject(new Error('Clipboard is busy')) : Promise.resolve(); },
+      revealWorkspace: id => { window.fixture.calls.push('reveal:' + id); return Promise.resolve(); },
       reportSidebarView: view => { window.fixture.views.push(view); return Promise.resolve(); },
       onSidebarViewRequest: listener => { window.fixture.requestView = listener; return () => { window.fixture.requestView = null; }; },
     };
@@ -78,7 +82,8 @@ if (!process.versions.electron) {
           onActivateProfile={id => window.fixture.calls.push('activate:' + id)}
           onRemoveProfile={profile => window.fixture.calls.push('remove:' + profile.id)}
           onCreateTab={id => window.fixture.calls.push('create:' + id)}
-          onActivateTab={id => window.fixture.calls.push('tab:' + id)} onPopOutTab={noop} onRenameTab={noop}
+          onActivateTab={id => window.fixture.calls.push('tab:' + id)} onPopOutTab={noop} onRenameTab={id => window.fixture.calls.push('rename:' + id)}
+          onShowLog={id => window.fixture.calls.push('log:' + id)} onMenuError={message => window.fixture.menuErrors.push(message)}
           onCloseTab={id => window.fixture.calls.push('close:' + id)} onRestartTab={id => window.fixture.calls.push('restart:' + id)}
           onUnloadTab={id => window.fixture.calls.push('unload:' + id)} onOpenHistory={() => window.fixture.calls.push('history')}
           onCreateTabWithAttachments={() => window.fixture.calls.push('attachments')} onResumePicker={() => window.fixture.calls.push('resume')}
@@ -484,6 +489,103 @@ if (!process.versions.electron) {
         return fits;
       })()`), true, 'General retains its marker and heading controls fit at 224px')
       checks.push('Workspace search temporarily reveals groups and the narrow General heading retains its marker')
+
+      // Right-click and keyboard menus, with real input on the real rows.
+      const sessionId = '11111111-2222-4333-8444-555555555555'
+      const menuTabs = workspaceTabs.map(tab => tab.id === 'sidebar-host' ? { ...tab, lastSessionId: sessionId } : tab)
+      await ui(`window.setAttentionTabs(${JSON.stringify(menuTabs)})`)
+      await click(hostToggle)
+      await until(`!${hostSessions}.hidden`, 'host sessions shown for the menus')
+      const rightClick = async selector => {
+        const point = await ui(`(() => { const element = document.querySelector(${JSON.stringify(selector)}); element.scrollIntoView({block:'nearest'}); const box = element.getBoundingClientRect(); return { x: Math.round(box.left + box.width / 2), y: Math.round(box.top + box.height / 2) } })()`)
+        window.webContents.sendInputEvent({ type: 'mouseMove', ...point })
+        window.webContents.sendInputEvent({ type: 'mouseDown', button: 'right', clickCount: 1, ...point })
+        window.webContents.sendInputEvent({ type: 'mouseUp', button: 'right', clickCount: 1, ...point })
+      }
+      const choose = async (id, open) => {
+        await ui(`window.fixture.menuChoice = ${JSON.stringify(id)}; window.fixture.menus.length = 0; window.fixture.calls.length = 0`)
+        await open()
+        await until('window.fixture.menus.length === 1', 'one menu opened')
+        return ui('window.fixture.menus[0]')
+      }
+      const names = menu => menu.items.map(item => item.separator ? '-' : (item.enabled ? '' : '!') + item.id)
+      const hostRow = '[aria-label="Project 1 sessions"] .sidebar-session[aria-label^="Sidebar host"]'
+      await ui('document.querySelector("#outside").focus()')
+      const sessionMenu = await choose('copy-session-id', () => rightClick(hostRow))
+      await until(`window.fixture.calls.at(-1) === 'copy:${sessionId}'`, 'the session ID is copied')
+      assert.deepEqual(names(sessionMenu), ['rename', 'copy-session-id', 'show-log', '-', 'pop-out', 'restart', 'unload', '-', 'close'])
+      assert.equal(sessionMenu.position, null, 'a pointer menu opens at the pointer')
+      assert.equal(await ui('document.activeElement.id'), 'outside', 'a right-click leaves the focus where it was')
+      assert.equal(await ui('window.fixture.calls.length'), 1, 'a right-click does not select the session')
+      for (const [id, call] of [['rename', 'rename'], ['show-log', 'log'], ['restart', 'restart'], ['unload', 'unload'], ['close', 'close']]) {
+        await choose(id, () => rightClick(hostRow))
+        await until(`window.fixture.calls.at(-1) === '${call}:sidebar-host'`, id + ' runs for the session')
+      }
+      await ui(`document.querySelector(${JSON.stringify(hostRow)}).focus()`)
+      const keyboardMenu = await choose(null, async () => key('F10', ['shift']))
+      const rowBox = await ui(`(() => { const box = document.querySelector(${JSON.stringify(hostRow)}).getBoundingClientRect(); return { left: box.left, right: box.right, top: box.top, bottom: box.bottom } })()`)
+      assert.ok(keyboardMenu.position && keyboardMenu.position.x >= rowBox.left - 1 && keyboardMenu.position.x <= rowBox.right + 1
+        && keyboardMenu.position.y >= rowBox.top - 1 && keyboardMenu.position.y <= rowBox.bottom + 1, 'Shift+F10 opens the menu at the row: ' + JSON.stringify([keyboardMenu.position, rowBox]))
+      await delay(60)
+      assert.deepEqual(await ui('window.fixture.calls'), [], 'a dismissed menu does nothing')
+
+      const unknown = await choose('copy-session-id', () => rightClick('[aria-label="Project 1 sessions"] .sidebar-session[aria-label^="Other session"]'))
+      assert.ok(names(unknown).includes('!copy-session-id'), 'an unknown ID cannot be copied')
+      const reviewerMenu = await choose(null, async () => {
+        await ui(`${hostSessions}.querySelector('details').open = true`)
+        await rightClick('[aria-label="Project 1 sessions"] .sidebar-temp-reviewers-list .sidebar-session')
+      })
+      assert.deepEqual(names(reviewerMenu), ['!copy-session-id', 'show-log', '-', 'close'])
+      await ui(`${hostSessions}.querySelector('details').open = false`)
+
+      // The session stops while its menu is open: the choice is checked again and nothing runs.
+      await ui(`window.fixture.beforeChoice = () => window.setAttentionTabs(${JSON.stringify(menuTabs.map(tab => tab.id === 'sidebar-host' ? { ...tab, status: 'stopping' } : tab))}); true`)
+      await choose('restart', () => rightClick(hostRow))
+      await delay(120)
+      assert.deepEqual(await ui('window.fixture.calls'), [], 'a choice that is no longer available is dropped')
+      await ui(`window.fixture.beforeChoice = null; window.fixture.failCopy = true; window.setAttentionTabs(${JSON.stringify(menuTabs)})`)
+      await choose('copy-session-id', () => rightClick(hostRow))
+      await until(`window.fixture.menuErrors.at(-1) === 'Clipboard is busy'`, 'a failed copy is reported')
+      await ui('window.fixture.failCopy = false')
+
+      const workspaceMenu = await choose('copy-path', () => rightClick('.workspace-row[aria-label="Project 1"]'))
+      await until(`window.fixture.calls.at(-1) === 'copy:D:/projects/project-1'`, 'the workspace path is copied')
+      assert.deepEqual(names(workspaceMenu), ['new-session', '-', 'copy-path', 'reveal', '-', '!remove'])
+      for (const [id, call] of [['new-session', 'create'], ['reveal', 'reveal'], ['remove', 'remove']]) {
+        await choose(id, () => rightClick('.workspace-row[aria-label="Project 3"]'))
+        await until(`window.fixture.calls.at(-1) === '${call}:project-3'`, id + ' runs for the workspace')
+      }
+
+      await click(searchButton)
+      await until(`document.activeElement.matches('.sidebar-search')`, 'search for a copied ID')
+      await window.webContents.insertText(sessionId)
+      const found = `[...document.querySelectorAll('.workspace-sessions .sidebar-session-row > .sidebar-session')].map(row => row.getAttribute('aria-label').split(' — ')[0])`
+      await until(`JSON.stringify(${found}.filter(name => !name.includes('reviewer'))) === '["Sidebar host"]'`, 'a pasted session ID finds its session among the workspaces')
+      await ui(`window.fixture.requestView({ group: 'list' })`)
+      await until(`!!document.querySelector('.workspace-sessions-flat') && JSON.stringify(${found}.filter(name => !name.includes('reviewer'))) === '["Sidebar host"]'`, 'a pasted session ID finds its session in the list')
+      // "4" is in this ID but in no name, path or title: a short search must not match what the row does not show.
+      await ui(`document.querySelector('.sidebar-search').select()`)
+      await window.webContents.insertText('4')
+      await until(`document.querySelector('.sidebar-search').value === '4' && ${found}.every(name => name.includes('reviewer'))`, 'a short search ignores the hidden ID in the list')
+      await ui(`window.fixture.requestView({ group: 'workspace' })`)
+      await until('!document.querySelector(".workspace-sessions-flat")', 'grouped view is back')
+      assert.equal(await ui(`${found}.every(name => name.includes('reviewer'))`), true, 'a short search ignores the hidden ID among the workspaces')
+      await click(searchButton)
+
+      await ui('window.setCollapsed(true)')
+      await until(`!!document.querySelector('.sidebar-compact-sessions')`, 'compact strip for the menus')
+      await choose('copy-session-id', () => rightClick('.sidebar-compact-sessions [aria-label*="Sidebar host"]'))
+      await until(`window.fixture.calls.at(-1) === 'copy:${sessionId}'`, 'the compact strip copies the session ID')
+      await open()
+      await choose('new-session', () => rightClick('.sidebar-project-choice[aria-label="Project 2"]'))
+      await until(`window.fixture.calls.at(-1) === 'create:project-2'`, 'the Projects flyout has the workspace menu')
+      await closed()
+      await ui('window.setCollapsed(false)')
+      await until(`!!${hostControl}`, 'expanded again')
+      if (await ui(`!${hostSessions}.hidden`)) await click(hostToggle)
+      await until(`${hostSessions}.hidden`, 'host group collapsed as before the menus')
+      await ui(`window.setAttentionTabs(${JSON.stringify(workspaceTabs)})`)
+      checks.push('Right-click and keyboard menus act on their session or workspace, and a pasted session ID finds its session')
 
       await ui('window.setCollapsed(true)')
       await until(`!document.querySelector('.workspace-disclosure')

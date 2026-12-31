@@ -1182,6 +1182,8 @@ export function App(): JSX.Element {
         onRestartTab={(tabId) => handleOperation(window.copilotDesktop.restartTab(tabId))}
         onUnloadTab={(tabId) => handleOperation(window.copilotDesktop.unloadTab(tabId))}
         onSwitchAgent={tabId => { if (!shortcutsBlocked()) setSwitchSourceId(tabId) }}
+        onShowLog={showLog}
+        onMenuError={setOperationError}
         onCreateTab={(profileId) => openNewSession(profileId)}
         onCreateTabWithAttachments={() => openNewSession(null, true)}
         onFanOut={() => activeProfile && setInputDialog({

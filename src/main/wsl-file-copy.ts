@@ -3,22 +3,24 @@ import { lstat, open, realpath, type FileHandle } from 'node:fs/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { canOpenWithDefaultApp, classifyFile, fileRevision, matchesRasterHeader, openInRoot, readOpened, type FileViewKind, type OpenedFile } from './file-view.js'
 import { workspaceFolderEntry } from './workspace-folder.js'
-import { readWslLocation, validLinuxRoot, type WslLocation } from './wsl-location.js'
+import { readWslLocation, validLinuxRoot, wslSharePath, type WslLocation } from './wsl-location.js'
 
 export const WSL_COPY_LIMIT = 50 * 1024 * 1024
 export interface WslFileProof { size: number; sha256: string; kind?: FileViewKind }
 const changed = 'The WSL file changed or is unavailable. Reload it and try again.'
 const incompatible = 'Windows cannot verify this file on the WSL share. Check the distribution and reload, or use Copy path in Linux.'
-const device = /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³]) *(\.|$)/i
 
 /** The only network location allowed for this command. Never accept a share or an absolute path from the worker. */
 export function wslCopyPath(target: WslLocation, relative: string): string | null {
   if (!readWslLocation(target) || !relative || !validLinuxRoot('/' + relative)) return null
-  const parts = [target.name, ...(target.root === '/' ? [] : target.root.slice(1).split('/')), ...relative.split('/')]
-  if (parts.some(part => /[<>:"|?*\uF000-\uF0FF]|[. ]$/.test(part) || device.test(part))) return null
-  const path = '\\\\wsl.localhost\\' + parts.join('\\')
-  if (path.length > 259 || fileURLToPath(pathToFileURL(path, { windows: true }), { windows: true }) !== path) return null
+  const path = wslSharePath(target.name, (target.root === '/' ? '' : target.root) + '/' + relative)
+  if (!path || fileURLToPath(pathToFileURL(path, { windows: true }), { windows: true }) !== path) return null
   return path
+}
+
+/** The target's own folder on the share. The distribution's root has no name there. */
+export function wslFolderPath(target: WslLocation): string | null {
+  return readWslLocation(target) && wslCopyPath({ ...target, root: '/' }, target.root.slice(1))
 }
 
 export function validCopySize(size: number): boolean {
