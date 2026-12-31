@@ -1648,7 +1648,9 @@ in Windows projects use their own shell settings.
   **Git → Branches**. Use **Check again** for an interrupted attempt or **Preview cleanup** for a verified
   checkout. To continue in a retained checkout, choose **New session → Start in**.
 - **Automation** in WSL projects supports [rules for issue delivery, CI investigations and pull request reviews](docs/workflow-automations.md).
-  They need Linux `gh`, signed in, and post as that account. Automatic tasks, PR follow-ups, PR automation
+  Rules need Linux `gh`, signed in, and post as that account.
+  For [issue delivery](docs/workflow-automations.md#issue-delivery), select **Copilot** explicitly. **Auto** is unavailable for this action in WSL.
+  Automatic tasks, PR follow-ups, PR automation
   started from chat, project schedules and manual PR review tiers are unavailable. Use **Skills → review-meeting**, **review-and-fix-pr** or **deliver-pr**
   in the session to [start reviewers from WSL](#reviewing-code-and-prs-from-wsl).
 - **File attachments.** Choose **New session with attachments** in the sidebar menu or use the paperclip in
@@ -1839,8 +1841,10 @@ clone, Windows Git, Windows forge login or Windows reviewer installation is need
   credential helper or a host-bound token. The reviewers receive the full merge-base diff,
   prior feedback and read-only source access. They disclose checks they cannot run. The Linux
   worker posts and verifies tagged summaries. The foreground host runs checks and authorized fixes.
-- **deliver-pr** supports GitHub, Gitee and verified Gitea. Start on the remote target tip with
-  matching fetch and push destinations and a new branch name. In Copilot, begin the first line
+- **deliver-pr** in WSL requires **Copilot** and supports GitHub, Gitee and verified Gitea.
+  Claude Code, Codex and Antigravity can participate in reviews, but their Linux helpers
+  [cannot verify the original delivery request](docs/wsl-issue-delivery.md).
+  Start on the remote target tip with matching fetch and push destinations and a new branch name. Begin the first line
   with `/deliver-pr`. Keep the original turn active through the vote, the helper's
   `pr-reviewers -Action before-push` check, PR creation and review.
 

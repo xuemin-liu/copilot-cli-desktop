@@ -1464,6 +1464,7 @@ test('WSL permissions belong to the actual CLI and expire on disconnect, cancell
   const prompt = { intent: 'confirm', offset: 0 }
   const host = { ...start, prompt }
   assert.equal((await send(start)).ok, false)
+  assert.equal((await send({ command: 'pr-reviewers', action: 'before-push', prompt })).ok, false)
   const pr = { command: 'pr-reviewers', action: 'start', pr: 'https://github.com/org/repo/pull/1', head: 'a'.repeat(40), base: 'b'.repeat(40) }
   assert.equal((await send({ ...pr, prompt: { intent: 'deliver-pr', offset: 10 } })).ok, false)
   assert.deepEqual(approvals, [])

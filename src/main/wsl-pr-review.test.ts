@@ -61,6 +61,8 @@ test('only a live agreed grant for this private host, plan, profile, session and
   }
   grant.agreedPost = post
   assert.equal(authorized(), grant)
+  assert.equal(delivery.authorized({ intent: 'confirm', offset: host.offset }, 'cli', 'linux'), null)
+  assert.equal(new WslDelivery(grants).authorized(host, 'cli', 'linux'), null, 'a new host cannot inherit the grant')
   assert.equal(delivery.authorized(host, 'other', 'linux'), null)
   assert.equal(delivery.authorized(host, 'cli', 'different'), null)
   assert.equal(delivery.authorized({ ...host, offset: 6 }, 'cli', 'linux'), null)
