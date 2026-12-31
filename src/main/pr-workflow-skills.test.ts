@@ -16,7 +16,7 @@ import {
 import { GUEST_MCP_TOOLS } from './meeting-guest-mcp.js'
 import { SESSION_CLIS } from './session-cli.js'
 import { hasAffirmativeFindingLabel } from './pr-forge-evidence.js'
-import { REGRESSION_ATTRIBUTION, REVIEW_DISCOVERY } from './review-guidance.js'
+import { PR_APPROVAL_GATE, REGRESSION_ATTRIBUTION, REPEATED_CLAIMS, REVIEW_DISCOVERY, REVIEW_SEVERITY } from './review-guidance.js'
 
 const BUNDLED_PR_TOOLS = resolve('resources', 'pr-workflows')
 
@@ -442,6 +442,10 @@ test('delivery and PR review skills default to targeted testing while preserving
   assert.match(review, /try to disprove/)
   assert.ok(review.includes(REVIEW_DISCOVERY))
   assert.ok(review.includes(REGRESSION_ATTRIBUTION))
+  for (const rule of [REVIEW_SEVERITY, REPEATED_CLAIMS, PR_APPROVAL_GATE]) {
+    assert.equal(review.split(rule).length, 2, rule)
+    assert.equal(hasAffirmativeFindingLabel(rule), false, 'quoting a rule never reads as an open finding')
+  }
   assert.match(review, /merge-base --is-ancestor .*last-reviewed-head.*Reassess the full diff/)
   const meeting = await readFile(join(BUNDLED_PR_TOOLS, 'skills', 'review-meeting', 'SKILL.md'), 'utf8')
   assert.match(meeting, /unstaged edit can hide a staged regression.*cannot certify the staged tree/)

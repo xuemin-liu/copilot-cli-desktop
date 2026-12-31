@@ -5,6 +5,7 @@ import { basename, join, resolve } from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createGitFixture, type GitFixture } from './fixtures/git-fixture.js'
 import { ReviewReservations } from './pr-review-reservations.js'
+import { PR_APPROVAL_GATE, REPEATED_CLAIMS, REVIEW_SEVERITY } from './review-guidance.js'
 import { cloneForReview, createReviewerArea, endedReviewNote, firstReviewPrompt, planReviewerArea, prepareAgnosticReviewWorktree, prepareMeetingReviewWorktree, projectCredentialSettings, projectOrigin, pruneReviewerAreas, refreshReviewCheckout, removeReviewerArea, removeReviewerAreaDetailed, reviewCandidateReason, reviewCheckoutState, verifyReviewerPolicy, withLocalGitWorktreeLock, writeReviewerPolicy } from './pr-review-launch.js'
 
 /** "GitHub" (upstream, with refs/pull/<n>/head) and the person's project, a clone of it on its own branch. */
@@ -159,6 +160,7 @@ test('the first review prompt names the head, the helper and the rules', () => {
   assert.match(text, /material uncertainty or failed required checks.*approve set to false/)
   assert.match(text, /approve anyway/)
   assert.match(text, /try to disprove/)
+  for (const rule of [REVIEW_SEVERITY, REPEATED_CLAIMS, PR_APPROVAL_GATE]) assert.equal(text.split(rule).length, 2, rule)
   const quick = firstReviewPrompt('owner/repo', 7, 'a'.repeat(40), '🤖 ', 'quick')
   assert.match(quick, /Quick Review/)
   assert.match(quick, /required type-check, build and relevant tests/)

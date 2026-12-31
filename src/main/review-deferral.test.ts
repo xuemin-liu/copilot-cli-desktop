@@ -60,6 +60,7 @@ test('a hidden PR reviewer is told about deferral only from the configured round
     assert.match(later, /## Follow-ups from earlier rounds \(round 7\)/)
     assert.match(later, /do not defer anything new/)
     assert.match(later, /repeat them in your next verdict, including your approval/)
+    assert.match(later, /Every open finding holds approval[^.]*carry it forward as an existing follow-up/)
   }
   assert.match(seen(7, 6), /## Deferring minor findings/, 'still active: the usual section')
   assert.doesNotMatch(brief(7, null), /Follow-ups from earlier rounds/, 'never active: nothing about follow-ups')

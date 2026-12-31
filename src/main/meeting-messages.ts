@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 import { looksSensitivePath, maskSecrets } from './git-prompt.js'
-import { REVIEW_DISCOVERY } from './review-guidance.js'
+import { REPEATED_CLAIMS, REVIEW_DISCOVERY, REVIEW_SEVERITY } from './review-guidance.js'
 import { MEETING_HOST_DEFERRAL_NOTE, meetingReviewDeferralNote, meetingVoteDeferralNote } from './review-deferral.js'
 
 /**
@@ -171,7 +171,7 @@ export function postMessage(message: PostMessage): string {
     return attach(lines.join('\n'), message.post, paths.post)
   }
   if (message.hasChanges) lines.push(
-    REVIEW_DISCOVERY,
+    REVIEW_DISCOVERY, REVIEW_SEVERITY, REPEATED_CLAIMS,
     'Distinguish reasoning about the patch from checks you ran. Name the revision each check exercised. Tests on an unchanged checkout cannot validate the attached changes. Report material gaps and suggest a focused check and expected result for the host to assess independently.',
   )
   lines.push(

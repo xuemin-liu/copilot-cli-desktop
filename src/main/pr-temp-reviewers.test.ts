@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { GitRunner, resolveGitExecutable } from './git-runner.js'
 import { MeetingTurnReader } from './meeting-turns.js'
-import { REGRESSION_ATTRIBUTION, REVIEW_DISCOVERY } from './review-guidance.js'
+import { PR_APPROVAL_GATE, REGRESSION_ATTRIBUTION, REPEATED_CLAIMS, REVIEW_DISCOVERY, REVIEW_SEVERITY } from './review-guidance.js'
 import {
   githubPullUrlKey,
   inspectReviewCommitAgentConfigs,
@@ -245,6 +245,7 @@ test('all temporary modes keep validation and describe evidence, budget and per-
     assert.match(brief, /typecheck, build and relevant tests/)
     assert.match(brief, /try to disprove/)
     assert.ok(brief.includes(REVIEW_DISCOVERY) && brief.includes(REGRESSION_ATTRIBUTION))
+    for (const rule of [REVIEW_SEVERITY, REPEATED_CLAIMS, PR_APPROVAL_GATE]) assert.equal(brief.split(rule).length, 2, rule)
     assert.match(brief, /Test-confirmed.*Reproduced.*Code-proven/)
     assert.equal(brief.includes('prepare base'), mode !== 'quick')
     assert.equal(brief.includes('runtime, functional and integration'), mode === 'deep')

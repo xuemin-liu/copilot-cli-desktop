@@ -1,4 +1,4 @@
-import { REGRESSION_ATTRIBUTION, REVIEW_DISCOVERY } from './review-guidance.js'
+import { PR_APPROVAL_GATE, REGRESSION_ATTRIBUTION, REPEATED_CLAIMS, REVIEW_DISCOVERY, REVIEW_SEVERITY } from './review-guidance.js'
 
 /** How far a PR reviewer investigates a candidate defect. Independent of permissions and review tiers. */
 export const PR_VERIFICATION_LABELS = { quick: 'Quick', verified: 'Verified', deep: 'Deep' } as const
@@ -27,8 +27,11 @@ export function prVerificationInstructions(mode: PrVerificationMode = DEFAULT_PR
     : `${depth} Keep all required validation, including eligible typecheck, build and relevant tests. This mode grants no permissions.`
   return `${PR_VERIFICATION_LABELS[mode]} Review. ${validation}
 ${REVIEW_DISCOVERY}
+${REVIEW_SEVERITY}
+${REPEATED_CLAIMS}
+${PR_APPROVAL_GATE}
 Keep the leading severity label separate from evidence. For every correctness or regression finding, give Evidence (Test-confirmed by an automated test, Reproduced in execution, or Code-proven by a complete execution path when execution is impractical), verification method, base and PR results or limits, expected vs actual behavior and root cause.
-${REGRESSION_ATTRIBUTION} Compare causes if both fail. Two passes do not demonstrate a regression. Setup failures are inconclusive. Discard Disproved candidates. Raise Suspected issues only as unlabelled questions or limitations. Disclose failures and unavailable checks. Hold approval for material uncertainty.`
+${REGRESSION_ATTRIBUTION} Compare causes if both fail. Two passes do not demonstrate a regression. Setup failures are inconclusive. Discard Disproved candidates. Disclose failures and unavailable checks. Hold approval for material uncertainty.`
 }
 
 /** The publishing loop runs under the existing Copilot sandbox and posts only via its helper. */
