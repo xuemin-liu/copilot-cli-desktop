@@ -1,9 +1,11 @@
 // Optional Rocky10 check. Electron sets up the UI. Only the Linux CLI's real bash tool may
 // operate on the page and terminal. The local provider supplies a deterministic tool call.
+// The Attach screenshot step replaces the content of the Windows clipboard with the test page and does not restore it.
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
-import { readFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { stripVTControlCharacters as stripScreen } from 'node:util'
@@ -188,7 +190,139 @@ export async function startToolsModel(distro, reply) {
   } catch (e) { child.kill(); throw e }
 }
 
-export async function checkSessionTools({ win, ipc, until, phase, click, id, live, name, linux, temporary, processes, capture }) {
+/**
+ * Closes the Linux Copilot tab from its close button. The dialog shows a summary that the Linux worker read from the
+ * conversation's own history, and confirming stores it with the closed session. No model is asked for it.
+ */
+async function checkCloseSummary({ ipc, ui, until, click, capture, tab }) {
+  const sessions = async status => (await ipc('listDesktopSessions', { text: '', workspaceId: null, cli: null, status, offset: 0 })).rows
+  // This check's own Desktop data holds one conversation: the tab about to close.
+  const [open, ...others] = await sessions('open')
+  assert.deepEqual([open?.summary, open?.cli, others.length], ['', 'copilot', 0])
+  await click(`.session-pane-visible button[data-close-session-id="${tab.id}"]`)
+  const text = () => ui("document.querySelector('.close-session-dialog .close-session-summary')?.innerText ?? ''")
+  const shown = await until(async () => { const value = await text(); return /Local summary|unavailable/.test(value) && value }, 'close summary in the dialog', 40000)
+  await capture('close-summary')
+  assert.match(shown, /^Local summary/, 'Linux returned no summary: ' + shown)
+  const summary = await ui("document.querySelector('.close-session-dialog .close-session-summary p')?.textContent ?? ''")
+  // The first request of this conversation, from the first launch, and the reply to the last one.
+  assert.match(summary, /^Run ls -A in the main pane of my Desktop session terminal/)
+  assert.match(summary, / · Latest reply — \S/)
+  assert.ok(summary.length <= 280)
+  await click('.close-session-dialog .danger-button:enabled')
+  await until(async () => !(await ipc('getState')).tabs.some(item => item.id === tab.id), 'closed Linux Copilot tab')
+  const closed = await until(async () => (await sessions('closed')).find(row => row.id === open.id), 'closed session record')
+  assert.equal(closed.summary, summary)
+  console.log('Verified the close summary of the Linux Copilot session was read in Linux and saved:', JSON.stringify(summary))
+}
+
+/** A Git tab in its own window adds text to the prompt of its Linux session, unsent, after the person confirms in that window. */
+async function checkGitWindow({ win, ipc, ui, until, id, tab, confirmPrompt, workdir }) {
+  const { BrowserWindow } = await import('electron')
+  const { PtySession } = await import('../dist/src/main/pty-session.js')
+  const { managedTabs } = await import('../dist/src/main/main-state.js')
+  const session = managedTabs.get(tab.id).session
+  const write = PtySession.prototype.write
+  const pastes = [], enters = []
+  PtySession.prototype.write = function (data, source) {
+    if (this === session && data.startsWith('\x1b[200~')) pastes.push(data)
+    if (this === session && data.includes('\r')) enters.push(data)
+    return write.call(this, data, source)
+  }
+  const windowOf = async toolId => until(async () => {
+    for (const candidate of BrowserWindow.getAllWindows()) {
+      if (candidate === win || candidate.isDestroyed() || candidate.webContents.isLoading()) continue
+      const state = await Promise.race([candidate.webContents.executeJavaScript('window.copilotDesktop?.toolWindowState?.()').catch(() => null), delay(2000)])
+      if (state?.tab?.id === toolId) return { window: candidate, state }
+    }
+  }, 'window of the tool tab')
+  const ownTab = async kind => {
+    const tools = await ipc('toolsAction', id, { type: 'add', kind })
+    const made = tools.projects.find(p => p.profileId === id).tabs.filter(t => t.kind === kind).at(-1)
+    await ipc('toolsAction', id, { type: 'pop-out', id: made.id })
+    return { id: made.id, ...await windowOf(made.id) }
+  }
+  const screen = () => ui("document.querySelector('.terminal-pane-active .xterm-rows')?.textContent ?? ''")
+  const idle = async () => (await ipc('getState')).tabs.find(item => item.id === tab.id)?.screenActivity === 'idle' && (await screen()).includes('open sidebar')
+  let shown
+  try {
+    const git = await ownTab('git')
+    shown = git.window
+    const tool = code => git.window.webContents.executeJavaScript(code)
+    const present = selector => until(() => tool('Boolean(document.querySelector(' + JSON.stringify(selector) + '))'), 'Git window ' + selector, 40000)
+    const press = async selector => { await present(selector); await tool('document.querySelector(' + JSON.stringify(selector) + ').click()') }
+    assert.deepEqual([git.state.wsl, git.state.promptTarget?.id, git.state.promptTarget?.manualOnly, git.state.promptTarget?.gitNotesRefused], [true, tab.id, false, false])
+    await until(() => tool("Boolean(document.querySelector('.git-review .primary-button:enabled, .git-entry'))"), 'Linux Git in its own window', 40000)
+    if (await tool("Boolean(document.querySelector('.git-review .primary-button:enabled'))")) await press('.git-review .primary-button:enabled')
+    await press('.git-entry[title^="A.txt"]')
+    await until(idle, 'idle Linux Copilot prompt before the Git window adds to it')
+    const before = enters.length
+
+    // Cancel in the Git window types nothing.
+    let asked = null
+    confirmPrompt((owner, options) => { asked = { owner, options }; return 0 })
+    await press('.git-diff-add-prompt:enabled')
+    await until(() => asked, 'confirmation in the Git window')
+    assert.equal(asked.owner, git.window)
+    assert.match(asked.options.message, /^Add this text to “.+”\?$/)
+    await delay(1000)
+    assert.deepEqual(pastes, [])
+
+    // Add puts the diff in the Linux prompt and leaves sending to the person.
+    asked = null
+    confirmPrompt((owner, options) => { asked = { owner, options }; return 1 })
+    await press('.git-diff-add-prompt:enabled')
+    await until(() => pastes.length === 1, 'the diff pasted into the Linux prompt', 20000)
+    assert.ok(pastes[0].includes('A.txt') && pastes[0].endsWith('\x1b[201~'))
+    // The Linux CLI drew the paste in its prompt box: the box is no longer empty, and the session came to the front.
+    await until(() => session.idleCopilotPrompt === 'draft' || session.copilotInputFrame?.empty === false, 'the Linux prompt shows the pasted text', 15000)
+    await delay(500)
+    await writeFile(join(workdir, 'git-window-prompt.png'), (await win.webContents.capturePage()).toPNG())
+    await writeFile(join(workdir, 'git-window.png'), (await git.window.webContents.capturePage()).toPNG())
+    assert.equal(enters.length, before, 'Desktop never pressed Enter')
+    const drawn = await screen()
+    await ipc('writeTab', tab.id, '\x03')
+    await until(idle, 'Linux Copilot prompt cleared after the paste')
+    enters.length = 0
+
+    // What a WSL session cannot take is said, and nothing is typed.
+    const insert = request => tool('window.copilotDesktop.insertToolPrompt(' + JSON.stringify({ tabId: tab.id, text: 'Never typed', ...request }) + ')')
+    assert.match((await insert({ repoId: 'repo-987654' })).message, /no longer available/)
+    assert.match((await insert({ repoId: 'repo-1', resolve: true })).message, /send it yourself/)
+    assert.equal(pastes.length, 1)
+
+    // Add notes in this window pastes its request instead of sending it.
+    asked = null
+    confirmPrompt((owner, options) => { asked = { owner, options }; return 1 })
+    const notes = await tool("(() => { const b = document.querySelector('.git-diff-add-notes'); return b ? { disabled: b.disabled, title: b.title } : null })()")
+    assert.equal(notes?.disabled, false, 'Add notes in the Git window: ' + JSON.stringify(notes))
+    await press('.git-diff-add-notes:enabled')
+    await until(() => pastes.length === 2, 'the notes request pasted into the Linux prompt', 20000)
+    assert.match(pastes[1], /note/i)
+    await until(() => session.idleCopilotPrompt === 'draft' || session.copilotInputFrame?.empty === false, 'the Linux prompt shows the notes request', 15000)
+    await delay(500)
+    await writeFile(join(workdir, 'git-window-notes.png'), (await win.webContents.capturePage()).toPNG())
+    assert.deepEqual(enters, [], 'Desktop never pressed Enter for the notes request')
+    await ipc('writeTab', tab.id, '\x03')
+    await until(idle, 'Linux Copilot prompt cleared after the notes request')
+
+    // A terminal in its own window still has no Linux session to add to.
+    const terminal = await ownTab('wsl')
+    assert.equal(terminal.state.promptTarget, null)
+    for (const own of [terminal, git]) {
+      // The window closes while its own request is still open.
+      await own.window.webContents.executeJavaScript('window.copilotDesktop.toolsAction(' + JSON.stringify(id) + ', ' + JSON.stringify({ type: 'close', id: own.id }) + ')').catch(() => {})
+      await until(() => own.window.isDestroyed(), 'closed tool window')
+    }
+    console.log('Verified a Git tab in its own window adds its diff and its notes request to the Linux Copilot prompt, unsent:', JSON.stringify(drawn.slice(-160)))
+  } catch (error) {
+    // What the two windows showed when the check stopped.
+    if (shown && !shown.isDestroyed()) await writeFile(join(workdir, 'git-window-failed.png'), (await shown.webContents.capturePage()).toPNG()).catch(() => {})
+    await writeFile(join(workdir, 'git-window-session-failed.png'), (await win.webContents.capturePage()).toPNG()).catch(() => {})
+    throw error
+  } finally { PtySession.prototype.write = write }
+}
+export async function checkSessionTools({ win, ipc, ui, until, phase, click, id, live, name, linux, temporary, processes, capture, confirmPrompt, workdir }) {
   const { webContents } = await import('electron')
   const site = createServer((_req, res) => {
     res.setHeader('Content-Type', 'text/html')
@@ -297,10 +431,33 @@ export async function checkSessionTools({ win, ipc, until, phase, click, id, liv
       old = result.helper
       await until(async () => (await ipc('getTabBacklog', tab.id)).includes('Checks returned for ' + key), 'completed CLI tool turn')
       await capture('tools-' + step)
+      // Desktop puts the page on the Windows clipboard and sends Alt+V. The Linux CLI reads the image itself.
+      const unsent = 'Check the captured browser and terminal results.'
+      // The rendered rows, because the snapshot keeps what the CLI drew earlier.
+      const screen = () => ui("document.querySelector('.terminal-pane-active .xterm-rows')?.textContent ?? ''")
+      const idle = async () => { const rows = await screen(); return rows.includes('open sidebar') && !rows.includes('[image: ') }
+      await until(idle, 'idle Linux Copilot prompt before the screenshot')
+      assert.ok(!(await ipc('getTabBacklog', tab.id)).includes(unsent))
+      const browser = '.tool-browser-host:not([hidden])'
+      await click(browser + ' [aria-label="More browser controls"]')
+      await click(browser + ' .browser-controls [aria-label="Attach screenshot to the prompt"]:enabled')
+      await until(async () => (await screen()).includes('[image: '), 'Linux Copilot shows the screenshot in its prompt', 30000)
+      const notice = await ui(`document.querySelector('${browser} .browser-notice[role="status"]')?.textContent ?? ''`)
+      assert.match(notice, /Windows clipboard and Alt\+V sent.*Wait until the image appears in the prompt/)
+      await capture('screenshot-' + step)
+      // Nothing was sent: Ctrl+C drops the draft, so the image cannot join a later prompt.
+      await ipc('writeTab', tab.id, '\x03')
+      await until(idle, 'Linux Copilot prompt cleared')
+      assert.ok(!(await ipc('getTabBacklog', tab.id)).includes(unsent), 'the screenshot was never submitted')
+      console.log('Verified Attach screenshot reached the Linux Copilot prompt:', step)
       await ipc('toolTerminal', id, { action: 'close', id: shared.id })
       await ipc('toolTerminal', id, { action: 'close', id: terminal.id })
       const project = (await ipc('toolsState')).projects.find(p => p.profileId === id)
       await ipc('toolsAction', id, { type: 'close', id: project.tabs.find(t => t.pageId === page.id).id })
+      if (step === 'restore') {
+        if (confirmPrompt) await checkGitWindow({ win, ipc, ui, until, id, tab, confirmPrompt, workdir })
+        await checkCloseSummary({ ipc, ui, until, click, capture, tab })
+      }
     }
   } finally { site.closeAllConnections(); site.close() }
 }

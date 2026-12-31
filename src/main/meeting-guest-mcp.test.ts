@@ -48,6 +48,7 @@ function meeting(ids: string[] = []): {
     ready: () => true,
     isOpen: (id) => hub.isOpen(id),
     isCoWork: (id) => hub.isCoWork(id),
+    coWorkHandoffRound: (id, seatId) => hub.coWorkHandoffRound(id, seatId),
     join: (seat) => { try { hub.join({ tabId: seat.id, title: `${seat.name} (guest)`, folder: null }, seat.meetingId, { role: seat.role }); return null } catch (error) { return (error as Error).message } },
     leave: (seat) => hub.leave(seat.id),
     turnCompleted: (seat, item, reply) => hub.turnCompleted(seat.id, item, reply),
@@ -120,7 +121,62 @@ test('MCP co-work hosts and attendees exchange work requests on the same meeting
   assert.match(hostReply.text, /meeting_round/)
   assert.doesNotMatch(hostReply.text, /end your turn/)
   assert.equal((await tool(host, 'meeting_end')).isError, false)
+  assert.equal((await tool(api, 'meeting_next')).text, 'The meeting is closed.', 'no agreement, no handoff notice')
   assert.match((await tool(host, 'meeting_start', { ...request, coWork: false })).text, /^Meeting M2NB is open/)
+})
+
+test('a co-work attendee can recover the agreed handoff before switching to a separate plan review', async (t) => {
+  const { hub, rpc, tool } = meeting(['K7QF', 'M2NB'])
+  t.after(() => hub.dispose())
+  const host = (await rpc(undefined, 'initialize')).sessionId!
+  const attendee = (await rpc(undefined, 'initialize', { clientInfo: { name: 'codex-mcp-client' } })).sessionId!
+  const late = (await rpc(undefined, 'initialize')).sessionId!
+  const assignment = 'Codex, fix the fixture in your workspace via deliver-pr. Require plan and PR review through merge.'
+  const handoff = 'Codex owns the fixture. Deliver through merge with deliver-pr. Awaiting scope confirmation.'
+  await tool(host, 'meeting_start', { topic: 'Fixtures', post: assignment, coWork: true })
+  await tool(attendee, 'meeting_join', { meeting: 'K7QF' })
+  assert.match((await tool(attendee, 'meeting_next')).text, /fix the fixture/)
+  await tool(attendee, 'meeting_reply', { text: 'Ready for a handoff. No edits.' })
+  await tool(host, 'meeting_next')
+  await tool(host, 'meeting_propose_close', { items: handoff })
+  const vote = (await tool(attendee, 'meeting_next')).text
+  assert.ok(vote.includes(handoff))
+  assert.equal((await tool(late, 'meeting_join', { meeting: 'K7QF' })).isError, false)
+  await tool(attendee, 'meeting_reply', { text: 'AGREE' })
+  const closed = hub.views()[0]!
+  assert.equal(closed.outcome, 'agreed')
+  assert.equal(hub.agreedPost('K7QF', closed.hostTabId), null)
+  assert.equal((await tool(late, 'meeting_next')).text, 'The meeting is closed.', 'joining during a vote does not make a voter')
+  assert.equal((await tool(attendee, 'meeting_status')).text, 'The meeting is closed.')
+  const close = (await tool(attendee, 'meeting_next')).text
+  assert.match(close, /^The meeting is closed\./)
+  assert.match(close, /meeting_show\(name: "post", round: 2\)/)
+  assert.match(close, /meeting_show\(name: "transcript"\)/)
+  assert.match(vote, /meeting_show\(name: "transcript"\)/)
+  assert.match(close, /before starting or joining another meeting/i)
+  assert.match(close, /preflight.*agreed plan review.*before.*branch.*edit/i)
+  assert.doesNotMatch(close, /meeting_reply|To answer|C:[\\/]|\bAGREE\b/)
+  assert.equal((await tool(attendee, 'meeting_next')).text, close, 'retrying a lost answer is safe')
+  assert.ok((await tool(attendee, 'meeting_show', { name: 'post', round: 2 })).text.includes(handoff))
+  assert.ok((await tool(attendee, 'meeting_show', { name: 'transcript' })).text.includes(assignment))
+
+  const plan = 'Plan for the authorized fix'
+  assert.match((await tool(attendee, 'meeting_start', { topic: 'Review', post: plan })).text, /^Meeting M2NB is open/)
+  const transcript = (await tool(attendee, 'meeting_show', { name: 'transcript' })).text
+  assert.ok(transcript.includes(plan))
+  assert.ok(!transcript.includes(assignment), 'the new seat reads only the new meeting')
+  const planHost = hub.views().find(view => view.id === 'M2NB')!.hostTabId
+  const reviewer = (await rpc(undefined, 'initialize')).sessionId!
+  await tool(reviewer, 'meeting_join', { meeting: 'M2NB' })
+  await tool(reviewer, 'meeting_next')
+  await tool(reviewer, 'meeting_reply', { text: 'Ready to vote.' })
+  await tool(attendee, 'meeting_next')
+  await tool(attendee, 'meeting_propose_close', { items: plan })
+  await tool(reviewer, 'meeting_next')
+  assert.equal(hub.agreedPost('M2NB', planHost), null)
+  await tool(reviewer, 'meeting_reply', { text: 'AGREE' })
+  assert.equal(hub.agreedPost('M2NB', planHost), plan)
+  assert.equal((await tool(reviewer, 'meeting_next')).text, 'The meeting is closed.', 'ordinary reviewers have no handoff')
 })
 
 test('MCP co-work instructions, host rejoin, desktopTag timing, Antigravity guards, and onDesktopTag change firing', async (t) => {
@@ -1484,6 +1540,39 @@ test('meeting_start again after its meeting opened: the same post gets its id an
   assert.ok(again.text.endsWith('Your earlier meeting_start opened it with this post; send a changed post with meeting_round.'))
   assert.doesNotMatch(again.text, /meeting_end/)
   assert.deepEqual(await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v2', folder: ATTACH }), { text: 'You are already in meeting K7QF. Close it with meeting_end first.', isError: true })
+})
+
+test('only reviewer starts accept explicit seats, and a replay cannot substitute another list', async () => {
+  const { mailbox, deps } = meeting()
+  const prepared = held<string>()
+  const seen: unknown[] = []
+  const desk = starts(mailbox, { ...deps,
+    prepareReview: async (_tag, _folder, _local, overrides) => {
+      seen.push(overrides)
+      return { tag: 'fixture', current: () => true }
+    },
+    startReviewers: (_seat, _tag, _changes, overrides) => { seen.push(overrides); return prepared.promise },
+    prReviewersStart: async options => { seen.push(options.reviewerOverrides); return { ok: true, message: 'started' } },
+  })
+  const host = await desk.open()
+  const choices = [{ cli: 'codex', model: 'astra', reasoningEffort: 'high' }, { cli: 'claude' }]
+  const args = { topic: 'Check', post: 'Plan', folder: ATTACH, reviewers: true, reviewer_overrides: choices }
+  for (const bad of [{ reviewers: choices }, { reviewers: false }, { coWork: true }, { reviewer_overrides: [] }]) {
+    assert.equal((await desk.call(host, 'meeting_start', { ...args, ...bad })).isError, true)
+  }
+  for (const name of ['meeting_round', 'pr_reviewers_round', 'pr_reviewers_wait']) {
+    assert.equal((await desk.call(host, name, { reviewer_overrides: choices })).isError, true)
+  }
+  assert.equal((await desk.call(host, 'pr_reviewers_start', { reviewer_overrides: [{ cli: 'codex', id: 'x' }] })).isError, true)
+  assert.equal((await desk.call(host, 'pr_reviewers_start', { reviewer_overrides: choices })).isError, false)
+  assert.equal((await desk.call(host, 'meeting_start', args)).isError, false)
+  const replay = () => desk.call(host, 'meeting_start', { ...args, reviewer_overrides: [{ cli: 'copilot' }] })
+  assert.equal((await replay()).isError, true)
+  prepared.settle('Reviewers started')
+  await soon(20)
+  await desk.call(host, 'meeting_status')
+  assert.equal((await replay()).isError, true)
+  assert.deepEqual(seen, [choices, choices, choices])
 })
 
 test('hidden reviewers prepared past the limit: the meeting id comes at once, and their result later (#314)', async () => {

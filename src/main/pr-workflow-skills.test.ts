@@ -267,6 +267,15 @@ test('allocates suffixed backup paths on repeated unmanaged replacements and sup
   await assert.rejects(stat(join(hostHome, '.claude', 'skills')), { code: 'ENOENT' })
 })
 
+test('hidden review guides specify both start options and keep delivery choices separate', async () => {
+  for (const name of ['review-meeting', 'review-and-fix-local', 'review-and-fix-pr', 'deliver-pr']) {
+    const guide = await readFile(join(BUNDLED_PR_TOOLS, 'skills', name, 'SKILL.md'), 'utf8')
+    assert.match(guide, /reviewer_overrides/)
+    assert.match(guide, /-ReviewersFile/)
+    if (name === 'deliver-pr') assert.match(guide, /each phase.*opening plan and closing proposal/)
+  }
+})
+
 test('every bundled skill ships a SKILL.md and both meeting skills use the correct start options', async () => {
   const skills = resolve('resources/pr-workflows/skills')
   assert.deepEqual((await readdir(skills)).sort(), [...PR_WORKFLOW_SKILL_NAMES].sort(), 'the folder and the list of provisioned skills are the same')
@@ -396,6 +405,20 @@ test('round-limit delivery requires completed minor-only coverage and a fresh me
   assert.match(delivery, /verify the PR note and the `round-limit` outcome.*Proceed through steps 6 and 7/)
   assert.match(delivery, /repository-required approvals are current.*required checks have passed/)
   assert.match(delivery, /after CI, immediately before merge.*Changed revisions, new feedback.*invalidate the handoff/)
+})
+
+test('the co-work guide keeps handoffs separate from permission and requires a fresh delivery plan', async () => {
+  const guide = await readFile(join(BUNDLED_PR_TOOLS, 'skills', 'co-work', 'SKILL.md'), 'utf8')
+  assert.match(guide, /named skills in order, required reviews, progress and completion criteria/)
+  assert.match(guide, /authorization and limits separately and privately/)
+  assert.match(guide, /Before starting or joining another meeting.*closing proposal.*explicit vote round.*transcript/)
+  assert.match(guide, /full assigned workflow.*commit and push.*opening the PR.*review and fixes.*CI, merge.*cleanup/)
+  assert.match(guide, /go ahead.*several choices.*ask which scope.*before editing/)
+  assert.match(guide, /local-only permission.*authorized local changes and checks.*PR outstanding/)
+  assert.match(guide, /stay through the co-work close.*Do not create a branch or edit/)
+  assert.match(guide, /preflight.*first line must start with `\/deliver-pr`.*plan review closed by agreement.*before creating a branch or editing files/)
+  assert.match(guide, /specific blocker.*Never silently switch to local work/)
+  assert.match(guide, /local validation separately from delivery.*steps remain/)
 })
 
 test('delivery and PR review skills default to targeted testing while preserving required checks', async () => {

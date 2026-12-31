@@ -1,16 +1,26 @@
 import { join } from 'node:path'
 import { GIT_SUBSCRIPTION_MISSING } from './git-types.js'
 import { checkDistribution, disconnectedWorkspace } from './wsl-process.js'
-import { PROFILE_GIT_STATES, validSessionWorktrees, wslGitWrites, wslTurnReads, type WslProfileCheck } from './wsl-protocol.js'
+import { PROFILE_GIT_STATES, validCloneResult, validSessionWorktrees, wslGitWrites, wslTurnReads, type WslClonePhase, type WslCloneRequest, type WslProfileCheck } from './wsl-protocol.js'
 import { GitTrustStore } from './git-trust.js'
 import type { WorkspaceProfile } from './types.js'
-import { WslClient, type WslGitHost } from './wsl-client.js'
+import { WslClient, WslCloneRefusal, type WslGitHost } from './wsl-client.js'
+import type { CloneResult } from './workspace-clone.js'
 import { WslToolSettings } from './wsl-tool-settings.js'
 import { checkWslToolReport } from './wsl-tools.js'
 import { trimLinuxPath, validDistribution, validLinuxRoot, wslKey, type WslDirectory, type WslDistribution, type WslLocation } from './wsl-location.js'
 import type { WslDiscoverySource } from './wsl-session.js'
 import { linuxFoldersOverlap, wslWorktreeChoice } from './wsl-worktree-workspace.js'
 import { WorktreeReservations } from './wsl-worktree-access.js'
+
+/** How long a stopped clone may take to say what it left behind. Git gets six seconds to end its processes. */
+export const CLONE_CANCEL_MS = 20_000
+
+export type WslCloneOutcome =
+  | { status: 'unsent'; error: Error }
+  | { status: 'refused'; error: Error }
+  | { status: 'answered'; result: CloneResult }
+  | { status: 'unknown' }
 
 type ClientFactory = (profileId: string, target: WslLocation, options: ConstructorParameters<typeof WslClient>[2]) => WslClient
 
@@ -95,6 +105,50 @@ export class WslWorkspaces {
     // The home folder only drives hints. A bad value hides them instead of failing the listing.
     const home = validLinuxRoot(listing.home) && typeof listing.homeLinked === 'boolean' ? { home: listing.home, homeLinked: listing.homeLinked } : {}
     return { path: folder, folders, truncated, ...home, target: { name, guid, root: folder } }
+  }
+
+  /**
+   * Clone in Linux on a connection of its own, started in the parent folder, so no workspace's Git waits for it.
+   * - `unsent`: Linux never got the request, so nothing changed there.
+   * - `refused`: Linux answered with an error, which it only does before it creates the folder.
+   * - `answered`: Linux's own account of the clone, including what a cancelled or failed one left on disk.
+   * - `unknown`: the request was sent and no valid answer came back. Only Linux knows what is in the folder.
+   */
+  async clone(distribution: unknown, parent: string, request: WslCloneRequest, signal: AbortSignal,
+    progress: (phase: WslClonePhase, percent?: number) => void): Promise<WslCloneOutcome> {
+    if (this.stopped || !validDistribution(distribution) || !validLinuxRoot(parent) || !validLinuxRoot(request.target)) {
+      throw new Error('Choose a WSL distribution and an absolute Linux folder.')
+    }
+    if (signal.aborted) return { status: 'unsent', error: new Error('Clone cancelled.') }
+    // No trust store: a clone approves nothing, so every approval request from this connection is refused.
+    const client = this.createClient('clone', { name: distribution.name, guid: distribution.guid, root: parent },
+      { cloneProgress: (phase, percent) => { if (!signal.aborted) progress(phase, percent) } })
+    this.checks.add(client)
+    let sent = false
+    let deadline: NodeJS.Timeout | undefined
+    const cancel = () => {
+      if (!sent) return client.close()
+      // The clone request answers what the stop left on disk. This one only has to arrive.
+      void client.call({ op: 'clone-cancel' }).catch(() => {})
+      // Ours, not the cancel request's: its quick answer must not end the wait for a clone that never settles.
+      deadline = setTimeout(() => client.close(), CLONE_CANCEL_MS)
+    }
+    signal.addEventListener('abort', cancel, { once: true })
+    try {
+      const result = await client.call({ op: 'clone', ...request }, () => {
+        signal.throwIfAborted()
+        sent = true
+      })
+      return validCloneResult(result) ? { status: 'answered', result } : { status: 'unknown' }
+    } catch (error) {
+      if (!sent) return { status: 'unsent', error: error instanceof Error ? error : new Error('WSL did not start.') }
+      return error instanceof WslCloneRefusal ? { status: 'refused', error } : { status: 'unknown' }
+    } finally {
+      clearTimeout(deadline)
+      signal.removeEventListener('abort', cancel)
+      this.checks.delete(client)
+      client.close()
+    }
   }
 
   private trust(distribution: WslDistribution): GitTrustStore {
@@ -247,7 +301,8 @@ export class WslWorkspaces {
   git(id: string, sender: number, channel: string, args: unknown[]): Promise<unknown> | undefined {
     const target = this.options.profile(id)?.wsl
     if (!target) return undefined
-    if (channel.startsWith('worktree-storage')) return Promise.reject(new Error('Worktree storage is unavailable in WSL.'))
+    // The storage report only reads, so Linux answers it like any other read. Nothing is moved there.
+    if (channel === 'worktree-storage-recover') return Promise.reject(new Error('Moving caches is unavailable in WSL.'))
     if (channel === 'open') {
       // Only the explicit Rescan button passes true. Keep host intent out of the Linux protocol.
       const client = args[1] === true ? this.forProfile(id) : this.existing(id)
@@ -261,7 +316,7 @@ export class WslWorkspaces {
       const release = this.reservations.reserve(target.guid, '/')
       return client.git(sender, channel, args).finally(release)
     }
-    if (channel === 'close' || channel === 'cancel') return Promise.resolve()
+    if (channel === 'close' || channel === 'cancel' || channel === 'worktree-storage-cancel') return Promise.resolve()
     return Promise.reject(new Error(GIT_SUBSCRIPTION_MISSING))
   }
 
@@ -287,6 +342,10 @@ export class WslWorkspaces {
     }
   }
   repoFolder(id: string, repoId: string): string | null { return this.existing(id)?.repoFolder(repoId) ?? null }
+  /** Whether a Git panel still shows the same repository through the same open connection. Never opens one. */
+  gitSelection(id: string, sender: number, repoId: string): (() => boolean) | null {
+    return this.existing(id)?.gitSelection(sender, repoId) ?? null
+  }
   unsubscribe(sender: number): void { for (const client of this.projects.values()) client.unsubscribe(sender) }
   pause(paused: boolean): void {
     for (const client of this.projects.values()) if (client.started) void client.call({ op: 'pause', paused }).catch(() => {})

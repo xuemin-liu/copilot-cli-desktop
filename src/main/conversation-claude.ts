@@ -1,4 +1,4 @@
-import { fields, finish, humanPrompt, identifier, parts, turn, type ConversationProjection, type RecordFields } from './conversation-records.js'
+import { fields, finish, humanPrompt, identifier, parts, progress, turn, type ConversationProjection, type RecordFields } from './conversation-records.js'
 import { conversationView, MAX_TEXT, type ConversationTurn, type ConversationView } from './conversation-view.js'
 
 type Entry =
@@ -9,6 +9,20 @@ type Entry =
 // A typed skill starts with command-message. Local commands such as /model
 // start with command-name and stay behind the shared control-message filter.
 const SKILL = /^<command-message>[^<]+<\/command-message>\s*<command-name>(\/[^\s<>]+)<\/command-name>(?:\s*<command-args>([\s\S]*)<\/command-args>)?$/
+
+const trustedSource = (source: unknown): boolean => source === undefined
+  || (typeof source === 'string' && ['typed', 'queued', 'user', 'prompt', 'human', 'cli'].includes(source))
+
+/** A skill the person typed, with its arguments as written. Null for local commands, injected skills and every other record. */
+export function typedSkill(event: RecordFields): { name: string; args: string } | null {
+  const { role, content } = fields(event.message)
+  if (event.type !== 'user' || role !== 'user' || event.isMeta || event.isSidechain || event.isCompactSummary
+    || event.agentId || event.parentToolCallId || event.sourceToolUseID
+    || fields(event.origin).kind !== 'human' || !trustedSource(event.promptSource)
+    || (Array.isArray(content) && content.some(block => fields(block).type === 'tool_result'))) return null
+  const skill = SKILL.exec(parts(content).trim())
+  return skill && { name: skill[1]!, args: skill[2] ?? '' }
+}
 
 function entry(event: RecordFields, uuid: string): Entry {
   const message = fields(event.message)
@@ -22,7 +36,7 @@ function entry(event: RecordFields, uuid: string): Entry {
     if (!id || message.model === '<synthetic>' || event.isMeta) return { kind: 'boundary' }
     const tools = blocks.some(block => block.type === 'tool_use' || block.type === 'server_tool_use')
     return { kind: 'assistant', id, end: message.stop_reason === 'end_turn', tools: tools || message.stop_reason === 'tool_use',
-      text: tools ? '' : parts(content) }
+      text: parts(content) }
   }
   const queued = event.type === 'attachment' && attachment.type === 'queued_command'
   if (!queued && (event.type !== 'user' || message.role !== 'user')) return { kind: 'skip' }
@@ -34,17 +48,15 @@ function entry(event: RecordFields, uuid: string): Entry {
   if (blocks.some(block => block.type === 'tool_result')) return { kind: 'tool' }
   const origin = fields(queued ? attachment.origin : event.origin).kind
   if (queued && (attachment.commandMode !== 'prompt' || origin !== 'human')) return { kind: 'skip' }
-  const source = event.promptSource
-  if ((origin !== undefined && origin !== 'human') || event.sourceToolUseID
-    || (source !== undefined && (typeof source !== 'string' || !['typed', 'queued', 'user', 'prompt', 'human', 'cli'].includes(source)))) {
+  if ((origin !== undefined && origin !== 'human') || event.sourceToolUseID || !trustedSource(event.promptSource)) {
     return { kind: 'boundary' }
   }
   if (event.isMeta) return { kind: queued ? 'boundary' : 'meta' }
   const id = identifier(event.promptId ?? attachment.promptId ?? attachment.uuid) ?? uuid
   if (!queued && text.trimStart().startsWith('<command-message>')) {
-    const skill = SKILL.exec(text.trim())
-    if (origin !== 'human' || !skill?.[1]) return { kind: 'unsupported' }
-    return { kind: 'skill', id, text: skill[2] ? skill[1] + ' ' + skill[2] : skill[1] }
+    const skill = typedSkill(event)
+    if (!skill) return { kind: 'unsupported' }
+    return { kind: 'skill', id, text: skill.args ? skill.name + ' ' + skill.args : skill.name }
   }
   return humanPrompt(text) ? { kind: 'user', text, id } : { kind: 'boundary' }
 }
@@ -100,8 +112,11 @@ export class ClaudeConversation implements ConversationProjection {
     let response: { id: string; texts: string[]; tools: boolean; end: boolean } | undefined
     // Wait for all records of the assistant message. A text block and
     // tool_use can share an ID and stop reason. Join each answer only once.
+    // Anything else the assistant wrote is an update on the same turn.
     const complete = () => {
-      if (current && response?.end && !response.tools) finish(current, response.texts.join('\n'))
+      const text = response?.texts.join('\n') ?? ''
+      if (current && response?.end && !response.tools) finish(current, text)
+      else progress(current, text)
       response = undefined
     }
     for (const [index, value] of path.reverse().entries()) {
@@ -120,18 +135,24 @@ export class ClaudeConversation implements ConversationProjection {
         }
       } else if (current) {
         if (value.kind === 'assistant') {
-          if (response?.id !== value.id) response = { id: value.id, texts: [], tools: false, end: false }
+          if (response?.id !== value.id) {
+            // The turn went on, so the message before this one was not final,
+            // even if it claimed to end the turn.
+            progress(current, response?.texts.join('\n') ?? null)
+            response = { id: value.id, texts: [], tools: false, end: false }
+          }
           if (value.text) response.texts.push(value.text)
           response.tools ||= value.tools
           response.end ||= value.end
         } else if (value.kind === 'tool') {
-          response = undefined
+          if (response) response.tools = true
+          complete()
         } else {
-          if (value.kind === 'boundary' || value.kind === 'meta') complete()
+          if (response && (value.kind === 'interrupt' || value.kind === 'error')) response.tools = true
+          complete()
           if (current.state === 'pending') finish(current, null,
             value.kind === 'interrupt' ? 'interrupted' : value.kind === 'error' ? 'error' : 'unconfirmed')
           current = undefined
-          response = undefined
         }
       }
     }

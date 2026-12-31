@@ -16,7 +16,7 @@ if (!process.versions.electron) {
   try { assert.equal(await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve) }), 0) }
   finally { clearTimeout(timer) }
 } else {
-  const { app, BrowserWindow, webContents, dialog, clipboard, Menu, ipcMain } = await import('electron')
+  const { app, BrowserWindow, webContents, dialog, clipboard, Menu, ipcMain, powerMonitor } = await import('electron')
   const directory = join(out, `run-${Date.now()}`)
   app.setPath('userData', join(directory, 'userdata'))
   void run().catch(error => { console.error(error); app.exit(1) })
@@ -47,10 +47,26 @@ if (!process.versions.electron) {
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
     const address = `http://127.0.0.1:${server.address().port}`
     // Hold a background refresh long enough to observe the editing controls while the list is loading.
-    let refreshGate
+    let refreshGate, wakeProbe, activated
     const handle = ipcMain.handle.bind(ipcMain)
-    if (sessionsOnly) ipcMain.handle = (channel, listener) => handle(channel, channel !== 'desktop:list-desktop-sessions'
-      ? listener : async (...args) => { if (refreshGate) await refreshGate; return listener(...args) })
+    if (sessionsOnly) ipcMain.handle = (channel, listener) => {
+      if (channel === 'desktop:activate-tab') return handle(channel, (event, id) => {
+        activated = id
+        return listener(event, id)
+      })
+      if (channel !== 'desktop:list-desktop-sessions') return handle(channel, listener)
+      return handle(channel, async (...args) => {
+        if (refreshGate) await refreshGate
+        const page = await listener(...args)
+        if (wakeProbe && page.nextWakeAt) {
+          // Two identical deadlines simulate an early timeout. Change the underlying state
+          // after the second snapshot, so only a re-armed timer can reveal the change.
+          page.nextWakeAt = wakeProbe.at
+          if (++wakeProbe.reads === 2) await wakeProbe.wake()
+        }
+        return page
+      })
+    }
     await import('../dist/src/main/main.js')
     if (sessionsOnly) ipcMain.handle = handle
     await app.whenReady()
@@ -89,11 +105,66 @@ if (!process.versions.electron) {
         await until(button, label)
         await ui(button + '.click()')
       }
-      const choose = async selector => ui(`(() => {
+      const choose = async (selector, index = 1) => ui(`(() => {
         const element = document.querySelector(${JSON.stringify(selector)})
-        element.selectedIndex = 1
+        element.selectedIndex = ${index}
         element.dispatchEvent(new Event('change', { bubbles: true }))
       })()`)
+      const filter = '[aria-label="Filter by triage"]'
+      const snooze = openRow + ' .session-triage select'
+      const available = selector => until(`document.querySelector('${selector}:enabled')`, selector)
+      await available(snooze)
+      const start = Date.now()
+      await choose(snooze)
+      await available('[aria-label^="Wake now"]')
+      const wakeAt = Date.parse(await ui(`document.querySelector('.session-triage-snoozed time').dateTime`))
+      assert.ok(wakeAt >= start + 900_000 && wakeAt <= Date.now() + 900_000)
+      await writeFile(join(out, 'session-triage.png'), (await win.webContents.capturePage()).toPNG())
+      await choose(filter)
+      await until(`document.querySelectorAll('.desktop-sessions-results li').length === 1 && document.querySelector('.session-triage-active')`, 'snoozed row hidden')
+      assert.ok(await ui(`document.querySelector('.desktop-session-row-heading button').disabled`), 'unavailable session remains manageable')
+      await available('[aria-label^="Mark as done"]')
+      await click('[aria-label^="Mark as done"]')
+      await until('!document.querySelector(".desktop-sessions-results li")', 'no active rows')
+      const snapshot = await ui('window.copilotDesktop.getState()')
+      const showStatus = status => win.webContents.send('desktop:state-changed', { ...snapshot, tabs: [{ ...snapshot.tabs[0], status }] })
+      showStatus('approval-needed')
+      await until(`document.querySelector('.session-alerts button')?.textContent.includes('Needs approval')`, 'approval survives triage and filters')
+      showStatus('crashed')
+      await until(`document.querySelector('.session-alerts button')?.textContent.includes('stopped unexpectedly')`, 'crash survives triage and filters')
+      activated = undefined
+      await click('.session-alerts button')
+      await ui('window.copilotDesktop.getState()')
+      assert.equal(activated, active.id)
+      win.webContents.send('desktop:state-changed', snapshot)
+      await choose(filter, 3)
+      await available('[aria-label^="Mark active"]')
+      await click('[aria-label^="Mark active"]')
+      await until('!document.querySelector(".desktop-sessions-results li")', 'done reversed')
+      await choose(filter, 2)
+      await available('[aria-label^="Wake now"]')
+      await click('[aria-label^="Wake now"]')
+      await until('!document.querySelector(".desktop-sessions-results li")', 'manual wake')
+      await choose(filter, 0)
+      await available(snooze)
+      await choose(snooze, 2)
+      await available('[aria-label^="Wake now"]')
+      await choose(filter, 2)
+      await until(`document.querySelectorAll('.desktop-sessions-results li').length === 1 && document.querySelector('.desktop-session-edit:enabled')`, 'only the snoozed row')
+      await click(openRow + ' .desktop-session-edit')
+      await type(openRow + ' textarea', 'Keep this draft through expiry')
+      const id = (await ui('window.copilotDesktop.getState()')).tabs[0].catalogId
+      assert.ok(id)
+      wakeProbe = { reads: 0, at: Date.now() + 100, wake: () => ui(`window.copilotDesktop.setSessionTriage(${JSON.stringify(id)}, 'active')`) }
+      powerMonitor.emit('resume')
+      await until(`document.querySelector('.desktop-sessions-results')?.innerText.includes('outside the current results')`, 'deadline re-armed after resume')
+      assert.equal(wakeProbe.reads, 2)
+      wakeProbe = undefined
+      assert.equal(await ui(`document.querySelector('${openRow} textarea:focus')?.value`), 'Keep this draft through expiry')
+      await click(openRow + ' .desktop-session-note button[type=button]')
+      await choose(filter, 0)
+      await until(`document.querySelectorAll('.session-triage-active').length === 2`, 'both active without starting a session')
+      assert.equal((await ui('window.copilotDesktop.getState()')).tabs[0].status, active.status)
       const checkEditorFocus = async (selector, title) => {
         await ui(`document.querySelector(${JSON.stringify(selector)}).focus()`)
         let release
@@ -170,7 +241,7 @@ if (!process.versions.electron) {
       await click('.transfer-actions button.primary-button')
       const preview = '.session-pane-visible .imported-context'
       await until(`document.querySelector('${preview} pre')?.textContent === 'Updated context.' && document.querySelector('${preview}').offsetHeight > 0`, 'fresh session shows reviewed text')
-      assert.match(copied, /Updated context\.$/)
+      assert.match(copied, /Updated context\.\n\n\[End of imported conversation\]$/)
       const original = copied
       const imported = await ui('window.copilotDesktop.getState()')
       assert.equal(imported.tabs.length, 1)
@@ -218,7 +289,7 @@ if (!process.versions.electron) {
       await click('.session-import-dialog .transfer-confirm input')
       await click('.session-import-dialog .transfer-actions button:nth-child(2)')
       await until(`document.querySelector('[aria-label="Dismiss import notice"]')`, 'copy confirmation')
-      assert.match(copied, /Review the desktop fixtures\.$/)
+      assert.match(copied, /Review the desktop fixtures\.\n\n\[End of imported conversation\]$/)
       assert.equal((await desktop()).tabs.length, 0)
       await click('[aria-label="Dismiss import notice"]')
 
@@ -283,7 +354,7 @@ if (!process.versions.electron) {
       assert.equal(launched.tabs[0].workspaceProfileId, p2.id)
       assert.notEqual(launched.tabs[0].title, 'Keep draft')
       assert.ok(!launched.tabs[0].worktree)
-      assert.match(copied, /Imported from New session\.$/)
+      assert.match(copied, /Imported from New session\.\n\n\[End of imported conversation\]$/)
 
       // Hold the launch open across repeated Escape presses, then return a failure.
       const { ipcMain } = await import('electron')

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
-import { access, chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { EventEmitter } from 'node:events'
+import { access, chmod, mkdir, mkdtemp, readdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
@@ -8,6 +9,8 @@ import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { checkTerminal, controllerPreflight, describeFailure, inSmokeWorkspace, resolveSmokeCli, windowsTerminalTree } from '../../scripts/smoke-checks.js'
+import type { ExecFileFn } from '../main/resolve-copilot.js'
 import { sendControl } from './control-client.js'
 import { acquireControllerLock, getCliPaths, readDaemonState } from './runtime-state.js'
 
@@ -210,6 +213,185 @@ async function logFixture(home: string): Promise<NodeJS.ProcessEnv> {
   return env
 }
 
+test('CLI smoke leaves every controller entry alone and only discovers on ENOENT', async () => {
+  await withHome(async home => {
+    const state = join(home, 'state.json')
+    let attempts = 0
+    const check = (path = state) => controllerPreflight(path, async () => ++attempts === 1)
+    assert.match(await check(), /Direct CLI available/)
+    assert.match(await check(), /not found or unusable/)
+    assert.deepEqual(await readdir(home), [])
+    for (const content of ['{bad', JSON.stringify({ version: 1, pid: 1, controlPort: 1000, token: 'x'.repeat(48),
+      workspace: home, processId: null, status: 'running', startedAt: new Date().toISOString(), error: null, warning: null })]) {
+      await writeFile(state, content)
+      assert.match(await check(), /Skipping/)
+      assert.deepEqual(await readdir(home), ['state.json'])
+      assert.equal(await readFile(state, 'utf8'), content)
+    }
+    // Windows can report ENOENT for a child of a file. A NUL is invalid on every platform.
+    await assert.rejects(check(state + '\0'), /Cannot check the controller state entry/)
+    if (process.platform !== 'win32') await assert.rejects(check(join(state, 'child')), /Cannot check the controller state entry/)
+    await rm(state)
+    await mkdir(state)
+    assert.match(await check(), /Skipping/)
+    await rm(state, { recursive: true })
+    try {
+      await symlink(join(home, 'missing'), state)
+      assert.match(await check(), /Skipping/)
+      assert.equal(await readlink(state), join(home, 'missing'))
+    } catch (error) {
+      if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM') throw error
+    }
+    assert.equal(attempts, 2)
+  })
+})
+
+test('CLI smoke blocks gh before even a version probe unless explicitly allowed', async () => {
+  for (const os of ['win32', 'linux'] as const) {
+    const calls: string[] = []
+    const probe: ExecFileFn = async (file, args) => {
+      calls.push(args.join(' '))
+      return { stdout: args[0] === 'gh' ? 'C:\\bin\\gh.exe' : args[0] === 'copilot' && args.length > 1 ? '1.0.129' : '', stderr: '' }
+    }
+    const find = async (name: string) => {
+      calls.push(name)
+      return name === 'gh' ? '/bin/gh' : null
+    }
+    assert.equal(await resolveSmokeCli({}, '.', false, probe, find, os), null)
+    assert.deepEqual(calls, ['copilot'])
+    assert.equal((await resolveSmokeCli({}, '.', true, probe, find, os))?.kind, 'gh-wrapped')
+    assert.deepEqual(calls.slice(1), ['copilot', 'gh', 'copilot -- --version'])
+  }
+  for (const fails of [true, false]) {
+    const cli = await resolveSmokeCli({}, '.', false, async () => {
+      if (fails) throw new Error('private version error')
+      return { stdout: '', stderr: '' }
+    }, async () => '/bin/copilot', 'linux')
+    assert.equal(cli, null)
+  }
+})
+
+test('CLI smoke fails on profile cleanup errors and keeps the original failure', async () => {
+  const cleanup = async (root: string) => {
+    await rm(root, { recursive: true, force: true })
+    throw new Error('private cleanup path')
+  }
+  await assert.rejects(inSmokeWorkspace(async () => true, cleanup), /profile cleanup failed/)
+  await assert.rejects(inSmokeWorkspace(async () => { throw new Error('first') }, cleanup), /first/)
+  assert.equal(describeFailure(new Error('private path')), 'Check failed.')
+})
+
+test('CLI smoke includes live Windows descendants and ignores children older than their parent', () => {
+  const rows = new Map([
+    [1, [{ pid: 10, created: 5n }]],
+    [10, [{ pid: 11, created: 6n }, { pid: 12, created: 1n }]],
+    [11, [{ pid: 13, created: 7n }]],
+  ])
+  assert.deepEqual(windowsTerminalTree(10, rows), new Set([10, 11, 13]))
+  assert.deepEqual(windowsTerminalTree(2, rows), new Set())
+})
+
+test('CLI smoke checks the prompt, OS process, exit notification, descendants and bounded shutdown separately', async () => {
+  const check = async (mode: string) => {
+    let snapshots = 0
+    let live = true
+    const stuck = new Promise<void>(() => {})
+    const session = Object.assign(new EventEmitter(), {
+      processId: 123 as number | null,
+      idleCopilotPrompt: mode === 'no prompt' ? null : 'empty' as const,
+      async start() {
+        if (mode === 'start failed') throw new Error('private startup details')
+        if (mode === 'pending') return stuck
+        if (mode === 'early') session.emit('exit', { expected: false, exitCode: 9 })
+      },
+      cancelStart() { live = false },
+      async stop() {
+        if (mode === 'stop failed') throw new Error('private shutdown details')
+        if (mode === 'pending' || mode === 'hung') return stuck
+        live = false
+        this.processId = null
+        if (mode !== 'silent') session.emit('exit', { expected: mode !== 'unexpected', exitCode: 1 })
+      },
+    })
+    await checkTerminal(session, true, {
+      launchMs: 50, promptMs: 0, redrawMs: mode === 'lost' ? 0 : 500, stopMs: 50,
+      snapshot: async pid => {
+        snapshots++
+        if (mode === 'died after prompt') live = false
+        if (snapshots === 1 && ['repaint', 'lost', 'interrupted', 'new child', 'old child'].includes(mode)) {
+          session.idleCopilotPrompt = null
+          if (mode === 'interrupted') live = false
+          else if (mode !== 'lost') setImmediate(() => { session.idleCopilotPrompt = 'empty' })
+        }
+        if (snapshots === 2) return new Set([pid, 789])
+        return mode === 'unknown tree' ? new Set() : new Set([pid, 456])
+      },
+      running: pid => live || pid === 456 && ['survivor', 'old child'].includes(mode) || pid === 789 && mode === 'new child',
+    })
+    assert.equal(snapshots, mode === 'repaint' ? 2 : 1)
+  }
+  await check('normal')
+  await check('repaint') // The first prompt met the deadline with no budget left.
+  await assert.rejects(check('lost'), /Lost the idle/)
+  await assert.rejects(check('interrupted'), /exited before shutdown/)
+  await assert.rejects(check('new child'), /remained/)
+  await assert.rejects(check('old child'), /remained/)
+  await assert.rejects(check('start failed'), { message: 'CLI startup failed.' })
+  await assert.rejects(check('stop failed'), { message: 'CLI shutdown failed.' })
+  await assert.rejects(check('early'), /exited during startup/)
+  await assert.rejects(check('pending'), /startup timed out/)
+  await assert.rejects(check('no prompt'), /No idle/)
+  await assert.rejects(check('died after prompt'), /exited before shutdown/)
+  await assert.rejects(check('unknown tree'), /process tree/)
+  await assert.rejects(check('hung'), /shutdown timed out/)
+  await assert.rejects(check('silent'), /not confirmed/)
+  await assert.rejects(check('unexpected'), /not confirmed/)
+  await assert.rejects(check('survivor'), /remained/)
+})
+
+test('CLI smoke scripts report missing CLIs, reject unknown options and catch an early exit in a real PTY', async () => {
+  await withHome(async home => {
+    const env = await logFixture(home)
+    const bin = join(home, 'bin')
+    const temp = join(home, 'temp')
+    await mkdir(temp)
+    Object.assign(env, { TEMP: temp, TMP: temp, TMPDIR: temp, PRIVATE_VALUE: 'test-only' })
+    const runScript = async (script: string, args: string[], code: number, path: string) => {
+      const file = fileURLToPath(new URL('../../scripts/' + script + '.js', import.meta.url))
+      const result = await new Promise<string>((resolve, reject) => {
+        execFile(process.execPath, [file, ...args], { env: { ...env, PATH: path }, cwd: home, windowsHide: true, timeout: 75_000 },
+          (error, stdout, stderr) => {
+            if ((error?.code ?? 0) !== code) return reject(new Error('Unexpected smoke exit ' + (error?.code ?? 0)))
+            resolve(stdout + stderr)
+          })
+      })
+      assert.ok(!result.includes(home) && !result.includes('private-output'))
+      assert.deepEqual((await readdir(temp)).filter(name => name.startsWith('desktop-smoke-')), [])
+      return result
+    }
+    assert.match(await runScript('smoke', [], 0, home), /Skipped/)
+    assert.match(await runScript('smoke', ['--', '--require-cli'], 1, home), /directly installed/)
+    for (const args of [['--wrong'], ['--require-cli', '--require-cli']]) {
+      assert.match(await runScript('smoke', args, 1, home), /Usage/)
+    }
+    const source = `
+      if (process.env.PRIVATE_VALUE || process.env.COPILOT_OFFLINE !== 'true') process.exit(2)
+      if (process.argv.includes('--version')) console.log('1.0.129')
+      else {
+        console.log('private-output')
+        process.exit(9)
+      }
+    `
+    if (process.platform === 'win32') await writeFile(join(bin, 'node_modules', '@github', 'copilot', 'index.mjs'), source)
+    else await writeFile(join(bin, 'copilot'), '#!/usr/bin/env node\n' + source)
+    const path = [bin, dirname(process.execPath)].join(delimiter)
+    assert.match(await runScript('cli-smoke', [], 0, path), /Direct CLI available/)
+    const early = /CLI exited (?:during startup|before shutdown)/
+    assert.match(await runScript('smoke', [], 1, path), early)
+    assert.match(await runScript('smoke', ['--require-cli'], 1, path), early)
+  })
+})
+
 test('live logs honor tail counts and pending prompts across restart, then use the stopped log file', async () => {
   await withHome(async home => {
     const env = await logFixture(home)
@@ -220,6 +402,10 @@ test('live logs honor tail counts and pending prompts across restart, then use t
     const checkLive = async () => {
       const saved = await readDaemonState(paths)
       assert.ok(saved?.processId)
+      const status = JSON.parse(await command('status', '--json'))
+      assert.equal(status.status, 'running')
+      assert.equal(status.processId, saved.processId)
+      assert.equal(status.pid, saved.pid)
       const deadline = Date.now() + 15_000
       // The daemon can report 'running' before the child writes its prompt.
       while ((await sendControl(saved, '/logs?tail=1')).logs?.[0] !== 'waiting for input') {
@@ -254,6 +440,7 @@ test('live logs honor tail counts and pending prompts across restart, then use t
       await command('stop')
     }
     assert.equal(await readDaemonState(paths), null)
+    assert.deepEqual(JSON.parse(await command('status', '--json')), { status: 'stopped' })
     await writeFile(paths.logPath, 'old\n' + 'saved\n'.repeat(9999) + 'last\n')
     const stopped = await logs('--tail', '10000')
     assert.equal(stopped.length, 10000)

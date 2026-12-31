@@ -1,46 +1,31 @@
-// Best-effort live smoke test. Unlike the sibling DeepSeek Harness Desktop
-// project (which pins and installs its runtime as an npm dependency, so its
-// smoke test always has a real binary to launch), the `copilot` CLI is an
-// external tool this project does not/cannot vendor. When it is not
-// installed, this script logs that and exits 0 rather than failing;
-// when it IS installed (e.g. on a developer machine with `copilot` on PATH),
-// it resolves the binary and spawns a real, very short-lived pty session to
-// confirm the resolution + pty-spawn path actually works end to end.
-import { resolveCopilotBinary } from '../src/main/resolve-copilot.js'
+// The release check verifies a short launch. The opt-in check waits for the interactive prompt.
 import { spawnNodePty } from '../src/main/node-pty-backend.js'
 import { PtySession } from '../src/main/pty-session.js'
+import { withCopilotPathAdditions } from '../src/main/resolve-copilot.js'
+import { checkTerminal, describeFailure, SmokeFailure, inSmokeWorkspace, requireCli, resolveSmokeCli } from './smoke-checks.js'
 
-async function main(): Promise<void> {
-  console.log('[smoke] Resolving the copilot CLI...')
-  const resolution = await resolveCopilotBinary()
-  if (resolution.version === null) {
-    console.log('[smoke] copilot CLI not found; skipping the live smoke test.')
-    console.log(resolution.error ?? '')
-    return
-  }
-  console.log(`[smoke] Resolved ${resolution.kind} ${resolution.command} version ${resolution.version ?? 'unknown'}`)
-
-  const session = new PtySession({
-    file: resolution.command,
-    // Launch the real interactive surface, rather than the very short-lived
-    // `--version` command. On Windows ConPTY, an immediately exiting child can
-    // race node-pty's console-list helper and produce a misleading
-    // `AttachConsole failed` diagnostic even though spawning succeeded.
-    args: [...resolution.prefixArgs],
-    cwd: process.cwd(),
-    spawnPty: spawnNodePty,
+async function main(): Promise<string> {
+  const strict = requireCli(process.argv.slice(2))
+  return inSmokeWorkspace(async (env, cwd) => {
+    // PtySession merges process.env into its spawn options. Only change it in this disposable script.
+    for (const key of Object.keys(process.env)) delete process.env[key]
+    Object.assign(process.env, env)
+    const cli = await resolveSmokeCli(env, cwd, !strict)
+    if (!cli) {
+      if (strict) throw new SmokeFailure('A directly installed, usable Copilot CLI is required.')
+      return 'Skipped. Copilot CLI not found or unusable.'
+    }
+    const session = new PtySession({
+      file: cli.command, args: strict ? [...cli.prefixArgs, '--no-auto-update'] : [...cli.prefixArgs],
+      cwd, env: withCopilotPathAdditions(env, cli.pathAdditions), spawnPty: spawnNodePty,
+      screenCli: 'copilot', cols: 120, rows: 40,
+    })
+    await checkTerminal(session, strict)
+    return cli.kind + (strict ? ' CLI reached an idle prompt and stopped.' : ' CLI started and stopped. Prompt was not checked.')
   })
-  await session.start()
-  await new Promise((resolve) => setTimeout(resolve, 2_000))
-  await session.stop()
-  console.log('[smoke] copilot pty session spawned and stopped cleanly.')
-  console.log(session.recentOutput.join('\n'))
 }
 
 main().then(
-  () => process.exit(0),
-  (error: unknown) => {
-    console.error('[smoke] failed:', error)
-    process.exit(1)
-  },
+  result => { console.log('[smoke]', result); process.exit(0) },
+  (error: unknown) => { console.error('[smoke]', describeFailure(error)); process.exit(1) },
 )

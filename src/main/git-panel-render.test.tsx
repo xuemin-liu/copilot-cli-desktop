@@ -7,11 +7,11 @@ import { GitNotesBar, GitNotesLimit, mergeNoteThreads } from '../renderer/compon
 import { GitNotesOverviewView } from '../renderer/components/GitNotesOverview.js'
 import type { GitNotesOverview as GitNotesOverviewData } from './git-notes-review.js'
 import { CommentRecovery, GitDiffView, createCommentDraft, createNoteDrafts, diffChangeSignature, diffCommentKey, diffLineKind, noteRows, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
-import { GitMarkedBar, GitNotesNotice, GitPanel, RepoRow, acquireGitProjectSubscription, applyGitNoteAskOutcome, applyGitNotesRequestOutcome, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
+import { GitMarkedBar, GitNotesNotice, GitPanel, RepoRow, acquireGitProjectSubscription, applyGitNoteAskOutcome, applyGitNotesRequestOutcome, canDiscard, draftOf, gitNotesAccess, pastedResolve, pickRepo, sessionWorktreeRepo, wslResolveOffered } from '../renderer/components/GitPanel.js'
 import { GitRepoOverview, groupOverviewRepos, overviewBranchLabel, overviewStatus } from '../renderer/components/GitRepoOverview.js'
 import { UnsentText } from '../renderer/components/UnsentInput.js'
 import type { GitMarkedBarProps, GitPanelIpcClient } from '../renderer/components/GitPanel.js'
-import { deliverBrowserPrompt } from '../renderer/components/BrowserPanel.js'
+import { deliverBrowserPrompt, screenshotNotice, screenshotTitle } from '../renderer/components/BrowserPanel.js'
 import { markedEntries, nextMarks } from '../renderer/git-marks.js'
 import { GitCommitBox, commitBlocker } from '../renderer/components/GitCommitBox.js'
 import type { AmendState } from '../renderer/components/GitCommitBox.js'
@@ -21,7 +21,7 @@ import type { GitResolveBarProps } from '../renderer/components/GitResolveBar.js
 import { GitSyncBar, pullBlocker, pushBlocker } from '../renderer/components/GitSyncBar.js'
 import type { GitSyncBarProps } from '../renderer/components/GitSyncBar.js'
 import { GitBranchList, upstreamLabel } from '../renderer/components/GitBranchList.js'
-import { CacheRecoveryResult, GitWorktreeList, StorageReport, removeBlocker, worktreeFlags } from '../renderer/components/GitWorktreeList.js'
+import { CacheRecoveryResult, GitWorktreeList, StorageReport, canInspect, removeBlocker, worktreeFlags } from '../renderer/components/GitWorktreeList.js'
 import type { GitBranchListProps } from '../renderer/components/GitBranchList.js'
 import { GIT_PANEL_MIN_WIDTH, ProjectDock, SESSION_MIN_WIDTH, dockLayout } from '../renderer/components/ProjectDock.js'
 import type { GitBranchView, GitDiffView as GitDiff, GitProjectView, GitRepoSummary, GitWorktreeView } from './git-types.js'
@@ -608,6 +608,40 @@ test('Remove is offered only for a merged, unlocked, unused worktree that is not
   assert.doesNotMatch(renderToStaticMarkup(<GitWorktreeList worktrees={[main, base]} error={null} sessions={sessions} />), /git-worktree-remove/, 'without a handler nothing is offered')
 })
 
+test('a Linux worktree nobody uses offers a read-only storage report, by exact path and the host’s list of users', () => {
+  const linux = { origin: 'existing' as const, distribution: 'Ubuntu', sessions: [] as string[], blocked: null }
+  const row: GitWorktreeView = { path: '/home/A/wt', branch: 'wt', head: 'a'.repeat(40), bare: false, detached: false,
+    locked: null, prunable: null, main: false, current: false, merged: null, linux }
+  const offered = (item: GitWorktreeView, sessions: Array<{ title: string; path: string }> = []) => {
+    const html = renderToStaticMarkup(<GitWorktreeList storage={{ profileId: 'profile', repoId: 'repo-1' }} worktrees={[item]}
+      error={null} sessions={sessions} onRefresh={() => assert.fail()} />)
+    assert.equal(/Inspect storage/.test(html), canInspect(item, sessions))
+    return canInspect(item, sessions)
+  }
+  assert.equal(offered(row), true)
+  // Linux names differ by case, so a session in another folder hides nothing.
+  assert.equal(offered(row, [{ title: 'Other case', path: '/home/a/wt' }]), true)
+  assert.equal(offered(row, [{ title: 'Here', path: row.path }]), false)
+  // A session of another workspace or a saved tab, which only the host knows.
+  assert.equal(offered({ ...row, linux: { ...linux, sessions: ['Saved'] } }), false)
+  for (const change of [{ main: true }, { current: true }, { head: null }, { locked: 'locked' }, { prunable: 'gone' }, { bare: true }]) {
+    assert.equal(offered({ ...row, ...change }), false)
+  }
+  // On this computer a folder name matches in any case, as before.
+  const { linux: _linux, ...local } = { ...row, path: 'D:\\One\\wt' }
+  assert.equal(offered(local), true)
+  assert.equal(offered(local, [{ title: 'Busy', path: 'd:\\one\\WT' }]), false)
+  // Without a selected repository nothing is offered, in WSL either.
+  assert.doesNotMatch(renderToStaticMarkup(<GitWorktreeList worktrees={[row]} error={null} sessions={[]} />), /Inspect storage/)
+
+  const report = renderToStaticMarkup(<StorageReport report={{ incomplete: false, excluded: [],
+    readOnlyReason: 'Moving caches is unavailable in WSL. This report is read-only.',
+    candidates: [{ path: 'node_modules', kind: 'dependencies', bytes: 42, hardLinkedBytes: 0, skippedLinks: 0 }] }} />)
+  assert.match(report, /Moving caches is unavailable in WSL\. This report is read-only\./)
+  assert.match(report, /node_modules.*42 B/)
+  assert.doesNotMatch(report, /checkbox|Move selected/)
+})
+
 test('storage preview is independent of removal eligibility and distinguishes incomplete and shared data', () => {
   const row: GitWorktreeView = { path: '/wip', head: 'b'.repeat(40), branch: 'wip', detached: false, bare: false,
     locked: null, prunable: null, main: false, current: false, merged: false, eligibility: { kind: 'blocked', reason: 'Local changes' } }
@@ -1110,17 +1144,34 @@ test('deliverBrowserPrompt reports failure when no terminal accepts the prompt i
     error: 'Open or focus the session terminal in this window to attach browser context.',
   })
 
-  assert.match(JSON.stringify(deliverBrowserPrompt({ independent: true, textOnly: true, currentTarget: 'tab-wsl', tabId: 'tool:browser',
-    detail: { image: true }, done: '', attachImage: () => assert.fail('the Windows clipboard is not offered to a Linux CLI') })), /cannot be attached to a WSL session/)
-  assert.deepEqual(deliverBrowserPrompt({ independent: true, textOnly: true, currentTarget: 'tab-wsl', tabId: 'tool:browser',
+  // A Linux CLI reads the Windows clipboard itself, so a WSL session takes the same Alt+V as a host session.
+  const wslImages: string[] = []
+  assert.deepEqual(deliverBrowserPrompt({ independent: true, requestedTarget: 'tab-wsl', currentTarget: 'tab-wsl', tabId: 'tool:browser',
+    detail: { image: true }, done: 'Sent.', attachImage: dest => wslImages.push(dest) > 0,
+    insertText: () => assert.fail('an image is never pasted as text') }), { ok: true, notice: 'Sent.' })
+  assert.deepEqual(wslImages, ['tab-wsl'])
+  assert.deepEqual(deliverBrowserPrompt({ independent: true, currentTarget: 'tab-wsl', tabId: 'tool:browser',
     detail: { text: 'ok' }, done: 'Added.', insertText: dest => dest === 'tab-wsl' }), { ok: true, notice: 'Added.' })
+  assert.match(JSON.stringify(deliverBrowserPrompt({ independent: true, requestedTarget: 'tab-wsl', currentTarget: 'tab-windows', tabId: 'tool:browser',
+    detail: { image: true }, done: '', attachImage: () => assert.fail('another session got the WSL screenshot') })), /session in front changed/)
+
+  const host = { wsl: false, antigravity: false }, linux = { wsl: true, antigravity: false }, agy = { wsl: true, antigravity: true }
+  assert.equal(screenshotNotice(host, false), 'Screenshot placed on the clipboard and attached with Alt+V. Review the prompt, then press Enter.')
+  assert.match(screenshotNotice(host, true), /attached with Alt\+V \(form fields, .* are masked\)\. Review/)
+  // Desktop cannot see the Linux prompt: it reports what it sent, and asks the person to wait for the image.
+  assert.equal(screenshotNotice(linux, false), 'Screenshot placed on the Windows clipboard and Alt+V sent. Wait until the image appears in the prompt, then press Enter.')
+  assert.match(screenshotNotice(linux, true), /Alt\+V sent \(form fields, .* are masked\)\. Wait until/)
+  assert.doesNotMatch(screenshotNotice(linux, true) + screenshotTitle(linux), /attached|wl-clipboard/)
+  assert.match(screenshotNotice(agy, false), /press Enter\. Antigravity asks for wl-clipboard in the distribution/)
+  assert.match(screenshotTitle(agy), /reads it from the Windows clipboard\. Antigravity asks for wl-clipboard/)
+  assert.doesNotMatch(screenshotTitle(host) + screenshotNotice({ wsl: false, antigravity: true }, false), /Windows clipboard|wl-clipboard/)
 
   const late = (currentTarget: string | null) => deliverBrowserPrompt({ independent: true, requestedTarget: 'tab-windows', currentTarget,
     tabId: 'tool:browser', detail: { image: true }, done: 'Attached.', attachImage: dest => dest === 'tab-windows' || assert.fail('another session got the image') })
   assert.match(JSON.stringify(late('tab-wsl')), /session in front changed/)
   assert.deepEqual(late('tab-windows'), { ok: true, notice: 'Attached.' })
   const latePick = (currentTarget: string) => deliverBrowserPrompt({ independent: true, requestedTarget: 'tab-windows', currentTarget,
-    textOnly: currentTarget === 'tab-wsl', tabId: 'tool:browser', detail: { text: '[Browser element]' }, done: 'Added.',
+    tabId: 'tool:browser', detail: { text: '[Browser element]' }, done: 'Added.',
     insertText: dest => dest === 'tab-windows' || assert.fail('another session got the element') })
   assert.match(JSON.stringify(latePick('tab-wsl')), /session in front changed/)
   assert.deepEqual(latePick('tab-windows'), { ok: true, notice: 'Added.' })
@@ -1583,4 +1634,31 @@ test('a redacted conversation stays inline with follow-up and retry while code a
   assert.match(html, /<button type="button" title="Ask a follow-up question about this line">Ask follow-up/)
   assert.match(html, /class="git-diff-note-retry" title="Retry this question/)
   assert.match(html, /disabled="" title="Code withheld">Regenerate/)
+})
+
+test('a Git tab asks a session for notes by the same rule docked and in its own window, on this computer and in WSL', () => {
+  // What a popped-out Git tab of a WSL workspace gets from main: a Linux session that can write notes.
+  assert.deepEqual(gitNotesAccess({ gitNotesReady: true }, 'Open a session in this workspace first'), { ready: true, unavailable: undefined })
+  assert.deepEqual(gitNotesAccess(null, 'Open a session in this workspace first'), { ready: false, unavailable: 'Open a session in this workspace first' })
+  assert.deepEqual(gitNotesAccess(null), { ready: false, unavailable: 'Open or resume a session in this workspace first.' })
+  assert.match(gitNotesAccess({ gitNotesReady: false })!.unavailable!, /cannot write Git notes/)
+  const codex = gitNotesAccess({ gitNotesReady: false, gitNotesRefused: true })
+  assert.equal(codex.ready, false)
+  assert.match(codex.unavailable!, /Codex did not accept/)
+  for (const answer of [gitNotesAccess(null), gitNotesAccess({ gitNotesReady: false }), codex]) assert.doesNotMatch(answer.unavailable!, /Return this tab/)
+})
+
+test('a WSL workspace offers the resolve request to Linux Copilot only, as a paste, and a cancelled confirmation is no error', () => {
+  assert.equal(wslResolveOffered(true, { taskBlocker: null }), true)
+  assert.equal(wslResolveOffered(true, { taskBlocker: null, manualOnly: false }), true)
+  assert.equal(wslResolveOffered(true, { taskBlocker: null, manualOnly: true }), false, 'Claude Code, Codex and Antigravity')
+  assert.equal(wslResolveOffered(true, { taskBlocker: 'This session is read-only.' }), false)
+  assert.equal(wslResolveOffered(false, { taskBlocker: null }), false)
+  assert.equal(wslResolveOffered(true, null), false)
+
+  assert.deepEqual(pastedResolve(true, true), { result: 'pasted', message: 'Review the request before sending.' })
+  assert.deepEqual(pastedResolve(undefined, false), { result: 'pasted', message: 'Review the request before sending.' })
+  // The tab's own window asks first. Cancel there is the person's choice.
+  assert.deepEqual(pastedResolve(false, true), { result: 'cancelled' })
+  assert.deepEqual(pastedResolve(false, false), { result: 'refused', message: 'The session could not receive the prompt.' })
 })

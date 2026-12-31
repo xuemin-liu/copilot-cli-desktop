@@ -9,6 +9,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { requireEnabledCli } from './main-cli-policy.js'
 import type { WslRuleLaunch } from './wsl-session.js'
 import type { WslClient } from './wsl-client.js'
 import {
@@ -140,7 +141,7 @@ export function assertWorkspaceListed(profile: WorkspaceProfile): void {
  * tools are open in it, or a Git change is running in its Linux folder. Making room is then the person's choice (Remove
  * workspace), not a side effect of adding one.
  */
-function workspacesInUse(): Set<string> {
+export function workspacesInUse(): Set<string> {
   return new Set([
     ...tabsState.tabs.map((tab) => tab.workspaceProfileId), ...startingWorkspaceSessions.keys(),
     ...desktopConfig.profiles.filter((profile) => profile.tabs.length > 0 || (profile.wsl && wsl.busy(profile.id))).map((profile) => profile.id),
@@ -316,7 +317,9 @@ export async function startWslWorktreeSession(event: IpcMainInvokeEvent, source:
   // Both are spent: the session is told its folder, and takes no other worktree choice.
   const { worktree: _made, worktreePath, ...rest } = choices
   return wslWorktreeSession(source, title, worktreePath === undefined ? { purpose: 'session' } : { path: worktreePath }, {
-    check: () => assertMainWindowSender(event), derive: profile => profile, options: () => ({ ...dialogChoices(rest), ...(files ? { wslFiles: files } : {}) }),
+    check: () => { assertMainWindowSender(event); requireEnabledCli(choices.cli) },
+    derive: profile => profile,
+    options: () => ({ ...dialogChoices(rest), nameFromHistory: !title, ...(files ? { wslFiles: files } : {}) }),
   })
 }
 

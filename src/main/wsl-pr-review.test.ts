@@ -14,6 +14,11 @@ const valid = (value: unknown) => validWslPr(value as WslPrAction, post => !!pos
 
 test('WSL reviews require an exact PR identity and full commit hashes, never a ref or fetch argument', () => {
   assert.ok(valid(start))
+  const reviewerOverrides = [{ cli: 'codex', reasoningEffort: 'high' }]
+  assert.ok(valid({ ...start, reviewerOverrides }))
+  assert.ok(!valid({ ...start, reviewerOverrides: [{ cli: 'codex', model: ' spaced ' }] }))
+  assert.ok(!valid({ ...start, reviewerOverrides: [{ cli: 'codex', id: 'x' }] }))
+  assert.ok(!valid({ action: 'status', reviewerOverrides }))
   assert.equal(wslPull(pr)?.repository, 'https://github.com/org/repo')
   assert.equal(wslPull('http://local:3000/a/b/pulls/2')?.repository, 'http://local:3000/a/b')
   assert.equal(wslPull('https://gitlab.com/group/team/repo/-/merge_requests/6')?.repository, 'https://gitlab.com/group/team/repo')

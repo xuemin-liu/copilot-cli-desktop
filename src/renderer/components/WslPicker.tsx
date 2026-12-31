@@ -24,17 +24,29 @@ export function wslDiscardHint(path: string, home: Omit<PickerHome, 'guid'> | nu
   return null
 }
 
+/**
+ * The folder that becomes the workspace: the picked folder itself, or for a clone the new folder inside it.
+ * Discard depends on that folder, not on the parent a clone is made in.
+ */
+export function pickedWorkspace(path: string, cloneName?: string): string {
+  if (cloneName === undefined || !path.startsWith('/')) return path
+  const parent = trimLinuxPath(path)
+  return (parent === '/' ? '' : parent) + '/' + cloneName
+}
+
 interface PickerFailure {
   message: string
   // No target means distribution discovery failed. A null folder means the Linux home directory.
   target?: { distro: WslDistribution; folder: string | null }
 }
 
-export function WslPicker({ disabled, distro, path, change }: {
+export function WslPicker({ disabled, distro, path, change, cloneName }: {
   disabled: boolean
   distro: WslDistribution | undefined
   path: string
   change(distro: WslDistribution | undefined, path: string): void
+  /** Set when the folder is the parent of a new clone: the name of the folder that the clone creates in it. */
+  cloneName?: string
 }) {
   const [distros, setDistros] = useState<WslDistribution[] | null>(null)
   const [listing, setListing] = useState<WslDirectory | null>(null)
@@ -96,7 +108,7 @@ export function WslPicker({ disabled, distro, path, change }: {
   }
 
   const folder = trimLinuxPath(path)
-  const hint = distro && path ? wslDiscardHint(path, home?.guid === distro.guid ? home : null) : null
+  const hint = distro && path ? wslDiscardHint(pickedWorkspace(path, cloneName), home?.guid === distro.guid ? home : null) : null
 
   return <div className="wsl-picker">
     <label htmlFor="wsl-distro">Linux distribution</label>
@@ -107,7 +119,7 @@ export function WslPicker({ disabled, distro, path, change }: {
     </select>
     {distro && <>
       <WslTools key={distro.guid + ':' + distro.name} distro={distro} disabled={disabled || busy} />
-      <label htmlFor="wsl-folder">Linux folder</label>
+      <label htmlFor="wsl-folder">{cloneName === undefined ? 'Linux folder' : 'Linux parent folder'}</label>
       <div className="wsl-path">
         <button type="button" aria-label="Home folder" title="Home folder" disabled={disabled || busy} onClick={() => void browse(distro, null)}><House size={16} /></button>
         <button type="button" aria-label="Parent folder" title="Parent folder" disabled={disabled || busy || !folder || folder === '/'}

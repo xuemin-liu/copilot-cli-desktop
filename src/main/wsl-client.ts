@@ -12,7 +12,7 @@ import { checkoutBudget } from './wsl-checkout.js'
 import { normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
 import { linuxFoldersOverlap } from './wsl-worktree-workspace.js'
 import { validLinuxRoot, WSL_RECOVERY, type WslLocation } from './wsl-location.js'
-import { MAX_LINUX_REVIEW_STEPS, MAX_TOOL_REPLY, MAX_WSL_SESSION_WORKTREES, WSL_WORKTREE_PARTIAL, encodeFrame, FrameReader, linuxMeetingBudget, trustActions, validSessionWorktrees, wslGitCommands, wslGitWrites, wslTurnReads, type TrustAction, type WslRelayResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
+import { MAX_LINUX_REVIEW_STEPS, MAX_TOOL_REPLY, MAX_WSL_SESSION_WORKTREES, WSL_CLONE_PHASES, WSL_WORKTREE_PARTIAL, encodeFrame, FrameReader, linuxMeetingBudget, trustActions, validSessionWorktrees, wslGitCommands, wslGitWrites, wslTurnReads, type TrustAction, type WslClonePhase, type WslRelayResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
 
 // Report the actual runtime before the host writes the bundle. In particular, let stdout drain
 // normally on old Node versions. Only the installed app's bytes may reach the module loader.
@@ -49,21 +49,28 @@ export class WslReadTimeout extends Error {}
 /** The worker answered reviewer-close after awaiting its pending turn. Transport errors lack this proof. */
 export class WslReviewerCleanupError extends Error {}
 
+/** Linux answered a clone with an error, which it only does before it creates the folder. A lost connection lacks this proof. */
+export class WslCloneRefusal extends Error {}
+
 const READ_OPS: ReadonlySet<WslRequest['op']> = new Set([
   'desktop-current', 'prompt-status', 'git-question-readiness', 'packs', 'plugins', 'browse', 'profile-check',
   'list', 'open', 'read', 'file-proof', 'file-worktree', 'file-asset', 'quote-source', 'reveal-size',
-  'clis', 'limits', 'session-title', 'session-folder', 'connect', 'session-export', 'transfer-ready', 'session-name', 'conversation-view',
+  'clis', 'limits', 'session-title', 'session-summary', 'session-folder', 'connect', 'session-export', 'transfer-ready', 'session-name', 'conversation-view',
   'switch-read', 'fan-out-base', 'fan-out-inspect',
   'worktrees', 'worktree-prepare', 'worktree-evidence', 'worktree-preview', 'session-worktrees',
   'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'workflow-pull-check',
   'rule-worktree', 'issue-checkout', 'workflow-read', 'workflow-observe', 'workflow-checkout',
   'terminal-pr-origin', 'terminal-pr-list', 'terminal-pr-detail', 'terminal-pr-cancel',
 ])
-const READ_GIT = new Set([...wslTurnReads, 'status', 'diff', 'notes-diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'commit-notes-diff', 'head-commit', 'branches', 'worktrees', 'rescan'])
+const READ_GIT = new Set([...wslTurnReads, 'status', 'diff', 'notes-diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'commit-notes-diff', 'head-commit', 'branches', 'worktrees', 'rescan',
+  'worktree-storage', 'worktree-storage-cancel'])
+/** These end something the panel no longer waits for. They are dropped without a subscription and carry no session list. */
+const GIT_ENDINGS = new Set(['close', 'cancel', 'worktree-storage-cancel'])
 
 /** These reads must neither start a distribution nor extend an otherwise idle connection. */
 function passiveFileRead(request: WslRequest): boolean {
-  return request.op === 'conversation-view' || request.op === 'file-worktree' || request.op === 'file-asset' || (request.op === 'read' && request.poll === true)
+  return (request.op === 'session-title' && request.automaticProject !== undefined) || request.op === 'session-summary'
+    || request.op === 'conversation-view' || request.op === 'file-worktree' || request.op === 'file-asset' || (request.op === 'read' && request.poll === true)
 }
 
 // Room for timed-out reads whose answers may still arrive. Past it, the channel is closed as before.
@@ -193,6 +200,8 @@ interface ClientOptions {
   relay?: WslRelayEndpoint
   notify?(sender: number, event: 'changed' | 'progress' | 'disconnected', value: unknown): void
   disconnected?(): void
+  /** A `clone` connection only: what Linux reports while its one clone runs. */
+  cloneProgress?(phase: WslClonePhase, percent?: number): void
   /**
    * A workspace's channel only: the worktrees its sessions run in now, each confirmed by the host. The worker is told
    * before a Git request whenever they changed, and Git approvals may name exactly these folders outside the root.
@@ -229,7 +238,7 @@ export class WslClient {
 
   /** Only idle, replaceable picker, workspace and worktree connections may be retired on a path change. */
   get usingTools(): boolean {
-    return !!this.cancelStart || !!this.options.relay || ['reviewer', 'attachments', 'migration'].includes(this.profileId)
+    return !!this.cancelStart || !!this.options.relay || ['reviewer', 'attachments', 'migration', 'clone'].includes(this.profileId)
       || !!(this.pending.size || this.subscriptions.size || this.discoveries.size || this.liveSessions.size)
   }
 
@@ -422,6 +431,17 @@ export class WslClient {
       }
       return
     }
+    if (event === 'clone-progress') {
+      // Never a response: an event that reached the lookup below would settle the clone with no result.
+      const clone = typeof id === 'number' ? this.pending.get(id) : undefined
+      const { phase, percent } = message
+      if (this.profileId !== 'clone' || clone?.request.op !== 'clone' || !(WSL_CLONE_PHASES as readonly unknown[]).includes(phase)
+        || (percent !== undefined && (typeof percent !== 'number' || !Number.isInteger(percent) || percent < 0 || percent > 100))) {
+        throw new Error('Invalid WSL clone progress.')
+      }
+      this.options.cloneProgress?.(phase as WslClonePhase, percent as number | undefined)
+      return
+    }
     const pending = typeof id === 'number' ? this.pending.get(id) : undefined
     if (!pending) {
       // The late answer to a read that already timed out. A second copy is not expected and closes the channel.
@@ -436,7 +456,8 @@ export class WslClient {
       pending.reject(validCheckoutDiagnostic(message.checkoutFailure)
         ? new CheckoutFailure(message.checkoutFailure) : new Error('Invalid WSL checkout response.'))
     } else if (typeof error === 'string') {
-      pending.reject(pending.request.op === 'reviewer-close' ? new WslReviewerCleanupError(error) : new Error(error))
+      pending.reject(pending.request.op === 'reviewer-close' ? new WslReviewerCleanupError(error)
+        : pending.request.op === 'clone' ? new WslCloneRefusal(error) : new Error(error))
     } else {
       if (pending.request.op === 'git') this.rememberRepositories(result)
       if (pending.request.op === 'read' && result && typeof result === 'object' && 'bytes' in result && typeof result.bytes === 'string') {
@@ -608,9 +629,13 @@ export class WslClient {
       : request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000
       : request.op === 'tier-run' || request.op === 'tier-prepare' || request.op === 'reviewer-turn' || request.op === 'reviewer-open' ? 660_000
       : request.op === 'usage' || request.op === 'session-name' || request.op === 'conversation-view' ? 3000 : request.op === 'quota' ? 25_000
+      // The close dialog gives up after the same 30 seconds.
+      : request.op === 'session-summary' ? 30_000
       // Linux stops the CLI itself after LIMIT_CHECK_MS, and can first need a while to find it.
       : request.op === 'limits' ? LIMIT_CHECK_MS + 20_000
       : request.op === 'change-plugin' ? 240_000
+      // Git stops a download after 30 minutes or 5 without progress. The checkout and the checks around it follow.
+      : request.op === 'clone' ? 60 * 60_000 : request.op === 'clone-cancel' ? 20_000
       : request.op === 'change-pack' || request.op === 'plugins' || request.op === 'switch-create' || request.op === 'side-fork' || request.op === 'antigravity-fork' ? 180_000
       : writing ? 660_000 : 90_000)
   }
@@ -644,9 +669,13 @@ export class WslClient {
     check()
     if (this.stopped) throw this.stopped
     if ((this.profileId === 'migration') !== (request.op === 'profile-check')) throw new Error('Invalid WSL profile check.')
+    if ((this.profileId === 'clone') !== (request.op === 'clone' || request.op === 'clone-cancel')) throw new Error('Invalid WSL clone request.')
     const passive = passiveFileRead(request)
     if ((passive || request.op === 'usage' || request.op === 'quota' || request.op === 'session-name') && (!this.started || this.expired.size >= MAX_EXPIRED - 4)) throw this.disconnected()
     if (request.op === 'cli-version' && (!this.started || !this.liveSessions.size || this.expired.size >= MAX_EXPIRED - 4)) throw this.disconnected()
+    // A live session's limits are checked on a timer. Auto asks the same and may start the connection for it, so only
+    // the last expired slots are kept from it: a worker that stopped answering must not lose its channel to these checks.
+    if (request.op === 'limits' && this.expired.size >= MAX_EXPIRED - 4) throw this.disconnected()
     if (request.op === 'pull-publish' && !authorizePublish) throw new Error('Missing reviewer publication authorization.')
     if (request.op === 'worktree-cleanup' && !beforeSend) throw new Error('Missing worktree reservation.')
     const subscription = request.op === 'git' && request.args[0] === this.profileId
@@ -738,7 +767,7 @@ export class WslClient {
     if (!wslGitCommands.has(channel)) throw new Error('This Git operation is unavailable in WSL. Use the Linux terminal.')
     // A dropped channel leaves the panel subscribed to a client that no longer exists. Report the
     // shared marker so the panel reopens and shows the current state. Nothing is sent or replayed.
-    if ((channel === 'close' || channel === 'cancel') && !this.subscriptions.has(sender)) return
+    if (GIT_ENDINGS.has(channel) && !this.subscriptions.has(sender)) return
     if (channel !== 'open' && !this.subscriptions.has(sender)) throw new Error(GIT_SUBSCRIPTION_MISSING)
     if (channel === 'close' || channel === 'open' || channel === 'cancel') {
       for (const { request, confirmation } of this.pending.values()) {
@@ -753,7 +782,7 @@ export class WslClient {
     // JSON would turn an omitted optional argument (e.g. expected HEAD on initial commit) into null.
     while (args.length && args[args.length - 1] === undefined) args.pop()
     // Not awaited: the Git request must leave in this same turn, straight after the list, to keep its place among others.
-    if (channel !== 'close' && channel !== 'cancel') void this.syncSessionWorktrees().catch(() => {})
+    if (!GIT_ENDINGS.has(channel)) void this.syncSessionWorktrees().catch(() => {})
     try { return await this.call({ op: 'git', channel, sender, args }) }
     catch (error) {
       if (channel === 'open' && this.subscriptions.get(sender) === token) this.unsubscribe(sender)

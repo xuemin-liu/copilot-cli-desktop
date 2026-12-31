@@ -9,6 +9,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { CliDisabledError } from './session-cli.js'
 import { isWslShare } from './wsl-location.js'
 import { statSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -24,7 +25,6 @@ import type { PerCliConfig } from './agent-cli-settings.js'
 import {
   type ClosedDesktopSession,
   type CloseIntent,
-  recordDesktopSessionClose,
 } from './desktop-session-catalog.js'
 import { copilotSessionRoot } from './session-fork.js'
 import { storedSessionCwd } from './session-catalog.js'
@@ -66,7 +66,7 @@ import {
   unverifiedSwitchSources,
 } from './main-other-cli.js'
 import { desktopCatalogId } from './main-close-summary.js'
-import { editDesktopSessionArchive } from './main-session-catalog.js'
+import { archiveSessionClose } from './main-session-catalog.js'
 import { switchRecipients } from './main-agent-switch.js'
 import {
   dormantFolderReads,
@@ -403,6 +403,7 @@ export function startDormantTab(tabId: string): Promise<void> {
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
   if (shuttingDown() || tab?.status !== 'dormant' || tab.withholdAutoStart) return Promise.resolve()
   const waking = restartSessionTab(tabId).then(() => {}, (error) => {
+    if (error instanceof CliDisabledError) return
     void writeAppLog(`Could not start restored session ${tabId}: ${String(error)}`).catch(() => {})
     if (tabsState.tabs.find((tab) => tab.id === tabId)?.status !== 'dormant') return
     // Saved settings the installed CLI cannot apply stopped it before any process started: it stays Not running, with
@@ -422,9 +423,7 @@ export function startDormantTab(tabId: string): Promise<void> {
 // Closing a live process must still remove the tab in memory during recovery.
 export async function saveClosedSessionArchive(row: ClosedDesktopSession, tabId: string, intent?: CloseIntent): Promise<void> {
   await persistConfig(() => {
-    const archive = editDesktopSessionArchive()
-    recordDesktopSessionClose(archive, row, intent)
-    desktopConfig.sessionArchive = archive
+    desktopConfig.sessionArchive = archiveSessionClose(row, tabId, intent)
     setTabsState(closeTab(tabsState, tabId))
     writeProfileTabsIntoConfig()
   }, undefined, 'memory')

@@ -496,3 +496,26 @@ test('agent switch serializes Desktop worktree cleanup with a source close durin
     assert.equal((await h.request('desktop:get-state')).activeTabId, dest.tabId)
   })
 })
+
+test('disabled CLIs cannot create native forks or spend a switch turn from a stale preview', () =>
+  switchFixture(async (h, root, profile, clipboard) => {
+    const { capabilities } = configure(h, root)
+    h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+    const { codex, agy } = h.mockOtherCliSideChat()
+    let copies = 0
+    agy.copy = async () => { copies++; return SOURCE }
+    const open = async (cli: SessionCli) => (await h.request('desktop:create-tab', 'new', profile.id, cli, { cli })).activeTabId!
+    const claude = await open('claude')
+    const codexTab = await open('codex')
+    const antigravity = await open('antigravity')
+    const review = await previewSwitch(h, claude)
+    const turns = clipboard.ids.length
+    await h.requestSettings('desktop-settings:update-preferences', { disabledClis: ['codex', 'antigravity', 'claude'] })
+    await assert.rejects(startSwitch(h, review, 'codex'), /Codex CLI is disabled/)
+    for (const id of [claude, codexTab]) await assert.rejects(h.request('desktop:fork-side-chat', id, SOURCE, 'Copy'), /is disabled/)
+    await assert.rejects(h.request('desktop:fork-antigravity-tab', antigravity, SOURCE, 'Copy'), /is disabled/)
+    assert.equal(copies, 0)
+    assert.equal(clipboard.ids.length, turns)
+    assert.ok(!codex.calls.some(call => call.kind === 'fork'))
+    assert.equal(h.spawns.length, 3)
+  }))

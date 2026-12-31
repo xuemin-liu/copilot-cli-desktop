@@ -178,7 +178,12 @@ origin and interaction checks as for local sessions. Show the page for screensho
 on native Linux storage. The helper creates the report and images there and refuses to overwrite files.
 
 **Add to prompt** pastes page elements, console errors and recordings into the prompt of the session in front, without
-sending them. Screenshots cannot be attached in WSL. A shared recording can be read only by the CLI process whose prompt
+sending them. **Attach screenshot** works too: Desktop puts the masked page on the Windows clipboard and sends Alt+V, and
+the Linux CLI reads the image from that clipboard itself. Desktop cannot see whether it arrived, so wait until the image
+appears in the prompt before you press Enter. Copilot, Codex and Claude Code read it without extra software. Antigravity
+asks for `wl-clipboard` in the distribution. This needs WSL's Windows interop, which is on by default. Until you send the
+prompt or press Ctrl+C, Desktop treats it as a draft, also when no image appeared: **Attach files** and automatic sends
+wait. A shared recording can be read only by the CLI process whose prompt
 received it, also after its pages are closed. If the session restarts before you share it, add it again.
 
 Select **WSL · distribution** in the header for help. If disconnected, restart the session after updating Desktop.
@@ -314,7 +319,8 @@ sent: review the prompt, then press Enter.
 - **Attach screenshot** captures the selected page's viewport, masked exactly like an assistant screenshot
   (form controls, credential-marked elements, frames and canvases are covered), puts the PNG on the
   system clipboard, and attaches it with Copilot's Alt+V shortcut. The clipboard is replaced by the
-  image. The Page view must be showing and the window visible.
+  image. The Page view must be showing and the window visible. For a session in WSL the Linux CLI reads
+  the Windows clipboard after Alt+V: see [Native WSL workspaces](#native-wsl-workspaces).
 - **Add console errors** adds the page's console errors and warnings (or its latest messages when there are
   none) and failed requests (HTTP 400 and above, or a network error) as text. Entries are the
   filtered ones the browser already captured, limited to 25 console lines and 10 requests.

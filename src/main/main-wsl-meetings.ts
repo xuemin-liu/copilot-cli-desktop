@@ -9,6 +9,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { reviewerBlock } from './main-cli-policy.js'
 import { desktopSendVersionRefusal } from './workflow-capabilities.js'
 import { createHash } from 'node:crypto'
 import type { WslPromptRelay } from './wsl-desktop-send.js'
@@ -21,6 +22,8 @@ import {
   WslMeeting,
 } from './wsl-meeting.js'
 import { WslInvitation } from './wsl-meeting-invitation.js'
+import { wslCliInvitationPrompt } from './wsl-protocol.js'
+import { notesRequestChecks } from './session-task.js'
 import {
   askLocalSharing,
   LinuxReview,
@@ -51,6 +54,7 @@ import type {
 import { validLinuxPull } from './wsl-verdict.js'
 import {
   WslDelivery,
+  WSL_REVIEWER_NOTICE,
   wslPrStatus,
   wslPull,
 } from './wsl-pr-review.js'
@@ -70,7 +74,8 @@ import {
   emptyReviewerOverrideError,
   type ResolvedReviewer,
   resolveReviewerEntries,
-  workspaceReviewerList,
+  type ReviewerOverrides,
+  reviewStartList,
 } from './reviewer-settings.js'
 import { sessionCliLabel } from './session-cli.js'
 import type { TempReviewerGroup } from './pr-temp-reviewers.js'
@@ -137,10 +142,14 @@ import {
   promptHash,
 } from './main-followups.js'
 import { linuxChatRequest } from './main-review-launch.js'
-import { ownsSessionTerminal } from './main-session-windows.js'
+import {
+  keepUnsentInput,
+  ownsSessionTerminal,
+} from './main-session-windows.js'
 import { wslSessionClient } from './main-session-start.js'
 import { canControlSessionChat } from './main-side-chats.js'
 import {
+  otherCliInput,
   wslLocalConversations,
   wslReviewIntents,
 } from './main-session-names.js'
@@ -154,7 +163,13 @@ import {
 } from './main-desktop-sends.js'
 import { scheduledTabs } from './main-schedules.js'
 import { meetingTabTags } from './main-other-cli.js'
-import { hasActiveReservedTurn } from './main-git-notes.js'
+import {
+  gitNotesReadiness,
+  gitNotesRequests,
+  hasActiveReservedTurn,
+  promptRedrawn,
+  submitGitNotesRequest,
+} from './main-git-notes.js'
 import { deliveryGrants } from './main-meeting-delivery.js'
 import {
   localReviewMeeting,
@@ -219,15 +234,17 @@ export interface WslReviewPin {
 export interface MeetingRoster { reviewers: ResolvedReviewer[]; allowAll: boolean }
 
 /** Reading the configured group does not need a CLI or its model catalog. */
-export function meetingEntries(profile: WorkspaceProfile) {
-  const error = emptyReviewerOverrideError(profile)
+export function meetingEntries(profile: WorkspaceProfile, overrides?: ReviewerOverrides) {
+  const error = !overrides && emptyReviewerOverrideError(profile)
   if (error) return error
-  const { entries } = workspaceReviewerList(profile, desktopConfig.reviewerEntries)
+  const { entries } = reviewStartList(profile, desktopConfig.reviewerEntries, overrides)
+  const blocked = reviewerBlock(entries)
+  if (blocked) return blocked
   return entries.length ? entries : 'Choose at least one reviewer in Settings.'
 }
 
-export async function meetingRoster(profile: WorkspaceProfile, linux = false): Promise<MeetingRoster> {
-  const entries = meetingEntries(profile)
+export async function meetingRoster(profile: WorkspaceProfile, linux = false, overrides?: ReviewerOverrides): Promise<MeetingRoster> {
+  const entries = meetingEntries(profile, overrides)
   if (typeof entries === 'string') throw new MeetingReviewerError(entries)
   const allowAll = desktopConfig.reviewerAllowAll
   const reviewers = await resolveReviewerEntries(entries, profile, linux ? async () => [] : getModelCatalog)
@@ -239,8 +256,8 @@ export function meetingCapacityError(count: number, used: number, hostTabId?: st
     ?? meetingPlaceError(used, desktopConfig.meetingParticipantLimit, count)
 }
 
-export function reviewSettings(profile: WorkspaceProfile): string {
-  const input = [workspaceReviewerList(profile, desktopConfig.reviewerEntries), profile.launch, profile.otherCli,
+export function reviewSettings(profile: WorkspaceProfile, overrides?: ReviewerOverrides): string {
+  const input = [reviewStartList(profile, desktopConfig.reviewerEntries, overrides), profile.launch, profile.otherCli,
     profile.permissionPreset, desktopConfig.reviewerAllowAll, desktopConfig.provider]
   return createHash('sha256').update(JSON.stringify(input, (_key, value) =>
     value && typeof value === 'object' && !Array.isArray(value)
@@ -355,7 +372,7 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
   const grantFor = (request: Extract<WslPrAction, { action: 'start' | 'before-push' }>) =>
     delivery.authorized(request.prompt, tabForLaunch()?.lastSessionId, profile.id, request.action === 'start' ? request.retryOf : undefined)
   const failure = (message: string) => ({ ok: false, message })
-  const status = (review: TempReviewerGroup) => ({ ok: true, message: wslPrStatus(tempGroupStatusPayload(review)) })
+  const status = (review: TempReviewerGroup) => ({ ok: true, message: wslPrStatus(tempGroupStatusPayload(review), !!review.reviewerOverrides) })
   // The check right before a merge comes after the reviewers exited. Only this launch's own approved run qualifies.
   const recheck = (request: WslPrAction, tabId: string) => request.action === 'finish' && group?.stage === 'ended'
     && group.outcome === 'approved' && tempReviewers.latestForHost(tabId) === group
@@ -433,6 +450,7 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
             includeHostKey: true, askedFromPrompt: request.prompt.asked ?? null,
             ...(grant ? { delivery: { grant, current: () => current() && grantFor(request) === grant } } : {}),
             retryOf: request.retryOf,
+            reviewerOverrides: request.reviewerOverrides,
             wsl: { ...wsl, bind: created => {
               group = created
               linuxPulls.set(created, wsl)
@@ -547,7 +565,7 @@ export function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => Deskto
         if (!live) return false
         const settings = () => {
           const p = workspace()
-          return p?.wsl && JSON.stringify([wslKey(p.wsl), reviewSettings(p)])
+          return p?.wsl && JSON.stringify([wslKey(p.wsl), reviewSettings(p, request.reviewerOverrides)])
         }
         const snapshot = settings()
         const unchanged = () => settings() === snapshot
@@ -567,7 +585,7 @@ export function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => Deskto
           const pending = () => current() && active() && valid()
           while (pending()) {
             try {
-              const roster = await meetingRoster(live, true)
+              const roster = await meetingRoster(live, true, request.reviewerOverrides)
               const limit = meetingCapacityError(roster.reviewers.length, 0)
               if (limit) throw new Error(limit + ' Wait for another review to finish.')
               const review = new LinuxReview(await read(local), local, active, read)
@@ -586,7 +604,7 @@ export function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => Deskto
           }
           return 'The session or settings changed. Start /review-and-fix-local again.'
         }
-        const roster = await meetingRoster(live, true).catch(error => error instanceof Error ? error.message : 'Could not resolve the reviewers.')
+        const roster = await meetingRoster(live, true, request.reviewerOverrides).catch(error => error instanceof Error ? error.message : 'Could not resolve the reviewers.')
         if (!current()) return false
         if (typeof roster === 'string') return roster
         const limit = meetingCapacityError(roster.reviewers.length, 0, tabForLaunch()?.id)
@@ -642,7 +660,7 @@ export function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => Deskto
         hostTabId: hostTab.id, wsl: { profile, hostTab, pin, approval } })
       const scope = pin.commit ? 'Reviewing Linux commit ' + pin.commit + '. '
         : 'Posts and patches only. Reviewers have no checkout. ' + (pin.postsReason ? pin.postsReason + ' ' : '')
-      return scope + message
+      return scope + message + (request.reviewerOverrides ? ' ' + WSL_REVIEWER_NOTICE : '')
     },
     validateUnattended: async () => { await pin.meeting?.validate(true) },
     validateLocal: async (local, patch) => {
@@ -723,8 +741,37 @@ function wslInvitationContext(tab: DesktopSessionTab, own?: WslInvitation) {
   return { session, endpoint, relay, profile, recipient, target, label }
 }
 
+/**
+ * Claude Code, Codex and Antigravity. Desktop knows their launch, never the conversation on their screen: they report no
+ * new ID after the first one. So the target names the launch, and a first ID that arrives later leaves it unchanged.
+ */
+function wslCliInvitationContext(tab: DesktopSessionTab, own?: WslInvitation) {
+  const session = managedTabs.get(tab.id)?.session
+  const endpoint = session && wslMeetings.get(session)
+  const launch = session && wslLaunchIds.get(session)
+  const profile = desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId)
+  const loop = keepGoingLoops.get(tab.id)
+  const config = tab.otherCliConfig
+  if (!session || !tab.cli || !launch || !profile?.wsl || profile.general || profile.wsl.name !== tab.wslDistro
+    || tab.invalidWslWorktree || !wslBrowserAllowed(tab) || (tab.status !== 'running' && tab.status !== 'approval-needed')
+    // The helper needs the person's approval to leave Codex's sandbox, which this launch can never ask for.
+    || (tab.cli === 'codex' && config?.approval === 'never' && config.sandbox !== 'danger-full-access')
+    || !endpoint?.available || !guestsReady || shuttingDown()
+    || (own ? endpoint.invitation !== own : endpoint.meetingActive)
+    || meetingHub.meetingOf(tab.id) || meetingHub.meetingOf('chat:' + tab.id) || tempReviewers.activeForHost(tab.id)
+    || guestMailbox.views().some(guest => guest.desktopTag && meetingTabTags.get(guest.desktopTag) === tab.id)
+    || loop?.active || loop?.inFlight || hasActiveReservedTurn(tab.id) || automaticWslLaunch(tab, session)
+    || workflowsPaused(tab.workspaceProfileId)) return
+  const root = tab.wslWorktree?.path ?? profile.wsl.root
+  const target = promptHash(JSON.stringify(['cli', launch, tab.cli, wslKey(profile.wsl), root]))
+  const label = [sessionCliLabel(tab.cli), profile.wsl.name, root, tab.title,
+    tab.lastSessionId ? 'started as ' + tab.lastSessionId : 'new conversation'].map(invitationLabel).join(' · ')
+  return { session, endpoint, profile, target, label, cli: tab.cli }
+}
+
 export function wslInviteTarget(tab: DesktopSessionTab, own?: WslInvitation) {
-  if (!tab.wslDistro || tab.cli || tab.status !== 'running' || !meetingHub.hasOpenMeeting()) return
+  if (!tab.wslDistro || tab.status !== 'running' || !meetingHub.hasOpenMeeting()) return
+  if (tab.cli) return wslCliInvitationContext(tab, own)
   const context = wslInvitationContext(tab, own)
   if (!context || context.relay.status?.userMessages === undefined
     || desktopSendVersionRefusal(tab.cliVersion, context.relay.status.version)
@@ -741,6 +788,104 @@ function invitationHost(event: IpcMainInvokeEvent, meeting: MeetingView, phase: 
   return phase === 'confirm' ? canControlSessionChat(event, host) : ownsSessionTerminal(event, host)
 }
 
+type CliInvitationContext = NonNullable<ReturnType<typeof wslCliInvitationContext>>
+
+/** The prompt box of a Claude Code, Codex or Antigravity session, read as for a Git line question that is typed for the person. */
+function cliInvitationReadiness(tab: DesktopSessionTab, session: PtySession, owner: () => boolean): ReturnType<typeof gitNotesReadiness> {
+  const read = gitNotesReadiness(tab.id, session, owner, 'cli-only')
+  return (pasted, proof) => {
+    const state = read(pasted, proof)
+    const input = otherCliInput.get(tab.id)
+    // A command such as /model can leave a menu open that looks like a prompt box. A turn or Esc rules it out.
+    return input?.session === session && input.draft.panelStillPossible ? { ...state, dialogOpen: true } : state
+  }
+}
+
+/** Why nothing can be typed into this session now, in words for the host. */
+function cliInvitationRefusal(tab: DesktopSessionTab, session: PtySession, read: ReturnType<typeof gitNotesReadiness>): string | null {
+  const name = sessionCliLabel(tab.cli)
+  if (gitNotesRequests.has(tab.id)) return `${name} is receiving another request from Desktop. Wait for it and try again.`
+  const state = read()
+  const checks = notesRequestChecks(state)
+  if (!checks.reason) return null
+  const input = otherCliInput.get(tab.id)
+  if (checks.reason === 'busy') return `${name} is busy. Wait for it to finish and try again.`
+  if (checks.reason === 'draft') return `The ${name} prompt already contains text. Send or clear it, then try again.`
+  // These CLIs name no conversation after their first one, so Desktop cannot tell when a typed /resume has finished.
+  if (input?.session === session && input.draft.explicitResumePending) return `This ${name} session changed its conversation with /resume. Restart the tab to invite it.`
+  if (state.dialogOpen) return `A menu may be open in ${name}. Press Esc in that session, then try again.`
+  return `Desktop could not verify an idle, empty ${name} prompt. Check the session and try again.`
+}
+
+/**
+ * Claude Code, Codex and Antigravity. The host confirmed this launch, and only its own processes can hand in the one-time
+ * ID that the prompt carries. Enter is pressed only once the prompt box is seen holding exactly that prompt.
+ */
+async function inviteWslCliSession(event: IpcMainInvokeEvent, meeting: MeetingView, tab: DesktopSessionTab,
+  candidate: CliInvitationContext, role: string | null): Promise<void> {
+  const meetingId = meeting.id
+  const { session, endpoint, profile, label, target, cli } = candidate
+  const liveTab = () => tabsState.tabs.find(t => t.id === tab.id)
+  const available = () => {
+    const current = liveTab()
+    return !!current && managedTabs.get(tab.id)?.session === session && wslInviteTarget(current)?.target === target
+      && invitationHost(event, meeting)
+  }
+  const room = () => {
+    const view = meetingViews().find(m => m.id === meetingId)
+    return view?.canInviteWsl ? meetingPlaceProblem(meetingId, view) : 'Only the host can invite a session to an open meeting with room.'
+  }
+  // Before the person is asked: an invitation that cannot be typed now is refused with its reason, and reserves nothing.
+  const first = cliInvitationReadiness(tab, session, available)
+  await promptRedrawn(session, first)
+  // The wait for a redraw can outlast the meeting's last free place.
+  const full = room()
+  if (full) throw new Error(full)
+  if (!available()) throw new Error('This Linux session changed or is busy. Check Add session again.')
+  const refusal = cliInvitationRefusal(tab, session, first)
+  if (refusal) throw new Error(refusal)
+  const invitations = wslInvitations.get(meetingId) ?? new Map<string, WslInvitation>()
+  const invitation: WslInvitation = new WslInvitation(meetingId, { tabId: tab.id, target, label, role, state: 'confirming' }, () => {
+    const current = liveTab()
+    return !!current && managedTabs.get(tab.id)?.session === session && wslCliInvitationContext(current, invitation)?.target === target
+      && invitations.get(tab.id) === invitation && meetingHub.isOpen(meetingId) && !localReviewMeeting(meetingId)
+  }, scheduleActivityBroadcast, id => wslCliInvitationPrompt(id, cli))
+  // Reserve both the launch and a reviewer place before yielding for the person's decision.
+  invitations.set(tab.id, invitation)
+  wslInvitations.set(meetingId, invitations)
+  endpoint.invitation = invitation
+  scheduleActivityBroadcast()
+  // A confirmed invitation can finish while the person switches tabs to approve the shell command.
+  const sending = () => invitation.current() && invitationHost(event, meeting, 'send')
+  try {
+    const scope = meeting.coWork ? 'a co-work attendee who can work in that workspace' : 'a reviewer'
+    const answer = await wslQuestion(wslAsked(profile, tab.wslWorktree?.path), 'Send a meeting invitation to this WSL session?',
+      'Host: ' + invitationLabel(meeting.hostTitle) + ' · ' + meetingId + '\nTopic: ' + invitationLabel(meeting.topic)
+      + '\nSession: ' + label + '\nRole: ' + (role ?? 'No specific role')
+      + '\n\nDesktop will submit a prompt asking the conversation now on screen in this session to join as ' + scope
+      + '. It will receive meeting messages. Sharing uncommitted changes still requires separate approval.',
+      () => invitation.current() && invitationHost(event, meeting), ['Decline', 'Send invitation'])
+    if (answer !== 1) return invitation.fail(answer === 0 ? 'declined' : 'cancelled')
+    invitation.sending()
+    if (!sending()) return invitation.fail('failed')
+    // One request at a time is typed into a session. A Git question that began meanwhile keeps the prompt box.
+    if (gitNotesRequests.has(tab.id)) return invitation.fail('refused')
+    gitNotesRequests.add(tab.id)
+    try {
+      const outcome = await submitGitNotesRequest(tab.id, session, invitation.prompt, cliInvitationReadiness(tab, session, sending),
+        () => sending() ? 'same' : 'different')
+      // Nothing is awaited from here to `submittedExternal`: the screen's first report of the turn must not be missed.
+      if (outcome.result !== 'paste' && outcome.typed) keepUnsentInput(tab.id, outcome.typed)
+      if (outcome.result === 'sent' || outcome.result === 'pasted') invitation.submittedExternal(outcome.result === 'sent', session.screenActivity)
+      // `paste`: nothing was typed. `changed`: the session changed after the paste, so the prompt can still be in its box.
+      else invitation.fail(outcome.result === 'paste' ? 'refused' : 'failed')
+    } finally { gitNotesRequests.delete(tab.id) }
+  } catch (error) {
+    invitation.fail('failed')
+    throw error
+  }
+}
+
 export async function inviteWslSession(event: IpcMainInvokeEvent, meetingId: string, tabId: unknown, role: unknown, target: unknown): Promise<void> {
   const meeting = meetingViews().find(m => m.id === meetingId)
   const capacity = meetingPlaceProblem(meetingId, meeting)
@@ -751,6 +896,7 @@ export async function inviteWslSession(event: IpcMainInvokeEvent, meetingId: str
   if (!tab || !candidate || candidate.target !== target) throw new Error('This Linux conversation changed or is busy. Check Add session again.')
   if (role != null && (typeof role !== 'string' || role.length > 200)) throw new Error('Invalid role')
   const selected = role ? cleanRole(invitationLabel(role)) || null : null
+  if (!('relay' in candidate)) return inviteWslCliSession(event, meeting, tab, candidate, selected)
   const { session, relay, recipient, endpoint, profile, label } = candidate
   const invitations = wslInvitations.get(meetingId) ?? new Map<string, WslInvitation>()
   const liveTab = () => tabsState.tabs.find(t => t.id === tab.id)

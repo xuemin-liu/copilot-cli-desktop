@@ -99,6 +99,9 @@ test('WSL helper guidance distinguishes a missing bridge, a restricted session a
     for (const cli of SESSION_CLIS) {
       for (const unavailable of [render('restart', cli), render('restricted', cli)]) assert.doesNotMatch(unavailable, /ls -A|Browser,/)
       assert.match(render('ready', cli), /inspect the page.*UI test.*Add to prompt.*recordings/)
+      assert.match(render('ready', cli), /Attach screenshot puts the page on the Windows clipboard and sends Alt\+V\. Wait for the image/)
+      assert.doesNotMatch(render('ready', cli), /Screenshots can.t be attached/)
+      assert.equal(/Antigravity asks for wl-clipboard in Rocky10/.test(render('ready', cli)), cli === 'antigravity')
       assert.match(render('ready', cli, { allowAll: true }), /ls -A/)
       assert.equal(/In Git, choose Add notes/.test(render('ready', cli)), !detached)
     }
@@ -141,6 +144,8 @@ test('WSL toolbar help describes the controls for this CLI and window without of
       assert.equal(unavailable !== undefined, cli === 'copilot', label)
       assert.match(offered, /Skills.*Manage skill packs/)
       assert.match(offered, /host-meeting.*review-meeting.*co-work.*To join.*K7QF/)
+      // Every Linux CLI can be invited directly.
+      assert.match(offered, /so a host can use Add session…/, label)
       assert.equal(text.includes('COPILOT_DESKTOP_MEETING_HELPER'), cli !== 'copilot', label)
       if (cli === 'copilot') assert.match(text, /Keep going and scheduled prompts.*connected helper.*Unavailable in WSL/)
       assert.doesNotMatch(unavailable ?? '', /Skills menu|Desktop control|side chat|AI notes/)

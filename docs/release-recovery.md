@@ -78,6 +78,25 @@ after installing dependencies. Walk through a cancelled finalization and an alre
 public release using the test fixtures. Practice restoring a copy and reopening it
 twice. Record which steps were simulated and any unverified platforms.
 
+The [packaged launch check](../PROJECT_HEALTH.md#packaged-launch) starts the same
+binary twice. Rehearse an actual upgrade separately.
+
+1. Verify the source, architecture and checksums of the prior and candidate packages.
+   Use an isolated test account or VM. Disable automatic checks and keep the network
+   offline. Create a test session with a distinctive message, a workflow and a usage
+   sample in the prior version. Quit and wait for all processes to exit.
+2. Back up the complete app data and CLI home together. Record hashes, profile
+   settings, history and sample counts. Preserve one copy untouched.
+3. Open a working copy with the candidate, quit and relaunch. Confirm the same
+   settings, sessions and workflows, exactly one sample and an unchanged original
+   backup. Record the exit results and any migrations.
+4. If testing an older reader, use a separate expendable clone of the upgraded
+   data. It can discard newer fields. Never downgrade the working profile in place.
+   Restore the untouched backup to a fresh location and reopen with the prior version.
+5. Practice rejecting a corrupt copy by checksum before launch. Verify a corrected,
+   higher version independently and repeat the upgrade on a fresh clone. Record
+   recovery time, data differences and anything still untested.
+
 For an optional tag preview, verify that both URLs from `git remote -v` and the repository
 from `gh repo view --json nameWithOwner` identify the intended disposable repository.
 Only `corepack pnpm release tag --dry-run` previews tagging. It reads remote state.

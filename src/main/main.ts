@@ -175,6 +175,11 @@ import './file-clipboard.js'
 import './wsl-file-copy.js'
 import { pruneEmailAttachments } from './email-attachment-staging.js'
 import { spawnNodePty } from './node-pty-backend.js'
+import {
+  checkPackagedTty,
+  PTY_READY,
+  type SmokeStage,
+} from './package-smoke-probe.js'
 import './git-service.js'
 import './git-branch.js'
 import {
@@ -260,7 +265,6 @@ import {
   type ClosedDesktopSession,
   type CloseIntent,
   type DesktopSessionArchive,
-  recordDesktopSessionClose,
 } from './desktop-session-catalog.js'
 import { workspaceRoomProblem } from './desktop-config.js'
 import './desktop-config.js'
@@ -534,9 +538,10 @@ import {
   titleRequests,
 } from './main-close-summary.js'
 import {
+  archiveSessionClose,
   coldCatalogTabs,
-  editDesktopSessionArchive,
   openSessionFromHistory,
+  scheduleSessionWake,
 } from './main-session-catalog.js'
 import {
   staleSwitch,
@@ -840,6 +845,7 @@ import {
 } from './main-ipc-session-tabs.js'
 import { registerDesktopControlIpc } from './main-ipc-desktop-control.js'
 import { registerWorkspaceIpc } from './main-ipc-workspaces.js'
+import { stopWorkspaceClone } from './main-workspace-clone.js'
 import { registerSessionTransferIpc } from './main-ipc-transfers.js'
 import { registerSessionControlIpc } from './main-ipc-session-control.js'
 import { registerSkillIpc } from './main-ipc-skills.js'
@@ -1873,6 +1879,7 @@ export const guestDeps: GuestDeps = {
   ready: () => guestsReady,
   isOpen: (id) => meetingHub.isOpen(id),
   isCoWork: (id) => meetingHub.isCoWork(id),
+  coWorkHandoffRound: (id, seatId) => meetingHub.coWorkHandoffRound(id, seatId),
   isChat: (id) => meetingHub.isChat(id),
   join: (seat, reserved = false) => {
     // A direct join by ID has just created its mailbox seat. Invitations secured their place earlier.
@@ -1926,7 +1933,7 @@ export const guestDeps: GuestDeps = {
     return reviewers ? `${meetingStatus(seat.id)}\n${reviewers}` : meetingStatus(seat.id)
   },
   prepareReview: prepareMcpReview,
-  startReviewers: (seat, desktopTag) => startMeetingReviewers({ meetingId: seat.meetingId, desktopTag, folder: seat.folder }),
+  startReviewers: (seat, desktopTag, _changes, reviewerOverrides) => startMeetingReviewers({ reviewerOverrides, meetingId: seat.meetingId, desktopTag, folder: seat.folder }),
   retryReviewer: (seat, seatId) => retryHostedReviewer(seat.id, seatId),
   waitingOn: (seat) => {
     const view = meetingHub.views().find((meeting) => meeting.id === seat.meetingId)
@@ -1973,7 +1980,7 @@ export const nativeHosts: NativeLocalHosts = new NativeLocalHosts(guestMailbox, 
   current: (tabId, owner) => !shuttingDown() && managedTabs.get(tabId)?.session === owner.session && (owner.session as PtySession).status === 'running'
     && tabsState.tabs.find((tab) => tab.id === tabId)?.lastSessionId === owner.sessionId,
   askSharing: async (_tab, _seat, _local, wanted, current) => wanted() && current(),
-  startReviewers: (tabId, seat) => startMeetingReviewers({ meetingId: seat.meetingId, desktopTag: null, folder: null, hostTabId: tabId,
+  startReviewers: (tabId, seat, reviewerOverrides) => startMeetingReviewers({ reviewerOverrides, meetingId: seat.meetingId, desktopTag: null, folder: null, hostTabId: tabId,
     ...(seat.folder ? { checkout: seat.folder } : {}), localReview: true }),
   changed: () => broadcastState(),
 })
@@ -2126,11 +2133,10 @@ export const ALLOWED_CLOSE_SUMMARY_OWNERSHIP_DETAILS = new Set([
 
 export async function saveClosedSessionPreview(row: ClosedDesktopSession, request: CloseSummaryReady, intent?: CloseIntent): Promise<void> {
   let fallback: DesktopSessionArchive | undefined
-  let updated: ReturnType<typeof editDesktopSessionArchive> | undefined
+  let updated: DesktopSessionArchive | undefined
   await persistConfig(() => {
     if (configWritesBlocked) throw new Error('Desktop settings are read-only until configuration recovery is complete.')
-    const archive = editDesktopSessionArchive()
-    recordDesktopSessionClose(archive, row, intent)
+    const archive = archiveSessionClose(row, request.tabId, intent)
     fallback = { ...archive, summaries: { ...archive.summaries } }
     if (summaryNoteRevisions.get(request.nativeKey) === request.noteRevision
       && summaryNoteRevisions.get(row.id) === request.catalogNoteRevision) archive.summaries[row.id] = request.preview.text
@@ -2570,12 +2576,15 @@ if (!app.requestSingleInstanceLock()) {
       ? {
         didFinishLoad: () => {
           // Loading the renderer alone cannot detect a worker missing from app.asar.
+          let stage: SmokeStage = 'usage'
           void (async () => {
             await usageService?.collect()
             await usageService?.stop()
             setUsageService(null)
+            stage = 'quota'
             await cliQuotaService?.stop()
             setCliQuotaService(null)
+            stage = 'pty-spawn'
             // Desktop control's workers load koffi's native addon from app.asar.unpacked.
             if (process.platform === 'win32') {
               // Resolve the cache recovery bindings (including NtSetInformationFile) in the packaged main process.
@@ -2584,6 +2593,7 @@ if (!app.requestSingleInstanceLock()) {
               const terminal = await spawnNodePty(windowsSystemExecutable('cmd.exe'), ['/d', '/q', '/k', 'echo', 'pty-ready'], {
                 cwd: windowsSystemDirectory(), env: process.env, cols: 80, rows: 24,
               })
+              stage = 'pty-output'
               try {
                 await new Promise<void>((resolve, reject) => {
                   let output = ''
@@ -2597,12 +2607,14 @@ if (!app.requestSingleInstanceLock()) {
                   terminal.onData(data => {
                     output += data
                     if (!stopping && output.includes('pty-ready')) {
+                      stage = 'pty-exit'
                       stopping = true
                       terminal.kill()
                     }
                   })
                 })
               } finally { terminal.dispose?.() }
+              stage = 'windows-workers'
               // Exercise a real worker launch from app.asar without requiring a CLI installation.
               await runProbe(windowsSystemExecutable('where.exe'), ['where.exe'], {
                 cwd: windowsSystemDirectory(), env: process.env, windowsHide: true, timeout: 8_000,
@@ -2613,16 +2625,21 @@ if (!app.requestSingleInstanceLock()) {
               const monitor = new WindowsDesktopInputMonitor()
               await monitor.start(() => {})
               await monitor.stop()
+            } else {
+              const tty = await spawnNodePty('/usr/bin/tty', [], {
+                cwd: '/', env: { PATH: '/usr/bin:/bin' }, cols: 80, rows: 24,
+              })
+              await checkPackagedTty(tty, name => { stage = name })
             }
+            process.stderr.write(`${PTY_READY}\n`)
             process.stderr.write(`${PACKAGE_SMOKE_READY_MARKER}\n`)
             setTimeout(() => app.exit(0), 250)
-          })().catch((error) => {
-            process.stderr.write(`[package-smoke] usage-worker-failed: ${String(error)}\n`)
-            app.exit(1)
+          })().catch(() => {
+            process.stderr.write(`[package-smoke] failed ${stage}\n`, () => app.exit(1))
           })
         },
-        didFailLoad: (description) => {
-          process.stderr.write(`[package-smoke] renderer-load-failed: ${description}\n`)
+        didFailLoad: () => {
+          process.stderr.write('[package-smoke] failed renderer\n')
           setTimeout(() => app.exit(1), 250)
         },
       }
@@ -2647,6 +2664,11 @@ if (!app.requestSingleInstanceLock()) {
     powerMonitor.on('resume', tickProjectSchedules)
     // A schedule's slot that passed while the computer slept is missed, not sent late: the tick sees how late it is.
     powerMonitor.on('resume', () => desktopSendTick())
+    scheduleSessionWake()
+    powerMonitor.on('resume', () => {
+      scheduleSessionWake()
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('desktop:session-clock-resumed')
+    })
     workflowNotifications.prime(attentionItems());setWorkflowAttentionReady(true)
     scheduleAutomaticUpdateCheck()
   }).catch((error) => {
@@ -2657,6 +2679,7 @@ if (!app.requestSingleInstanceLock()) {
 
 app.on('before-quit', (event) => {
   setExplicitQuitRequested(true)
+  const cloneStopped = stopWorkspaceClone()
   cancelAllCloseSummaries()
   for (const request of titleRequests.values()) request.abort()
   followUpConfirmations.clearAll()
@@ -2690,7 +2713,7 @@ app.on('before-quit', (event) => {
   }
   clearTimeout(updateQuitTimer)
   const commandsStopped = stopBackgroundExec()
-  if (!gitShutdown && !commandsStopped && !hasWindowsPtys() && managedTabs.size === 0 && tempReviewers.list().length === 0 && !tieredReviews.hasActive() && !usageService && !cliQuotaService && !projectToolService && !desktopControl) return
+  if (!cloneStopped && !gitShutdown && !commandsStopped && !hasWindowsPtys() && managedTabs.size === 0 && tempReviewers.list().length === 0 && !tieredReviews.hasActive() && !usageService && !cliQuotaService && !projectToolService && !desktopControl) return
   event.preventDefault()
   setQuittingAllSessions(true)
   // Each stopped session's 'exit' handler persists its final resume id via
@@ -2709,7 +2732,7 @@ app.on('before-quit', (event) => {
       clearTimeout(meetingPumpTimer ?? undefined)
       meetingHub.dispose()
       // Open meetings are saved as they stand, for the next start to restore.
-      await Promise.allSettled([gitShutdown, commandsStopped, projectToolService?.dispose(), service?.stop(), quotaService?.stop(), meetingControl.close(), guestMcp.close(), ...meetingWrites.values(), guestSeatsWrite, desktopControl?.dispose()])
+      await Promise.allSettled([cloneStopped, gitShutdown, commandsStopped, projectToolService?.dispose(), service?.stop(), quotaService?.stop(), meetingControl.close(), guestMcp.close(), ...meetingWrites.values(), guestSeatsWrite, desktopControl?.dispose()])
       // After everything above, which can still use git, and inside the deadline.
       await Promise.all([stopBackgroundGit(), stopPipedProcesses(), stopWindowsPtys()])
       desktopOverlay?.dispose()

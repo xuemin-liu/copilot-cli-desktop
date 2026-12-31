@@ -3,7 +3,7 @@
 .tool-file-host[hidden] { display:none; }
 .workspace-folder-panel { display:flex; flex:1; flex-direction:column; min-height:0; min-width:0; background:#0d1117; color:#e6edf3; }
 .workspace-folder-panel[hidden] { display:none; }
-.desktop-sessions-panel { display:flex; flex:1; flex-direction:column; min-height:0; min-width:0; }
+.desktop-sessions-panel { display:flex; flex:1; flex-direction:column; min-height:0; min-width:0; container-type:inline-size; }
 .desktop-sessions-panel[hidden] { display:none; }
 .session-collections { margin:0; padding:8px 10px; min-width:0; max-height:35%; overflow:auto; border:0; border-bottom:1px solid #303640; }
 .session-collections > div, .session-collections form, .unavailable-member { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
@@ -15,9 +15,20 @@
 .pinned-collections button[aria-pressed=true] { background:#243c60; border-color:#739edc; }
 .unavailable-member { justify-content:space-between; padding:6px 0; font-size:12px; }
 .session-membership { margin:4px 0 0 6px; max-width:calc(100% - 6px); width:120px; }
-.desktop-sessions-filters { display:grid; grid-template-columns:repeat(auto-fit,minmax(90px,1fr)); gap:6px; padding:10px; border-bottom:1px solid #303640; }
+.desktop-sessions-filters { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; padding:10px; border-bottom:1px solid #303640; }
+@container (min-width:600px) {
+  .desktop-sessions-filters { grid-template-columns:repeat(4,minmax(0,1fr)); }
+}
 .desktop-sessions-filters input, .desktop-sessions-filters button { grid-column:1/-1; }
 .desktop-sessions-filters button { justify-self:start; }
+.session-alerts { display:grid; gap:4px; max-height:25%; overflow:auto; padding:8px 10px; color:#eacd91; border-bottom:1px solid #303640; font-size:12px; }
+.session-alerts button { text-align:left; white-space:normal; overflow-wrap:anywhere; color:inherit; }
+.session-triage { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin:6px 0; font-size:12px; }
+.session-triage span { overflow-wrap:anywhere; margin-right:auto; }
+.session-triage-active { color:#aebacc; }
+.session-triage-done { color:#86d5ab; }
+.session-triage-snoozed { color:#abcaff; }
+.session-triage select { min-width:0; max-width:100%; width:100px; padding:4px 6px; border:1px solid #414957; border-radius:5px; color:inherit; background:#0d1118; font:inherit; }
 .desktop-session-edit + .desktop-session-edit { margin-left:6px; }
 .transfer-notice { padding:0 10px; }
 .imported-context { max-height:35%; overflow:auto; padding:10px 12px; border-bottom:1px solid #364b70; background:#141e30; }

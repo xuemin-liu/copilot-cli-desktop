@@ -13,6 +13,8 @@ export interface SessionQuotaDetailsProps {
   refreshing?: boolean
   nowMs?: number
   compact?: boolean
+  /** A reading of a WSL session. No status line feeds it: Refresh asks the Linux CLI itself. */
+  linux?: boolean
   onRefresh?: (() => void) | undefined
 }
 
@@ -49,11 +51,12 @@ export function SessionQuotaDetails({
   refreshing = false,
   nowMs = Date.now(),
   compact = false,
+  linux = false,
   onRefresh,
 }: SessionQuotaDetailsProps): JSX.Element {
   const cliName = sessionCliLabel(snapshot.cli)
   const age = formatQuotaAge(snapshot.updatedAt, nowMs)
-  const isStatusLineCli = snapshot.cli === 'claude' || snapshot.cli === 'antigravity'
+  const isStatusLineCli = !linux && (snapshot.cli === 'claude' || snapshot.cli === 'antigravity')
   const refreshTitle = refreshing
     ? `Refreshing ${cliName} limits…`
     : isStatusLineCli

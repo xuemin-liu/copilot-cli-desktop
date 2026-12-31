@@ -162,9 +162,10 @@ interface Inspection {
   error?: string
 }
 
-function canInspect(row: GitWorktreeView, sessions: readonly WorktreeSession[]): boolean {
-  return !row.linux && !row.main && !row.current && !row.bare && row.locked === null && row.prunable === null && !!row.head
-    && !sessions.some(session => samePath(session.path, row.path))
+/** A checkout nobody is known to use. Linux paths are compared exactly, and the host's list of users counts as well. */
+export function canInspect(row: GitWorktreeView, sessions: readonly WorktreeSession[]): boolean {
+  return !row.main && !row.current && !row.bare && row.locked === null && row.prunable === null && !!row.head
+    && users(row, sessions).length === 0
 }
 
 const rowKey = (row: GitWorktreeView): string => JSON.stringify([row.path, row.head, row.branch])

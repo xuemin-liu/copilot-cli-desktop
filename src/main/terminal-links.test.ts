@@ -5,7 +5,9 @@ import {
   Osc8LinkFilter,
   REJECTED_OSC8_URI,
   buildLogicalLine,
+  findLinksAtRow,
   formatTerminalLinkPreview,
+  isCutOffHyperlink,
   isSupportedOsc8Payload,
   parseTerminalHyperlink,
   scanLineForLinks,
@@ -576,4 +578,214 @@ test('on a line wrapped over more rows than are read, the rows around the one as
   assert.equal(far.cells[0]?.row, 350 - LOGICAL_LINE_ROWS / 2)
   assert.ok(far.cells.some((cell) => cell.row === 350), 'the row asked about is read')
   assert.equal(far.cells.at(-1)?.row, 350 + LOGICAL_LINE_ROWS / 2 - 1)
+})
+
+/** Terminal rows as a CLI draws them. A row that starts with "~" is one xterm wrapped. */
+const screen = (cols: number, rows: string[]) => (row: number): BufferLineLike | undefined => rows[row] === undefined ? undefined : {
+  isWrapped: rows[row]!.startsWith('~'),
+  getCell: (column) => column < cols ? { getChars: () => rows[row]!.replace(/^~/, '')[column] ?? '', getWidth: () => 1 } : undefined,
+}
+const textsAt = (cols: number, rows: string[], row: number): string[] => findLinksAtRow(screen(cols, rows), cols, row).map(link => link.text)
+const LONG_URL = 'https://example.com/first-segment/second-segment/third-segment/fourth-segment/fifth-segment/page?query=END'
+const LONG_PATH = '/home/user/projects/first-folder/second-folder/third-folder/fourth-folder/fifth-folder/target-END.ts'
+
+test('a link that Copilot, Claude Code, Codex or Antigravity broke over rows is whole on each of its rows', () => {
+  // Rows recorded from the real CLIs at 80 columns.
+  const cases: Array<[string, string[], Array<[number, string[]]>]> = [
+    ['Copilot command output', [
+      ' │ https://example.com/first-segment/second-segment/third-segment/fourth-s',
+      ' │ egment/fifth-segment/page?query=END /home/user/projects/first-folder/se',
+      ' │ cond-folder/third-folder/fourth-folder/fifth-folder/target-END.ts',
+    ], [[0, [LONG_URL]], [1, [LONG_URL, LONG_PATH]], [2, [LONG_PATH]]]],
+    ['Copilot command header with its label', [
+      ' $ Shell echo https://example.com/first-segment/second-segment/third-se 1 line',
+      '         gment/fourth-segment/fifth-segment/page?query=END',
+      '         /home/user/projects/first-folder/second-folder/third-folder/fo',
+      '         urth-folder/fifth-folder/target-END.ts',
+    // Its address rows come with a hyperlink that has the whole address, so only the path is joined here.
+    ], [[2, [LONG_PATH]], [3, [LONG_PATH]]]],
+    ['Copilot with a scroll bar', [
+      ' │ https://example.com/first-segment/second-segment/third-segment/fourth-s     ┃',
+      ' │ egment/fifth-segment/page?query=END                                         ┃',
+      ' │ /home/user/projects/first-folder/second-folder/third-folder/fourth-fold     ┃',
+      ' │ er/fifth-folder/target-END.ts                                               ┃',
+    ], [[0, [LONG_URL]], [1, [LONG_URL]], [2, [LONG_PATH]], [3, [LONG_PATH]]]],
+    ['Claude Code command output', [
+      '  ⎿ \u00a0https://example.com/first-segment/second-segment/third-segment/fourth-segme', // a no-break space, as recorded
+      '     nt/fifth-segment/page?query=END /home/user/projects/first-folder/second-fol',
+      '     der/third-folder/fourth-folder/fifth-folder/target-END.ts',
+    ], [[0, [LONG_URL]], [1, [LONG_URL, LONG_PATH]], [2, [LONG_PATH]]]],
+    ['Claude Code prompt box, whose padded rows xterm takes for wrapped', [
+      '! echo https://example.com/first-segment/second-segment/third-segment/fourth-se ',
+      '~  gment/fifth-segment/page?query=END /home/user/projects/first-folder/second-fo ',
+      '~  lder/third-folder/fourth-folder/fifth-folder/target-END.ts                    ',
+    ], [[0, [LONG_URL]], [1, [LONG_URL, LONG_PATH]], [2, [LONG_PATH]]]],
+    ['Claude Code reply', [
+      '● See https://example.com/first-segment/second-segment/third-segment/fourth-segm',
+      '  ent/fifth-segment/page?query=END for details.',
+    ], [[0, [LONG_URL]], [1, [LONG_URL]]]],
+    ['Codex, which breaks after "/" and "-" under a bullet', [
+      '• You ran echo https://example.com/first-segment/second-segment/third-segment/',
+      '  │ fourth-segment/fifth-segment/page?query=END /home/user/projects/first-',
+      '  │ folder/second-folder/third-folder/fourth-folder/fifth-folder/target-END.ts',
+    ], [[0, [LONG_URL]], [1, [LONG_URL, LONG_PATH]], [2, [LONG_PATH]]]],
+    ['Codex breaking a path that fits one row', [
+      '• You ran echo Error: cannot load the project settings from /home/user/projects/',
+      '  │ sample/config/settings.json and Updated the renderer and the tests in D:/',
+      '  │ work/sample-project/src/renderer/components/TerminalPane.tsx END',
+    ], [[0, ['/home/user/projects/sample/config/settings.json']],
+      [1, ['/home/user/projects/sample/config/settings.json', 'D:/work/sample-project/src/renderer/components/TerminalPane.tsx']],
+      [2, ['D:/work/sample-project/src/renderer/components/TerminalPane.tsx']]]],
+    ['Antigravity prompt box', [
+      '  https://example.com/first-segment/second-segment/third-segment/fourth-segment',
+      '  /fifth-segment/page?query=END',
+      '  and the file',
+      '  /home/user/projects/first-folder/second-folder/third-folder/fourth-folder/fif',
+      '  th-folder/target-END.ts',
+      '  today',
+    ], [[0, [LONG_URL]], [1, [LONG_URL]], [2, []], [3, [LONG_PATH]], [4, [LONG_PATH]], [5, []]]],
+    // Its address comes with a hyperlink, as in Copilot's header.
+    ['Antigravity reply', [
+      '  https://example.com/first-segment/second-segment/third-segment/fourth-segme   ',
+      '  nt/fifth-segment/page?query=END and the file /home/user/projects/first-',
+      '  folder/second-folder/third-folder/fourth-folder/fifth-folder/target-END.ts',
+      '  today',
+    ], [[2, [LONG_PATH]], [3, []]]],
+  ]
+  for (const [name, rows, expected] of cases) {
+    for (const [row, texts] of expected) assert.deepEqual(textsAt(80, rows, row), texts, `${name}, row ${row}`)
+  }
+})
+
+test('rows that only look alike are not joined into an address', () => {
+  const url = 'https://example.com/guide/renderer/components/terminal/links'
+  const full = `  ${url}`
+  const cols = full.length + 2
+  const alone: Array<[string, string[]]> = [
+    ['prose after a short address', [full, '  because the rest of the text goes on for longer']],
+    ['a longer row in the same block', ['  this row of the same paragraph is longer than the address is.', full, '  because it goes on']],
+    ['another address', [full, '  https://example.com/other']],
+    ['a file address', [full, '  file:///home/me/notes.md']],
+    ['a relative path', [full, '  ./notes/today.md']],
+    ['a parent path', [full, '  ../notes/today.md']],
+    ['a drive path', [full, String.raw`  D:\notes\today.md`]],
+    ['a list item', [full, '  - src/app.ts']],
+    ['a numbered item', [full, '  2. src/app.ts']],
+    ['another border', [` │ ${url}`, '   src/app.ts']],
+    ['a row that starts further left', [`    ${url}`, '  src/app.ts']],
+    ['an indented child row', [`  ${url.slice(0, 30)} ${url.slice(0, 27)}`, '        src/app.ts']],
+    ['an empty row', [full, '', '  src/app.ts']],
+    ['a row far from the edge', ['  https://example.com/guide', '  src/app.ts']],
+  ]
+  for (const [name, rows] of alone) {
+    rows.forEach((_, row) => assert.ok(findLinksAtRow(screen(cols, rows), cols, row).every(link => !link.joined || link.type === 'path'), `${name}, row ${row}`))
+    const shown = rows.findIndex(row => row.includes('https://example.com/guide'))
+    assert.equal(textsAt(cols, rows, shown)[0], scanLineForLinks(rows[shown]!)[0]!.text, name)
+  }
+})
+
+test('an address that Codex broke in its command is whole on each row', () => {
+  // Recorded: Codex breaks after "-", "/" and "?" unless a digit follows, and otherwise fills the row to the last column.
+  const cases: Array<[number, string[], string]> = [
+    [80, ['\u2022 You ran echo https://github.com/xuemin-liu/copilot-cli-desktop/', '  \u2502 commit/5bdc5cb4d38dd946e14c2a15aaec8f762aab2847 END'],
+      'https://github.com/xuemin-liu/copilot-cli-desktop/commit/5bdc5cb4d38dd946e14c2a15aaec8f762aab2847'],
+    [80, ['\u2022 You ran echo https://example.com/first-segment/second-segment/third-segment/', '  \u2502 fourth-segment/fifth-segment/sixth-segment/seventh-segment/eighth-segment/', '  \u2502 ninth-segment/page?query=END'],
+      'https://example.com/first-segment/second-segment/third-segment/fourth-segment/fifth-segment/sixth-segment/seventh-segment/eighth-segment/ninth-segment/page?query=END'],
+    [100, ['\u2022 You ran echo https://example.com/token?', '  \u2502 id=' + 'a1b2c3d4e5f6a7b8c9d0'.repeat(5).slice(0, 93), '  \u2502 ' + 'a1b2c3d4e5f6a7b8c9d0'.repeat(10).slice(93, 189), '  \u2502 ' + 'a1b2c3d4e5f6a7b8c9d0'.repeat(10).slice(189) + ' END'],
+      'https://example.com/token?id=' + 'a1b2c3d4e5f6a7b8c9d0'.repeat(10)],
+  ]
+  for (const [cols, rows, url] of cases) {
+    rows.forEach((_, row) => assert.deepEqual(findLinksAtRow(screen(cols, rows), cols, row).map(link => link.text), [url], `${url.slice(0, 40)}, row ${row}`))
+  }
+})
+
+test('a whole address is not joined to the next line of output, at any width', () => {
+  const url = 'https://github.com/xuemin-liu/copilot-cli-desktop/pull/960'
+  const next = ['5bdc5cb4 Open the whole link', '5bdc5cb4d38dd946e14c2a15aaec8f762aab2847', '2026-12-30T10:52:00Z started', 'src/renderer/terminal-links.ts', '/home/user/notes.md', 'v2.1', 'done']
+  for (const [first, rest, full] of [[' │ ', ' │ ', 6], ['  ⎿ \u00a0', '     ', 1], ['  ', '  ', 1], ['', '', 1], ['\u2022 You ran echo ', '  \u2502 ', 0]] as const) {
+    for (const line of next) {
+      const rows = [first + url, rest + line]
+      for (let cols = rows[0]!.length; cols < rows[0]!.length + 20; cols++) {
+        // Where the row is exactly full, a file or a version may be the rest of the address: nothing on screen tells.
+        const free = cols - rows[0]!.length
+        if ((free === full || (full === 1 && free === 0)) && /[/.]/.test(line)) continue
+        // Codex has no output in these rows, so a commit there is an argument of the same command.
+        if (full === 0 && free === 0) continue
+        const links = findLinksAtRow(screen(cols, rows), cols, 0)
+        assert.deepEqual(links.map(link => link.text), [url], `${cols} columns, then ${line}`)
+        assert.equal(isCutOffHyperlink(links, 0, { target: url, start: first.length, end: rows[0]!.length }, () => undefined), false)
+      }
+    }
+  }
+})
+
+test('a wrongly joined path ends at what the clicked row opens by itself, with its own location', () => {
+  const folder = '/home/user/projects/first-folder/second-folder/third-folder'
+  const rows = [` │ ${folder}/file-aaaa.ts`, ` │ ${folder}/file-b.ts:7:3`]
+  const cols = 80
+  const readings = (row: number) => findLinksAtRow(screen(cols, rows), cols, row).map(link => link.joined?.shorter)
+  assert.deepEqual(readings(0), [[{ type: 'path', text: `${folder}/file-aaaa.ts` }]])
+  assert.deepEqual(readings(1), [[{ type: 'path', text: `${folder}/file-b.ts`, line: 7, column: 3 }]])
+})
+
+test('shorter readings hold the clicked row, come longest first, are few, and leave parent folders out', () => {
+  const cut = (text: string, size: number): string[] => text.match(new RegExp(`.{1,${size}}`, 'g'))!.map(part => ` │ ${part}`)
+  const path = `/home/user/${'abcdefghi-'.repeat(30)}end.ts`
+  const rows = cut(path, 70)
+  assert.equal(rows.length, 5)
+  rows.forEach((row, index) => {
+    const [link] = findLinksAtRow(screen(75, rows), 75, index)
+    assert.equal(link?.text, path)
+    const shorter = link!.joined!.shorter
+    assert.ok(shorter.length <= 3, 'at most four tries with the whole path')
+    for (const reading of shorter) assert.ok(reading.text.includes(row.slice(3).replace(/[-.]+$/, '').slice(0, 60)) , `reading for row ${index} holds the row`)
+    assert.deepEqual(shorter.map(reading => reading.text.length), shorter.map(reading => reading.text.length).sort((a, b) => b - a))
+  })
+  // The first two rows end at a separator, so together they only name a folder.
+  const nested = [` │ /home/user/${'a'.repeat(58)}/`, ` │ ${'b'.repeat(69)}/`, ' │ missing.ts']
+  const readings = (row: number) => findLinksAtRow(screen(75, nested), 75, row)[0]!.joined!.shorter.map(reading => reading.text)
+  assert.ok(readings(1).every(text => !text.startsWith('/home/user/')), 'a click on the second row does not open the parent folder')
+  assert.ok(readings(2).every(text => text.endsWith('missing.ts')))
+})
+
+test('links of other rows are not returned, and rows xterm wrapped keep their whole link', () => {
+  const rows = ['See https://example.c', '~om/very/long/path an', '~d src/app.ts']
+  assert.deepEqual(textsAt(21, rows, 0), ['https://example.com/very/long/path'])
+  assert.deepEqual(textsAt(21, rows, 1), ['https://example.com/very/long/path'])
+  assert.deepEqual(textsAt(21, rows, 2), ['src/app.ts'])
+  assert.equal(findLinksAtRow(screen(21, rows), 21, 1)[0]!.joined, undefined)
+  // A bordered block xterm wrapped after the pane became narrower stays as it was: no border on the wrapped half.
+  const narrowed = [' │ https://example.com/first-seg', '~ment/second', ' │ -segment/page']
+  assert.deepEqual(textsAt(32, narrowed, 0), ['https://example.com/first-segment/second'])
+})
+
+test('a hyperlink the CLI cut off at the row end gives way to the whole address; one somebody wrote does not', () => {
+  const rows = [
+    ' │ https://example.com/first-segment/second-segment/third-segment/fourth-s',
+    ' │ egment/fifth-segment/page?query=END',
+  ]
+  const links = findLinksAtRow(screen(80, rows), 80, 0)
+  const target = rows[0]!.slice(3)
+  const none = () => undefined
+  const cutOff = (over: Partial<{ target: string; start: number; end: number }> = {}, targetAt: (row: number, column: number) => string | undefined = none) =>
+    isCutOffHyperlink(links, 0, { target, start: 3, end: rows[0]!.length, ...over }, targetAt)
+  assert.equal(cutOff(), true)
+  assert.equal(cutOff({}, row => row === 1 ? 'egment/fifth-segment/page?query=END' : undefined), true, 'the next row holds its own fragment')
+  assert.equal(cutOff({}, row => row === 1 ? 'https://example.com/elsewhere' : undefined), false, 'the next row leads elsewhere')
+  assert.equal(cutOff({ target: LONG_URL }), false, 'a whole target')
+  assert.equal(cutOff({ target: 'https://example.com/first-segment/' }), false, 'a target that is not the visible text')
+  assert.equal(cutOff({ target: 'https://other.example/' }), false, 'another target')
+  assert.equal(cutOff({ start: 4 }), false)
+  const prose = [' │ the paragraph before it has a row that is just as wide as the address..', rows[0]!, ' │ because']
+  const atEdge = findLinksAtRow(screen(80, prose), 80, 1)
+  assert.equal(isCutOffHyperlink(atEdge, 1, { target, start: 3, end: rows[0]!.length }, none), false, 'plain text after a full row proves nothing')
+})
+
+test('finding links stays fast on a large screen full of long words', () => {
+  const rows = Array.from({ length: 400 }, () => ` │ ${'a/'.repeat(148)}`)
+  const getLine = screen(300, rows)
+  const started = performance.now()
+  for (let row = 100; row < 110; row++) findLinksAtRow(getLine, 300, row)
+  const elapsed = performance.now() - started
+  assert.ok(elapsed < 2_000, `ten rows took ${Math.round(elapsed)} ms`)
 })

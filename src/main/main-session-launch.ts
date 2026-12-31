@@ -180,7 +180,7 @@ export function finalizeSessionArgs(
   restoreLastSessionId: string | null,
   imported = false,
   plannedWorktree?: string,
-): { args: string[]; deterministicSessionId: string | null; worktreeName: string | null } {
+): { args: string[]; freshSession: boolean; deterministicSessionId: string | null; worktreeName: string | null } {
   const resumeArgs = buildResumeArgs({ mode: resumeMode, lastSessionId: restoreLastSessionId })
   const freshSession = !plan.connectSessionId
     && (resumeMode === 'new' || (resumeMode === 'auto-resume' && resumeArgs.length === 0))
@@ -214,7 +214,7 @@ export function finalizeSessionArgs(
       : buildPermissionArgs(plan.permissionPreset, plan.cwd, plan.permissionCapabilities)),
     ...plan.secretArgs,
   ]
-  return { args, deterministicSessionId: worktreeLaunch ? null : deterministicSessionId, worktreeName }
+  return { args, freshSession, deterministicSessionId: worktreeLaunch ? null : deterministicSessionId, worktreeName }
 }
 
 export async function sessionWorktreeIn(profile: WorkspaceProfile | undefined, cwd: string | null): Promise<{ worktree: SessionWorktreeInfo | null; gitDir: string | null }> {

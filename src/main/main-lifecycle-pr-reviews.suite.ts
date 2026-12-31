@@ -1594,31 +1594,47 @@ test('concurrent hidden reviewer runs in one workspace work across meetings and 
   {
     // The PR passes preflight. The meeting takes the last slot during the PR metadata read.
     await limits(1)
+    const selected = [{ cli: 'copilot', model: 'review-model' }] as const
+    const saved = { ...profile, reviewerOverride: true, reviewerEntries: [] }
+    h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [saved], activeProfileId: profile.id, trayEnabled: false,
+      hiddenReviewerSlots: 1, reviewerListLimit: 1, disabledClis: ['claude'] }, capabilities)
+    assert.equal(await helpers.canStartReview(tag, repo), false)
+    assert.equal(await helpers.canStartReview(tag, repo, selected), true)
+    assert.equal(await helpers.canStartReview(tag, repo, [...selected, ...selected]), false)
+    assert.equal(await helpers.canStartReview(tag, repo, [{ cli: 'claude' }]), false)
     const id = h.startInvitationHost(agyTab.id, 0)
     let meeting = ''
-    helpers.onNextForgeRead(async () => { meeting = await helpers.startMeeting(id, agyTab.id) })
-    const pr = await helpers.startUrlOnlyPrOnHost(null, profile.id, repo, 'https://custom.forge.local/reviews/race', head, head)
-    assert.match(meeting, /Hidden reviewer sessions/)
+    helpers.onNextForgeRead(async () => { meeting = await helpers.startMeeting(id, agyTab.id, selected) })
+    const pr = await helpers.startUrlOnlyPrOnHost(null, profile.id, repo, 'https://custom.forge.local/reviews/race', head, head, selected)
+    assert.match(meeting, /Hidden reviewer sessions.*review-model/)
     assert.equal(pr.ok, false, pr.message)
     assert.match(pr.message, /1\/1 hidden reviewer slots.*1 more requested/)
     assert.equal(helpers.slotsInUse(), 1)
     await h.request('desktop:meeting-action', id, 'stop')
     await waitFor(() => helpers.slotsInUse(), value => value === 0, 'meeting released its reservation')
     await limits(12)
-    const urlPrA = await helpers.startUrlOnlyPrOnHost(agyTab.id, profile.id, repo, 'https://custom.forge.local/reviews/alpha', head, head)
+    const url = 'https://custom.forge.local/reviews/alpha'
+    const start = (choices?: import('./reviewer-settings.js').ReviewerOverrides) =>
+      helpers.startUrlOnlyPrOnHost(agyTab.id, profile.id, repo, url, head, head, choices)
+    assert.match((await start()).message, /no reviewers/)
+    assert.match((await start([{ cli: 'claude' }])).message, /disabled/i)
+    const urlPrA = await start(selected)
     assert.equal(urlPrA.ok, true, urlPrA.message)
+    assert.match(urlPrA.message, /review-model/)
+    assert.match((await start([{ cli: 'copilot' }])).message, /different reviewer list/)
     const urlPrAGroupId = (JSON.parse(urlPrA.message) as { group: { id: string } }).group.id
-    const urlPrASame = await helpers.startUrlOnlyPrOnHost(agyTab.id, profile.id, repo, 'https://custom.forge.local/reviews/alpha/', head, head)
+    const urlPrASame = await helpers.startUrlOnlyPrOnHost(agyTab.id, profile.id, repo, 'https://custom.forge.local/reviews/alpha/', head, head, selected)
     assert.equal(urlPrASame.ok, true, 'same normalized URL-only PR on same host returns idempotent status')
     assert.equal(
       (JSON.parse(urlPrASame.message) as { group: { id: string } }).group.id,
       urlPrAGroupId,
       'same normalized URL-only PR on same host returns the existing active group',
     )
-    const urlPrBDiff = await helpers.startUrlOnlyPrOnHost(agyTab.id, profile.id, repo, 'https://custom.forge.local/reviews/beta', head, head)
+    const urlPrBDiff = await helpers.startUrlOnlyPrOnHost(agyTab.id, profile.id, repo, 'https://custom.forge.local/reviews/beta', head, head, selected)
     assert.equal(urlPrBDiff.ok, false, 'different URL-only PR on same busy host must not match null === null')
     assert.match(urlPrBDiff.message, /already running temporary reviewers/)
     await h.request('desktop:temp-reviewer-action', urlPrAGroupId, 'stop')
+    assert.deepEqual(saved.reviewerEntries, [])
   }
   assert.deepEqual(dialogs, [])
 }))

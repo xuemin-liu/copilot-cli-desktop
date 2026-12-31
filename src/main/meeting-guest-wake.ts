@@ -29,14 +29,16 @@ export function guestWakeText(seat: GuestSeat, holding: boolean): string {
 }
 
 /** What the background command prints when it ends. `holding`: the seat has a message it has not answered. */
-export function guestWatchText(seat: GuestSeat, end: GuestWatchEnd, holding: boolean): string {
+export function guestWatchText(seat: GuestSeat, end: GuestWatchEnd, holding: boolean, handoff = false): string {
   if (seat.meetingId === '') {
     if (end === 'replaced') return 'A newer wake-up for this meeting start took over from this one.'
     return 'The meeting start has an update. Call meeting_status for the result.'
   }
   switch (end) {
     case 'wake': return guestWakeText(seat, holding)
-    case 'closed': return seat.farewell === null ? `Meeting ${seat.meetingId} is over; there is nothing more to do for it.` : guestWakeText(seat, false)
+    case 'closed':
+      if (handoff) return `Co-work meeting ${seat.meetingId} is closed. Call meeting_next once for the handoff before starting or joining another meeting.`
+      return seat.farewell === null ? `Meeting ${seat.meetingId} is over; there is nothing more to do for it.` : guestWakeText(seat, false)
     case 'replaced': return `A newer wake-up for meeting ${seat.meetingId} took over from this one.`
   }
 }

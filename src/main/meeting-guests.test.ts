@@ -23,6 +23,7 @@ import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { promisify } from 'node:util'
 import { WslMeeting } from './wsl-meeting.js'
 import { WslInvitation } from './wsl-meeting-invitation.js'
+import { wslCliInvitationPrompt } from './wsl-protocol.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
 import { linuxReviewPrompt } from './wsl-review-command.js'
 
@@ -323,6 +324,7 @@ test('co-work invitations distinguish the work scope for tool and helper attende
     assert.match(invitation, /co-work meeting K7QF/)
     assert.match(invitation, /Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
     assert.match(invitation, /your person must authorize edits/i)
+    assert.match(invitation, /stop polling and retain any handoff/)
     assert.doesNotMatch(invitation, /review only/i)
     if (!toolsOnly) assert.match(invitation, /meeting-guest reply -File/)
   }
@@ -387,6 +389,7 @@ function meeting(maxRounds = 6): {
   const deps: GuestDeps = {
     ready: () => true,
     isOpen: (id) => hub.isOpen(id),
+    coWorkHandoffRound: (id, seatId) => hub.coWorkHandoffRound(id, seatId),
     join: (seat) => { try { hub.join({ tabId: seat.id, title: `${seat.name} (guest)`, folder: null }, seat.meetingId, { role: seat.role }); return null } catch (error) { return (error as Error).message } },
     leave: (seat) => hub.leave(seat.id),
     turnCompleted: (seat, item, reply) => hub.turnCompleted(seat.id, item, reply),
@@ -867,6 +870,8 @@ test('a relay start the helper disconnected from, or that waits for its retry, n
   await new Promise(resolve => setTimeout(resolve, 20))
   cutAgain.abort()
   assert.equal((await first).ok, false, 'the disconnected call itself starts nothing')
+  const changed = await hosts.start('tab-a', review.owner, tab, { topic: 'Review', text: 'Check', localReview, reviewerOverrides: [{ cli: 'claude' }] })
+  assert.equal(changed.ok, false)
   const retry = hosts.start('tab-a', review.owner, tab, { topic: 'Review', text: 'Check', localReview })
   await new Promise(resolve => setTimeout(resolve, 20))
   const asked = state.seats.length
@@ -1577,6 +1582,30 @@ test('a WSL co-work seat belongs to one tab, delivers Linux instructions and sen
   assert.equal(hub.views()[0]?.participants.length, 0)
   assert.equal(mailbox.seatsOf(prompt.id).length, 0)
   assert.equal((await call({ ...prompt, offset: 2048 })).ok, false)
+})
+
+test('a waiting WSL co-work attendee gets helper references until the agreed meeting expires', async () => {
+  const { call, prompt, hub, mailbox, timers } = wslMeeting()
+  await call(prompt)
+  await call({ command: 'next' })
+  await call({ command: 'reply', text: 'Ready for handoff' })
+  hub.join({ tabId: 'second', title: 'Second', folder: null }, prompt.id, { nextRound: true })
+  hub.post('tab-host', 'propose-close', 'Deliver the Linux fix with deliver-pr.', null)
+  const vote = (await call({ command: 'next' })).message
+  assert.match(vote, /show -Name transcript/)
+  await call({ command: 'reply', text: 'AGREE' })
+  const seat = mailbox.seatsOf(prompt.id)[0]!
+  const waiting = call({ command: 'next' })
+  assert.equal(mailbox.waiting(seat.id), true)
+  assert.ok(hub.postAnswer('second', 'AGREE'))
+  const close = (await waiting).message
+  assert.match(close, /^The meeting is closed\..*show -Name post -Round 2.*show -Name transcript/)
+  assert.doesNotMatch(close, /meeting_show|To answer|C:[\\/]/)
+  assert.equal(seat.closed, 'The meeting is closed.')
+  assert.equal(seat.farewell, null)
+  assert.match((await call({ command: 'show', name: 'post', round: 2, offset: 0 })).message, /Linux fix/)
+  timers.advance(hub.nextForgetAt()! - timers.now())
+  assert.equal((await call({ command: 'next' })).message, 'The meeting is closed.')
 })
 
 test('a direct WSL invitation uses the reserved tab and role, blocks other joins, and leaves sharing unapproved', async () => {
@@ -2317,4 +2346,77 @@ for (const lost of [0, 1, 2]) test('managed Linux Copilot and Codex require the 
   await Promise.all(runs)
   assert.equal(hub.isOpen('K7QF'), lost > 0)
   assert.equal(repo.git('show', ':login.cfg'), 'staged\n')
+})
+
+test('a Claude Code, Codex or Antigravity launch accepts its own invitation once, without a second confirmation', async () => {
+  const fixture = meeting()
+  const { deps, mailbox, hub } = fixture
+  const { id } = hub.start({ tabId: 'tab-host', title: 'host', folder: null }, {
+    topic: 'Check Linux support', post: 'Report the result.', changes: 'private patch', coWork: false,
+  })
+  let asked = 0
+  let ready = true
+  const host = { external: true, approve: async () => { asked++; return true }, changes: async () => '' }
+  const endpoint = new WslMeeting(mailbox, { ...deps, ready: () => ready }, () => ({ title: 'WSL · Claude', tag: 'linux-tab' }), host)
+  const other = new WslMeeting(mailbox, deps, () => ({ title: 'WSL · Other', tag: 'other-tab' }), host)
+  const call = (request: unknown, to = endpoint) => to.request(request, new AbortController().signal)
+  const invite = () => {
+    const invitation = endpoint.invitation = new WslInvitation(id, {
+      tabId: 'tab-wsl', target: 'live', label: 'Ubuntu', role: 'reviewer', state: 'confirming',
+    }, () => true, () => {}, value => wslCliInvitationPrompt(value, 'claude'))
+    return { invitation, accept: { command: 'accept', invitation: invitation.prompt.match(/[a-f0-9]{32}/)![0], offset: 0 } }
+  }
+  assert.equal((await call({ command: 'accept', invitation: 'a'.repeat(32), offset: 0 })).ok, false, 'no invitation is held')
+  const { invitation, accept } = invite()
+  assert.equal((await call(accept)).ok, false, 'the person has not confirmed yet')
+  // While an invitation is pending the launch cannot join by ID instead, which would ask the person a second time.
+  assert.equal((await call({ command: 'join', id, role: 'tester', offset: 0 })).ok, false)
+  invitation.sending()
+  invitation.submittedExternal(true, 'working')
+  assert.equal((await call(accept, other)).ok, false, 'another launch that learned the ID holds no invitation')
+  assert.equal((await call({ ...accept, invitation: '0'.repeat(32) })).ok, false)
+  ready = false
+  assert.equal((await call(accept)).ok, false, 'Desktop is not ready')
+  ready = true
+  assert.equal(mailbox.seatsOf(id).length, 0)
+  assert.match((await call({ ...accept, role: 'different', id: 'ZZZZ', granted: true })).message, /Joined meeting .* Run sh "\$COPILOT_DESKTOP_MEETING_HELPER" next now/)
+  assert.equal(asked, 0, 'the host confirmed this launch before the prompt was typed')
+  assert.equal(invitation.view.state, 'joined')
+  assert.equal((await call(accept)).ok, false, 'used once')
+  const seats = mailbox.seatsOf(id)
+  assert.equal(seats.length, 1)
+  assert.equal(seats[0]!.role, 'reviewer')
+  assert.equal(seats[0]!.granted, false)
+  assert.equal(seats[0]!.desktopTag, 'linux-tab')
+  assert.doesNotMatch((await call({ command: 'next' })).message, /private patch/)
+  // An open seat refuses a second invitation. After leaving, the same launch can be invited again.
+  const again = invite()
+  again.invitation.sending()
+  again.invitation.submittedExternal(true, 'working')
+  assert.equal((await call(again.accept)).ok, false)
+  again.invitation.fail('cancelled')
+  assert.equal((await call({ command: 'leave' })).ok, true)
+  const third = invite()
+  third.invitation.sending()
+  third.invitation.submittedExternal(false, 'idle')
+  assert.equal(third.invitation.view.state, 'pasted')
+  assert.match((await call(third.accept)).message, /Joined meeting/)
+  assert.equal(asked, 0)
+  assert.equal(mailbox.seatsOf(id).filter(seat => seat.closed === null).length, 1)
+  endpoint.close()
+  other.close()
+  // A Copilot launch has message offsets. Its invitation still has to come after the last message it acted on.
+  const copilot = new WslMeeting(mailbox, deps, () => ({ title: 'WSL · Copilot', tag: 'copilot-tab' }))
+  assert.equal((await call({ command: 'join', id, role: null, offset: 1024 }, copilot)).ok, true)
+  assert.equal((await call({ command: 'leave' }, copilot)).ok, true)
+  const late = copilot.invitation = new WslInvitation(id, {
+    tabId: 'tab-copilot', target: 'live', label: 'Ubuntu', role: null, state: 'confirming',
+  }, () => true, () => {})
+  late.sending()
+  late.submitted(0)
+  const replay = { command: 'accept', invitation: late.prompt.match(/[a-f0-9]{32}/)![0], offset: 1024 }
+  assert.equal((await call(replay, copilot)).ok, false, 'not from a message that was already used')
+  assert.equal(late.pending, true)
+  assert.match((await call({ ...replay, offset: 2048 }, copilot)).message, /Joined meeting/)
+  copilot.close()
 })

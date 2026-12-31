@@ -85,9 +85,11 @@ if (!process.versions.electron) {
   const env = { ...process.env, GIT_PANEL_CHECK_DIR: directory, GIT_PANEL_CHECK_ARTIFACTS: artifacts }
   delete env.ELECTRON_RUN_AS_NODE
   const flags = process.argv.slice(2).filter(flag => ['--change-navigation', '--worktree-storage', '--cursor-context', '--active-session', '--subscription-recovery', '--wsl-resubscribe', '--refresh-notes'].includes(flag))
-  // The layout checks of the notes compare pixels, which a scaled display would make fractional.
-  const scale = refreshNotes ? ['--force-device-scale-factor=1'] : []
-  const child = spawn((await import('electron')).default, [...scale, fileURLToPath(import.meta.url), ...flags], { env, stdio: 'inherit', windowsHide: true })
+  // Fractional display scaling can round the exact content sizes these checks request.
+  const scale = !flags.length || refreshNotes || navigationOnly ? ['--force-device-scale-factor=1'] : []
+  // In a hidden Linux window, Page Down (default) and Home (WSL resubscription) can start a scroll animation that never advances.
+  const scroll = (!flags.length || wslResubscribe) && process.platform === 'linux' ? ['--disable-smooth-scrolling'] : []
+  const child = spawn((await import('electron')).default, [...scale, ...scroll, fileURLToPath(import.meta.url), ...flags], { env, stdio: 'inherit', windowsHide: true })
   const timer = setTimeout(() => child.kill(), subscriptionOnly ? 120_000 : 360_000)
   try {
     const code = await new Promise((accept, reject) => { child.once('error', reject); child.once('exit', accept) })
@@ -304,7 +306,14 @@ if (!process.versions.electron) {
       ipcMain.handle('desktop:git-drafts-read', () => null)
       ipcMain.handle('desktop:git-drafts', (_event, _profile, _tab, data) => { drafts = data })
     }
-    if (activeSession || cursorOnly) ipcMain.handle('desktop:git-notes-get', () => ({ notes: [] }))
+    let notesReadError, notesReads = 0
+    if (!navigationOnly && !refreshNotes && !wslResubscribe) {
+      ipcMain.handle('desktop:git-notes-get', () => {
+        notesReads++
+        if (notesReadError) throw new Error(notesReadError)
+        return { notes: [], withheldReason: null }
+      })
+    }
     if (!refreshNotes) ipcMain.handle('desktop:git-notes-overview', () => ({ repoFolder: '', files: [], moreFiles: 0, summary: null }))
     let checkRefresh
     if (refreshNotes) {
@@ -520,82 +529,118 @@ ${point.missing}`)
       }
       assert.equal(await ui(`document.querySelectorAll('[aria-label="Prompt destination"],[aria-label="Browser session"],[aria-label="Connect browser to session"],.git-prompt-target,.tool-browser-host:not([hidden]) .browser-toolbar').length`), 0, 'Git has no destination row or browser toolbar')
       await ui(`window.originalGit=document.querySelector('.git-panel');document.querySelector('[aria-label="Commit message"]').focus();true`)
-      window.webContents.insertText('keep draft')
-      await clickByText('button', 'Draft with Copilot')
-      await until('window.__inserted.length===1', 'first session receives Git context')
-      assert.equal(await ui('window.__inserted[0].tabId'), 'tab-1')
-      await ui('window.__setTarget("tab-2")')
-      await until(`document.querySelector('[data-active-session]').dataset.activeSession==='tab-2'`, 'target follows current session')
-      await clickByText('button', 'Draft with Copilot')
-      await until('window.__inserted.length===2', 'second session receives Git context')
-      assert.equal(await ui('window.__inserted[1].tabId'), 'tab-2')
+      await window.webContents.insertText('keep draft')
+      await until(`document.querySelector('[aria-label="Commit message"]').value === 'keep draft'`, 'draft entered')
+      const selectSession = async (id, label) => {
+        await ui(`window.__setTarget(${JSON.stringify(id)})`)
+        await until(`document.querySelector('[data-active-session]').dataset.activeSession === ${JSON.stringify(id ?? '')}`, label)
+      }
+      // Keep the full history so a rejected request cannot deliver to either session unnoticed.
+      let expectedInserts = 0
+      const checkCount = async label => assert.equal(await ui('window.__inserted.length'), expectedInserts, label)
+      const expectInsert = async (tabId, label) => {
+        expectedInserts++
+        await until(`window.__inserted.length >= ${expectedInserts}`, label)
+        await checkCount(label)
+        const entry = await ui('window.__inserted.at(-1)')
+        assert.equal(entry.tabId, tabId, label)
+        return entry
+      }
+      // Insertion can precede the end of the previous draft's busy state.
+      const draft = () => clickByText('.git-commit button:enabled', 'Draft with Copilot')
+      const waitForDraft = (state, label) => until(`[...document.querySelectorAll('.git-commit button:${state}')].some(b => b.innerText === 'Draft with Copilot')`, label)
+      await draft()
+      await expectInsert('tab-1', 'first session receives Git context')
+      await selectSession('tab-2', 'target follows current session')
+      await draft()
+      await expectInsert('tab-2', 'second session receives Git context')
       holdContext()
-      await clickByText('button', 'Draft with Copilot')
+      await draft()
       await waitForContext()
-      await ui('window.__setTarget("tab-1")')
-      await until(`document.querySelector('[data-active-session]').dataset.activeSession==='tab-1'`, 'switch during Git draft')
+      await selectSession('tab-1', 'switch during Git draft')
       releaseContext()
-      await until('window.__inserted.length===3', 'delayed Git context delivered')
-      assert.equal(await ui('window.__inserted[2].tabId'), 'tab-1', 'delayed Git draft uses current session')
-      await ui('window.__inserted.pop();window.__setTarget("tab-2")')
+      await expectInsert('tab-1', 'delayed Git draft uses current session')
+      await selectSession('tab-2', 'restore second session')
       assert.equal(await ui('document.querySelector(".git-panel")===window.originalGit'), true)
       assert.equal(await ui(`document.querySelector('[aria-label="Commit message"]').value`), 'keep draft')
       assert.match(await text('.git-repo-selected'), /alpha/)
       holdContext()
-      await clickByText('button', 'Draft with Copilot')
+      await draft()
       await waitForContext()
       await ui('window.__setProfile("other")')
       await until(`document.querySelector('[data-active-profile]').dataset.activeProfile==='other'`, 'project changed with old session still present')
       releaseContext()
       await until('document.body.textContent.includes("Open or resume a session in this project")', 'old project cannot deliver delayed context')
-      assert.equal(await ui('window.__inserted.length'), 2)
+      await checkCount('no cross-project draft')
       await ui(`window.__setProfile('${PROFILE}')`)
-      for (const mode of ['dormant','completed','crashed','popped']) {
+      await waitForDraft('enabled', 'restored project can draft')
+      for (const mode of ['dormant', 'completed', 'crashed', 'popped']) {
         await ui(`window.__setAvailability(${JSON.stringify(mode)})`)
-        await until('[...document.querySelectorAll("button")].some(b=>b.innerText==="Draft with Copilot" && b.disabled)', mode + ' active session cannot receive context')
+        await waitForDraft('disabled', mode + ' active session cannot receive context')
+        await ui('window.__setAvailability("running")')
+        await waitForDraft('enabled', 'running session can draft after ' + mode)
       }
-      await ui('window.__setAvailability("running");window.__setTarget("other-project")')
-      await until('[...document.querySelectorAll("button")].some(b=>b.innerText==="Draft with Copilot" && b.disabled)', 'no cross-project fallback')
-      await ui('window.__setTarget("tab-2");window.__setTool("browser")')
-      await until(`!!document.querySelector('.browser-panel') && !document.querySelector('[aria-label="Add console errors to the prompt"]').disabled`, 'browser context ready')
-      assert.equal(await ui(`document.querySelectorAll('[aria-label="Prompt destination"],[aria-label="Browser session"],[aria-label="Connect browser to session"]').length`), 0)
+      await selectSession('other-project', 'front session belongs to another project')
+      await waitForDraft('disabled', 'no cross-project fallback')
+      await selectSession('tab-2', 'return to second session for Browser')
+      await ui('window.__setTool("browser")')
+      const browser = '.tool-browser-host:not([hidden])'
+      const browserError = browser + ' .browser-error[role="alert"]'
+      const browserNotice = browser + ' .browser-notice[role="status"]'
+      const consoleAction = 'Add console errors to the prompt'
+      const screenshotAction = 'Attach screenshot to the prompt'
+      const pickAction = 'Select element to add to the prompt'
+      const action = label => `${browser} .browser-controls [aria-label="${label}"]`
+      const ready = label => until(`!!document.querySelector('${action(label)}:enabled')`, label + ' available')
+      const idlePick = () => until(`!!document.querySelector('${action(pickAction)}[aria-pressed="false"]')`, 'element picker idle')
       const clickBrowserContext = async label => {
-        const more = '.tool-browser-host:not([hidden]) [aria-label="More browser controls"]'
+        const more = browser + ' [aria-label="More browser controls"]'
         await click(more)
         await until(`document.querySelector('${more}').getAttribute('aria-expanded') === 'true'`, 'browser controls open')
-        await click(`.browser-controls:not([hidden]) [aria-label="${label}"]`)
+        await ready(label)
+        await idlePick()
+        await click(action(label))
       }
-      await clickBrowserContext('Add console errors to the prompt')
-      await until('window.__inserted.length===3', 'browser context uses current session')
-      assert.equal(await ui('window.__inserted[2].tabId'), 'tab-2')
-      await ui('window.__setTarget("tab-1")')
-      await until(`document.querySelector('[data-active-session]').dataset.activeSession==='tab-1'`, 'first session selected again')
-      await clickBrowserContext('Add console errors to the prompt')
-      await until('window.__inserted.length===4', 'browser target follows session switch')
-      assert.equal(await ui('window.__inserted[3].tabId'), 'tab-1')
-      for (const label of ['Attach screenshot to the prompt', 'Select element to add to the prompt']) {
+      const holdBrowserContext = async label => {
         holdContext()
         await clickBrowserContext(label)
         await waitForContext()
-        await ui('window.__setTarget("tab-2")')
-        await until(`document.querySelector('[data-active-session]').dataset.activeSession==='tab-2'`, 'switch during Browser context request')
-        releaseContext()
-        await until('window.__inserted.length===5', 'delayed Browser context delivered')
-        assert.equal(await ui('window.__inserted[4].tabId'), 'tab-2', 'delayed Browser context uses current session')
-        await ui('window.__inserted.pop();window.__setTarget("tab-1")')
-        await until(`document.querySelector('[data-active-session]').dataset.activeSession==='tab-1'`, 'restore first session')
+        await until(`!document.querySelector('${browserError}')`, label + ' cleared earlier error')
+        await checkCount(label + ' still pending')
       }
-      holdContext()
-      await clickBrowserContext('Attach screenshot to the prompt')
-      await waitForContext()
-      await ui('window.__setTarget(null)')
-      await until(`document.querySelector('[data-active-session]').dataset.activeSession===''`, 'no current session')
+      const expectRefusal = async (message, label) => {
+        await until(async () => (await text(browserError)).includes(message), label)
+        await checkCount(label)
+      }
+      await ready(consoleAction)
+      assert.equal(await ui(`document.querySelectorAll('[aria-label="Prompt destination"],[aria-label="Browser session"],[aria-label="Connect browser to session"]').length`), 0)
+      await clickBrowserContext(consoleAction)
+      await expectInsert('tab-2', 'browser context uses current session')
+      await selectSession('tab-1', 'first session selected again')
+      await clickBrowserContext(consoleAction)
+      await expectInsert('tab-1', 'browser target follows session switch')
+      // Unlike a Git draft, a delayed Browser request belongs only to the session that requested it.
+      for (const [label, detail] of [[screenshotAction, { image: true }], [pickAction, { text: 'Selected element' }]]) {
+        await holdBrowserContext(label)
+        await selectSession('tab-2', 'switch during Browser context request')
+        releaseContext()
+        await expectRefusal('The session in front changed', label + ' refused after switch')
+        await selectSession('tab-1', 'restore first session')
+        await holdBrowserContext(label)
+        releaseContext()
+        const entry = await expectInsert('tab-1', label + ' delivered without a switch')
+        assert.deepEqual(entry, { tabId: 'tab-1', ...detail })
+      }
+      await idlePick()
+      // Two consecutive no-session failures can leave identical guidance on screen.
+      await selectSession(null, 'no current session for console')
+      await clickBrowserContext(consoleAction)
+      await expectRefusal('Open or resume a session', 'no-session console guidance')
+      await selectSession('tab-1', 'restore session before screenshot')
+      await holdBrowserContext(screenshotAction)
+      await selectSession(null, 'close session during screenshot')
       releaseContext()
-      await until('document.body.innerText.includes("Open or resume a session")', 'delayed screenshot cannot use closed session')
-      assert.equal(await ui('window.__inserted.length'), 4)
-      await clickBrowserContext('Add console errors to the prompt')
-      await until('document.body.innerText.includes("Open or resume a session")', 'no-session guidance')
-      assert.equal(await ui('window.__inserted.length'), 4)
+      await expectRefusal('Open or resume a session', 'delayed screenshot cannot use closed session')
       await ui('window.__setTool("git")')
       await screenshot('git-current-session.png')
       await ui('window.__setTarget("tab-1");window.__setLinux({wslDistro:"Ubuntu",cli:"codex"})')
@@ -606,8 +651,8 @@ ${point.missing}`)
       await until('document.querySelector(".git-cursor-status")?.innerText.includes("Add to prompt")', 'manual context for other Linux CLIs')
       assert.equal(await ui('window.__cursorContext("tab-1")'), undefined)
       await clickByText('.git-cursor-status button', 'Add to prompt')
-      await until('window.__inserted.length === 5', 'Linux session receives an explicit excerpt')
-      assert.match(await ui('window.__inserted.at(-1).text'), /Cursor: new line 2/)
+      const excerpt = await expectInsert('tab-1', 'Linux session receives an explicit excerpt')
+      assert.match(excerpt.text, /Cursor: new line 2/)
       await ui('window.__setHost("launcher"); window.__setLinux({wslDistro:"Ubuntu"})')
       await until('document.querySelector(".git-diff-add-prompt").disabled', 'the launcher has no prompt target')
       await ui('window.__setHost("document")')
@@ -618,10 +663,27 @@ ${point.missing}`)
       await ui('window.__setLinux({wslDistro:"Rocky10"})')
       await until('document.querySelector(".git-diff-add-prompt").disabled', 'mismatched distribution blocked')
       await ui('window.__setHost("single"); window.__setLinux({wslDistro:"Ubuntu"}); window.__setTool("browser")')
-      await until('!!document.querySelector(".tool-browser-host:not([hidden])")', 'Linux browser visible')
-      await clickBrowserContext('Add console errors to the prompt')
-      await until('document.body.innerText.includes("Open or resume a session")', 'WSL browser still has no prompt target')
-      assert.equal(await ui('window.__inserted.length'), 5)
+      await ready(consoleAction)
+      await until(`document.querySelector('[data-active-session]').dataset.activeSession === 'tab-1' && !document.querySelector('${browserError}, ${browserNotice}')`, 'WSL browser ready')
+      const screenshotButton = `document.querySelector('${action(screenshotAction)}')`
+      // The Linux CLI reads the Windows clipboard itself, so a WSL session takes the same Alt+V as a host session.
+      assert.equal(await ui(`${screenshotButton}.disabled`), false)
+      assert.match(await ui(`${screenshotButton}.title`), /The Linux CLI reads it from the Windows clipboard\.$/)
+      await clickBrowserContext(screenshotAction)
+      assert.deepEqual(await expectInsert('tab-1', 'WSL browser sends the image shortcut'), { tabId: 'tab-1', image: true })
+      await until(async () => (await text(browserNotice)).includes('Alt+V sent. Wait until the image appears in the prompt'), 'WSL screenshot notice says what was sent')
+      assert.doesNotMatch(await text(browserNotice), /attached|wl-clipboard/)
+      await ui('window.__setLinux({wslDistro:"Ubuntu",cli:"antigravity"})')
+      await until(`/Antigravity asks for wl-clipboard/.test(${screenshotButton}.title)`, 'Antigravity is told what it needs')
+      await ui('window.__setLinux({wslDistro:"Ubuntu"})')
+      await until(`!/wl-clipboard/.test(${screenshotButton}.title)`, 'other Linux CLIs see no package name')
+      await clickBrowserContext(consoleAction)
+      const consoleEntry = await expectInsert('tab-1', 'WSL browser delivers console text')
+      assert.match(consoleEntry.text, /\[Browser console\]/)
+      assert.match(consoleEntry.text, /fixture error/)
+      await until(async () => (await text(browserNotice)).includes('Console errors and failed requests added'), 'WSL console success notice')
+      assert.equal(await ui(`!!document.querySelector('${browserError}')`), false)
+      await checkCount('one WSL console insertion')
       await service.dispose()
       await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, activeSession: true, noPicker: true, retainedGit: true, unavailableGuards: true }, null, 2))
       app.quit()
@@ -1022,6 +1084,14 @@ ${point.missing}`)
     await until('[...document.querySelectorAll(".git-entry-name")].some(element => element.innerText === "a.txt")', 'alpha files loaded')
     await clickByText('.git-entry', 'a.txt')
     await until('!!document.querySelector(".git-diff-add")', 'diff for the screenshot')
+    // The code appears before the notes read completes. A failed read adds a banner that takes space from the diff.
+    const notesOnly = '.git-diff-area .git-diff-notes-only'
+    await click(notesOnly)
+    await until(`!!document.querySelector('.git-diff-area .git-reading .git-diff-notice, .git-diff-area .git-message-error')`, 'notes read for a.txt')
+    assert.equal(await ui('document.querySelector(".git-diff-area .git-message-error")?.innerText'), undefined)
+    assert.equal(await ui('document.querySelector(".git-diff-area .git-reading .git-diff-notice").innerText'), 'No note explains this file yet.')
+    await click(notesOnly)
+    await until('!!document.querySelector(".git-diff-lines .git-diff-add") && !document.querySelector(".git-reading")', 'back to the code')
     await screenshot('panel.png')
 
     // The divider between the file list and the diff: dragging it down gives the list more of the height, and the diff the rest.
@@ -1050,6 +1120,61 @@ ${point.missing}`)
     }).map(line => line.textContent.trim())`)
     assert.ok(visibleChanges.length >= 3, `three complete changed lines on screen at 460×560: ${visibleChanges.join(', ')}`)
     await screenshot('short-window.png')
+
+    // A long notes error must leave the code and Try again usable at the largest list share.
+    const codeBeforeError = await text('.git-diff-lines')
+    for (const width of [460, 320]) {
+      window.setContentSize(width, 560)
+      await until(`innerWidth === ${width} && innerHeight === 560`, 'short window for notes retry')
+      notesReadError = 'Unable to read /' + 'a'.repeat(520)
+      window.webContents.send('desktop:git-notes-changed', { profileId: PROFILE, repoFolder: alpha, path: 'a.txt', staged: false })
+      const alert = '.git-diff-area .git-message-error'
+      await until(`!!document.querySelector('${alert} button')`, 'failed notes read')
+      assert.ok((await text(alert)).includes(notesReadError))
+      const layout = await ui(`(() => {
+        const panel = document.querySelector('.git-panel')
+        const area = panel.querySelector('.git-diff-area')
+        const lines = area.querySelector('.git-diff-lines')
+        const error = area.querySelector('.git-message-error')
+        const message = error.querySelector('span')
+        const button = error.querySelector('button')
+        const rect = button.getBoundingClientRect()
+        const x = Math.round(rect.left + rect.width / 2), y = Math.round(rect.top + rect.height / 2)
+        return {
+          x, y, reachable: document.elementFromPoint(x, y) === button,
+          fits: [panel, area].every(el => el.scrollTop === 0 && el.scrollHeight <= el.clientHeight + 1),
+          separate: lines.getBoundingClientRect().bottom <= error.getBoundingClientRect().top + 1,
+          code: lines.clientHeight >= 50 && lines.scrollHeight > lines.clientHeight,
+          wraps: message && message.scrollHeight > message.clientHeight && message.scrollWidth <= message.clientWidth + 1
+        }
+      })()`)
+      assert.ok(layout.reachable && layout.fits && layout.separate && layout.code && layout.wraps, `notes error at ${width}: ${JSON.stringify(layout)}`)
+      const reads = notesReads
+      notesReadError = undefined
+      if (width === 460) {
+        // click() scrolls its target into view, which would hide a clipped button.
+        const point = { x: layout.x, y: layout.y }
+        window.webContents.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...point })
+        window.webContents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...point })
+      } else {
+        window.webContents.focus()
+        await ui(`document.querySelector('${alert} button').focus({ preventScroll: true })`)
+        pressDiffKey(['shift'], 'Tab')
+        await until(`!!document.querySelector('${alert} span:focus-visible')`, 'long error reachable by keyboard')
+        pressDiffKey([], 'PageDown')
+        await until(`document.querySelector('${alert} span:focus-visible')?.scrollTop > 0`, 'scroll the full error with the keyboard')
+        pressDiffKey([], 'Tab')
+        await until(`!!document.querySelector('${alert} button:focus')`, 'Tab to retry')
+        assert.equal(await ui('document.querySelector(".git-panel").scrollTop'), 0)
+        pressDiffKey([], 'Return')
+      }
+      await until(async () => notesReads > reads && await ui(`!document.querySelector('${alert}')`), 'retry reads the notes and clears the error')
+      assert.equal(notesReads, reads + 1)
+      assert.equal(await text('.git-diff-lines'), codeBeforeError)
+    }
+    window.setContentSize(460, 560)
+    await until('innerWidth === 460', 'width restored after notes retry')
+    await ui('document.querySelector(".git-changes .splitter-horizontal").focus()')
     // Back to the default share (80 → 40 in steps of 5) and size for the rest of the check.
     for (let step = 0; step < 8; step++) { window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Up' }); window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Up' }) }
     await until('document.querySelector(".git-changes .splitter-horizontal").getAttribute("aria-valuenow") === "40"', 'list share back to 40')
@@ -1224,7 +1349,8 @@ ${point.missing}`)
     const hookPath = join(alpha, '.git', 'hooks', 'pre-commit')
     const marker = join(directory, 'hook-ran.txt')
     await mkdir(join(alpha, '.git', 'hooks'), { recursive: true })
-    await writeFile(hookPath, `#!/bin/sh\necho "hook says hi" >&2\necho ran > "${forwardSlashes(marker)}"\n`)
+    await rm(hookPath, { force: true })
+    await writeFile(hookPath, `#!/bin/sh\necho "hook says hi" >&2\necho ran > "${forwardSlashes(marker)}"\n`, { mode: 0o755 })
     await writeFile(join(alpha, 'hooked.txt'), 'x\n')
     service.requestRefresh(PROFILE)
     await until('[...document.querySelectorAll(".git-entry-name")].some(element => element.innerText === "hooked.txt")', 'new file listed')
@@ -1312,7 +1438,7 @@ ${point.missing}`)
     assert.equal(existsSync(marker), true, 'the approved hook ran')
     assert.equal(gitIn('log', '-1', '--format=%s').trim(), 'chore: through a hook')
 
-    await writeFile(hookPath, '#!/bin/sh\necho "slow hook started"\nsleep 30\n')
+    await writeFile(hookPath, '#!/bin/sh\necho "slow hook started"\nsleep 30\n', { mode: 0o755 })
     await writeFile(join(alpha, 'slow.txt'), 'x\n')
     service.requestRefresh(PROFILE)
     await until('[...document.querySelectorAll(".git-entry-name")].some(element => element.innerText === "slow.txt")', 'slow.txt listed')
@@ -1360,6 +1486,8 @@ ${point.missing}`)
     await screenshot('cancelled.png')
     results.hooksAndCancel = true
     results.repositoryScopedFeedback = true
+    // The local commits in the next step would each wait for the slow hook.
+    await rm(hookPath, { force: true })
     await ui('window.__setWorktree(null)')
     reportedWorktrees.length = 0
     service.requestRefresh(PROFILE)
@@ -1566,7 +1694,6 @@ ${point.missing}`)
     results.discard = true
 
     // 17. Amend: an unpushed commit is reworded from the panel; once it is pushed, Amend says it is not possible.
-    await rm(join(alpha, '.git', 'hooks', 'pre-commit'), { force: true })   // the slow hook from step 13 is not what this step is about
     git(alpha, 'commit', '--allow-empty', '--no-verify', '-q', '-m', 'amend me')
     const countBefore = gitIn('rev-list', '--count', 'HEAD').trim()
     const headBeforeAmend = gitIn('rev-parse', 'HEAD').trim()

@@ -338,32 +338,62 @@ test('streams a wide store and identifies entry and depth limits', async t => {
 })
 
 test('starts lazily, shares active calls, times out promptly and prevents overlapping retries', async t => {
+  t.after(() => t.mock.timers.reset())
   const { userData } = await profile(t)
   const info = await filesystem.info(userData)
-  let calls = 0
+  const reads: string[] = []
   let scans = 0
   let release!: (value: typeof info) => void
   const pending = new Promise<typeof info>(resolve => { release = resolve })
   const measure = createLocalStorageMeasure(() => { scans++; return userData }, {
     timeoutMs: 50,
-    files: { ...filesystem, info: path => ++calls === 1 ? pending : filesystem.info(path) },
+    files: {
+      ...filesystem,
+      info: path => {
+        reads.push(basename(path))
+        return reads.length === 1 ? pending : filesystem.info(path)
+      },
+    },
   })
+
+  // Advance only the stalled scan's deadline. The real filesystem retry may take more than 50 ms.
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const byNextTurn = (scan: Promise<LocalStorageResult>) => Promise.race([scan, setImmediate()])
   assert.equal(scans, 0)
   const first = measure()
   assert.equal(measure(), first)
-  assert.deepEqual(await measure(1), { status: 'busy' })
-  const result = measured(await first)
+  assert.deepEqual(await byNextTurn(measure(1)), { status: 'busy' })
+  await setImmediate()
   assert.equal(scans, 1)
-  assert.equal(calls, 1)
-  assert.ok(Object.values(result.categories).every(size => size.status === 'timed-out' && size.bytes === null))
+  assert.deepEqual(reads, [basename(userData)])
+
+  t.mock.timers.tick(49)
+  assert.equal(await byNextTurn(first), undefined)
+  assert.equal(measure(), first)
+  t.mock.timers.tick(1)
+  const atDeadline = await byNextTurn(first)
+  assert.ok(atDeadline, 'expected the stalled scan to time out at 50 ms')
+  const result = measured(atDeadline)
+  const timedOut = { status: 'timed-out', bytes: null }
+  const original = { checkpoints: timedOut, sessionMetadata: timedOut, logs: timedOut }
+  assert.deepEqual(result.categories, original)
   assert.equal(result.totalBytes, null)
-  assert.deepEqual(await measure(), { status: 'busy' })
-  assert.equal(scans, 1)
+  assert.deepEqual(await byNextTurn(measure()), { status: 'busy' })
   release(info)
   await setImmediate()
+  assert.equal(scans, 1)
+  assert.deepEqual(reads, [basename(userData)])
+
   const retry = measured(await measure(1))
   assert.equal(scans, 2)
+  const retryReads = reads.slice(1)
+  for (const name of ['checkpoints', 'desktop.json', 'logs']) {
+    assert.ok(retryReads.includes(name), `retry did not check ${name}`)
+  }
+  const empty = { status: 'complete', bytes: 0 }
+  assert.deepEqual(retry.categories, { checkpoints: empty, sessionMetadata: empty, logs: empty })
   assert.equal(retry.totalBytes, 0)
+  assert.deepEqual(result.categories, original)
   assert.equal(result.totalBytes, null)
 })
 

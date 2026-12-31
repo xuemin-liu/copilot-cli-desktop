@@ -5,7 +5,8 @@ import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import type { GitTurnsView } from './git-ipc.js'
 import type { TurnFiles } from './checkpoint-store.js'
-import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { createServer, type AddressInfo, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -13,14 +14,14 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { GitTrustStore } from './git-trust.js'
 import { CheckoutFailure } from './checkout-failure.js'
 import { callCheckout } from './wsl-checkout.js'
-import type { GitNotesDiff, GitOperationResult, GitProjectView, GitRepoStatusView, GitWorktreeView } from './git-types.js'
+import type { GitNotesDiff, GitOperationResult, GitProjectView, GitRepoStatusView, GitWorktreeView, WorktreeStorageReport } from './git-types.js'
 import { checkStagedNotes, stageNotesFixture } from './fixtures/git-notes.js'
 import type { DesktopSessionTab, WorkspaceProfile } from './types.js'
 import { WslWorkspaces } from './wsl-workspaces.js'
 import { worktreeHolders } from './wsl-worktree-access.js'
 import { WslWorktreeLifecycle } from './wsl-worktree-lifecycle.js'
 import { WslWorktreeStore } from './wsl-worktree-store.js'
-import { WslClient } from './wsl-client.js'
+import { WslClient, WslCloneRefusal } from './wsl-client.js'
 import { WslCheckpoints } from './wsl-checkpoints.js'
 
 function deferred<T>() {
@@ -138,15 +139,22 @@ test('the WSL host journals independent grouped creations and cleans only author
   assert.equal(failed.linux?.origin, 'desktop')
   await assert.rejects(manual(failed, 8))
   await assert.rejects(client.git(7, 'worktree-remove', [id, repo.id, failed.path]), /unavailable/)
+  // A storage report of the same checkout, started as the cleanup is confirmed, never holds the cleanup up.
+  let reported: Promise<PromiseSettledResult<unknown>[]> | undefined
   confirm = async (sender, detail) => {
     assert.equal(sender, 7)
     assert.ok(detail.includes(failed.path) && detail.includes(failed.branch!) && detail.includes(failed.head!) && detail.includes(target.name))
     assert.match(detail, /branch will be kept/)
     assert.equal(held, false)
     assert.equal(wsl.reservations.busy(target.guid, failed.path), false)
+    reported = Promise.allSettled([wsl.git(id, 7, 'worktree-storage', [id, repo.id, randomUUID(), failed.path, { branch: failed.branch, headOid: failed.head }])])
     return true
   }
   assert.equal((await manual(failed)).ok, true)
+  const report = (await reported)![0]!
+  // Stopped by the cleanup, as a rule. One that finished first is the read-only report.
+  assert.ok(report.status === 'fulfilled' ? (report.value as WorktreeStorageReport).readOnlyReason
+    : /Cancelled|unavailable for this worktree/.test(String(report.reason)), JSON.stringify(report))
   assert.equal(existsSync(failed.path), false)
   assert.equal(git(root, 'rev-parse', failed.branch!), failed.head)
   tabs.shift()
@@ -245,6 +253,75 @@ test('Linux turn checkpoints reopen the original store after switching homes and
   await turns.clear()
   assert.deepEqual(await readdir(storage(home)), [])
   assert.deepEqual(await readdir(storage(other)), [])
+})
+
+test('the Linux worker reports the caches of an unused linked worktree read-only, in a trusted repository with reviewed settings too', {
+  skip: process.platform !== 'linux', timeout: 90_000,
+}, async t => {
+  const { home, root, git, LinuxClient, profile } = await linuxGit(t)
+  git(home, 'init', '-b', 'main', root)
+  await writeFile(join(root, '.gitignore'), 'node_modules/\n.cache/\n')
+  await writeFile(join(root, 'package.json'), '{}\n')
+  git(root, 'add', '.')
+  git(root, 'commit', '-m', 'base')
+  // A reviewed setting, as Husky leaves one. The host answers trust questions for the workspace folder only.
+  git(root, 'config', 'core.hooksPath', '.husky/_')
+  // Beside the workspace, where Desktop creates worktrees: outside the workspace folder.
+  const linked = root + '.worktrees/feature'
+  git(root, 'worktree', 'add', '-b', 'feature', linked)
+  await mkdir(join(linked, 'node_modules/pkg'), { recursive: true })
+  await writeFile(join(linked, 'node_modules/.package-lock.json'), '{}')
+  await writeFile(join(linked, 'node_modules/pkg/index.js'), 'x'.repeat(4096))
+  await mkdir(join(linked, '.cache'))
+  await writeFile(join(linked, '.cache/CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55\n# test\n')
+  await writeFile(join(linked, '.cache/data'), 'y'.repeat(2048))
+  let sessions: string[] = []
+  const client = new LinuxClient(profile, { name: 'Linux', guid: '11111111-2222-3333-4444-555555555555', root }, {
+    notify: () => {}, trust: new GitTrustStore(join(home, 'trust.json')), sessionWorktrees: () => sessions,
+    gitHost: { idle: () => true, confirm: async () => false },
+  })
+  t.after(() => client.close())
+  const opened = await client.git(7, 'open', [profile]) as GitProjectView
+  const review = opened.repos.find(item => item.folder === root)!
+  assert.equal(review.state, 'needs-review')
+  const expected = { branch: 'feature', headOid: git(linked, 'rev-parse', 'HEAD') }
+  const scan = (request: string = randomUUID()) =>
+    client.git(7, 'worktree-storage', [profile, review.id, request, linked, expected]) as Promise<WorktreeStorageReport>
+  await assert.rejects(scan(), /not available/)
+  const trusted = await client.git(7, 'trust', [profile, review.id, review.configHash]) as GitProjectView
+  assert.equal(trusted.repos.find(item => item.folder === root)?.state, 'ready')
+
+  const report = await scan()
+  assert.deepEqual(report.candidates.map(item => [item.path, item.kind]).sort(), [['.cache', 'tagged'], ['node_modules', 'dependencies']])
+  assert.ok(report.candidates.every(item => item.bytes >= 2048 && !item.selectionId && !item.readOnlyReason))
+  assert.equal(report.readOnlyReason, 'Moving caches is unavailable in WSL. This report is read-only.')
+  assert.equal(report.incomplete, false)
+  await assert.rejects(client.git(7, 'worktree-storage-recover', [profile, review.id, randomUUID(), [randomUUID()]]), /unavailable in WSL/)
+
+  // A cancel sent straight behind its report stops that report and no other.
+  const kept = randomUUID(), stopped = randomUUID()
+  const running = scan(stopped)
+  const cancelled = assert.rejects(running, /Cancelled/)
+  await client.git(7, 'worktree-storage-cancel', [profile, review.id, stopped])
+  await cancelled
+  const other = scan(kept)
+  await client.git(7, 'worktree-storage-cancel', [profile, review.id, stopped])
+  assert.equal((await other).candidates.length, 2)
+
+  // A session of this workspace in the checkout: refused, as on this computer.
+  sessions = [linked]
+  await assert.rejects(scan(), /A Desktop session or terminal uses this worktree/)
+  sessions = []
+  assert.equal((await scan()).candidates.length, 2)
+
+  // Settings of its own that nobody reviewed are not covered by the repository's trust, and the host is not asked.
+  git(root, 'config', 'extensions.worktreeConfig', 'true')
+  git(linked, 'config', '--worktree', 'core.hooksPath', '.other')
+  const again = (await client.git(7, 'rescan', [profile]) as GitProjectView).repos.find(item => item.folder === root)!
+  if (again.state === 'needs-review') await client.git(7, 'trust', [profile, again.id, again.configHash])
+  await assert.rejects(scan(), /Could not verify this worktree\. Its Git settings need review\./)
+  assert.equal(client.closed, false)
+  assert.equal(git(linked, 'status', '--porcelain'), '')
 })
 
 test('Linux turn checkpoints follow two simultaneous linked sessions without touching their repositories', {
@@ -1027,4 +1104,98 @@ test('Linux Git panel sync, publish, amend and switch against a disposable bare 
     assert.equal(git(remote, 'rev-parse', 'narrow'), seen.headOid)
   }
   await narrow.git(7, 'close', [profile])
+})
+
+/** The processes that still work in a folder, such as a Git that should have stopped. */
+async function runningIn(folder: string): Promise<string[]> {
+  const found: string[] = []
+  for (const pid of await readdir('/proc')) {
+    if (!/^\d+$/.test(pid)) continue
+    const cwd = await readlink('/proc/' + pid + '/cwd').catch(() => null)
+    if (cwd === folder || cwd === folder + ' (deleted)' || cwd?.startsWith(folder + '/')) found.push(pid)
+  }
+  return found
+}
+
+test('the Linux worker clones with the shared hardened clone, answers what a stop left behind and ends Git when its connection closes', {
+  skip: process.platform !== 'linux', timeout: 120_000,
+}, async t => {
+  const { home, LinuxClient } = await linuxGit(t)
+  const parent = join(home, 'src')
+  await mkdir(parent)
+  const location = { name: 'Linux', guid: '11111111-2222-3333-4444-555555555555', root: parent }
+  // A server that accepts and never answers keeps Git in its download for as long as a step needs.
+  const sockets = new Set<Socket>()
+  const silent = createServer(socket => { sockets.add(socket); socket.on('error', () => {}) })
+  await new Promise<void>(resolve => silent.listen(0, '127.0.0.1', resolve))
+  t.after(() => { for (const socket of sockets) socket.destroy(); silent.close() })
+  const hanging = 'https://127.0.0.1:' + (silent.address() as AddressInfo).port + '/owner/repo.git'
+  const closed = createServer()
+  await new Promise<void>(resolve => closed.listen(0, '127.0.0.1', resolve))
+  const unreachable = 'https://127.0.0.1:' + (closed.address() as AddressInfo).port + '/owner/repo.git'
+  await new Promise(resolve => closed.close(resolve))
+
+  const start = (address: string, folder: string, confirmed = address) => {
+    const phases: string[] = []
+    const client = new LinuxClient('clone', location, { cloneProgress: phase => { phases.push(phase) } })
+    t.after(() => client.close())
+    const target = join(parent, folder)
+    const result = client.call({ op: 'clone', input: address, folder, address: confirmed, target })
+    return { client, phases, target, result }
+  }
+  const downloading = async (run: ReturnType<typeof start>) => {
+    for (let waited = 0; !(await runningIn(run.target)).length; waited += 50) {
+      assert.ok(waited < 20_000, 'Git never started in ' + run.target)
+      await delay(50)
+    }
+    assert.ok(run.phases.includes('cloning'))
+  }
+
+  // Nothing answers at that port: the fixed text, and the reserved folder is gone again.
+  const refused = start(unreachable, 'unreachable')
+  assert.deepEqual(await refused.result, { status: 'failed', message: 'Git could not reach the host. Check the address and network connection.' })
+  assert.equal(existsSync(refused.target), false)
+  assert.deepEqual(refused.phases, ['checking', 'cloning'])
+  // One clone for each connection, and nothing else on it.
+  await assert.rejects(refused.client.call({ op: 'clone', input: unreachable, folder: 'again', address: unreachable, target: join(parent, 'again') }),
+    (error: Error) => error instanceof WslCloneRefusal && /Invalid WSL clone request/.test(error.message))
+  assert.equal(existsSync(join(parent, 'again')), false)
+
+  // What the person confirmed on the host is what Linux clones, or nothing.
+  const other = start(unreachable, 'changed', 'https://127.0.0.1/owner/other.git')
+  assert.deepEqual(await other.result, { status: 'failed', message: 'The destination changed. Choose the Linux folder again.' })
+  assert.deepEqual(other.phases, [])
+  assert.equal(existsSync(other.target), false)
+
+  // Linux Git settings that send the address elsewhere are refused before any network call.
+  const settings = await readFile(join(home, '.gitconfig'), 'utf8')
+  await writeFile(join(home, '.gitconfig'), settings + '[url "' + hanging.replace('owner/repo.git', '') + '"]\n insteadOf = https://github.com/\n')
+  const rewritten = start('https://github.com/owner/repo.git', 'rewritten')
+  const rewrite = await rewritten.result
+  assert.ok(rewrite.status === 'failed' && /Git settings change this repository address/.test(rewrite.message), JSON.stringify(rewrite))
+  assert.equal(existsSync(rewritten.target), false)
+  assert.equal(sockets.size, 0, 'nothing was contacted')
+  await writeFile(join(home, '.gitconfig'), settings)
+
+  // A cancel stops Git, and the clone itself answers whether a folder with partial files is left.
+  const cancelled = start(hanging, 'cancelled')
+  await downloading(cancelled)
+  assert.equal(await cancelled.client.call({ op: 'clone-cancel' }), null)
+  const stopped = await cancelled.result
+  if (existsSync(cancelled.target)) {
+    assert.ok(stopped.status === 'failed' && /^Clone cancelled\. Check for partial files at /.test(stopped.message) && stopped.message.includes(cancelled.target), JSON.stringify(stopped))
+  } else assert.deepEqual(stopped, { status: 'cancelled' })
+  assert.deepEqual(await runningIn(cancelled.target), [])
+
+  // Desktop quits or the connection drops: nobody hears the answer, but Git stops and the helper exits by itself.
+  const dropped = start(hanging, 'dropped')
+  await downloading(dropped)
+  const worker = dropped.client.worker!
+  const exited = once(worker, 'exit')
+  dropped.client.close()
+  await assert.rejects(dropped.result, (error: Error) => !(error instanceof WslCloneRefusal))
+  await Promise.race([exited, delay(15_000).then(() => assert.fail('the helper did not exit'))])
+  assert.deepEqual(await runningIn(dropped.target), [])
+  // Only an empty folder is ever removed. What Git wrote before it was stopped stays where it is.
+  if (existsSync(dropped.target)) assert.deepEqual(await readdir(dropped.target), ['.git'])
 })

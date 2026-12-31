@@ -15,6 +15,7 @@ const target = parseTerminalPullUrl(url)!
 const head = 'a'.repeat(40)
 const payload = (state = 'SUCCESS', oid = head) => ({ data: { repository: { nameWithOwner: 'Example/Repo', pullRequest: {
   number: 609, title: 'Preview PR', state: 'OPEN', isDraft: false, headRefOid: head, statusCheckRollup: { state, commit: { oid } },
+  viewerDidAuthor: true, isCrossRepository: false,
 } } } })
 
 test('only raw canonical GitHub PR URLs are accepted', () => {
@@ -26,7 +27,7 @@ test('only raw canonical GitHub PR URLs are accepted', () => {
 })
 
 test('check summary is bound to the current head and never passes partial, malformed or mismatched results', () => {
-  assert.deepEqual(decodePullPreview(payload(), target), { kind: 'ready', title: 'Preview PR', state: 'open', head, checks: 'passed' })
+  assert.deepEqual(decodePullPreview(payload(), target), { kind: 'ready', title: 'Preview PR', state: 'open', head, checks: 'passed', review: 'own' })
   for (const [state, expected] of [['FAILURE', 'failed'], ['ERROR', 'failed'], ['PENDING', 'pending'], ['EXPECTED', 'pending'], ['NEW_STATE', 'unknown']]) {
     assert.equal((decodePullPreview(payload(state), target) as { checks: string }).checks, expected)
   }
@@ -38,6 +39,21 @@ test('check summary is bound to the current head and never passes partial, malfo
   const wrong = payload()
   wrong.data.repository.pullRequest.number = 1
   assert.deepEqual(decodePullPreview(wrong, target), { kind: 'unavailable' })
+})
+
+test('review hints require explicit viewer ownership and a same-repository PR without losing partial previews', () => {
+  const hint = (fields: object) => {
+    const source = payload()
+    Object.assign(source.data.repository.pullRequest, fields)
+    const result = decodePullPreview(source, target)
+    assert.equal(result.kind, 'ready')
+    return result.review
+  }
+  assert.equal(hint({ isDraft: true }), 'own')
+  assert.equal(hint({ viewerDidAuthor: false }), 'other-author')
+  assert.equal(hint({ isCrossRepository: true }), 'fork')
+  assert.equal(hint({ viewerDidAuthor: 'true' }), 'unknown')
+  assert.equal(hint({ isCrossRepository: undefined }), 'unknown')
 })
 
 test('fixed GraphQL request declines redirects, excludes PR bodies and checks current authorization before dispatch', async () => {
@@ -58,6 +74,8 @@ test('fixed GraphQL request declines redirects, excludes PR bodies and checks cu
   assert.equal(sent.init.redirect, 'manual')
   const body = JSON.parse(String(sent.init.body))
   assert.match(body.query, /followRenames: false/)
+  assert.match(body.query, /\bviewerDidAuthor\b/)
+  assert.match(body.query, /\bisCrossRepository\b/)
   assert.doesNotMatch(body.query, /\b(?:mutation|body|bodyHTML)\b/)
   assert.deepEqual(body.variables, { owner: 'example', repo: 'repo', number: 609 })
   assert.deepEqual(await readTerminalPullPreview(target, '.', controller.signal, () => true, async () => null, request), { kind: 'signed-out' })
@@ -316,9 +334,10 @@ test('only validated PR fields from the Linux worker reach the renderer', () => 
   assert.throws(() => checkedPullList(result, { ...page, branch: 'elsewhere' }))
   assert.throws(() => checkedPullList({ ...result, next: { ...page, openAfter: 'invalid cursor' } }, null))
   assert.throws(() => checkedPullList({ ...result, pulls: [{ ...pull, number: -5 }] }, null))
-  const detail = { kind: 'ready', title: 'Test', head, state: 'draft', checks: 'unknown' } as const
+  const detail = { kind: 'ready', title: 'Test', head, state: 'draft', checks: 'unknown', review: 'own' } as const
   const worker = { ...detail, extra: 'ignored' }
   assert.deepEqual(checkedPullPreview(worker), detail)
+  assert.deepEqual(checkedPullPreview({ ...worker, review: 'invalid' as 'own' }), { ...detail, review: 'unknown' })
   assert.deepEqual(checkedPullPreview({ ...worker, head: 'invalid' }), { kind: 'unavailable' })
 })
 

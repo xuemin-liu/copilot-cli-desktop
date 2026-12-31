@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { Sidebar } from '../renderer/components/Sidebar.js'
 import { SessionQuotaDetails } from '../renderer/components/SessionQuotaDetails.js'
 import { UsageSettings } from '../renderer/components/UsageSettings.js'
-import { applyTabQuotaDiagnostic, emptyCliQuotasState, type CliQuotasState } from './cli-quota-types.js'
+import { applyTabQuotaDiagnostic, emptyCliQuotaSnapshot, emptyCliQuotasState, type CliQuotasState } from './cli-quota-types.js'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import type { DesktopSessionTab, WorkspaceProfile } from './types.js'
 
@@ -345,6 +345,22 @@ test('SessionQuotaDetails renders aria-disabled refresh button, provisional badg
   )
   assert.doesNotMatch(inactiveAlongsideBlockedHtml, /policy blocks automatic quota telemetry/)
   assert.match(inactiveAlongsideBlockedHtml, /Awaiting first turn in Antigravity CLI/)
+})
+
+test('the refresh button of a WSL reading does not promise status line updates', () => {
+  for (const cli of ['claude', 'antigravity'] as const) {
+    const label = cli === 'claude' ? 'Claude Code' : 'Antigravity CLI'
+    const snapshot = { ...emptyCliQuotaSnapshot(cli, true), source: 'check' as const, staleReason: 'signed-out' as const, updatedAt: new Date().toISOString() }
+    const host = renderToStaticMarkup(<SessionQuotaDetails snapshot={snapshot} onRefresh={NOOP} />)
+    assert.match(host, new RegExp(`title="Check latest ${label} telemetry \\(updates on native CLI turns\\)"`))
+    // A Linux session has no status line. Its button runs the CLI's usage command in the distribution.
+    const linux = renderToStaticMarkup(<SessionQuotaDetails snapshot={snapshot} linux onRefresh={NOOP} />)
+    assert.match(linux, new RegExp(`title="Refresh ${label} limits"`))
+    assert.doesNotMatch(linux, /native CLI turns/)
+    assert.match(linux, new RegExp(`Sign in to ${label} to see its limits\\.`))
+    assert.match(renderToStaticMarkup(<SessionQuotaDetails snapshot={{ ...snapshot, staleReason: 'unsupported' }} linux onRefresh={NOOP} />),
+      new RegExp(`Live limits are unavailable for ${label}`))
+  }
 })
 
 test('UsageSettings renders Live CLI quotas section, toggle, and all 4 CLIs', () => {

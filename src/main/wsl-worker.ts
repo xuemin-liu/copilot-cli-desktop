@@ -10,6 +10,7 @@ import { verifyWorkflowCheckout } from './workflow-checkout.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { WslRecovery } from './wsl-recovery.js'
 import { checkLinuxProfile } from './wsl-profile-check.js'
+import { cloneInLinux, WSL_CLONE_WORDING } from './wsl-clone.js'
 import { realpathSync } from 'node:fs'
 import { mkdtemp, opendir, realpath, rmdir, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
@@ -33,7 +34,7 @@ import { GitRunner } from './git-runner.js'
 import { inspectLinuxTools, linuxCliVersion, resolveLinuxGit, verifyLinuxToolDirectories } from './wsl-linux-tools.js'
 import { wslToolDirectories, WslToolDirectoryError } from './wsl-tools.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
-import { linuxClis, LinuxDiscoveries, linuxRemoteSession, linuxSession, linuxSessionExport, linuxSessionTitle, resolveCli } from './wsl-linux-session.js'
+import { linuxClis, LinuxDiscoveries, linuxRemoteSession, linuxSession, linuxSessionExport, linuxSessionSummary, linuxSessionTitle, resolveCli } from './wsl-linux-session.js'
 import { linuxConversationView, linuxSessionName, linuxTransferReady } from './wsl-linux-conversation.js'
 import { linuxSideFork, linuxSideSession } from './wsl-linux-side-chat.js'
 import { LinuxAttachments } from './wsl-linux-attachments.js'
@@ -53,7 +54,7 @@ import { readReviewRepo, reviewProblem } from './wsl-review-repo.js'
 import { LinuxReviewSeat, linuxReviewPin } from './wsl-linux-review.js'
 import { folderChanges } from './meeting-folder-changes.js'
 import { MAX_MEETING_PATCH_CHARS, shareablePatch } from './meeting-messages.js'
-import { encodeFrame, FrameReader, MAX_WSL_SESSION_WORKTREES, validSessionWorktrees, wslGitCommands, wslGitWrites, type TrustAction, type WslRelayResponse, type WslRequest } from './wsl-protocol.js'
+import { encodeFrame, FrameReader, MAX_WSL_SESSION_WORKTREES, validSessionWorktrees, wslGitCommands, wslGitWrites, type TrustAction, type WslCloneRequest, type WslRelayResponse, type WslRequest } from './wsl-protocol.js'
 
 const profileId = process.argv[2]!
 const root = process.argv[3]!
@@ -68,11 +69,12 @@ const cliRequests: ReadonlySet<WslRequest['op']> = new Set([
 ])
 const picker = profileId === 'picker'
 const migration = profileId === 'migration'
+const cloning = profileId === 'clone'
 const isRelay = profileId === 'meeting' || profileId === 'tools'
 const reviewer = profileId === 'reviewer'
 const attachments = profileId === 'attachments' ? new LinuxAttachments() : null
 let transferring: Promise<unknown> | undefined
-if (process.platform !== 'linux' || (!picker && !migration && !isRelay && !reviewer && !attachments && !/^[0-9a-f]{16}$/.test(profileId)) || !validLinuxRoot(root)) {
+if (process.platform !== 'linux' || (!picker && !migration && !cloning && !isRelay && !reviewer && !attachments && !/^[0-9a-f]{16}$/.test(profileId)) || !validLinuxRoot(root)) {
   throw new Error('Invalid Linux workspace.')
 }
 
@@ -198,6 +200,10 @@ const git = new GitService({
   unavailableMessage: 'Install Git in this WSL distribution to use the Git panel.',
   resolveProject: id => id === profileId && !picker ? root : null,
   sessionWorktrees: id => id === profileId && !picker ? sessionFolders : [],
+  // The storage report refuses a worktree that a session of this workspace runs in. Nothing here can move a cache:
+  // there is no confirmation, no worktree lock and no terminal list, and the report says so.
+  liveSessionFolders: id => id === profileId && !picker ? sessionFolders : [],
+  storageReadOnly: 'Moving caches is unavailable in WSL. This report is read-only.',
   sessionWorktreeOwner: sessionWorktree,
   maxSessionWorktrees: MAX_WSL_SESSION_WORKTREES,
   listWorktreesOnly: true,
@@ -221,6 +227,9 @@ registerGitIpc({
 // Internal notes read from main. The renderer still has only the ordinary display diff.
 handlers.set('desktop:git-notes-diff', (event: GitIpcEvent, ...args) => git.getNotesDiff(event.sender.id, ...gitDiffReadArgs(args)))
 handlers.set('desktop:git-commit-notes-diff', (event: GitIpcEvent, ...args) => git.getCommitNotesDiff(event.sender.id, ...gitCommitNotesReadArgs(args)))
+
+/** Storage reports that have not started yet, by sender and request. */
+const storageStarts = new Map<string, Promise<void>>()
 
 const discoveries = new LinuxDiscoveries()
 const terminalPulls = new LinuxTerminalPulls()
@@ -281,10 +290,39 @@ let tier: LinuxTieredInput | undefined
 let closingSeat = false
 let opening: Promise<string> | undefined
 
+/** The one clone of a `clone` connection. It stays set afterwards, so the connection is not used twice. */
+let clone: { controller: AbortController; done: Promise<unknown> } | undefined
+
 async function handle(request: WslRequest, id: number, checkout?: CheckoutContext): Promise<unknown> {
   if (migration || request.op === 'profile-check') {
     if (!migration || request.op !== 'profile-check') throw new Error('Invalid WSL profile check.')
     return checkLinuxProfile(root, request.worktrees, gitRuntime, trustStore)
+  }
+  if (cloning || request.op === 'clone' || request.op === 'clone-cancel') {
+    if (!cloning) throw new Error('Invalid WSL clone request.')
+    if (request.op === 'clone-cancel') {
+      // The clone request answers what is left on disk.
+      clone?.controller.abort()
+      return null
+    }
+    const { input, folder, address, target } = request as Partial<WslCloneRequest> & { op: string }
+    // One clone for each connection: the host starts a new one for the next.
+    if (request.op !== 'clone' || clone || typeof input !== 'string' || typeof folder !== 'string' || typeof address !== 'string'
+      || !validLinuxRoot(target)) throw new Error('Invalid WSL clone request.')
+    const controller = new AbortController()
+    const { signal } = controller
+    const done = (async () => {
+      // Nothing exists yet. Say it in the clone's own terms, not as a missing workspace.
+      if (await verifyRoot().then(() => false, () => true)) return { status: 'failed' as const, message: WSL_CLONE_WORDING.changed }
+      return cloneInLinux(root, { input, folder, address, target }, async () => {
+        const runtime = await gitRuntime(signal)
+        return runtime?.executable.supported ? runtime.runner : null
+      }, (phase, percent) => send({ id, event: 'clone-progress', phase, ...(percent === undefined ? {} : { percent }) }), signal,
+      // The host asks the person to fix a missing tools folder, as for every other request.
+      error => error instanceof WslToolDirectoryError)
+    })()
+    clone = { controller, done }
+    return done
   }
   if (attachments) {
     if (transferring || stopping) throw new Error('The attachment transfer is busy.')
@@ -415,6 +453,18 @@ async function handle(request: WslRequest, id: number, checkout?: CheckoutContex
     // Register open synchronously so a close arriving during resolution cancels that exact subscription.
     if (channel === 'open') {
       if (realpathSync.native(root) !== root) throw new Error('The Linux workspace folder has changed.')
+    } else if (channel === 'worktree-storage-cancel') {
+      // The report may still be checking the folder below: wait until it has started, so this cancel finds it. The
+      // folder itself is not checked, since a report must be stoppable after the workspace folder changed.
+      await storageStarts.get(JSON.stringify([sender, args[2]]))
+    } else if (channel === 'worktree-storage') {
+      const key = JSON.stringify([sender, args[2]])
+      const checked = verifyRoot()
+      // Registered before the await below, yet it lets a waiting cancel go on only after the report was invoked.
+      const started = checked.then(() => {}, () => {})
+      storageStarts.set(key, started)
+      void started.then(() => { if (storageStarts.get(key) === started) storageStarts.delete(key) })
+      await checked
     } else if (channel !== 'close' && channel !== 'cancel') await verifyRoot()
     const result = await invoke()
     if (channel === 'turns' && typeof args[1] === 'string' && checkpoints.problem(git.repoRootFor(sender, profileId, args[1]))) {
@@ -441,8 +491,15 @@ async function handle(request: WslRequest, id: number, checkout?: CheckoutContex
       await verifyRoot()
       return data
     }
+    case 'session-summary': {
+      const summary = await linuxSessionSummary(root, request.source, request.project)
+        .catch(() => { throw new Error('Could not verify Linux session history.') })
+      await verifyRoot()
+      return summary
+    }
     case 'session-title': {
-      const title = await linuxSessionTitle(root, request.source).catch(() => { throw new Error('Could not verify Linux session history.') })
+      const title = await linuxSessionTitle(root, request.source, request.automaticProject)
+        .catch(() => { throw new Error('Could not verify Linux session history.') })
       await verifyRoot()
       return title
     }
@@ -563,7 +620,7 @@ async function handle(request: WslRequest, id: number, checkout?: CheckoutContex
       if (!runtime?.executable.supported) throw new Error('Install or update Git in this WSL distribution.')
       const { runner } = runtime
       const linuxGit = { supported: true, runner: checkout ? checkoutRunner(runner, checkout) : runner }
-      if (request.op === 'worktree-prepare') return prepareLinuxWorktree(root, request, linuxGit, trustStore)
+      if (request.op === 'worktree-prepare') return prepareLinuxWorktree(root, request, linuxGit, trustStore, checkout?.signal)
       if (request.op === 'worktree-evidence') return inspectAttempt(root, request.attempt, runner, trustStore)
       if (request.op === 'worktree-preview') return previewLinuxCleanup(root, request.attempt, runner, trustStore)
       if (stopping || removal || (request.op === 'worktree-cleanup' && (writes.size || additions.size))) {
@@ -577,11 +634,13 @@ async function handle(request: WslRequest, id: number, checkout?: CheckoutContex
             checkout?.signal ? AbortSignal.any([controller.signal, checkout.signal]) : controller.signal)
         }
         removal = { controller, sender: request.sender }
-        return await removeLinuxWorktree(root, request.attempt, request.expected, request.deleteBranch, runner, trustStore,
+        // A storage report of this checkout is stopped and drained first, and none starts until the cleanup ends.
+        return await git.withWorktreeRemoval(request.attempt.plan.path, () => removeLinuxWorktree(root, request.attempt,
+          request.expected, request.deleteBranch, runner, trustStore,
           controller.signal, () => checkGitWrite(undefined, controller.signal, id), () => {
             // Once removal has started, let Git finish even if the panel goes away.
             if (removal) removal.sender = undefined
-          })
+          }))
       } finally {
         if (request.op === 'worktree') additions.delete(controller)
         else removal = undefined
@@ -641,8 +700,11 @@ async function stop(): Promise<void> {
   for (const controller of additions) controller.abort()
   for (const write of writes.values()) write.controller.abort()
   sideForks.abort(new Error('The WSL connection closed during the fork.'))
-  // Give receipt and file changes time to finish before the host's eight-second shutdown deadline.
-  if (packWrites.size) await Promise.race([Promise.allSettled(packWrites), new Promise(resolve => setTimeout(resolve, 6000))])
+  clone?.controller.abort()
+  // Give receipt and file changes time to finish before the host's eight-second shutdown deadline. A stopped clone
+  // gets the same time to end Git and remove its folder if that is still empty.
+  const closing = [...packWrites, ...(clone ? [clone.done] : [])]
+  if (closing.length) await Promise.race([Promise.allSettled(closing), new Promise(resolve => setTimeout(resolve, 6000))])
   await transferring?.catch(() => {})
   await attachments?.close().catch(() => {})
   await opening?.catch(() => {})

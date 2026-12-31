@@ -84,7 +84,8 @@ function ToolbarFeatures({ distro, cli, tools, chat, allowAll = false, shellOnly
       {cli === 'copilot'
         ? <p>After your first turn, leave the prompt empty and idle so a host can use <strong>Add session…</strong>.
           Direct invitations need Copilot CLI {WORKFLOW_CLI_VERSION} and a verified conversation. To join manually, type <strong>join meeting K7QF</strong> using the host’s meeting ID.</p>
-        : <p>To join, ask the CLI to run <code>sh "$COPILOT_DESKTOP_MEETING_HELPER" join K7QF</code> with the host’s ID. Confirm in Desktop.</p>}
+        : <p>Leave the prompt empty and idle so a host can use <strong>Add session…</strong>. Desktop then sends one line to the conversation on screen.
+          If {name} asks to run the meeting helper, allow it. To join manually, ask the CLI to run <code>sh "$COPILOT_DESKTOP_MEETING_HELPER" join K7QF</code> with the host’s ID. Confirm in Desktop.</p>}
       <h4>Browser and terminal helpers</h4>
       {tools === 'restricted' ? <p>This session is restricted. Start a regular {name} session {cli === 'copilot' ? 'with shell access'
         : cli === 'codex' ? 'with a writable sandbox' : 'outside plan mode'} to enable the helpers.</p>
@@ -93,7 +94,9 @@ function ToolbarFeatures({ distro, cli, tools, chat, allowAll = false, shellOnly
           <p>Open the web app in Browser, then ask {name} to {cli === 'copilot' || cli === 'codex' ? 'inspect the page or run a UI test.'
             : <>“Read <code>$COPILOT_DESKTOP_BROWSER_GUIDE</code> and inspect the page” or run a UI test.</>}</p>
           {!detached && !shellOnly && <p>In Git, choose <strong>Add notes</strong> or <strong>Explain all changes</strong> and {name} writes notes on the diff.</p>}
-          <p>In Browser, <strong>Add to prompt</strong> takes page elements, console errors and recordings. Screenshots can’t be attached in WSL.</p>
+          <p>In Browser, <strong>Add to prompt</strong> takes page elements, console errors and recordings. <strong>Attach screenshot</strong> puts
+            the page on the Windows clipboard and sends Alt+V. Wait for the image in the prompt before you press Enter.{cli === 'antigravity'
+            && <> Antigravity asks for <code>wl-clipboard</code> in {distro} to read it.</>}</p>
           {cli !== 'copilot' && cli !== 'codex' && !allowAll
             ? <p>Session terminals need a {name} session launched with Desktop <strong>Allow all</strong>.</p>
             : <>

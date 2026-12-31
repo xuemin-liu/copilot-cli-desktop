@@ -81,7 +81,9 @@ for (const name of ['Ubuntu', 'Rocky10']) test(`terminal PR discovery in ${name}
   const calls: string[] = []
   const workspace = { repository: 'org/repo', branch: 'topic' }
   const list = { kind: 'ready', workspace, next: null, pulls: [{ number: 12, title: 'Topic', base: 'main', matchesBranch: true }] }
-  const target = 'https://github.com/org/repo/pull/12'
+  const target = 'https://github.com/Org/Repo/pull/12'
+  const detail = { kind: 'ready', title: 'Topic', head: 'a'.repeat(40), state: 'open', checks: 'passed', review: 'own' }
+  let signedIn = false
   let origin: string | null = workspace.repository
   let allowWorktree = true
   const read = () => h.request('desktop:terminal-pr-list', id, randomUUID(), null, pid)
@@ -97,7 +99,7 @@ for (const name of ['Ubuntu', 'Rocky10']) test(`terminal PR discovery in ${name}
     if (request.op === 'terminal-pr-detail') {
       assert.equal(request.expectedOrigin, origin)
       assert.equal(request.url, target)
-      return { kind: 'signed-out' }
+      return signedIn ? detail : { kind: 'signed-out' }
     }
     throw new Error('Unexpected operation')
   }, path => path)
@@ -105,12 +107,15 @@ for (const name of ['Ubuntu', 'Rocky10']) test(`terminal PR discovery in ${name}
   assert.deepEqual(await read(), list)
   assert.deepEqual(calls, ['terminal-pr-list'])
   assert.deepEqual(await preview(), { kind: 'signed-out' })
+  signedIn = true
+  assert.deepEqual(await preview(), detail)
   assert.equal(messages.length, 0)
   origin = 'elsewhere/project'
-  assert.deepEqual(await preview(), { kind: 'signed-out' })
+  assert.deepEqual(await preview(), { ...detail, review: 'outside-workspace' })
   assert.match(messages[0]!.detail, new RegExp(name))
   assert.deepEqual(calls.slice(-3), ['terminal-pr-origin', 'terminal-pr-origin', 'terminal-pr-detail'])
   origin = null
+  assert.deepEqual(await preview(), { ...detail, review: 'outside-workspace' })
   h.answerMessageBoxes(1, () => { origin = 'changed/project' })
   assert.deepEqual(await preview(), { kind: 'cancelled' })
   assert.deepEqual(calls.slice(-2), ['terminal-pr-origin', 'terminal-pr-origin'])

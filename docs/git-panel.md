@@ -363,8 +363,11 @@ of every CLI in a docked WSL session.
   credentials in other files are replaced with `[REDACTED]`, in quoted comment lines too.
   This is a safeguard for the common shapes, not a guarantee.
 - If the active session is open in its own window, the buttons are disabled: the panel lives in the main window.
-- In a Git tab opened in its own window (↗ in the tools panel), these buttons and **Resolve with Copilot** are disabled and
-  say "Return this tab to the panel to send it to a session".
+- In a Git tab opened in its own window (↗ in the tools panel), these buttons and the resolve request first ask
+  "Add this text to “session”?" in that window. Desktop then puts the text into the session's prompt box and never
+  sends it: review it there and press Enter. This works for a session on this computer and in a
+  [WSL workspace](../README.md#wsl-workspaces). For a WSL session, Desktop adds the text only while it sees an idle Linux
+  prompt with no menu, approval or folder trust question open, and tells you to try again otherwise.
 
 ## AI Diff Notes (Notebook mode)
 
@@ -433,7 +436,7 @@ and refreshed notes to explain why the code matters first, and for replies to an
 - **Ask follow-up questions inline.** Click **Ask** or **Ask follow-up** on an AI Note, type your question and press
   Enter or choose **Confirm & Send**. Ctrl+Enter (Cmd+Enter on Mac) also confirms. Shift+Enter or Alt+Enter starts
   a new line. Esc cancels the question. The same checks apply as for a line question. **Add to prompt** is offered in
-  detached local Git windows, and beside **Confirm & Send** for Claude Code, Codex and Antigravity. Use it if Desktop cannot
+  a Git tab in its own window, on this computer and in WSL, and beside **Confirm & Send** for Claude Code, Codex and Antigravity. Use it if Desktop cannot
   recognize the prompt box of a newer version.
 - **Say what is wrong.** Choose **This is wrong** on an AI Note or a question, write what should happen instead, and choose **Ask for a fix**.
   The session checks your point, changes the code only if you are right, runs the tests that cover it and answers on the note. It is told not to
@@ -455,7 +458,8 @@ and refreshed notes to explain why the code matters first, and for replies to an
   says so, and **Review conversations** shows them by file, where you can clear them.
 - **Only you remove a conversation.** The CLI can delete its own explanations when asked, but not a note with questions.
 - **Host and WSL workspaces.** Supported for eligible sessions of Copilot, Claude Code, Codex and Antigravity on this computer
-  and in WSL, where the CLI must be a Linux version. Detached Git windows stay disabled for WSL sessions.
+  and in WSL, where the CLI must be a Linux version. A Git tab in its own window puts its requests into the prompt box
+  for you to send, for WSL sessions as on this computer.
   - Codex in WSL and on Windows uses its own notes tools, because it blocks the shell helper or asks before each use. If Codex
     did not accept them when it started, the panel says so in WSL, and on Windows Codex falls back to the helper. Update Codex
     or check its MCP support, then restart the session. Deleting a note needs your approval.
@@ -535,8 +539,15 @@ repository's config names programs, the worktree asks for the same review before
 
 ### Inspect storage and recover selected worktree caches
 
-Inspection and cache recovery are unavailable in WSL. An open WSL session or a session
-whose folder is unknown can also block a host check, even for a different workspace.
+In a WSL workspace, inspection is read-only and runs in Linux. It needs an open connection to the
+distribution and never starts one. Linux refuses a checkout that an open session of the same workspace
+runs in. The panel also hides the button for a checkout used by a saved tab or a session of another
+workspace. Desktop's WSL terminals are not checked for this report, and other Linux shells and programs
+cannot be detected. A linked checkout with Git settings of its own must match the reviewed repository,
+or the report asks for a review. Moving caches is unavailable in WSL.
+
+On this computer, an open WSL session or a session
+whose folder is unknown can also block a check, even for a different workspace.
 On macOS and Linux, inspection is read-only. Moving caches requires Git 2.36 or newer and
 a local fixed NTFS drive on x64 Windows. Git 2.30–2.35 still supports read-only inspection.
 A typical pnpm or workspace installation that uses junctions or

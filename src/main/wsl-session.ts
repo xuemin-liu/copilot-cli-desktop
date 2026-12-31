@@ -237,11 +237,11 @@ export async function prepareWslRemote(client: WslClient, id: string, check: () 
       return spawnNodePty(file, argv, { ...options, env: launch.env })
     }),
   })
-  return { session, config: { cliVersion: wslToolVersion(command.version), sessionPermissionPreset: null, sessionPermissionMode: null,
+  return { session, freshSession: false, config: { cliVersion: wslToolVersion(command.version), sessionPermissionPreset: null, sessionPermissionMode: null,
     permissionWarning: null, canFork: false, wslSkills: [] } }
 }
 
-function freshTransfer(request: WslSession, command: import('./wsl-protocol.js').LinuxCommand): boolean {
+function freshConversation(request: WslSession, command: import('./wsl-protocol.js').LinuxCommand): boolean {
   if (request.id !== null || request.requireStored || request.resumeMode !== 'new' || request.imported || request.automatic) return false
   const selectors = command.args.filter(arg => /^(?:resume|--(?:session-id|resume|continue|conversation|last|connect|fork-session)|-c|-r)(?:=|$)/.test(arg))
   const id = command.sessionId
@@ -276,7 +276,8 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
       throw new Error('Linux could not open this Antigravity fork.')
     }
   }
-  if (checkTransfer && (rule || checkSwitch || !freshTransfer(request, command))) {
+  const freshSession = !rule && !checkSwitch && !request.side && freshConversation(request, command)
+  if (checkTransfer && !freshSession) {
     throw new Error('The Linux CLI did not start a fresh conversation for the transfer.')
   }
   if (request.side) assertWslSideChatCommand(request, command, client.target.root)
@@ -406,6 +407,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
   wslLaunchIds.set(session, launchId)
   return {
     session,
+    freshSession,
     config: {
       cliVersion: wslToolVersion(command.version), sessionPermissionPreset: cli !== 'copilot' ? null : request.side ? 'read-only' as const : request.preset,
       sessionPermissionMode: null,

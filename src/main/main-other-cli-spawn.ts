@@ -8,6 +8,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { requireEnabledCli } from './main-cli-policy.js'
 import { randomUUID } from 'node:crypto'
 import { LaunchBlocked } from './project-schedules.js'
 import type { spawnNodePty } from './node-pty-backend.js'
@@ -142,10 +143,11 @@ export async function startOtherCliTab(
   cli: OtherCli,
   titleOverride: string | null,
   worktreeRoot: string | null,
-  options: { scheduledSpawn?: typeof spawnNodePty; issueDelivery?: true; privateOverrides?: boolean; authorizeAutomatic?: () => boolean; side?: OtherCliSideChatStart; antigravityFork?: true; newWorktree?: true; checkSwitch?: (cwd: string) => Promise<void> },
+  options: { nameFromHistory?: boolean; scheduledSpawn?: typeof spawnNodePty; issueDelivery?: true; privateOverrides?: boolean; authorizeAutomatic?: () => boolean; side?: OtherCliSideChatStart; antigravityFork?: true; newWorktree?: true; checkSwitch?: (cwd: string) => Promise<void> },
   onCreated: ((tabId: string, session: PtySession) => void) | null,
   continuation: string | null = null,
 ): Promise<DesktopState> {
+  requireEnabledCli(cli)
   const label = sessionCliLabel(cli)
   const side = options.side
   // Snapshot the workspace's settings for this CLI now, so a later profile edit never changes how this tab relaunches.
@@ -187,6 +189,7 @@ export async function startOtherCliTab(
         throw new LaunchBlocked('Antigravity needs --prompt-interactive support.')
       configArgs = await otherCliLaunchArgs(cli, resolution, otherCliConfig)
       if (options.newWorktree) {
+        requireEnabledCli(cli)
         checkLaunch()
         const name = worktreeNameFor(titleOverride || label)
         cwd = await createOtherCliWorktree(name, {
@@ -328,7 +331,10 @@ export async function startOtherCliTab(
   syncTabState()
   broadcastState()
   refreshMenus()
-  wireSessionEvents(id, session)
+  wireSessionEvents(id, session, {
+    nameFromHistory: !!options.nameFromHistory && !titleOverride && !continuation && !side
+      && !options.scheduledSpawn && !options.authorizeAutomatic && !options.issueDelivery && !options.checkSwitch,
+  })
   openDocument(id, !options.scheduledSpawn)
   reportOtherCliFolder(id, session, cwd)
 
@@ -337,7 +343,7 @@ export async function startOtherCliTab(
       if (shuttingDown()) throw new Error('The app is shutting down or updating')
       if (options.authorizeAutomatic && !options.authorizeAutomatic()) throw new Error('Automatic work was paused')
       sessionTools?.bridge.activate()
-      await session.start(options.checkSwitch)
+      await session.start(async cwd => { await options.checkSwitch?.(cwd); requireEnabledCli(cli) })
       if (shuttingDown()) {
         await session.stop()
         throw new Error('The app is shutting down or updating')

@@ -54,6 +54,7 @@ import {
 import { workspaceUpgradeSource } from './main-startup.js'
 import { pendingSessionCreations } from './main-session-spawn.js'
 import { activateProfile } from './main-workspace-switch.js'
+import { cloningWorkspace } from './main-workspace-clone.js'
 import {
   installInProgress,
   preparingUpdate,
@@ -197,6 +198,7 @@ export async function migrationRequest<T>(event: IpcMainInvokeEvent, operation: 
 
 export function checkMigrationIdle(): void {
   if (configWritesBlocked || workspaceUpgradeSource) throw new Error(settingsWarning ?? 'Finish settings recovery before importing.')
+  if (cloningWorkspace()) throw new Error('Finish or cancel the workspace clone before importing or repairing a workspace.')
   if (managedTabs.size || tabTransitionQueue.size || pendingSessionCreations) throw new Error('Close every Desktop session before importing or recovering migration data. Tray sessions also count.')
   assertSessionWorkIdle('changing workspace settings')
   if (startingWorkspaceSessions.size || pendingCatalogOpens.size || projectToolService?.hasActiveTerminals()) {

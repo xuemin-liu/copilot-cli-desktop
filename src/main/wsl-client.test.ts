@@ -12,7 +12,7 @@ import { build } from 'esbuild'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import { CheckoutFailure } from './checkout-failure.js'
 import { checkoutBudget, WslCheckoutRequests } from './wsl-checkout.js'
-import { WslClient, WslReadTimeout, WslReviewerCleanupError, type WslRelayEndpoint, type WslGitHost } from './wsl-client.js'
+import { WslClient, WslCloneRefusal, WslReadTimeout, WslReviewerCleanupError, type WslRelayEndpoint, type WslGitHost } from './wsl-client.js'
 import { wslLaunch } from './wsl-process.js'
 import { encodeFrame, FrameReader, WSL_WORKTREE_PARTIAL, type WslRequest, type WslSession } from './wsl-protocol.js'
 import { WslTelemetry } from './wsl-telemetry.js'
@@ -42,7 +42,8 @@ test('only the worker launch writes a binary lookup signal before Node output', 
 })
 
 // Exercise WslClient's actual framing, pipe handling, request timers and teardown on every CI OS.
-function createFixture(profile: string, meeting?: WslRelayEndpoint, discard?: WslGitHost, toolSelection = new WslToolSelection([])) {
+function createFixture(profile: string, meeting?: WslRelayEndpoint, discard?: WslGitHost, toolSelection = new WslToolSelection([]),
+  extra: ConstructorParameters<typeof WslClient>[2] = {}) {
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
     exitCode: null as number | null, kill() { child.exitCode = 1 },
@@ -54,7 +55,7 @@ function createFixture(profile: string, meeting?: WslRelayEndpoint, discard?: Ws
       return { bundle, spawnWorker: () => child as unknown as ChildProcessWithoutNullStreams }
     }
   }
-  const client = new Fixture(profile, target, { toolSelection, ...(discard ? { gitHost: discard } : {}), ...(meeting ? { relay: meeting } : {}), disconnected: () => { disconnects++ } })
+  const client = new Fixture(profile, target, { ...extra, toolSelection, ...(discard ? { gitHost: discard } : {}), ...(meeting ? { relay: meeting } : {}), disconnected: () => { disconnects++ } })
   function exit(code: number) {
     child.exitCode = code
     child.emit('exit', code)
@@ -128,6 +129,9 @@ test('file polling and embedded images cannot start a worker or keep it awake', 
   t.after(() => cold.close())
   const poll = { op: 'read', path: 'notes.md', known: 'r1', poll: true } as const
   await assert.rejects(cold.call(poll))
+  await assert.rejects(cold.call({ op: 'session-title', automaticProject: '/project',
+    source: { cli: 'claude', id: 'session', launchId: 'launch' } }))
+  await assert.rejects(cold.call({ op: 'session-summary', project: '/project', source: { cli: 'codex', id: 'session', launchId: 'launch' } }))
   await assert.rejects(cold.call({ op: 'file-worktree', workspace: '/project' }))
   await assert.rejects(cold.call({ op: 'file-asset', path: 'notes.md', href: 'logo.png' }))
   assert.equal(cold.started, false)
@@ -144,6 +148,25 @@ test('file polling and embedded images cannot start a worker or keep it awake', 
   t.mock.timers.tick(1_000)
   await assert.rejects(slow)
   assert.equal(client.closed, true)
+})
+
+test('a close summary read gives up alone after 30 seconds and leaves the session its connection', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, flush } = await connected(t)
+  const release = client.retainSession(() => assert.fail('the session keeps its connection'))
+  let failed: unknown
+  const read = client.call({ op: 'session-summary', project: '/project', source: { cli: 'codex', id: 'session', launchId: 'launch' } })
+    .catch(error => { failed = error })
+  await flush()
+  t.mock.timers.tick(29_999)
+  await flush()
+  assert.equal(failed, undefined)
+  t.mock.timers.tick(1)
+  await read
+  assert.match(String(failed), /did not answer in time/)
+  assert.equal(client.closed, false)
+  assert.equal(client.started, true)
+  release()
 })
 
 test('a WSL email is delivered to the host parser as the original bytes', async t => {
@@ -463,6 +486,124 @@ async function connected(t: { after(fn: () => void): void }, host?: WslGitHost) 
   const answer = (id: number, value: unknown) => child.stdout.write(encodeFrame({ id, result: value }))
   return { ...fixture, answer, flush: () => new Promise(resolve => setImmediate(resolve)) }
 }
+
+const cloneRequest = { op: 'clone', input: 'https://github.com/owner/repo.git', folder: 'repo', address: 'https://github.com/owner/repo.git', target: '/home/me/repo' } as const
+
+/** A clone connection whose one clone has reached Linux and is not answered yet. */
+async function cloning(t: { after(fn: () => void): void }) {
+  const progress: unknown[] = []
+  const fixture = createFixture('clone', undefined, undefined, undefined, { cloneProgress: (phase, percent) => { progress.push([phase, percent]) } })
+  const { client, child } = fixture
+  t.after(() => client.close())
+  let sent = false
+  const result = client.call(cloneRequest, () => { sent = true })
+  const settled = result.then(value => ({ value }), (error: Error) => ({ error }))
+  await Promise.resolve()
+  child.stdout.write(Buffer.concat([compatible, ready]))
+  const flush = () => new Promise(resolve => setImmediate(resolve))
+  await flush()
+  assert.equal(sent, true)
+  const send = (message: object) => child.stdout.write(encodeFrame(message))
+  return { ...fixture, progress, result, settled, send, flush }
+}
+
+test('a clone and its cancel travel only on a clone connection, which carries nothing else', async t => {
+  for (const profile of ['picker', '0123456789abcdef', 'migration']) {
+    const { client } = createFixture(profile)
+    t.after(() => client.close())
+    // The migration connection refuses everything but its own check, with its own words.
+    const refusal = profile === 'migration' ? /Invalid WSL profile check/ : /Invalid WSL clone request/
+    await assert.rejects(client.call(cloneRequest), refusal)
+    await assert.rejects(client.call({ op: 'clone-cancel' }), refusal)
+    assert.equal(client.started, false, 'nothing was started for it')
+  }
+  const { client } = createFixture('clone')
+  t.after(() => client.close())
+  for (const request of [browse, { op: 'clis' }, { op: 'profile-check', worktrees: [] }] as WslRequest[]) {
+    await assert.rejects(client.call(request), /Invalid WSL (clone request|profile check)/)
+  }
+  assert.equal(client.started, false)
+  // A change of the Linux tool folders retires idle connections. This one is never idle between its creation and its clone.
+  assert.equal(client.usingTools, true)
+  assert.equal(createFixture('picker').client.usingTools, false)
+})
+
+test('clone progress is passed on for the running clone and never settles it', async t => {
+  const { progress, settled, send, flush, client } = await cloning(t)
+  send({ id: 1, event: 'clone-progress', phase: 'checking' })
+  send({ id: 1, event: 'clone-progress', phase: 'cloning', percent: 0 })
+  send({ id: 1, event: 'clone-progress', phase: 'resolving', percent: 100 })
+  send({ id: 1, event: 'clone-progress', phase: 'checkout' })
+  send({ id: 1, event: 'clone-progress', phase: 'verifying' })
+  await flush()
+  assert.deepEqual(progress, [['checking', undefined], ['cloning', 0], ['resolving', 100], ['checkout', undefined], ['verifying', undefined]])
+  assert.equal(client.closed, false)
+  send({ id: 1, result: { status: 'added', notice: null } })
+  assert.deepEqual(await settled, { value: { status: 'added', notice: null } })
+})
+
+test('progress that Linux may not report closes the connection instead of answering the clone with nothing', async t => {
+  const bad: object[] = [
+    // Choosing and adding are the host's steps: 'adding' would take Cancel away while the host still checks the folder.
+    { id: 1, event: 'clone-progress', phase: 'adding' }, { id: 1, event: 'clone-progress', phase: 'choosing' },
+    { id: 1, event: 'clone-progress', phase: 7 }, { id: 1, event: 'clone-progress' },
+    { id: 1, event: 'clone-progress', phase: 'cloning', percent: 101 }, { id: 1, event: 'clone-progress', phase: 'cloning', percent: -1 },
+    { id: 1, event: 'clone-progress', phase: 'cloning', percent: 1.5 }, { id: 1, event: 'clone-progress', phase: 'cloning', percent: '5' },
+    { id: 2, event: 'clone-progress', phase: 'cloning' }, { event: 'clone-progress', phase: 'cloning' },
+  ]
+  for (const frame of bad) {
+    const { progress, settled, send, flush, client } = await cloning(t)
+    send(frame)
+    await flush()
+    assert.equal(client.closed, true, JSON.stringify(frame))
+    const outcome = await settled
+    assert.ok('error' in outcome && !(outcome.error instanceof WslCloneRefusal), JSON.stringify(frame))
+    assert.deepEqual(progress, [])
+  }
+  // On any other connection the event is refused too, whatever request its id belongs to.
+  const { client, child, result } = await start()
+  child.stdout.write(Buffer.concat([compatible, ready]))
+  await new Promise(resolve => setImmediate(resolve))
+  child.stdout.write(encodeFrame({ id: 1, event: 'clone-progress', phase: 'cloning' }))
+  await assert.rejects(result)
+  assert.equal(client.closed, true)
+})
+
+test('a clone may take an hour, its cancel request does not end the wait, and only an error from Linux is a refusal', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const running = await cloning(t)
+  t.mock.timers.tick(59 * 60_000)
+  assert.equal(running.client.closed, false)
+  const cancel = running.client.call({ op: 'clone-cancel' })
+  await running.flush()
+  running.send({ id: 2, result: null })
+  assert.equal(await cancel, null)
+  // The quick answer to the cancel leaves the clone its own limit. The host decides how long it waits after a cancel.
+  t.mock.timers.tick(50_000)
+  assert.equal(running.client.closed, false)
+  t.mock.timers.tick(10_000)
+  assert.equal(running.client.closed, true)
+  const timedOut = await running.settled
+  assert.ok('error' in timedOut && !(timedOut.error instanceof WslCloneRefusal))
+
+  const silent = await cloning(t)
+  const unanswered = silent.client.call({ op: 'clone-cancel' }).catch((error: Error) => error)
+  await silent.flush()
+  t.mock.timers.tick(20_000)
+  assert.ok(await unanswered instanceof Error)
+  assert.equal(silent.client.closed, true)
+
+  const refused = await cloning(t)
+  refused.send({ id: 1, error: 'Invalid WSL clone request.' })
+  const refusal = await refused.settled
+  assert.ok('error' in refusal && refusal.error instanceof WslCloneRefusal && refusal.error.message === 'Invalid WSL clone request.')
+  assert.equal(refused.client.closed, false)
+
+  const lost = await cloning(t)
+  lost.exit(1)
+  const loss = await lost.settled
+  assert.ok('error' in loss && !(loss.error instanceof WslCloneRefusal))
+})
 
 test('usage, quota and CLI version reads can outlive the last session without holding the checkout', async t => {
   const { client, answer, flush } = await connected(t)
@@ -810,6 +951,9 @@ test('worktree and file read timeouts leave the shared WSL channel open', async 
     { op: 'fan-out-inspect', name },
     { op: 'worktree-prepare', name }, { op: 'worktree-evidence', attempt }, { op: 'worktree-preview', attempt },
     { op: 'git', channel: 'worktrees', sender: 1, args: [client.profileId, 'repo'] },
+    // A storage report that Linux never answers fails alone too: it changes nothing.
+    { op: 'git', channel: 'worktree-storage', sender: 1, args: [client.profileId, 'repo', 'c'.repeat(36), plan.path, { branch: name, headOid: plan.start }] },
+    { op: 'git', channel: 'worktree-storage-cancel', sender: 1, args: [client.profileId, 'repo', 'c'.repeat(36)] },
     { op: 'worktrees' }, { op: 'worktrees', path: plan.path }, { op: 'file-proof', path: 'file.txt', revision: '0'.repeat(64) },
     { op: 'file-worktree', workspace: plan.main }, { op: 'file-asset', path: 'notes.md', href: 'logo.png' },
     { op: 'quote-source', path: 'notes.md', revision: 'r1' }, { op: 'reveal-size', path: 'notes.md', revision: 'r1' },
@@ -859,6 +1003,32 @@ test('timed-out reads count against the busy limit, and one more past the expire
   t.mock.timers.tick(90_000)
   assert.equal(client.closed, true)
   for (const error of await Promise.all(second)) assert.match(String(error), /WSL timed out\. Check the Linux workspace/)
+})
+
+test('a limit check leaves the last expired slots alone, so timed checks cannot close a silent channel', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, flush } = await connected(t)
+  const release = client.retainSession(() => {})
+  t.after(release)
+  const limits = { op: 'limits', cli: 'claude' } as const
+  // A worker that stopped answering: 59 reads time out, and limit checks still fit.
+  const reads = Array.from({ length: 59 }, () => client.call({ op: 'clis' }).catch((error: Error) => error))
+  await flush()
+  t.mock.timers.tick(90_000)
+  for (const error of await Promise.all(reads)) assert.ok(error instanceof WslReadTimeout)
+  const sixtieth = client.call(limits)
+  await flush()
+  t.mock.timers.tick(65_000)
+  await assert.rejects(sixtieth, WslReadTimeout)
+  // From here every further check is refused before it is sent, however many follow.
+  for (let i = 0; i < 8; i++) await assert.rejects(client.call(limits), /disconnected/)
+  assert.equal(client.closed, false)
+  // The last slots stay for reads someone asked for.
+  const asked = client.call({ op: 'clis' })
+  await flush()
+  t.mock.timers.tick(90_000)
+  await assert.rejects(asked, WslReadTimeout)
+  assert.equal(client.closed, false)
 })
 
 test('a discovery check that times out keeps its scan, so the channel does not idle out until it is cancelled', async t => {

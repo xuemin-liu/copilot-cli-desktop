@@ -9,6 +9,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { disabledCliReason } from './session-cli.js'
 import {
   automaticWorkVersionRefusal,
   isTaskConversation,
@@ -461,7 +462,12 @@ export async function checkRuleCli(choice:IssueDelivery, check:(run:CliRun)=>Pro
     why: result.status === 'rejected' && result.reason instanceof Error ? result.reason.message : 'Unavailable' }))))
 }
 
+export function checkRuleEnabled(cli: SessionCli): void {
+  if (desktopConfig.disabledClis.includes(cli)) throw new AutomationLaunchRefused(disabledCliReason(cli), 'start', undefined, true)
+}
+
 export async function checkIssueDelivery(projectId:string, delivery:CliRun) {
+  checkRuleEnabled(delivery.cli)
   const {cli} = delivery
   const original = desktopConfig.profiles.find(p => p.id === projectId)
   if (!original || original.general) throw new Error('Select a repository')
@@ -485,6 +491,7 @@ export type ReserveAutomationWorktree = (name:string,path?:string)=>void
 
 /** The project for a rule's review, with what can be checked while the rule is saved. A WSL project is checked in Linux at each start. */
 export async function checkPullReview(projectId:string, choice:CliRun):Promise<WorkspaceProfile> {
+  checkRuleEnabled(choice.cli)
   const original = desktopConfig.profiles.find(p => p.id === projectId)
   if (!original) throw new RuleRefusal('settings', 'Select an existing project')
   let profile: WorkspaceProfile
@@ -518,7 +525,7 @@ export function ruleRefused(error:unknown):AutomationLaunchRefused {
 export async function checkLocalReview(projectId:string, choice:CliRun, event:AutomationEvent, runner:GitRunner, context:CheckoutContext) {
   let profile: WorkspaceProfile
   try { profile = await checkPullReview(projectId, choice) }
-  catch (error) { throw error instanceof RuleRefusal ? error : new RuleRefusal('settings') }
+  catch (error) { throw error instanceof RuleRefusal || error instanceof AutomationLaunchRefused ? error : new RuleRefusal('settings') }
   if (!profile.path) throw new RuleRefusal('root')
   await prepareReviewSkill(choice.cli).catch(() => { throw new RuleRefusal('skill') })
   return readRuleCheckout(profile.path, runner, gitTrustStore(), event, { context })
@@ -582,7 +589,7 @@ export async function startWslReview(project:WorkspaceProfile, choice:CliRun, ti
   const guide = bundledGuideHash(await readWslSkillBundle(tools, explicitOnly), 'review-pr')
   await wslWorktreeSession(project, title, { name, start, purpose: 'review' }, {
     ruleCheckout: launch.context,
-    check() { if (!launch.current()) throw new Error('Automatic work was paused') },
+    check() { if (!launch.current()) throw new Error('Automatic work was paused'); checkRuleEnabled(cli) },
     derive: profile => pullReviewProfile(profile, choice),
     options: worktree => ({ ...(cli === 'copilot' ? {} : { cli }), ruleLaunch: {
       authorized: launch.current, initialArgs: launch.initialArgs,
@@ -603,6 +610,7 @@ export async function startWslReview(project:WorkspaceProfile, choice:CliRun, ti
 async function launchLinuxAutomation(project:WorkspaceProfile, rule:AutomationRule, event:AutomationEvent,
   authorized:()=>boolean, recheck:()=>Promise<void>, context:CheckoutContext, reserve?:ReserveAutomationWorktree, checkpoint?:IssueCheckpoint, checkReviewers?:()=>void) {
   const { projectId, repository } = rule
+  checkRuleEnabled('copilot')
   const delivery = rule.delivery && { ...rule.delivery, cli: 'copilot' as const }
   const store = workflows(), journal = deliveryJournal
   const current = () => authorized() && !shuttingDown() && !migrationService?.exclusive
@@ -646,10 +654,11 @@ async function launchLinuxAutomation(project:WorkspaceProfile, rule:AutomationRu
   }
   if (!current()) throw new AutomationLaunchRefused('Automatic work was paused or changed.')
   verifyReviewers?.()
+  checkRuleEnabled('copilot')
   const pending = beginAutomaticLaunch(projectId)
   const name = worktreeNameFor(title)
   let sessionId='',taskId='',receipt='',consumed=false
-  const ensure = () => { if (!current()) throw new Error('Automatic work was paused or changed.') }
+  const ensure = () => { checkRuleEnabled('copilot'); if (!current()) throw new Error('Automatic work was paused or changed.') }
   try {
     checkpoint?.('creating',{name})
     await wslWorktreeSession(project,title,{name,start:event.head,purpose:action},{
@@ -768,6 +777,7 @@ export async function launchAutomationTask(rule:AutomationRule,event:AutomationE
     if (!reserve || !recheck) throw new AutomationLaunchRefused('Pull request review is unavailable')
     return launchRuleCli(rule, rule.pullReview, authorized, run => launchPullReview(rule, run, event, authorized, reserve, recheck, context))
   }
+  checkRuleEnabled('copilot')
   const profile=desktopConfig.profiles.find(p=>p.id===rule.projectId),runner=await meetingGitRunner(context).catch(error=>{throw ruleRefused(error)})
   const versionRefusal=automaticWorkVersionRefusal(state.resolution?.version)
   if(versionRefusal)throw new AutomationLaunchRefused(versionRefusal)
@@ -777,6 +787,7 @@ export async function launchAutomationTask(rule:AutomationRule,event:AutomationE
   const {start}=await prepareRuleBase(profile.path,runner,gitTrustStore(),{repository:rule.repository,head:event.head,branch:event.branch},{context}).catch(error=>{throw ruleRefused(error)})
   if(!authorized())throw new AutomationLaunchRefused('Automatic work was paused before creation; resume before retrying')
   if(copilotBeingReplaced)throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
+  checkRuleEnabled('copilot')
   const pending=beginAutomaticLaunch(rule.projectId)
   let createdTab:string|null=null
   try {

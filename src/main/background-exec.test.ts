@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { execFile, type ExecException } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
-import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -11,6 +10,7 @@ import { promisify } from 'node:util'
 import { Worker } from 'node:worker_threads'
 import { agentCliHelp } from './agent-cli.js'
 import { BackgroundExec, launchThread } from './background-exec.js'
+import { electronExecutable } from './fixtures/electron-executable.js'
 import { resolveWindowsCommand, tryVersion } from './resolve-copilot.js'
 import { readFailure } from './workflow-github.js'
 
@@ -217,6 +217,7 @@ test('a pending request answers and an idle worker lets a standalone process exi
 test('Windows Electron isolates concurrent reads from long-lived probe and UI children', { skip: process.platform !== 'win32' }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'cli-overlap-'))
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 3 }))
+  const emptyPath = await mkdtemp(join(dir, 'empty-'))
   const main = join(dir, 'overlap.mjs')
   await writeFile(main, `
     import { app } from 'electron'
@@ -236,25 +237,50 @@ test('Windows Electron isolates concurrent reads from long-lived probe and UI ch
       assert.equal(new Set([github, probe, process.pid]).size, 3)
       const hold = ['-e', 'setTimeout(() => {}, 60000)']
       const controller = new AbortController()
-      const reads = Promise.all(Array.from({ length: 5 }, () =>
-        resolveWindowsCommand('nonexistent-cli-overlap-fixture', process.env, runGithubRead)))
+      // Exercise real where.exe without searching the host PATH. This tests pipe isolation,
+      // so allow a slow launch but still time out before the probe can release a leaked writer.
+      const env = {
+        SystemRoot: process.env.SystemRoot ?? process.env.windir,
+        PATH: ${JSON.stringify(emptyPath)},
+        PATHEXT: '.COM;.EXE;.BAT;.CMD',
+      }
+      const timeoutMs = 20_000
+      const read = (file, args, opts) => runGithubRead(file, args, { ...opts, timeout: timeoutMs })
+      const reads = Promise.all(Array.from({ length: 5 }, async (_, index) => {
+        const start = performance.now()
+        const { lookupFailed, paths, error } = await resolveWindowsCommand('nonexistent-cli-overlap-fixture', env, read)
+        return {
+          index, elapsedMs: Math.round(performance.now() - start), timeoutMs, lookupFailed,
+          matchedCount: paths.length, code: error?.code ?? null, killed: error?.killed ?? false, signal: error?.signal ?? null,
+        }
+      }))
+      // Observe an early probe exit immediately, without masking a failed read during cleanup.
+      let probeFailure
       const cancelled = assert.rejects(runProbe(node, hold, { ...options, signal: controller.signal }), { name: 'AbortError' })
+        .catch(error => { probeFailure = error })
       const other = spawn(node, hold, { windowsHide: true, timeout: 60000 })
       try {
-        for (const result of await reads) {
-          assert.equal(result.lookupFailed, false)
-          assert.equal(result.error.code, 1)
-        }
+        const results = await reads
+        const missed = results.every(r =>
+          r.lookupFailed === false && r.matchedCount === 0 && r.code === 1 && !r.killed && r.signal === null)
+        assert.ok(missed, 'Expected five where.exe misses: ' + JSON.stringify(results))
+        assert.ok(other.pid > 0)
         assert.equal(other.exitCode, null)
+        assert.equal(other.signalCode, null)
       } finally {
         other.kill()
         controller.abort()
         await cancelled
       }
+      if (probeFailure) throw probeFailure
       await stopBackgroundExec()
       app.exit(0)
-    }).catch(error => { console.error(error); stopBackgroundExec(); app.exit(1) })
+    }).catch(async error => {
+      console.error(error)
+      await Promise.race([stopBackgroundExec(), new Promise(done => setTimeout(done, 5000))])
+      app.exit(1)
+    })
   `)
-  const electron = createRequire(import.meta.url)('electron') as string
+  const electron = electronExecutable()
   await promisify(execFile)(electron, [main], { windowsHide: true, timeout: 90_000 })
 })

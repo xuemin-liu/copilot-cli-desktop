@@ -8,6 +8,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { disabledCliReason } from './session-cli.js'
 import {
   parseScheduleScope,
   SCHEDULE_LATE_MS,
@@ -168,6 +169,7 @@ export async function launchProjectSchedule(row: ProjectSchedule, occurrence: st
   const cli = row.cli === AUTO_CLI ? await scheduledCli(projectTarget(projectId, AUTO_CLI).profile, chose) : row.cli
   const { profile } = projectTarget(projectId, cli)
   const authorized = () => {
+    if (desktopConfig.disabledClis.includes(cli)) throw new LaunchBlocked(disabledCliReason(cli))
     if (!current() || shuttingDown() || migrationService?.exclusive || (cli === 'copilot' && copilotBeingReplaced))
       throw new LaunchBlocked('Automatic work stopped.')
     unchanged()

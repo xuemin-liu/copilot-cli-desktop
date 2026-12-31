@@ -9,6 +9,8 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { workspaceReviewerList } from './reviewer-settings.js'
+import { requireEnabledReviewers } from './main-cli-policy.js'
 import {
   type FollowupGrant,
   WorkflowFollowups,
@@ -366,11 +368,13 @@ export function openLinuxReviews() {
     tasks,budget:githubPollBudget,source:projectSource,paused:workflowsPaused,changed:()=>broadcastState(),
     async project(id) {
       const p=profile(id)
+      if (p?.wsl) requireEnabledReviewers(workspaceReviewerList(p, desktopConfig.reviewerEntries).entries)
       if (!p?.wsl || !await distributionRunning(p.wsl)) throw new Error('Start the original WSL distribution before reviewing.')
       const target=p.wsl
       const settings=reviewSettings(p)
       const {reviewers}=await meetingRoster(p,true)
       return {workspace:wslKey(target),settings,client:()=>wsl.forProfile(id),reviewer:()=>wsl.reviewer(target,()=>{}),
+        checkReviewers: () => requireEnabledReviewers(reviewers),
         reviewers:reviewers.map(seat=>{
           const {model,reasoningEffort}=seat.cli==='copilot'?seat.launch:seat.config
           return {id:seat.id,cli:seat.cli,...(model?{model}:{}),...(reasoningEffort?{reasoningEffort}:{})}

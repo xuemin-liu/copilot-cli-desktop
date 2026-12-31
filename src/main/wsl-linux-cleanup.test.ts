@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, type PathLike, type StatOptions,
+} from 'node:fs'
+import promises from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import { createGitFixture, type GitFixture } from './fixtures/git-fixture.js'
 import {
   createPreparedWorktree, inspectAttempt, prepareLinuxWorktree, previewLinuxCleanup, removeLinuxWorktree,
@@ -14,11 +18,11 @@ const trust = { isTrusted: async () => true, areIncludesApproved: async () => tr
 const name = 'desktop-test-abcdef'
 const noSignal = new AbortController().signal
 
-function linuxTest(title: string, run: (fixture: GitFixture, root: string) => Promise<void>) {
+function linuxTest(title: string, run: (fixture: GitFixture, root: string, t: TestContext) => Promise<void>) {
   test('WSL cleanup with real Git: ' + title, { skip: process.platform !== 'linux', timeout: 90_000 }, async t => {
     const fixture = await createGitFixture()
     if (!fixture) return t.skip('Git unavailable')
-    try { await run(fixture, realpathSync.native(fixture.repo('Project with spaces'))) }
+    try { await run(fixture, realpathSync.native(fixture.repo('Project with spaces')), t) }
     finally { fixture.cleanup() }
   })
 }
@@ -125,6 +129,122 @@ linuxTest('collisions, partial attempts, branch-only remnants and lost replies n
   assert.deepEqual(await inspect(), { directory: true, registration: true, linked: true, branch: true, owned: false, locked: false })
   await assert.rejects(previewLinuxCleanup(root, { plan }, runner, trust))
   assert.ok(existsSync(plan.path))
+})
+
+// Observe the actual file before releasing it. No assumption about how long Git takes to reach the lock.
+function packedLock(t: TestContext, root: string, runner: GitFixture['runner']) {
+  const path = join(root, '.git', 'packed-refs.lock')
+  const state = {
+    path, checks: 0, adds: 0, reads: 0, onRead: () => {}, onCheck: () => {},
+    hold: () => writeFileSync(path, 'fixture', { flag: 'wx' }),
+    release: () => {
+      assert.equal(readFileSync(path, 'utf8'), 'fixture')
+      rmSync(path)
+    },
+  }
+  const { lstat } = promises
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  t.mock.method(promises, 'lstat', async (file: PathLike, options?: StatOptions) => {
+    const info = await lstat(file, options)
+    if (file === path) {
+      state.reads++
+      state.onRead()
+    }
+    return info
+  })
+  syncBuiltinESMExports()
+  const git = { supported: true, runner: { run: async (options: Parameters<typeof runner.run>[0]) => {
+    if (options.args.includes('add')) state.adds++
+    const result = await runner.run(options)
+    if (options.args.includes('show-ref')) {
+      state.checks++
+      state.onCheck()
+    }
+    return result
+  } } }
+  return { state, git, prepare: (signal?: AbortSignal) => prepareLinuxWorktree(root, { name }, git, trust, signal) }
+}
+
+linuxTest('a shared lock restarts both preflights but never delays cleanup checks', async ({ runner }, root, t) => {
+  const { state, git, prepare } = packedLock(t, root, runner)
+  state.onCheck = () => { if (state.checks % 2) state.hold() }
+  state.onRead = state.release
+  const plan = await prepare()
+  assert.equal(state.checks, 2)
+  const made = await createPreparedWorktree(root, { plan, name, timeoutMinutes: 1 }, git, trust)
+  assert.equal(state.checks, 4)
+  assert.equal(state.adds, 1)
+  assert.ok(made.proof)
+  const attempt = { plan, proof: made.proof }
+  state.onRead = () => {}
+  state.hold()
+  assert.equal((await inspectAttempt(root, attempt, runner, trust)).locked, true)
+  await assert.rejects(previewLinuxCleanup(root, attempt, runner, trust), /lock/)
+  assert.equal(state.reads, 4)
+})
+
+linuxTest('persistent and recurring shared locks have one bounded wait per preparation', async ({ runner, plain }, root, t) => {
+  const { state, prepare } = packedLock(t, root, runner)
+  state.hold()
+  await assert.rejects(prepare(), /packed references are locked/)
+  assert.ok(state.reads > 1)
+  state.release()
+  state.onCheck = state.hold
+  state.onRead = () => {
+    assert.ok(state.checks < 80, 'repeated lock renewal must not reset the deadline')
+    state.release()
+  }
+  await assert.rejects(prepare(), /packed references are locked/)
+  assert.ok(state.checks > 2)
+  assert.equal(state.adds, 0)
+  assert.equal(existsSync(root + '.worktrees'), false)
+  assert.equal(plain(root, 'branch', '--list', name), '')
+})
+
+linuxTest('a changed HEAD or a new branch while waiting blocks creation', async ({ runner, plain }, root, t) => {
+  const { state, git, prepare } = packedLock(t, root, runner)
+  const plan = await prepare()
+  state.hold()
+  state.onRead = () => { state.release(); plain(root, 'commit', '--allow-empty', '-m', 'moved') }
+  await assert.rejects(createPreparedWorktree(root, { plan, name, timeoutMinutes: 1 }, git, trust), /repository changed/)
+  assert.equal(plain(root, 'branch', '--list', name), '')
+  state.hold()
+  state.onRead = () => { state.release(); plain(root, 'branch', name) }
+  await assert.rejects(prepare(), /already exists/)
+  assert.equal(state.adds, 0)
+  assert.equal(existsSync(plan.path), false)
+})
+
+linuxTest('cancelling either shared lock wait keeps the original reason and leaves the lock alone', async ({ runner }, root, t) => {
+  const { state, git, prepare } = packedLock(t, root, runner)
+  const plan = await prepare()
+  state.hold()
+  for (const create of [false, true]) {
+    const controller = new AbortController()
+    const reason = new Error('cancelled checkout')
+    state.onRead = () => { setImmediate(() => controller.abort(reason)) }
+    await assert.rejects(create
+      ? createPreparedWorktree(root, { plan, name, timeoutMinutes: 1 }, git, trust, controller.signal)
+      : prepare(controller.signal), error => error === reason)
+  }
+  state.release()
+  assert.equal(state.adds, 0)
+  assert.equal(existsSync(plan.path), false)
+})
+
+linuxTest('directories, symlinks and checkout locks never start a shared wait', async ({ runner }, root, t) => {
+  const { state, prepare } = packedLock(t, root, runner)
+  mkdirSync(state.path)
+  await assert.rejects(prepare(), /packed references are locked/)
+  rmSync(state.path, { recursive: true })
+  symlinkSync(join(root, '.git/HEAD'), state.path)
+  await assert.rejects(prepare(), /packed references are locked/)
+  rmSync(state.path)
+  state.hold()
+  writeFileSync(join(root, '.git/refs/heads', name + '.lock'), '')
+  await assert.rejects(prepare(), /already exists/)
+  assert.equal(state.reads, 2)
+  state.release()
 })
 
 linuxTest('a timeout after Git starts leaves identifiable files, lock and branch without granting cleanup', async (fixture, root) => {

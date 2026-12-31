@@ -13,7 +13,7 @@ import { basename, resolve } from 'node:path'
 import { writeFileAtomic, writeFileExclusive } from './atomic-file.js'
 import { isPermissionPreset, type PermissionPreset } from './permission-presets.js'
 import { isSessionPermissionMode } from './permission-modes.js'
-import { isOtherCli, DEFAULT_REVIEWER_CLIS, type OtherCli } from './session-cli.js'
+import { isOtherCli, disabledCliList, type SessionCli, DEFAULT_REVIEWER_CLIS, type OtherCli } from './session-cli.js'
 import { normalizeReviewerEntries, workspaceReviewerFields, type ReviewerEntry } from './reviewer-settings.js'
 import { DEFAULT_TIERED_REVIEW, normalizeTieredReview, type TieredReviewSettings } from './tiered-review-settings.js'
 import { normalizePerCliConfig, otherCliModelSelection } from './agent-cli-settings.js'
@@ -105,6 +105,8 @@ export interface DesktopConfig extends CliUpdatePreferences, ReviewerLimits, Aut
   /** From `minorFindingDeferralRounds` review rounds on, reviewers may record minor findings as follow-ups (off by default). */
   minorFindingDeferral: boolean
   minorFindingDeferralRounds: number
+  /** Desktop session and reviewer launches only. Installed CLI metadata stays available. */
+  disabledClis: SessionCli[]
   /** Automatically collect live CLI usage/quotas, color close-to-limit session titles, and show details in the session three-dot menu. */
   showCliUsage: boolean
   provider: CopilotProviderConfig
@@ -120,7 +122,7 @@ export type DesktopPreferences = CliUpdatePreferences & ReviewerLimits & Automat
   'meetingSeatJoinMinutes' | 'meetingSeatDeliveryMinutes' |
   'prVerificationMode' | 'rereviewOnTargetAdvance' |
   'scheduleLimits' |
-  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'conversationOnly' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
+  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'conversationOnly' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'disabledClis' | 'showCliUsage'
 >
 
 export function sameReviewerEntries(left: readonly ReviewerEntry[], right: readonly ReviewerEntry[]): boolean {
@@ -248,6 +250,7 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   tieredReview: DEFAULT_TIERED_REVIEW,
   minorFindingDeferral: false,
   minorFindingDeferralRounds: DEFAULT_MINOR_DEFERRAL_ROUNDS,
+  disabledClis: [],
   showCliUsage: true,
   provider: { ...DEFAULT_PROVIDER_CONFIG },
 }
@@ -681,6 +684,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
       ? value.prReviewerTimeoutMinutes : DEFAULT_PR_REVIEWER_TIMEOUT_MINUTES,
     prReviewMaxRounds: isPrReviewMaxRounds(value.prReviewMaxRounds) ? value.prReviewMaxRounds : DEFAULT_PR_REVIEW_ROUNDS,
     tieredReview: normalizeTieredReview(value.tieredReview) ?? DEFAULT_TIERED_REVIEW,
+    disabledClis: disabledCliList(value.disabledClis),
     showCliUsage: value.showCliUsage !== false,
     provider: normalizeProviderConfig(value.provider, reportMigration),
   }

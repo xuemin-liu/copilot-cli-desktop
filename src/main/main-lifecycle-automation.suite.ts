@@ -366,7 +366,8 @@ for (const cli of ['copilot', 'codex'] as const) test(`a new pull request starts
   await writeFile(join(repo, 'a.txt'), 'uncommitted\n')
   const { capabilities } = configure(h, directory), profile = createWorkspaceProfile(repo, 'full-access')
   profile.otherCli = { codex: { approval: 'allow-all' } }
-  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
   h.mockSwitchClis(); h.mockOtherCliSideChat(); h.mockMeetingArgs([])
   const github = pullRequestGithub(h, () => main), rules = await h.reviewRules()
   await automaticReviews(rules, profile.id, cli, 2)
@@ -381,6 +382,13 @@ for (const cli of ['copilot', 'codex'] as const) test(`a new pull request starts
   assert.equal(worktrees(), 1)
   assert.equal(h.spawns.length, 0)
   plain(repo, 'config', '--unset', 'remote.origin.pushurl')
+  h.beforeNextReviewGitLookup(async () => {
+    await h.requestSettings('desktop-settings:update-preferences', { disabledClis: [cli] })
+  })
+  await rules.startPreview(rules.previews()[0]!.id)
+  assert.match(rules.previews()[0]!.refusal!, /is disabled/)
+  assert.deepEqual([rules.previews()[0]!.needsPerson, rules.rules()[0]!.launches, worktrees(), h.spawns.length], ['start', 0, 1, 0])
+  await h.requestSettings('desktop-settings:update-preferences', { disabledClis: [] })
   h.setReviewSkillBundled(false)
   await rules.startPreview(rules.previews()[0]!.id)
   assert.match(rules.previews()[0]!.refusal!, /needs its own review-pr skill/)
@@ -521,6 +529,20 @@ test('an Auto schedule starts the CLI with the most limit left that can start by
   assert.deepEqual([tab!.cli, tab!.title], ['codex', 'Scheduled · Auto · timer'])
   await assert.rejects(h.scheduleBeforeRestore(profile.id, 'auto', true), /Automatic work stopped/)
   assert.equal(h.spawns.length, 1)
+}))
+
+test('Auto ignores disabled CLIs and reports when none are enabled', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.mockSwitchClis()
+  h.mockOtherCliSideChat()
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, disabledClis: ['copilot', 'claude', 'antigravity'],
+    showCliUsage: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  const auto = () => h.request('desktop:auto-cli', profile.id, true) as unknown as Promise<AutoCliAnswer>
+  assert.equal((await auto()).cli, 'codex')
+  await h.requestSettings('desktop-settings:update-preferences', { disabledClis: ['copilot', 'claude', 'codex', 'antigravity'] })
+  assert.equal((await auto()).cli, null)
+  await assert.rejects(h.scheduleBeforeRestore(profile.id, 'copilot'), /Copilot CLI is disabled/)
 }))
 
 test('Auto asks no CLI for its limits while CLI usage is off', async () => fixture(async (h, directory) => {

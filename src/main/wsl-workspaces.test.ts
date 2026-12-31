@@ -6,7 +6,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import test, { type TestContext } from 'node:test'
-import { wslDiscardHint } from '../renderer/components/WslPicker.js'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { pickedWorkspace, wslDiscardHint, WslPicker } from '../renderer/components/WslPicker.js'
 import { GIT_SUBSCRIPTION_MISSING } from './git-types.js'
 import type { WorkspaceProfile } from './types.js'
 import { WslClient } from './wsl-client.js'
@@ -15,7 +17,7 @@ import { WSL_TOOLS } from './wsl-tools.js'
 import type { WslLocation } from './wsl-location.js'
 import { encodeFrame, FrameReader, MAX_WSL_SESSION_WORKTREES, validSessionWorktrees, type WslRequest } from './wsl-protocol.js'
 import { WslCheckpointAccountUnavailable, WslCheckpoints } from './wsl-checkpoints.js'
-import { WslWorkspaces } from './wsl-workspaces.js'
+import { CLONE_CANCEL_MS, WslWorkspaces } from './wsl-workspaces.js'
 
 const distro = { name: 'Rocky10', guid: '11111111-2222-3333-4444-555555555555' }
 const other = { name: 'Ubuntu', guid: '66666666-2222-3333-4444-555555555555' }
@@ -27,9 +29,12 @@ const startup = Buffer.concat([
 ])
 const flush = () => new Promise(resolve => setImmediate(resolve))
 
+/** An answer that the test sends itself, later, with the worker's `send`. */
+const LATER = Symbol('no answer yet')
+
 /** Workspaces whose workers are in-memory streams that answer each request with `answer`. */
 function workspaces(answer: (request: WslRequest) => unknown, checkDistribution?: typeof import('./wsl-process.js').checkDistribution) {
-  const workers: Array<{ exit(): void; requests: WslRequest[] }> = []
+  const workers: Array<{ exit(): void; requests: WslRequest[]; send(message: object): void }> = []
   const events: [number, string][] = []
   const clients: WslClient[] = []
   const spawn = () => {
@@ -42,6 +47,7 @@ function workspaces(answer: (request: WslRequest) => unknown, checkDistribution?
     const reader = new FrameReader(({ id, request }) => {
       requests.push(request as WslRequest)
       const result = answer(request as WslRequest)
+      if (result === LATER) return
       child.stdout.write(encodeFrame(result instanceof Error ? { id, error: result.message } : { id, result }))
     })
     child.stdin.on('data', (chunk: Buffer) => {
@@ -52,6 +58,7 @@ function workspaces(answer: (request: WslRequest) => unknown, checkDistribution?
     queueMicrotask(() => child.stdout.write(startup))
     workers.push({
       requests,
+      send(message) { child.stdout.write(encodeFrame(message)) },
       exit() { child.exitCode = 0; child.emit('exit', 0); child.emit('close', 0) },
     })
     return child as unknown as ChildProcessWithoutNullStreams
@@ -90,13 +97,32 @@ test('explicit checks get fresh picker workers and discard results for a replace
   assert.deepEqual(workers.map(w => w.requests), [[{ op: 'inspect-tools' }], [{ op: 'inspect-tools' }]])
 })
 
-test('storage requests are rejected even before a WSL client exists and never wake a guest', async () => {
-  const { wsl, workers, clients } = workspaces(() => ({ repos: [] }))
-  for (const channel of ['worktree-storage', 'worktree-storage-cancel', 'worktree-storage-recover']) {
-    await assert.rejects(wsl.git(profileId, 7, channel, [profileId])!, /unavailable in WSL/)
-  }
+test('a storage report is an ordinary WSL Git read: it wakes no guest, reserves nothing, and no cache is moved', async () => {
+  const request = '11111111-2222-4333-8444-555555555555'
+  const sent: Array<[string, boolean]> = []
+  const { wsl, workers, clients } = workspaces(asked => {
+    if (asked.op !== 'git') return null
+    if (asked.channel !== 'open') sent.push([asked.channel, wsl.reservations.busy(distro.guid, '/')])
+    return asked.channel === 'open' ? { repos: [] } : asked.channel === 'worktree-storage' ? { candidates: [] } : null
+  })
+  const report = () => wsl.git(profileId, 7, 'worktree-storage',
+    [profileId, 'repo-1', request, '/home/user/project.worktrees/a', { branch: 'a', headOid: 'a'.repeat(40) }])!
+  const cancel = () => wsl.git(profileId, 7, 'worktree-storage-cancel', [profileId, 'repo-1', request])!
+  const move = () => wsl.git(profileId, 7, 'worktree-storage-recover', [profileId, 'repo-1', request, [request]])!
+  await assert.rejects(report(), (error: Error) => error.message === GIT_SUBSCRIPTION_MISSING)
+  assert.equal(await cancel(), undefined)
+  await assert.rejects(move(), /^Error: Moving caches is unavailable in WSL\.$/)
   assert.equal(clients.length, 0)
   assert.equal(workers.length, 0)
+
+  await wsl.git(profileId, 7, 'open', [profileId, true])
+  assert.deepEqual(await report(), { candidates: [] })
+  await cancel()
+  await wsl.git(profileId, 7, 'stage', [profileId, 'repo-1', ['file']])
+  await assert.rejects(move(), /^Error: Moving caches is unavailable in WSL\.$/)
+  // Unlike the write, neither read holds the distribution's checkouts. The move never reaches Linux.
+  assert.deepEqual(sent, [['worktree-storage', false], ['worktree-storage-cancel', false], ['stage', true]])
+  assert.equal(workers.length, 1)
   wsl.dispose()
 })
 
@@ -334,6 +360,127 @@ test('a cancelled or invalid migration verification leaves no worker or trusted 
   wsl.dispose()
 })
 
+const cloneRequest = { input: 'https://github.com/owner/repo.git', folder: 'repo', address: 'https://github.com/owner/repo.git', target: '/home/user/src/repo' }
+
+test('a clone runs on a connection of its own, started in the parent folder, and that connection ends with it', async () => {
+  const { wsl, workers, clients } = workspaces(request => request.op === 'clone' ? LATER : null)
+  const session = wsl.forProfile(profileId)
+  await session.open()
+  const progress: unknown[] = []
+  const run = (signal = new AbortController().signal) => wsl.clone(distro, '/home/user/src', cloneRequest, signal, (phase, percent) => { progress.push([phase, percent]) })
+  const first = run()
+  await flush()
+  await flush()
+  assert.equal(clients.length, 2)
+  assert.equal(clients[1]!.profileId, 'clone')
+  assert.deepEqual(clients[1]!.target, { ...distro, root: '/home/user/src' })
+  assert.deepEqual(workers[1]!.requests, [{ op: 'clone', ...cloneRequest }])
+  workers[1]!.send({ id: 1, event: 'clone-progress', phase: 'cloning', percent: 40 })
+  workers[1]!.send({ id: 1, result: { status: 'added', notice: null } })
+  assert.deepEqual(await first, { status: 'answered', result: { status: 'added', notice: null } })
+  assert.deepEqual(progress, [['cloning', 40]])
+  assert.equal(clients[1]!.closed, true)
+
+  // An answer that is not a whole clone result proves nothing about the folder.
+  const second = run()
+  await flush()
+  await flush()
+  workers[2]!.send({ id: 1, result: { status: 'added' } })
+  assert.deepEqual(await second, { status: 'unknown' })
+  // Linux answers with an error only before it creates the folder.
+  const third = run()
+  await flush()
+  await flush()
+  workers[3]!.send({ id: 1, error: 'Invalid WSL clone request.' })
+  const refused = await third
+  assert.ok(refused.status === 'refused' && refused.error.message === 'Invalid WSL clone request.')
+  // A worker that exits leaves the outcome to whoever looks at the folder.
+  const fourth = run()
+  await flush()
+  await flush()
+  workers[4]!.exit()
+  assert.deepEqual(await fourth, { status: 'unknown' })
+  assert.deepEqual(clients.slice(1).map(client => client.closed), [true, true, true, true])
+  assert.equal(session.closed, false, 'the workspace keeps its own connection')
+  assert.equal(wsl.existing(profileId), session)
+
+  const signal = new AbortController().signal
+  await assert.rejects(wsl.clone({ name: 'Rocky10' }, '/home/user/src', cloneRequest, signal, () => {}), /Choose a WSL distribution/)
+  await assert.rejects(wsl.clone(distro, 'src', cloneRequest, signal, () => {}), /Choose a WSL distribution/)
+  await assert.rejects(wsl.clone(distro, '/home/user/src', { ...cloneRequest, target: 'repo' }, signal, () => {}), /Choose a WSL distribution/)
+  assert.equal(clients.length, 5)
+  wsl.dispose()
+})
+
+test('a Cancel before Linux has the request leaves nothing behind, and one after it waits for what Linux says, for 20 seconds', async t => {
+  const { wsl, workers, clients } = workspaces(request => request.op === 'clone' ? LATER : null)
+  const run = (signal: AbortSignal) => wsl.clone(distro, '/home/user/src', cloneRequest, signal, () => assert.fail('no progress after a cancel'))
+
+  // Already cancelled: no connection at all.
+  const before = new AbortController()
+  before.abort()
+  assert.equal((await run(before.signal)).status, 'unsent')
+  assert.equal(clients.length, 0)
+
+  // Cancelled while WSL starts: the connection is closed and the request never written.
+  const starting = new AbortController()
+  const early = run(starting.signal)
+  starting.abort()
+  assert.equal((await early).status, 'unsent')
+  await flush()
+  assert.deepEqual(workers.flatMap(worker => worker.requests), [])
+  assert.equal(clients[0]!.closed, true)
+
+  // Cancelled while Linux clones: it is asked to stop, and its own answer about the folder is the result.
+  const answered = new AbortController()
+  const stopped = run(answered.signal)
+  await flush()
+  await flush()
+  const worker = workers.at(-1)!
+  assert.deepEqual(worker.requests.map(request => request.op), ['clone'])
+  answered.abort()
+  await flush()
+  assert.deepEqual(worker.requests.map(request => request.op), ['clone', 'clone-cancel'])
+  // Progress that was already on its way is not shown after the cancel.
+  worker.send({ id: 1, event: 'clone-progress', phase: 'cloning', percent: 50 })
+  const partial = { status: 'failed', message: 'Clone cancelled. Check for partial files at /home/user/src/repo. No workspace was added.' }
+  worker.send({ id: 1, result: partial })
+  assert.deepEqual(await stopped, { status: 'answered', result: partial })
+
+  // Linux never says what the stop left: after 20 seconds the connection is closed and the outcome is unknown.
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const silent = new AbortController()
+  const waiting = run(silent.signal)
+  await flush()
+  await flush()
+  silent.abort()
+  await flush()
+  const client = clients.at(-1)!
+  let outcome: unknown
+  void waiting.then(value => { outcome = value })
+  t.mock.timers.tick(CLONE_CANCEL_MS - 1)
+  await flush()
+  assert.equal(outcome, undefined)
+  assert.equal(client.closed, false)
+  t.mock.timers.tick(1)
+  assert.deepEqual(await waiting, { status: 'unknown' })
+  assert.equal(client.closed, true)
+  t.mock.timers.reset()
+  wsl.dispose()
+})
+
+test('closing Desktop ends a running clone connection, and its outcome is then unknown', async () => {
+  const { wsl, workers, clients } = workspaces(request => request.op === 'clone' ? LATER : null)
+  const running = wsl.clone(distro, '/home/user/src', cloneRequest, new AbortController().signal, () => {})
+  await flush()
+  await flush()
+  assert.equal(workers[0]!.requests.length, 1)
+  wsl.dispose()
+  assert.deepEqual(await running, { status: 'unknown' })
+  assert.equal(clients[0]!.closed, true)
+  await assert.rejects(wsl.clone(distro, '/home/user/src', cloneRequest, new AbortController().signal, () => {}), /Choose a WSL distribution/)
+})
+
 test('passive Git cannot boot a cached client, shares a deliberate launch and signals loss to every sender', async () => {
   const { wsl, workers, events, clients } = workspaces(() => ({ repos: [] }))
   const client = wsl.forProfile(profileId)
@@ -440,6 +587,30 @@ test('the picker passes on a valid home folder only', async () => {
       { home: undefined, homeLinked: undefined, ...expected })
   }
   wsl.dispose()
+})
+
+test('as the parent of a clone, the picker says so and judges discard by the folder the clone creates', () => {
+  const home = { path: '/home/user', linked: false }
+  const hint = (path: string, name?: string) => wslDiscardHint(pickedWorkspace(path, name), home)
+  // Cloning into the home folder makes ~/repo the workspace, where discard works. Opening the home folder does not.
+  assert.match(hint('/home/user') ?? '', /home folder or a folder that contains it/)
+  for (const parent of ['/home/user', '/home/user/', '/home/user/src', '/srv']) assert.equal(hint(parent, 'repo'), null, parent)
+  assert.equal(pickedWorkspace('/home/user/', 'repo'), '/home/user/repo')
+  assert.equal(pickedWorkspace('/', 'repo'), '/repo')
+  // A clone that would itself be the home folder, a linked home and a Windows drive are still explained.
+  assert.match(hint('/home', 'user') ?? '', /home folder or a folder that contains it/)
+  assert.match(wslDiscardHint(pickedWorkspace('/home/user/src', 'repo'), { ...home, linked: true }) ?? '', /unavailable in this distribution/)
+  assert.match(hint('/mnt/c/src', 'repo') ?? '', /Windows drive/)
+  // Text that is not a folder yet, and a picker that is not choosing a parent, are left as they are.
+  assert.equal(pickedWorkspace('home', 'repo'), 'home')
+  assert.equal(pickedWorkspace('/home/user'), '/home/user')
+
+  const render = (cloneName?: string) => renderToStaticMarkup(createElement(WslPicker, {
+    disabled: false, distro, path: '/mnt/c/src', change: () => {}, ...(cloneName === undefined ? {} : { cloneName }),
+  }))
+  assert.match(render(), /<label for="wsl-folder">Linux folder<\/label>/)
+  assert.match(render('repo'), /<label for="wsl-folder">Linux parent folder<\/label>/)
+  for (const markup of [render(), render('repo')]) assert.match(markup, /Windows drive/)
 })
 
 test('the picker explains where discard cannot work', () => {

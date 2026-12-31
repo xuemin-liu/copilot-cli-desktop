@@ -30,15 +30,8 @@ if (process.versions.electron) {
   }
 } else {
   const mode = selectCheckMode(process.argv.slice(2))
-  const { CopilotRpc } = await import('../dist/src/main/copilot-rpc.js')
-  const { resolveCopilotBinary } = await import('../dist/src/main/resolve-copilot.js')
+  const { checkCli, checkEnvironment, closeCheckServer, listenForCheck, seedConversation } = await import('../dist/scripts/check-conversation.js')
   const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
-  const resolution = await resolveCopilotBinary()
-  assert.ok(resolution.version, 'Install Copilot CLI first')
-  const directory = await mkdtemp(join(tmpdir(), 'copilot-electron-check-'))
-  const workspace = join(directory, 'workspace')
-  const appData = join(directory, 'desktop')
-  const copilotHome = join(directory, 'copilot')
   const artifacts = mode ? (process.env.DESKTOP_UI_CHECK_ARTIFACTS || join(process.cwd(), 'test-results', mode.artifacts)) : undefined
   if (artifacts) {
     await mkdir(artifacts, { recursive: true })
@@ -54,15 +47,20 @@ if (process.versions.electron) {
   // The meeting check scripts the model: it runs the meeting helper as the host, and reviews and votes as the reviewer.
   const reply = meetingMode ? (await import('./meeting-check-model.mjs')).meetingModelReply : undefined
   const modelServer = createCheckModelServer({ recordingPath, delayMs: activityMode ? 7_000 : checkpointsMode ? 6_000 : 0, toolCall: activityMode ? { name: 'view', arguments: { path: 'marker.txt' } } : undefined, reply })
-  let rpc
+  const seeded = !meetingMode && !freshWorktrees
+  if (!seeded) await checkCli(process.env)
+  const directory = await mkdtemp(join(tmpdir(), 'copilot-electron-check-'))
+  const workspace = join(directory, 'workspace')
+  const appData = join(directory, 'desktop')
+  const copilotHome = join(directory, 'copilot')
   try {
     await Promise.all([workspace, appData, copilotHome].map((path) => mkdir(path)))
     if (activityMode) await writeFile(join(workspace, 'marker.txt'), 'desktop-side-chat-42\n')
-    await new Promise((resolveListen) => modelServer.listen(0, '127.0.0.1', resolveListen))
-    const address = modelServer.address()
-    assert.ok(address && typeof address !== 'string')
-    const baseUrl = `http://127.0.0.1:${address.port}/v1`
-    const env = { ...process.env, COPILOT_HOME: copilotHome, COPILOT_DISABLE_KEYTAR: '1', COPILOT_PROVIDER_TYPE: 'openai', COPILOT_PROVIDER_BASE_URL: baseUrl, COPILOT_MODEL: 'ui-check-model', OPENAI_API_KEY: 'local-ui-check-only', COPILOT_OFFLINE: 'true', DESKTOP_UI_CHECK_DATA: appData }
+    const baseUrl = await listenForCheck(modelServer)
+    const env = seeded
+      ? await checkEnvironment(directory, baseUrl, 'ui-check-model')
+      : { ...process.env, COPILOT_HOME: copilotHome, COPILOT_DISABLE_KEYTAR: '1', COPILOT_PROVIDER_TYPE: 'openai', COPILOT_PROVIDER_BASE_URL: baseUrl, COPILOT_MODEL: 'ui-check-model', OPENAI_API_KEY: 'local-ui-check-only', COPILOT_OFFLINE: 'true' }
+    env.DESKTOP_UI_CHECK_DATA = appData
     delete env.ELECTRON_RUN_AS_NODE
     for (const entry of checkModes) delete env[entry.env]
     delete env.DESKTOP_UI_CHECK_MODE
@@ -87,20 +85,9 @@ if (process.versions.electron) {
     const historyPath = join(copilotHome, 'session-state', sessionId, 'events.jsonl')
     let originalHistory
     // Worktree and meeting checks start fresh sessions in the app. No saved conversation is restored.
-    if (!meetingMode && !freshWorktrees) {
-      rpc = new CopilotRpc(resolution, workspace, env)
-      const provider = { type: 'openai', baseUrl, apiKey: 'local-ui-check-only', wireApi: 'completions' }
-      await rpc.request('session.create', { sessionId, workingDirectory: workspace, availableTools: [], model: 'ui-check-model', provider })
-      await rpc.request('session.send', { sessionId, prompt: 'Remember the test marker desktop-side-chat-42.' })
-      let ready = false
-      for (let index = 0; index < 30; index++) {
-        if (JSON.stringify(await rpc.request('session.getMessages', { sessionId })).includes('assistant.message')) { ready = true; break }
-        await new Promise((resolveWait) => setTimeout(resolveWait, 500))
-      }
-      assert.ok(ready, 'Mock model did not finish')
-      await rpc.request('session.destroy', { sessionId })
-      await rpc.stop()
-      originalHistory = await readFile(historyPath, 'utf8')
+    if (seeded) {
+      originalHistory = await seedConversation(await checkCli(env), env, workspace, sessionId,
+        'Remember the test marker desktop-side-chat-42.', 'The saved marker is desktop-side-chat-42.')
     }
     const profile = createWorkspaceProfile(workspace, 'read-only')
     profile.name = 'Isolated Electron test'
@@ -127,7 +114,7 @@ if (process.versions.electron) {
     if (checkpointsMode) {
       // The resumed session works in a Git project with one commit; the check edits it while a turn runs.
       const { execFileSync } = await import('node:child_process')
-      const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(directory, 'gitconfig') }
+      const gitEnv = { ...env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(directory, 'gitconfig') }
       await writeFile(join(directory, 'gitconfig'), '[user]\n\tname = Check\n\temail = check@example.com\n[init]\n\tdefaultBranch = main\n[core]\n\tautocrlf = false\n')
       const git = (...gitArgs) => execFileSync('git', gitArgs, { cwd: workspace, env: gitEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
       git('init', '-q')
@@ -185,7 +172,7 @@ if (process.versions.electron) {
     if (mode) {
       const result = JSON.parse(await readFile(join(artifacts, 'result.json'), 'utf8'))
       assert.equal(result.passed, true, result.error || `${mode.label} regression failed (see ${artifacts})`)
-      if (!freshWorktrees && !meetingMode) assert.equal(result.sourceSessionId, sessionId, 'UI result must belong to this run')
+      if (seeded) assert.equal(result.sourceSessionId, sessionId, 'UI result must belong to this run')
     }
     if (originalHistory !== undefined) {
       const remainingHistory = await readFile(historyPath, 'utf8')
@@ -194,10 +181,8 @@ if (process.versions.electron) {
     }
     console.log('[electron-check] App exited cleanly.')
   } finally {
-    await rpc?.stop()
-    modelServer.closeAllConnections()
-    await new Promise((resolveClose) => modelServer.close(() => resolveClose()))
-    await rm(directory, { recursive: true, force: true })
+    await closeCheckServer(modelServer)
+    await rm(directory, { recursive: true, force: true, maxRetries: 3 })
   }
   process.exit(0)
 }

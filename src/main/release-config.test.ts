@@ -1,7 +1,51 @@
 import assert from 'node:assert/strict'
 import { readdir, readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import test from 'node:test'
+import { runInNewContext } from 'node:vm'
 import { load } from 'js-yaml'
+import { checkMacPty, macBundles } from '../../scripts/mac-pty-audit.js'
+
+test('both macOS outputs need executable terminal helpers, even with another native candidate', async () => {
+  const { build } = JSON.parse(await readFile('package.json', 'utf8'))
+  const roots = macBundles(build)
+  assert.deepEqual(roots.sort(), ['mac', 'mac-arm64'].map(folder => join('release', folder, 'Copilot CLI Desktop.app')).sort())
+  const files = new Map<string, { isFile(): boolean; mode: number }>()
+  const inspect = (path: string) => files.get(path)
+  const app = 'renamed.app'
+  const file = (dir: string, name: string) =>
+    join(app, 'Contents', 'Resources', 'app.asar.unpacked', 'node_modules', 'node-pty', dir, name)
+  const module = (dir: string) => files.set(file(dir, 'pty.node'), { isFile: () => true, mode: 0o644 })
+  const helper = (dir: string, mode = 0o755, regular = true) =>
+    files.set(file(dir, 'spawn-helper'), { isFile: () => regular, mode })
+  const audit = () => checkMacPty(app, inspect)
+  checkMacPty('win-unpacked', () => assert.fail('traversed non-Mac package'))
+  checkMacPty('linux-unpacked', () => assert.fail('traversed non-Mac package'))
+  for (const root of roots) assert.throws(() => checkMacPty(root, inspect), /Missing packaged/)
+  const arm = 'prebuilds/darwin-arm64', intel = 'prebuilds/darwin-x64'
+  module(arm)
+  helper(arm)
+  assert.throws(audit, /darwin-x64/)
+  module(intel)
+  assert.throws(audit, /spawn-helper/)
+  for (const mode of [0o644, 0o641, 0o744]) {
+    helper(intel, mode)
+    assert.throws(audit, /spawn-helper/)
+  }
+  helper(intel, 0o777, false)
+  assert.throws(audit, /spawn-helper/)
+  helper(intel)
+  audit()
+  module('build/Release')
+  assert.throws(audit, /build\/Release/)
+  helper('build/Release')
+  helper(arm, 0o644)
+  assert.throws(audit, /darwin-arm64/)
+  files.clear()
+  module('build/Debug')
+  helper('build/Debug')
+  audit()
+})
 
 interface PackageBuildConfig {
   scripts?: Record<string, unknown>
@@ -27,6 +71,7 @@ test('release configuration keeps the GitHub updater feed, asset name, and packa
   assert.match(String(manifest.scripts?.['dist:win']), /package-smoke/)
   assert.match(String(manifest.scripts?.['dist:win']), /--publish never/)
   assert.deepEqual(manifest.build?.electronFuses, {
+    resetAdHocDarwinSignature: true,
     runAsNode: false,
     enableCookieEncryption: true,
     enableNodeOptionsEnvironmentVariable: false,
@@ -173,6 +218,126 @@ test('releasing waits for all CI platforms and runs once a day or on request, ne
   assert.doesNotMatch(JSON.stringify(release.steps), /pnpm install|download-artifact/)
 })
 
+const requiredJobs = [
+  'test (windows-latest, 1, 3)', 'test (windows-latest, 2, 3)', 'test (windows-latest, 3, 3)',
+  'test (ubuntu-latest, 1, 2)', 'test (ubuntu-latest, 2, 2)',
+  'test (macos-latest, 1, 2)', 'test (macos-latest, 2, 2)',
+]
+
+type ResultStep = ReleaseStep & { id?: string; run?: string; env?: Record<string, string> }
+async function ciResult() {
+  const ci = load(await readFile('.github/workflows/ci.yml', 'utf8')) as {
+    on: Record<string, unknown>
+    jobs: {
+      test: { if: string; 'continue-on-error'?: boolean }
+      result: {
+        name: string; if: string; needs: string; permissions: unknown; steps: ResultStep[]
+        env: Record<string, string>; 'timeout-minutes': number; 'continue-on-error'?: boolean
+      }
+    }
+  }
+  return ci
+}
+
+test('CI reports one full result on pushes, dispatches and forks, checking only the merge lock on duplicate PR runs', async () => {
+  const ci = await ciResult()
+  const { test: matrix, result } = ci.jobs
+  const sameRepo = "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
+  assert.deepEqual(Object.keys(ci.on).sort(), ['pull_request', 'push', 'workflow_dispatch'])
+  assert.equal(matrix.if, "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository")
+  assert.equal(matrix['continue-on-error'], undefined)
+  assert.equal(result['continue-on-error'], undefined)
+  assert.equal(result.name, "${{ " + sameRepo + " && 'Merge lockfile check' || 'CI summary' }}")
+  assert.equal(result.if, 'always()')
+  assert.equal(result.needs, 'test')
+  assert.equal(result['timeout-minutes'], 5)
+  assert.deepEqual(result.permissions, { actions: 'read', contents: 'read' })
+  assert.deepEqual(result.env, {
+    MERGE_CHECK: '${{ ' + sameRepo + ' }}',
+    PR_HEAD: '${{ github.event.pull_request.head.sha }}',
+  })
+  const [summary, checkout, node, lock, guard] = result.steps
+  assert.ok(summary && checkout && node && lock && guard)
+  assert.equal(result.steps.length, 5)
+  assert.equal(summary.id, 'summary')
+  assert.equal(summary.if, "env.MERGE_CHECK == 'false' && !cancelled()")
+  assert.deepEqual(summary.env, { TEST_RESULT: '${{ needs.test.result }}', GH_TOKEN: '${{ github.token }}' })
+  for (const step of [checkout, node, lock, guard]) assert.doesNotMatch(JSON.stringify(step), /github\.token|GH_TOKEN/)
+  for (const step of result.steps) {
+    assert.doesNotMatch(step.run ?? '', /\$\{\{/)
+    assert.ok(!('continue-on-error' in step))
+  }
+  assert.match(checkout.uses!, /^actions\/checkout@[a-f0-9]{40}$/)
+  assert.equal(checkout.if, "env.MERGE_CHECK == 'true' && !cancelled()")
+  assert.deepEqual(checkout.with, {
+    ref: 'refs/pull/${{ github.event.number }}/merge',
+    'persist-credentials': false, 'sparse-checkout-cone-mode': false,
+    'sparse-checkout': '/package.json\n/pnpm-lock.yaml\n/pnpm-workspace.yaml\n/patches/\n',
+  })
+  const workspace = load(await readFile('pnpm-workspace.yaml', 'utf8')) as { patchedDependencies: Record<string, string> }
+  for (const file of Object.values(workspace.patchedDependencies)) assert.match(file, /^patches\/[^/]+\.patch$/)
+  assert.match(node.uses!, /^actions\/setup-node@[a-f0-9]{40}$/)
+  assert.deepEqual(node.with, { 'node-version': 24, 'package-manager-cache': false })
+  assert.equal(node.if, "env.MERGE_CHECK == 'true' && success() && !cancelled()")
+  assert.equal(lock.if, node.if)
+  assert.equal(lock.id, 'lock')
+  assert.match(lock.run!, /git cat-file commit HEAD.*\n.*parents\[1\].*PR_HEAD/)
+  assert.match(lock.run!, /for input in package.json pnpm-lock.yaml pnpm-workspace.yaml;.*\n.*! -f.*-L/)
+  assert.match(lock.run!, /^corepack pnpm install --lockfile-only --frozen-lockfile --ignore-scripts$/m)
+  assert.match(lock.run!, /git status --porcelain/)
+  assert.match(guard.if!, /always\(\) && \(cancelled\(\) \|\| !\(/)
+  assert.ok(guard.if!.includes("env.MERGE_CHECK == 'true' && needs.test.result == 'skipped' && steps.lock.outcome == 'success'"))
+  assert.ok(guard.if!.includes("env.MERGE_CHECK == 'false' && steps.summary.outcome == 'success'"))
+  assert.match(guard.run!, /exit 1/)
+})
+
+test('CI summary checks the actual attempt and rejects missing, incomplete or unsuccessful jobs', async () => {
+  const { steps } = (await ciResult()).jobs.result
+  const verifier = steps.find(step => step.id === 'summary')!.run!
+  const source = /^node --input-type=module <<'NODE'\n([\s\S]+)\nNODE\n$/.exec(verifier)?.[1]
+  assert.ok(source)
+  const head = 'a'.repeat(40)
+  const job = { run_id: 42, run_attempt: 2, head_sha: head, status: 'completed', conclusion: 'success' }
+  const complete = requiredJobs.map(name => ({ ...job, name, started_at: '2026-12-28T11:00:00Z' }))
+  const fixture = {
+    TEST_RESULT: 'success', GITHUB_EVENT_NAME: 'push', GITHUB_SHA: head, GITHUB_RUN_ID: '42',
+    GITHUB_RUN_ATTEMPT: '2', GITHUB_API_URL: 'https://api.example', GITHUB_REPOSITORY: 'owner/example',
+  }
+  // Execute the exact inline verifier with synthetic environment and responses, without a network client.
+  const check = (jobs: unknown[], env = {}, status = 200, count = jobs.length, link = '') => runInNewContext(
+    `(async () => {${source}})()`, {
+      process: { env: { ...fixture, ...env } },
+      AbortSignal, setTimeout: (resume: () => void) => resume(),
+      fetch: async (url: string) => {
+        assert.equal(url, 'https://api.example/repos/owner/example/actions/runs/42/attempts/2/jobs?per_page=100')
+        return { ok: status === 200, status, headers: { get: () => link }, json: () => ({ jobs, total_count: count }) }
+      },
+    }) as Promise<void>
+  const other = (name: string) => ({ ...job, name, status: 'in_progress', conclusion: null })
+  await check([...complete, other('CI summary'), other('release-main')])
+  await check(complete, { GITHUB_EVENT_NAME: 'workflow_dispatch' })
+  const fork = { GITHUB_EVENT_NAME: 'pull_request', GITHUB_SHA: 'b'.repeat(40), PR_HEAD: head }
+  await check(complete, fork)
+  await assert.rejects(check(complete, { ...fork, PR_HEAD: '' }), /Missing head/)
+  for (const TEST_RESULT of ['failure', 'cancelled', 'skipped', '']) {
+    await assert.rejects(check(complete, { TEST_RESULT }), /matrix result/)
+  }
+  for (const conclusion of ['failure', 'cancelled', 'skipped', null]) {
+    await assert.rejects(check([{ ...complete[0], conclusion }, ...complete.slice(1)]), /ended with/)
+  }
+  for (const change of [{ run_id: 41 }, { run_attempt: 1 }, { head_sha: fork.GITHUB_SHA }]) {
+    await assert.rejects(check([{ ...complete[0], ...change }, ...complete.slice(1)], fork), /another run/)
+  }
+  for (const extra of [complete[0], other('test'), other('test (ubuntu-latest, 3, 3)')]) {
+    await assert.rejects(check([...complete, extra]), /Unexpected or duplicate/)
+  }
+  await assert.rejects(check(complete.slice(1)), /Missing or unfinished/)
+  await assert.rejects(check([{ ...complete[0], status: 'pending' }, ...complete.slice(1)]), /Missing or unfinished/)
+  await assert.rejects(check(complete, {}, 403), /HTTP 403/)
+  await assert.rejects(check(complete, {}, 200, 8), /Incomplete job list/)
+  await assert.rejects(check(complete, {}, 200, 7, '<next>; rel="next"'), /Incomplete job list/)
+})
+
 test('CI runs every part of the unit tests on every system, and everything else once per system', async () => {
   const ci = load(await readFile('.github/workflows/ci.yml', 'utf8')) as {
     jobs: { test: {
@@ -182,6 +347,7 @@ test('CI runs every part of the unit tests on every system, and everything else 
   }
   const { strategy, steps } = ci.jobs.test
   const { include } = strategy.matrix
+  assert.deepEqual(include.map(({ os, shard, shards }) => `test (${os}, ${shard}, ${shards})`), requiredJobs)
   assert.deepEqual([...new Set(include.map(entry => entry.os))].sort(), ['macos-latest', 'ubuntu-latest', 'windows-latest'])
   for (const { os } of include) {
     const entries = include.filter(entry => entry.os === os)
@@ -259,6 +425,40 @@ test('GUI pilots report raw outcomes only on the final Windows and Linux shards 
   })
   const manifest = JSON.parse(await readFile('package.json', 'utf8'))
   assert.ok(manifest.scripts['test:scripts'].includes('scripts/gui-pilot-report.test.mjs'))
+})
+
+test('packaging stays mandatory and the final Unix jobs record the actual advisory launch result', async () => {
+  type Step = ReleaseStep & {
+    id?: string
+    run?: string
+    env?: Record<string, string>
+    'timeout-minutes'?: number
+    'continue-on-error'?: boolean
+  }
+  const ci = load(await readFile('.github/workflows/ci.yml', 'utf8')) as { jobs: { test: { steps: Step[] } } }
+  const steps = ci.jobs.test.steps
+  const [pack, launch, report] = steps.slice(steps.findIndex(step => step.id === 'unsigned'))
+  assert.ok(pack && launch && report)
+  const unix = "runner.os != 'Windows' && matrix.shard == matrix.shards"
+  assert.equal(pack.if, unix)
+  assert.equal(pack['continue-on-error'], undefined)
+  assert.equal(pack.run, "corepack pnpm ${{ runner.os == 'macOS' && 'dist:mac' || 'dist:linux' }}")
+  assert.equal(launch.id, 'package_launch')
+  assert.equal(launch.if, `${unix} && steps.unsigned.outcome == 'success'`)
+  assert.match(launch.run!, /dbus-run-session -- xvfb-run .*node scripts\/package-pilot\.mjs/)
+  assert.match(launch.run!, /else\s+node scripts\/package-pilot\.mjs/)
+  assert.equal(launch['timeout-minutes'], 5)
+  assert.equal(report['timeout-minutes'], 1)
+  for (const step of [launch, report]) {
+    assert.equal(step['continue-on-error'], true)
+    assert.doesNotMatch(step.run!, /\$\{\{|--legacy|--no-sandbox/)
+  }
+  assert.equal(report.if, `always() && ${unix} && steps.checkout.outcome == 'success' && steps.node.outcome == 'success'`)
+  assert.equal(report.run, 'node scripts/package-pilot.mjs --report')
+  assert.deepEqual(report.env, { PACKAGE_OUTCOME: '${{ steps.unsigned.outcome }}', LAUNCH_OUTCOME: '${{ steps.package_launch.outcome }}' })
+  const manifest = JSON.parse(await readFile('package.json', 'utf8'))
+  assert.ok(manifest.scripts['test:scripts'].split(' ').includes('scripts/package-smoke.test.mjs'))
+  for (const script of ['dist:win', 'pack:win']) assert.doesNotMatch(manifest.scripts[script], /--legacy/)
 })
 
 test('automatic publication is confined to pushed tags or exact CI dispatches and follows the verified builds', async () => {

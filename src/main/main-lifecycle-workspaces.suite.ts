@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import {
   mkdir,
   readFile,
 } from 'node:fs/promises'
 import { join } from 'node:path'
+import { createGitFixture } from './fixtures/git-fixture.js'
 import { shardedTest as test } from './fixtures/sharded-test.js'
+import { localClone } from './fixtures/workspace-clone.js'
+import { emptyResult } from './git-process.js'
+import type { CloneResult } from './workspace-clone.js'
 import {
   createWorkspaceProfile,
   DEFAULT_DESKTOP_CONFIG,
@@ -22,7 +27,206 @@ import {
 import {
   configure,
   SOURCE,
+  waitFor,
 } from './main-lifecycle.helpers.suite.js'
+
+test('Clone repository confirms the resolved URL and folder, then lists a verified project once with no session', async t => fixture(async (h, directory) => {
+  configure(h, directory)
+  h.createTestWindow()
+  const target = join(directory, 'my project')
+  const address = 'https://github.com/owner/repo.git'
+  h.chooseFolder(directory)
+  const request = () => h.request<CloneResult>('desktop:clone-workspace', 'my-clone', 'gh repo clone owner/repo', 'my project')
+  await assert.rejects(async () => h.requestWithFrame('desktop:clone-workspace', 'https://example.org'), /untrusted/)
+  const cancelled = h.answerMessageBoxes(0)
+  const reserved = await h.request<CloneResult>('desktop:clone-workspace', 'reserved', address, 'git-no-hooks')
+  assert.equal(reserved.status, 'failed')
+  assert.match(reserved.message, /reserves/)
+  assert.deepEqual(await request(), { status: 'cancelled' })
+  assert.equal(cancelled.length, 1)
+  assert.deepEqual(cancelled[0]!.buttons, ['Cancel', 'Clone'])
+  assert.equal(cancelled[0]!.defaultId, 0)
+  assert.equal(cancelled[0]!.cancelId, 0)
+  assert.ok(cancelled[0]!.detail.includes(address) && cancelled[0]!.detail.includes(target))
+  assert.equal(existsSync(target), false)
+
+  const git = await createGitFixture()
+  if (!git) return t.skip('Git is not installed')
+  t.after(() => git.cleanup())
+  const bare = join(git.root, 'repo.git')
+  git.plain(git.root, 'clone', '--bare', git.repo('source'), bare)
+  const runner = await h.meetingGitRunner()
+  assert.ok(runner)
+  runner.run = options => git.runner.run(localClone(options, address, bare))
+  const prompts = h.answerMessageBoxes(1, () => { assert.equal(existsSync(target), false) })
+  assert.deepEqual(await request(), { status: 'added', notice: null })
+  assert.equal((await request()).status, 'failed')
+  assert.equal(prompts.length, 1)
+  assert.equal((await readFile(join(target, 'a.txt'), 'utf8')).trim(), 'one')
+  const state = await h.request('desktop:get-state')
+  const matches = state.profiles.filter(profile => profile.path === target)
+  assert.equal(matches.length, 1)
+  assert.equal(state.activeProfileId, matches[0]!.id)
+  assert.equal(state.activeTabId, null)
+  assert.deepEqual(state.tabs, [])
+  assert.equal(h.spawns.length, 0)
+  await h.flushConfig()
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  assert.equal(saved.profiles.find(profile => profile.path === target)?.manualSessionStart, true)
+  assert.ok(h.windowFor().messages.some(message => message.channel === 'desktop:workspace-clone-progress' && message.payload.phase === 'cloning'))
+}))
+
+const windowsOnly = process.platform === 'win32' ? false : 'Cloning into WSL is offered on Windows only'
+
+test('Clone repository into WSL confirms the Linux folder, clones through its own connection and lists the workspace once with no session', { skip: windowsOnly }, async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  h.createTestWindow()
+  const distro = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555' }
+  const address = 'https://github.com/owner/repo.git'
+  const root = '/data/src/my project'
+  h.stubWsl(() => { throw new Error('No Linux here') }, path => path === '/home/u/src' ? '/data/src' : path)
+  const clones: unknown[] = []
+  h.stubWslClone(async (parent, request, _signal, progress) => {
+    clones.push([parent, request])
+    progress('cloning', 40)
+    return { status: 'answered', result: { status: 'added', notice: null } }
+  })
+  const request = (destination: unknown = { distro, parent: '/home/u/src' }) =>
+    h.request<CloneResult>('desktop:clone-workspace', 'my-clone', 'gh repo clone owner/repo', 'my project', destination)
+  // Anything that is not a distribution and a parent is refused. It never becomes a clone on this computer.
+  for (const bad of [null, 'wsl', { distro }, { distro: { name: 'Ubuntu' }, parent: '/home/u/src' }]) {
+    const refused = await request(bad)
+    assert.equal(refused.status, 'failed')
+    assert.match(refused.message, /Choose a WSL distribution/)
+  }
+  const cancelled = h.answerMessageBoxes(0)
+  assert.deepEqual(await request(), { status: 'cancelled' })
+  assert.equal(cancelled.length, 1)
+  assert.deepEqual(cancelled[0]!.buttons, ['Cancel', 'Clone'])
+  assert.equal(cancelled[0]!.defaultId, 0)
+  assert.equal(cancelled[0]!.cancelId, 0)
+  assert.ok(cancelled[0]!.message.includes('Ubuntu'))
+  assert.ok(cancelled[0]!.detail.includes(address) && cancelled[0]!.detail.includes('WSL · Ubuntu · ' + root))
+  assert.match(cancelled[0]!.detail, /its own sign-in/)
+  assert.deepEqual(clones, [])
+
+  const prompts = h.answerMessageBoxes(1)
+  assert.deepEqual(await request(), { status: 'added', notice: null })
+  assert.deepEqual(clones, [['/data/src', { input: address, folder: 'my project', address, target: root }]])
+  const again = await request()
+  assert.equal(again.status, 'failed')
+  assert.match(again.message, /already a workspace/)
+  assert.equal(prompts.length, 1)
+  assert.equal(clones.length, 1)
+  const state = await h.request('desktop:get-state')
+  const matches = state.profiles.filter(profile => profile.wsl?.root === root && profile.wsl.guid === distro.guid)
+  assert.equal(matches.length, 1)
+  assert.equal(state.activeProfileId, matches[0]!.id)
+  assert.equal(state.activeTabId, null)
+  assert.deepEqual(state.tabs, [])
+  assert.equal(h.spawns.length, 0)
+  await h.flushConfig()
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  assert.equal(saved.profiles.find(profile => profile.wsl?.root === root)?.manualSessionStart, true)
+  const phases = h.windowFor().messages.filter(message => message.channel === 'desktop:workspace-clone-progress').map(message => message.payload.phase)
+  assert.deepEqual(phases, ['checking', 'cloning', 'adding'])
+  h.checkMigrationIdle()
+}))
+
+test('a clone into WSL holds the one clone slot, and Cancel or quit settles it through what Linux last said', { skip: windowsOnly }, async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  h.createTestWindow()
+  const distro = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555' }
+  h.stubWsl(() => { throw new Error('No Linux here') }, path => path)
+  h.answerMessageBoxes(1)
+  let running: AbortSignal | undefined
+  // The connection closes at once on quit, so nothing more is heard from Linux.
+  h.stubWslClone((_parent, _request, signal) => new Promise(resolve => {
+    running = signal
+    signal.addEventListener('abort', () => resolve({ status: 'unknown' }), { once: true })
+  }))
+  const request = (id: string, destination?: unknown) => destination
+    ? h.request<CloneResult>('desktop:clone-workspace', id, 'https://example.org/owner/repo', '', destination)
+    : h.request<CloneResult>('desktop:clone-workspace', id, 'https://example.org/owner/repo', '')
+  const first = request('first', { distro, parent: '/home/u' })
+  await waitFor(() => running, Boolean, 'clone running')
+  assert.throws(() => h.checkMigrationIdle(), /workspace clone/)
+  assert.match(((await request('here')) as { message: string }).message, /Wait for the current clone/)
+  assert.match(((await request('there', { distro, parent: '/home/u' })) as { message: string }).message, /Wait for the current clone/)
+  await h.request('desktop:cancel-workspace-clone', 'other')
+  assert.equal(running!.aborted, false)
+  await h.request('desktop:cancel-workspace-clone', 'first')
+  assert.deepEqual(await first, { status: 'failed', message: 'Clone cancelled. Check for partial files at /home/u/repo. No workspace was added.' })
+
+  running = undefined
+  const second = request('second', { distro, parent: '/home/u' })
+  await waitFor(() => running, Boolean, 'second clone running')
+  assert.equal(h.beginQuit(), true)
+  assert.equal(running!.aborted, true)
+  assert.equal((await second).status, 'failed')
+  await h.waitForQuit()
+  assert.equal((await h.request('desktop:get-state')).profiles.some(profile => profile.wsl), false)
+  assert.equal(h.spawns.length, 0)
+}))
+
+test('workspace clone cancellation belongs to the current request and releases on renderer loss', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  h.createTestWindow()
+  h.chooseFolder(directory)
+  const boxes = h.holdMessageBoxes()
+  const request = (id: string) => h.request<CloneResult>('desktop:clone-workspace', id, 'git@host:org/repo.git', '')
+  const first = request('first')
+  await waitFor(() => boxes.length, n => n === 1, 'confirm clone')
+  assert.throws(() => h.checkMigrationIdle(), /workspace clone/)
+  assert.equal((await request('concurrent')).status, 'failed')
+  await h.request('desktop:cancel-workspace-clone', 'other')
+  assert.equal(boxes[0]!.closed, false)
+  await h.request('desktop:cancel-workspace-clone', 'first')
+  assert.deepEqual(await first, { status: 'cancelled' })
+  assert.equal(boxes[0]!.closed, true)
+  const next = request('next')
+  await waitFor(() => boxes.length, n => n === 2, 'next confirmation')
+  h.windowFor().webContents.emit('render-process-gone')
+  assert.deepEqual(await next, { status: 'cancelled' })
+  assert.equal(boxes[1]!.closed, true)
+  assert.equal(existsSync(join(directory, 'repo')), false)
+  assert.equal(h.spawns.length, 0)
+  h.checkMigrationIdle()
+}))
+
+test('quit cancels a running workspace clone and waits before stopping the Git helper', async t => fixture(async (h, directory) => {
+  configure(h, directory)
+  h.createTestWindow()
+  const runner = await h.meetingGitRunner()
+  if (!runner) return t.skip('Git is not installed')
+  h.chooseFolder(directory)
+  h.answerMessageBoxes(1)
+  let running: AbortSignal | undefined
+  let release!: () => void
+  const stopped = new Promise<void>(resolve => { release = resolve })
+  runner.run = async options => {
+    if (options.args[0] === 'config') return emptyResult({ exitCode: 1 })
+    if (options.args.includes('--get-url')) return emptyResult({ exitCode: 0, stdout: Buffer.from(options.args.at(-1)!) })
+    running = options.signal
+    await stopped
+    return emptyResult({ cancelled: true })
+  }
+  let gitStopped = false
+  h.configureGitHelperStop(async () => { gitStopped = true })
+  const result = h.request<CloneResult>('desktop:clone-workspace', 'quit', 'https://example.org/owner/repo', '')
+  try {
+    await waitFor(() => running, Boolean, 'clone running')
+    assert.equal(h.beginQuit(), true)
+    assert.equal(running?.aborted, true)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(gitStopped, false)
+  } finally { release() }
+  assert.deepEqual(await result, { status: 'cancelled' })
+  await h.waitForQuit()
+  assert.equal(gitStopped, true)
+  assert.equal(existsSync(join(directory, 'repo')), false)
+  assert.equal(h.spawns.length, 0)
+}))
 
 test('adding and reselecting workspaces does not create sessions', async () => fixture(async (harness, directory) => {
   const { profile } = configure(harness, directory)

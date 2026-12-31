@@ -480,16 +480,44 @@ test('document windows protect Git writes during close, promote, mode switch and
   await assert.rejects(action({ type: 'promote', id: git }), /Git operation/)
   await assert.rejects(h.requestSettings('desktop-settings:update-preferences', { multipleDocuments: false }), /Git operation/)
   await assert.rejects(h.request('desktop:unload-tab', id), /Git operation/)
+  await assert.rejects(h.requestIn(id, 'desktop:unload-tab', id), /Git operation/)
   assert.deepEqual(write.flushes, [])
   write.writing = false
   write.writeDuringFlush = true
   await assert.rejects(h.request('desktop:unload-tab', id), /Git operation/)
   assert.equal(h.spawns[0]!.stopped, false)
   assert.equal(h.windowFor(id), window)
+  h.spawns[0]!.emitData('still live after refusal')
+  assert.ok(window.messages.some(m => m.channel === 'desktop:tab-output' && m.payload.data === 'still live after refusal'))
   write.writing = write.writeDuringFlush = false
   await h.request('desktop:unload-tab', id)
   assert.deepEqual(write.flushes, [id, id])
   assert.equal(window.destroyed, true)
+}))
+
+test('a document window puts its own session to sleep, saving its Git draft and leaving other windows open', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const id = (await h.createMain()).activeTabId!
+  const other = (await h.createMain()).activeTabId!
+  const window = h.windowFor(id), otherWindow = h.windowFor(other)
+  await h.requestIn(id, 'desktop:tools-action', profile.id, { type: 'add', kind: 'git' })
+  const write = h.simulateDocumentGit()
+  await assert.rejects(async () => h.requestIn(other, 'desktop:unload-tab', id), /another window/)
+  assert.equal(h.spawns[0]!.stopped, false)
+  assert.equal(window.destroyed, false)
+  await h.requestIn(id, 'desktop:unload-tab', id)
+  assert.deepEqual(write.flushes, [id])
+  assert.equal((await h.request('desktop:get-state')).tabs.find(tab => tab.id === id)?.status, 'dormant')
+  assert.equal(h.spawns[0]!.stopped, true)
+  assert.equal(window.destroyed, true)
+  assert.equal(h.spawns[1]!.stopped, false)
+  assert.equal(otherWindow.destroyed, false)
+  // Selecting it opens its window again without starting the CLI.
+  assert.deepEqual((await h.request('desktop:activate-tab', id)).poppedOutTabIds?.toSorted(), [id, other].toSorted())
+  assert.equal(h.spawns.length, 2)
 }))
 
 test('a focused launcher does not own the CLI or suppress notifications for a closed document', async () => fixture(async (h, directory) => {

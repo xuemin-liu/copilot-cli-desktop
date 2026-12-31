@@ -5,12 +5,12 @@ import { once } from 'node:events'
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
+import { electronExecutable } from './fixtures/electron-executable.js'
 import { summaryDevice } from './fixtures/summary-device.js'
 import { cleanCloseSummary, extractCloseSummaryContext, generateCloseSummary, generateSessionTitle } from './session-close-summary.js'
 import { SWITCH_CONTEXT_PREFIX, transferPrompt } from './session-transfer-format.js'
@@ -57,8 +57,34 @@ test('Claude uses the native model record and ignores tool content and other con
     { type: 'assistant', sessionId: id, isSidechain: true, message: { role: 'assistant', model: 'child-model', content: 'Wrong agent.' } },
   )
   assert.deepEqual(extractCloseSummaryContext('claude', claude, claude, id), {
-    model: 'claude-model', local: {}, messages: [{ role: 'user', text: 'Check the fixtures.' }, { role: 'assistant', text: 'One fixture needs updating.' }],
+    model: 'claude-model', local: { request: 'Check the fixtures.', reply: 'One fixture needs updating.' },
+    messages: [{ role: 'user', text: 'Check the fixtures.' }, { role: 'assistant', text: 'One fixture needs updating.' }],
   })
+})
+
+test('the offline Claude summary skips command records, compaction summaries and replies Claude Code wrote itself', () => {
+  const user = (content: string, extra: object = {}) => ({ type: 'user', sessionId: id, message: { role: 'user', content }, ...extra })
+  const reply = (content: string, extra: object = {}, model = 'claude-model') =>
+    ({ type: 'assistant', sessionId: id, message: { role: 'assistant', model, content }, ...extra })
+  const local = (...events: object[]) => extractCloseSummaryContext('claude', jsonl(...events), jsonl(...events), id)?.local
+  const controls = [
+    user('<command-name>/model</command-name>'), user('<local-command-stdout>Set model to Sonnet</local-command-stdout>'),
+    user('<bash-stdout>On branch main</bash-stdout>'), user('<system-reminder>System context</system-reminder>'),
+    user('This session is being continued from an earlier one.', { isCompactSummary: true }),
+    user('A subagent prompt', { agentId: 'agent-1' }),
+  ]
+  assert.deepEqual(local(...controls, user('Repair the login redirect.'), reply('The redirect keeps its query now.'),
+    reply('API Error: 529 overloaded', { isApiErrorMessage: true }, '<synthetic>'), reply('No response requested.', {}, '<synthetic>'),
+    reply('API Error: connection reset', { isApiErrorMessage: true })),
+  { request: 'Repair the login redirect.', reply: 'The redirect keeps its query now.' })
+  assert.deepEqual(local(...controls), {}, 'only command records: nothing to summarize')
+  // A skill the person typed is the request, by its arguments.
+  const skill = user('<command-message>deliver-pr</command-message>\n<command-name>/deliver-pr</command-name>\n<command-args>Fix the flaky upload test</command-args>',
+    { origin: { kind: 'human' } })
+  assert.deepEqual(local(skill, reply('Opened the pull request.')), { request: 'Fix the flaky upload test', reply: 'Opened the pull request.' })
+  // The host still asks the model for Claude Code: the text it is given is unchanged by any of this.
+  assert.deepEqual(extractCloseSummaryContext('claude', jsonl(controls[0]!, user('Repair it.'), reply('Done.')), jsonl(controls[0]!, user('Repair it.'), reply('Done.')), id)?.messages,
+    [{ role: 'user', text: '<command-name>/model</command-name>' }, { role: 'user', text: 'Repair it.' }, { role: 'assistant', text: 'Done.' }])
 })
 
 test('Claude titles ignore command records and stay local across a model switch until the next reply', async t => {
@@ -108,6 +134,83 @@ test('Claude titles ignore command records and stay local across a model switch 
     await writeFile(file, linked + jsonl({ ...reply('claude-sonnet-5-5'), uuid: 'next', parentUuid: 'followup' }))
     assert.equal((await read())?.model, 'claude-sonnet-5-5')
   }
+})
+
+test('Claude names a chat from a typed skill or its saved title, but not from local commands', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'claude-title-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const project = join(home, 'projects', 'workspace')
+  await mkdir(project, { recursive: true })
+  const env = { CLAUDE_CONFIG_DIR: home }
+  const launch = { command: 'unused', prefixArgs: [], cwd: home, env, version: null }
+  const signal = AbortSignal.timeout(20_000)
+  const names = async (...entries: unknown[]) => {
+    await writeFile(join(project, id + '.jsonl'), jsonl(...entries))
+    return [await generateSessionTitle('claude', id, launch, signal, true), await generateSessionTitle('claude', id, launch, signal)]
+  }
+  const origin = { kind: 'human' }
+  const record = (content: unknown, extra = {}) => ({ type: 'user', sessionId: id, message: { role: 'user', content }, ...extra })
+  const wrapper = (args?: string) => '<command-message>deliver-pr</command-message>\n<command-name>/deliver-pr</command-name>'
+    + (args === undefined ? '' : '\n<command-args>' + args + '</command-args>')
+  const skill = (args?: string, extra = {}) => record(wrapper(args), { origin, ...extra })
+  const ai = (aiTitle: unknown, sessionId = id) => ({ type: 'ai-title', aiTitle, sessionId })
+  const custom = (customTitle: unknown, sessionId = id) => ({ type: 'custom-title', customTitle, sessionId })
+  const saved = 'Sleep button in session toolbar'
+  const task = 'Fix the login redirect loop'
+
+  assert.deepEqual(await names(skill(task)), ['Fix login redirect', 'Fix login redirect'])
+  assert.deepEqual(await names(record([{ type: 'text', text: wrapper(task) }], { origin, promptSource: 'typed' })), ['Fix login redirect', 'Fix login redirect'])
+  assert.deepEqual(await names(skill(task), ai(saved)), [saved, 'Fix login redirect'], 'the wand still reads the requests')
+  for (const args of [undefined, '', '   ', 'https://example.org/o/r/pull/12', 'docs/plan.md', '#123']) {
+    const [automatic] = await names(skill(args))
+    assert.equal(automatic, null, 'no words: ' + args)
+    assert.equal((await names(skill(args), ai(saved)))[0], saved, 'saved title: ' + args)
+  }
+
+  const excluded = [
+    record('<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>Fix login redirects</command-args>', { origin }),
+    record('<command-name>/effort</command-name>', { origin }),
+    skill(task, { origin: undefined }), skill(task, { origin: { kind: 'agent' } }), skill(task, { promptSource: 'task-notification' }),
+    skill(task, { isMeta: true }), skill(task, { isSidechain: true }), skill(task, { agentId: 'child' }), skill(task, { parentToolCallId: 'call' }),
+    skill(task, { sourceToolUseID: 'call' }), skill(task, { sessionId: randomUUID() }),
+    record([{ type: 'tool_result', content: 'x' }, { type: 'text', text: wrapper(task) }], { origin }),
+  ]
+  for (const entry of excluded) assert.deepEqual(await names(entry, ai(saved)), [null, null], JSON.stringify(entry))
+
+  const request = record(task)
+  for (const [entries, expected] of [
+    [[ai('First title here now'), ai(saved)], saved],
+    [[custom('My own login name'), ai(saved)], 'My own login name'],
+    [[custom('My own login name'), custom('/home/me'), ai(saved)], saved],
+    [[custom('My own login name'), custom(null)], 'Fix login redirect'],
+    [[ai(saved), ai('C:\\Users\\me')], 'Fix login redirect'],
+    [[ai(saved, randomUUID()), custom('Another chat', randomUUID())], 'Fix login redirect'],
+    [[{ ...ai(saved), isSidechain: true }, { ...custom('Helper name'), agentId: 'child' }], 'Fix login redirect'],
+  ] as const) assert.equal((await names(request, ...entries))[0], expected, JSON.stringify(entries))
+  for (const greeting of ['hello there', 'what can you do?', 'hey, how are you?', 'look into why', '谢谢', '123']) {
+    assert.equal((await names(record(greeting), ai(saved)))[0], null, 'waits for real work: ' + greeting)
+    const later = [record(greeting), ai('Friendly greeting'), request, ai('Friendly greeting')]
+    assert.equal((await names(...later))[0], 'Fix login redirect', 'a title made up earlier is not for the task: ' + greeting)
+    assert.equal((await names(...later, ai(saved)))[0], saved, 'a new title after the task is: ' + greeting)
+  }
+  assert.equal((await names(ai(saved), request))[0], saved, 'a title saved just before the first prompt is for it')
+  assert.equal((await names(ai(saved), skill('#123')))[0], saved, 'also for a skill')
+  assert.equal((await names(ai('Friendly greeting'), record('hello there'), request))[0], 'Fix login redirect', 'but not for a later task')
+  assert.equal((await names(record('hello there'), custom('My own login name')))[0], 'My own login name')
+
+  // A rewind leaves the abandoned skill on disk. Only the active branch counts.
+  const node = (entry: object, uuid: string, parentUuid: string | null) => ({ ...entry, uuid, parentUuid })
+  const reply = { type: 'assistant', sessionId: id, message: { role: 'assistant', model: 'claude-opus-4-8', content: 'Done' } }
+  const instructions = record([{ type: 'text', text: 'Add everything to the build' }], { isMeta: true })
+  const abandoned = [node(skill(task), 'a', null), node(instructions, 'b', 'a'), node(reply, 'c', 'b')]
+  assert.deepEqual(await names(...abandoned), ['Fix login redirect', 'Fix login redirect'])
+  assert.equal((await names(...abandoned, ai(saved), node(record('hello there'), 'd', null), node(reply, 'e', 'd')))[0], null)
+  assert.equal((await names(...abandoned, ai(saved), node(record('hello there'), 'd', 'c'), node(reply, 'e', 'd')))[0], saved)
+  const restarted = [node(record('Export the monthly report'), 'd', null), node(reply, 'e', 'd')]
+  assert.equal((await names(...abandoned, ai(saved), ...restarted, ai(saved)))[0], 'Export monthly report', 'the title was for the rewound request')
+  assert.equal((await names(ai(saved), ...abandoned, ...restarted))[0], 'Export monthly report', 'nor for a task after a rewind')
+  assert.equal((await names(node(record('hello there'), 'a', null), ai('Friendly greeting'), node(reply, 'b', 'a'),
+    node(skill('#123'), 'c', 'b'), node(reply, 'd', 'c')))[0], null, 'a greeting title is not for a later skill either')
 })
 
 test('Claude titles keep the main linked goal across a long tool turn and a verification request', async t => {
@@ -803,7 +906,7 @@ test('fresh close summaries verify the writable native store of the PTY process'
         app.quit()
       }).catch(error => { console.error(error); stopWindowsCloseSummaryProbes(); app.exit(1) })
     `)
-    const electron = createRequire(import.meta.url)('electron') as string
+    const electron = electronExecutable()
     for (const mode of ['verify', 'quit-during-probe']) {
       const child = spawn(electron, [electronMain, mode], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, timeout: 30_000 })
       children.push(child)
@@ -1085,6 +1188,9 @@ test('Copilot sends conversation only to the worker with the verified account, p
   }
   assert.equal(await readFile(called, 'utf8'), 'prompt\n')
   await writeFile(events, original + jsonl(nested))
+  const automatic = request()
+  assert.equal(await generateSessionTitle('copilot', id, automatic.launch, AbortSignal.timeout(15_000), true), 'Summary input')
+  assert.deepEqual(automatic.trace.read(), [])
   const title = request()
   assert.equal(await device.title(title.launch, AbortSignal.timeout(15_000)), 'Pinned Login')
   title.reached('session.sendAndWait')
@@ -1233,6 +1339,10 @@ test('Claude sends a conversation only to the selected model after verifying its
   const request = JSON.parse(requests[0]!.body)
   assert.equal(request.model, 'claude-model')
   assert.match(request.message.content[0].text, /Sensitive fixture text/)
+  const automatic = workerTrace(home)
+  assert.equal(await generateSessionTitle('claude', id, launch('clear', automatic), AbortSignal.timeout(15_000), true), 'Sensitive fixture text')
+  assert.deepEqual(automatic.read(), [], 'automatic naming never launches a model worker')
+  assert.equal(requests.length, 1)
   assert.equal(await generateSessionTitle('claude', id, launch('clear'), AbortSignal.timeout(15_000)), 'A verified summary')
   assert.equal(JSON.parse(requests[1]!.body).model, 'claude-model')
 

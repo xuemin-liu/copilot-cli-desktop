@@ -18,6 +18,8 @@ import type {
   WslToolPreferences,
 } from '../main/wsl-tools.js'
 import type { DesktopBridgeParts } from './parts.js'
+import type { CloneResult } from '../main/workspace-clone.js'
+import type { CloneProgress } from '../main/workspace-clone-source.js'
 
 export interface WorkspacesBridge {
   wslDistributions(): Promise<WslDistribution[]>
@@ -28,6 +30,10 @@ export interface WorkspacesBridge {
   browseWsl(distro: WslDistribution, path: string | null): Promise<WslDirectory>
   openWsl(distro: WslDistribution, path: string): Promise<DesktopState>
   selectWorkspace(): Promise<DesktopState>
+  /** With `wsl`, clone inside that distribution, into a new folder of its `parent`. */
+  cloneWorkspace(id: string, input: string, folder: string, wsl?: { distro: WslDistribution; parent: string }): Promise<CloneResult>
+  cancelWorkspaceClone(id: string): Promise<void>
+  onWorkspaceCloneProgress(listener: (progress: CloneProgress & { id: string }) => void): () => void
   createGeneralWorkspace(name: string): Promise<DesktopState>
   activateProfile(profileId: string): Promise<DesktopState>
   removeProfile(profileId: string): Promise<DesktopState>
@@ -35,7 +41,7 @@ export interface WorkspacesBridge {
   reportSidebarView(view: SidebarView): Promise<void>
 }
 
-export const workspacesBridge = ({ ipcRenderer }: DesktopBridgeParts): WorkspacesBridge => ({
+export const workspacesBridge = ({ ipcRenderer, listen }: DesktopBridgeParts): WorkspacesBridge => ({
   wslDistributions: () => ipcRenderer.invoke('desktop:wsl-distributions'),
   wslToolPreferences: distro => ipcRenderer.invoke('desktop:wsl-tool-preferences', distro),
   saveWslToolPaths: (distro, directories) => ipcRenderer.invoke('desktop:wsl-save-tool-paths', distro, directories),
@@ -44,6 +50,10 @@ export const workspacesBridge = ({ ipcRenderer }: DesktopBridgeParts): Workspace
   browseWsl: (distro, path) => ipcRenderer.invoke('desktop:wsl-browse', distro, path),
   openWsl: (distro, path) => ipcRenderer.invoke('desktop:wsl-open', distro, path),
   selectWorkspace: () => ipcRenderer.invoke('desktop:select-workspace'),
+  // The fourth argument is left out, not undefined, for a clone on this computer.
+  cloneWorkspace: (id, input, folder, wsl) => ipcRenderer.invoke('desktop:clone-workspace', ...(wsl ? [id, input, folder, wsl] : [id, input, folder])),
+  cancelWorkspaceClone: id => ipcRenderer.invoke('desktop:cancel-workspace-clone', id),
+  onWorkspaceCloneProgress: listener => listen('desktop:workspace-clone-progress', listener),
   createGeneralWorkspace: (name) => ipcRenderer.invoke('desktop:create-general-workspace', name),
   activateProfile: (profileId) => ipcRenderer.invoke('desktop:activate-profile', profileId),
   removeProfile: (profileId) => ipcRenderer.invoke('desktop:remove-profile', profileId),

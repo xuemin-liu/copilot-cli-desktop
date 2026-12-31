@@ -103,7 +103,7 @@ export function UsageSettings({ showCliUsage = true, onToggleCliUsage }: UsageSe
         {quotas.wsl?.map(({ guid, name, snapshot, refreshing }) => (
           <div key={guid + snapshot.cli} className="settings-card usage-quota-card">
             <strong>WSL · {name}</strong>
-            <SessionQuotaDetails snapshot={snapshot} refreshing={refreshing} nowMs={quotasNow}
+            <SessionQuotaDetails snapshot={snapshot} refreshing={refreshing} nowMs={quotasNow} linux
               onRefresh={() => refreshQuota(snapshot.cli, guid)} />
           </div>
         ))}

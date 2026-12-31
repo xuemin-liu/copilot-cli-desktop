@@ -140,9 +140,17 @@
    way first, so its share never pushes the diff out of a short panel; the minimum is about what the list, divider and diff need. */
 .git-changes-split { flex: 1; min-height: 200px; }
 .git-changes-split .git-changes-list { flex: 0 1 auto; min-height: 48px; overflow-y: auto; scrollbar-width: thin; padding-bottom: 6px; }
-.git-changes-split .git-diff-area { flex: 1 1 0; min-height: min(240px, 65%); margin-top: 0; display: flex; flex-direction: column; }
+/* Allow for a second row of actions and keep space for the file list in very short panels. */
+.git-changes-split .git-diff-area { flex: 1 1 0; min-height: min(268px, 65%); margin-top: 0; display: flex; flex-direction: column; }
 .git-changes-split .git-diff { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .git-changes-split .git-diff-lines { flex: 1; min-height: 0; max-height: none; }
+/* Keep the retry button beside long errors. In very short panels the toolbar, code and alert can scroll together. */
+.git-changes-split .git-diff-area:has(> .git-diff-notes-error) { overflow-y: auto; scrollbar-width: thin; }
+.git-changes-split .git-diff-area:has(> .git-diff-notes-error) > .git-diff { min-height: 80px; }
+.git-diff-notes-error { display: flex; flex: none; align-items: center; gap: 8px; margin: 4px 8px 0; padding: 4px 8px; }
+.git-diff-notes-error > span { min-width: 0; max-height: 3lh; overflow-y: auto; scrollbar-width: thin; user-select: text; }
+.git-diff-notes-error > span:focus-visible { outline: 2px solid #9fc2ff; outline-offset: 1px; }
+.git-diff-notes-error > button { flex: none; white-space: nowrap; }
 /* Leave space for code even when the controls wrap on a narrow or very short panel. */
 .git-changes-split .git-diff-area:has(.git-diff-notes-bar) { min-height: min(350px, calc(100% - 70px)); overflow-y: auto; scrollbar-width: thin; }
 /* The Whole file toolbar can wrap. Let a long delivery message scroll before it pushes the footer out. */
@@ -270,8 +278,10 @@
 .git-reading-code summary:focus-visible { outline: 2px solid #4f88ff; outline-offset: -2px; }
 .git-reading-code .git-diff-lines { max-height: 40vh; }
 .git-reading-missing { border-left: 3px solid #3a4a66; }
-.git-diff-notes-bar { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 8px; border-top: 1px solid #252a33; font-size: 11px; color: #929baa; }
-.git-diff-notes-bar button { padding: 4px 9px; font-size: 11px; }
+.git-diff-notes-bar { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 4px 8px; border-top: 1px solid #252a33; font-size: 11px; color: #929baa; }
+.git-diff-notes-bar button { min-height: 24px; padding: 2px 9px; font-size: 11px; line-height: 1.2; }
+/* Fit both clear actions on one row. A button alone on its row can grow to its label width. */
+.git-diff-notes-bar:has(> button:nth-of-type(3)) button:not(.git-refresh-notes) { flex: 1 1 calc(50% - 4px); max-width: max-content; text-wrap: balance; }
 .git-notes-overview { padding: 6px 8px; border-bottom: 1px solid #252a33; font-size: 12px; }
 .git-notes-overview button { padding: 3px 8px; font-size: 11px; }
 .git-notes-overview-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }

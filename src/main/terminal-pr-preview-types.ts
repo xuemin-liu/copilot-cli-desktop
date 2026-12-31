@@ -27,6 +27,8 @@ export type TerminalPullPreview = {
   state: 'open' | 'closed' | 'merged' | 'draft'
   head: string
   checks: 'passed' | 'failed' | 'pending' | 'unknown'
+  /** Display hint only. The manual review workflow checks the live PR again. */
+  review: 'own' | 'other-author' | 'fork' | 'unknown' | 'outside-workspace'
 } | { kind: 'signed-out' | 'unavailable' | 'cancelled' }
 
 /** Numbers always refer to the repository displayed when the person selected the PR. */

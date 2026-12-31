@@ -31,11 +31,13 @@ import {
   openSessionFromHistory,
   requireCollectionMember,
   saveDesktopSessionSummary,
+  setSessionTriage,
 } from './main-session-catalog.js'
 import { quoteTrust } from './main-file-tabs.js'
 import {
   managedTabs,
   sessionOutputSequences,
+  shuttingDown,
 } from './main-state.js'
 import { assertTrustedIpcSender } from './main-paths.js'
 import {
@@ -110,6 +112,12 @@ export function registerSessionControlIpc(): void {
     const id = normalizeCatalogId(rawId)
     if (event.sender !== mainWindow?.webContents || !id) throw new Error('Invalid Desktop session request')
     return saveDesktopSessionSummary(id, summary)
+  })
+  ipcMain.handle('desktop:set-session-triage', (event, rawId: unknown, action: unknown) => {
+    assertTrustedIpcSender(event)
+    const id = normalizeCatalogId(rawId)
+    if (event.sender !== mainWindow?.webContents || !id || shuttingDown()) throw new Error('Invalid Desktop session request')
+    return setSessionTriage(id, action)
   })
   ipcMain.handle('desktop:open-session-history', (event, sessionId: unknown) => {
     assertTrustedIpcSender(event)

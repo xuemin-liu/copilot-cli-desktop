@@ -28,7 +28,12 @@ export function humanPrompt(text: unknown): text is string {
 }
 
 export function turn(prompts: string[]): ConversationTurn {
-  return { prompts, state: 'pending', answer: null }
+  return { prompts, updates: [], state: 'pending', answer: null }
+}
+
+/** Keep what the assistant said mid-turn, next to the prompt it followed. */
+export function progress(current: ConversationTurn | undefined, text: string | null): void {
+  if (current?.prompts.length && text?.trim()) current.updates.push({ after: current.prompts.length, text })
 }
 
 export function finish(current: ConversationTurn, answer: string | null, state: 'interrupted' | 'unconfirmed' | 'error' = 'unconfirmed'): void {

@@ -1,4 +1,5 @@
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
+import { validReviewerOverrides } from './reviewer-settings.js'
 import { validVerification, validWslLocalReview } from './wsl-local-review.js'
 import { MEETING_ID_PATTERN } from './meeting.js'
 import { GUEST_MATERIAL, handleGuestRequest, type GuestDeps, type GuestMailbox, type GuestSeat } from './meeting-guests.js'
@@ -18,6 +19,8 @@ interface ReviewConsent { share: boolean; current(): boolean }
 function validRequest(value: unknown): value is WslMeetingRequest {
   if (!value || typeof value !== 'object') return false
   const request = value as WslMeetingRequest
+  if ('reviewerOverrides' in request && request.command !== 'pr-reviewers'
+    && (request.command !== 'start' || !request.reviewers || !validReviewerOverrides(request.reviewerOverrides))) return false
   if ('localReview' in request && (request.command !== 'start' && request.command !== 'round'
     || !validWslLocalReview(request.localReview) || request.changes !== false)) return false
   if ('verifySnapshot' in request && (request.command !== 'show'
@@ -283,8 +286,9 @@ export class WslMeeting implements WslRelayEndpoint {
     const tab = this.current()
     if (!tab || this.disposed || signal.aborted) return refuse('This WSL session is no longer available. Restart the tab.')
     if (value.command === 'accept') {
-      if (!this.deps.ready() || !this.invitation || this.host?.external || this.seat?.closed === null
-        || this.starting || value.offset <= this.consumed) return refuse('No live invitation. Stop and ask the host to retry in Desktop.')
+      // Claude Code, Codex and Antigravity have no message offsets. Their invitation is bound to this launch and used once.
+      if (!this.deps.ready() || !this.invitation || this.seat?.closed === null
+        || this.starting || (!this.host?.external && value.offset <= this.consumed)) return refuse('No live invitation. Stop and ask the host to retry in Desktop.')
       const error = this.invitation.accept(value.invitation, value.offset, (id, role) => this.join(tab, id, role, value.offset, true))
       return error ? refuse(error) : this.joined(this.seat!)
     }

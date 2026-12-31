@@ -278,6 +278,97 @@ for (const cli of ['copilot', 'codex'] as const) test('WSL File quotes verify th
   }
 }))
 
+for (const cli of ['copilot', 'codex'] as const) test('a Git tab in its own window adds to the prompt of its WSL ' + cli + ' session, unsent and only at an idle Linux prompt', async () => fixture(async h => {
+  const location = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }
+  const project = createWorkspaceProfile(location, 'default', 'continue')
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  h.stubWsl((_id, request) => { throw new Error('Unexpected operation ' + request.op) }, path => path)
+  // A session owns its Git tab by this id, as every tab the app creates does.
+  const id = await h.createWslCli(project.id, cli, undefined, undefined, randomUUID())
+  const spawn = h.spawns[0]!
+  const line = '─'.repeat(32)
+  const prompt = '\x1b[?2004h\x1b[2J\x1b[H' + (cli === 'copilot' ? [line, '❯', line, '← open sidebar · Interactive · Manual Approval · / commands']
+    : [line, '›', line, '? for shortcuts']).join('\r\n')
+  spawn.emitData(prompt)
+  const activity = async () => (await h.request('desktop:get-state')).tabs.find(tab => tab.id === id)?.screenActivity
+  await waitFor(activity, value => value === 'idle', cli + ' idle')
+  h.notesRepo(id, location.root)
+  let selected = true
+  h.wslGitSelection(() => selected)
+  const action = (request: unknown) => h.request<{ projects: { tabs: { id: string; kind: string }[] }[] }>('desktop:tools-action', project.id, request)
+  const tools = await action({ type: 'add', kind: 'git' })
+  const git = tools.projects[0]!.tabs.find(tab => tab.kind === 'git')!.id
+  await action({ type: 'pop-out', id: git })
+  const state = await h.requestTool(git, 'desktop:tool-window-state')
+  assert.deepEqual([state.wsl, state.promptTarget?.id, state.promptTarget?.manualOnly, state.promptTarget?.gitNotesRefused], [true, id, cli !== 'copilot', false])
+  const insert = (request: Record<string, unknown> = {}) => h.requestTool(git, 'desktop:tool-prompt-insert', { tabId: id, text: 'Look at src/a.ts', repoId: 'repo-1', ...request })
+  /** The session's window takes the request as soon as main sends it. The test window records only the request's id. */
+  Object.assign(h.windowFor().webContents, { isLoading: () => false })
+  const accepting = () => {
+    const window = h.windowFor()
+    const seen = window.messages.length
+    return waitFor(() => window.messages.slice(seen).find(message => message.channel === 'desktop:tool-prompt-request'), Boolean, 'request to the session window')
+      .then(message => h.request<boolean>('desktop:tool-prompt-accept', message!.payload, id))
+  }
+  await pause(350)
+
+  // Cancel types nothing.
+  const cancelled = h.answerMessageBoxes(0)
+  assert.deepEqual(await insert(), { result: 'cancelled' })
+  assert.equal(cancelled[0]?.title, 'Add to session prompt')
+  // WSL has no resolver claim, and the repository must be the one this window shows through an open connection.
+  const never = h.answerMessageBoxes(1)
+  assert.match((await insert({ resolve: true })).message, /send it yourself/)
+  selected = false
+  assert.match((await insert()).message, /no longer available/)
+  selected = true
+  // A CLI that is working has no prompt to paste into.
+  spawn.emitData('\x1b[2J\x1b[H' + (cli === 'copilot' ? '● Thinking (Esc to cancel · 1.2 KiB)' : '• Working (3s • esc to interrupt)'))
+  await waitFor(activity, value => value !== 'idle', cli + ' working')
+  assert.match((await insert()).message, /Wait for an idle Linux prompt/)
+  assert.equal(never.length, 0, 'refused before any confirmation')
+  spawn.emitData(prompt)
+  await waitFor(activity, value => value === 'idle', cli + ' idle again')
+  await pause(350)
+  assert.deepEqual(spawn.written, [])
+
+  // The repository leaves the panel while the person decides.
+  h.answerMessageBoxes(1, () => { selected = false })
+  const left = accepting()
+  assert.match((await insert()).message, /Git repository changed during confirmation/)
+  assert.equal(await left, false)
+  selected = true
+  // The CLI starts working while the person decides.
+  h.answerMessageBoxes(1, () => { spawn.emitData('\x1b[2J\x1b[H' + (cli === 'copilot' ? '● Thinking (Esc to cancel · 1.2 KiB)' : '• Working (3s • esc to interrupt)')) })
+  const busy = accepting()
+  assert.match((await insert()).message, /Wait for an idle Linux prompt/)
+  assert.equal(await busy, false)
+  assert.deepEqual(spawn.written, [])
+  await waitFor(activity, value => value !== 'idle', cli + ' seen working')
+  spawn.emitData(prompt)
+  await waitFor(activity, value => value === 'idle', cli + ' idle for the paste')
+  await pause(350)
+
+  h.answerMessageBoxes(1)
+  const accepted = accepting()
+  assert.deepEqual(await insert(), { result: 'pasted' })
+  assert.equal(await accepted, true)
+  assert.deepEqual(spawn.written, ['\x1b[200~Look at src/a.ts\x1b[201~'], 'pasted once, with no Enter')
+
+  // With another session in front, its own session is brought forward first, and only that one is typed into.
+  const other = await h.createWslCli(project.id, cli, undefined, undefined, randomUUID())
+  assert.equal((await h.request('desktop:activate-tab', other)).activeTabId, other)
+  h.answerMessageBoxes(1)
+  const forward = accepting()
+  assert.deepEqual(await insert({ text: 'Second' }), { result: 'pasted' })
+  assert.equal(await forward, true)
+  assert.equal((await h.request('desktop:get-state')).activeTabId, id)
+  assert.deepEqual(spawn.written.slice(1), ['\x1b[200~Second\x1b[201~'])
+  assert.deepEqual(h.spawns[1]!.written, [])
+}))
+
 test('WSL Files follows the selected checkout and rejects stale listings and opens without falling back', async () => fixture(async h => {
   const location = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }
   const project = createWorkspaceProfile(location, 'default', 'continue')
@@ -398,7 +489,10 @@ test('WSL Sessions ranks output ahead of unload, quit order and restoring the se
     latest = active.id
     assert.equal((await list()).latestWslId, latest)
     await waitFor(() => Date.now(), now => now > active.lastActivityAt!, 'distinct stop timestamp')
+    h.spawns[1]!.onKill = () => h.spawns[1]!.emitData('WSL shutdown')
     await h.request('desktop:unload-tab', idle)
+    assert.ok((await h.readSessionLog(idle)).includes('WSL shutdown'))
+    assert.ok(!h.windowFor().messages.some(m => m.channel === 'desktop:tab-output' && m.payload.data === 'WSL shutdown'))
     assert.equal((await list()).latestWslId, latest)
     h.beginQuit()
     await h.waitForQuit()
@@ -598,6 +692,42 @@ test('WSL Sessions failed resume during startup retains only the still pending t
   assert.equal((await list()).rows.find(row => row.id === b.id)?.status, 'running')
 }))
 
+test('WSL Sessions triage never connects to a stopped distribution or recreates a missing workspace', async () => fixture(async (h, directory) => {
+  const host = createWorkspaceProfile(directory)
+  const linux = createWorkspaceProfile({ name: 'Ubuntu', guid: randomUUID(), root: '/home/u/project' })
+  const missing: ClosedDesktopSession = {
+    workspacePath: null, wsl: { name: 'Debian', guid: randomUUID(), root: '/home/u/project' },
+    id: randomUUID(), workspaceId: randomUUID(), workspaceName: 'Gone', cwd: '/home/u/project', closedAt: 1,
+    tab: { title: 'Plan', lastSessionId: SOURCE },
+  }
+  host.tabs = [{ ...missing.tab }]
+  linux.tabs = [{ ...missing.tab }]
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [host, linux], activeProfileId: host.id,
+    sessionArchive: { version: 1, summaries: {}, closed: [missing] } }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  let calls = 0
+  h.stubWsl(() => { calls++; throw new Error('Distribution stopped') }, path => path, () => false, { opened: () => { calls++ } })
+  const list = () => h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', { text: '', workspaceId: null, status: null, cli: null, offset: 0 })
+  const set = (id: string, action: string) => h.request('desktop:set-session-triage', id, action)
+  const rows = (await list()).rows
+  assert.equal(rows.length, 3)
+  const id = rows.find(row => row.workspaceId === linux.id)!.id
+  await set(id, '15m')
+  await set(missing.id, 'done')
+  const after = (await list()).rows
+  assert.equal(after.find(row => !row.wsl)!.triage, undefined)
+  assert.equal(after.find(row => row.id === id)!.triage?.state, 'snoozed')
+  const gone = after.find(row => row.id === missing.id)!
+  assert.equal(gone.triage?.state, 'done')
+  assert.match(gone.openBlocked!, /unavailable/)
+  await set(missing.id, 'active')
+  await set(id, 'active')
+  assert.deepEqual((await list()).rows, rows)
+  assert.equal((await readDesktopConfig(join(directory, 'desktop.json'))).profiles.length, 2)
+  assert.equal(calls, 0)
+  assert.equal(h.spawns.length, 0)
+}))
+
 test('WSL Sessions keeps cold collections and dormant tabs separate from host History and other distributions', async () => fixture(async (h, directory) => {
   const projects = ['Ubuntu', 'Debian'].map(name => {
     const project = createWorkspaceProfile({ name, guid: randomUUID(), root: '/home/u/project' })
@@ -630,6 +760,9 @@ test('WSL Sessions keeps cold collections and dormant tabs separate from host Hi
   const retry = (await list()).rows.find(row => row.id === live.id)!
   assert.equal(retry.tabId, live.tabId)
   assert.equal(retry.wsl?.distro, 'Ubuntu')
+  await h.request('desktop:set-session-triage', retry.id, 'done')
+  assert.equal((await h.request('desktop:activate-tab', retry.tabId)).activeTabId, retry.tabId)
+  assert.deepEqual(calls, [primary.id], 'selecting the failed tab from an alert does not retry a launch')
 }))
 
 test('Reopen last closed WSL session previews offline after restart and requires stored history on Resume', async () => {
@@ -694,9 +827,11 @@ test('WSL Sessions keeps history asleep and resumes one exact worktree conversat
     h.configure(config, EMPTY_COPILOT_CAPABILITIES)
     h.createTestWindow()
     const tab = await h.createWslCopilot(project.id, undefined, feature)
+    h.registerAndSaveTab(project.id)
     const [row] = (await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', query)).rows
     assert.equal(row?.tabId, tab)
     await h.request('desktop:save-session-summary', row!.id, 'Continue here')
+    await h.request('desktop:set-session-triage', row!.id, 'done')
     await h.request('desktop:rename-tab', tab, 'Name pending at exit')
     await h.request('desktop:close-tab', tab)
     await h.flushConfig()
@@ -704,6 +839,7 @@ test('WSL Sessions keeps history asleep and resumes one exact worktree conversat
     assert.equal(closed.status, 'closed')
     assert.equal(closed.id, row!.id)
     assert.equal(closed.summary, 'Continue here')
+    assert.equal(closed.triage?.state, 'done')
     saved = JSON.stringify(config)
   })
   await fixture(async h => {
@@ -739,6 +875,7 @@ test('WSL Sessions keeps history asleep and resumes one exact worktree conversat
     const open = async () => h.request('desktop:open-desktop-session', closed.id)
     const latest = async () => h.request('desktop:continue-wsl-session', query)
     assert.deepEqual((await list())[0]?.wsl, { distro: location.name, cwd: feature.path })
+    assert.equal((await list())[0]?.triage?.state, 'done')
     assert.equal(calls, 0, 'passive listings do not wake Linux')
     const preview = async () => h.request<SessionTransfer>('desktop:preview-session-transfer', closed.id)
     await assert.rejects(preview(), /original WSL worktree/)
@@ -762,6 +899,7 @@ test('WSL Sessions keeps history asleep and resumes one exact worktree conversat
     assert.equal(rows[0]?.id, closed.id)
     assert.equal(rows[0]?.status, 'running')
     assert.equal(rows[0]?.summary, 'Continue here')
+    assert.equal(rows[0]?.triage?.state, 'done')
     const resumed = (await h.request('desktop:get-state')).tabs[0]!
     assert.equal(resumed.title, 'Name pending at exit')
     assert.equal(resumed.renamePending, true)
@@ -1128,4 +1266,29 @@ test('a WSL session running in a worktree keeps its files, its Git panel, discar
   // The tab closes: the worktree leaves the list, and with it the Git panel and the approvals for that folder.
   await h.request('desktop:close-tab', tabId)
   assert.deepEqual(facts().worktrees, [])
+}))
+
+test('disabling a CLI after WSL stops the old process leaves a dormant tab instead of spawning', async () => fixture(async h => {
+  const project = createWorkspaceProfile({ name: 'Ubuntu', guid: randomUUID(), root: '/home/u/project' }, 'read-only')
+  project.tabs = [{ title: 'Saved', lastSessionId: SOURCE }]
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  let launches = 0
+  h.stubWsl(async (_id, request) => {
+    if (request.op !== 'launch') return null
+    if (++launches === 3) await h.requestSettings('desktop-settings:update-preferences', { disabledClis: ['copilot'] })
+    return { program: '/bin/copilot', args: ['--resume=' + SOURCE], sessionId: SOURCE, warning: null, version: '1.2.3' }
+  }, path => path)
+  h.startableWsl(true)
+  await h.restoreSaved()
+  const current = async () => (await h.request('desktop:get-state')).tabs[0]!
+  const id = (await current()).id
+  await h.request('desktop:restart-tab', id)
+  await assert.rejects(h.request('desktop:restart-tab', id), /Copilot CLI is disabled/)
+  assert.equal(h.spawns.length, 1)
+  assert.equal((await current()).status, 'dormant')
+  assert.equal((await current()).lastSessionId, SOURCE)
+  await h.requestSettings('desktop-settings:update-preferences', { disabledClis: [] })
+  await h.request('desktop:restart-tab', id)
+  assert.equal(h.spawns.length, 2)
 }))

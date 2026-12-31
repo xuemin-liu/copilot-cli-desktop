@@ -9,6 +9,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { requireEnabledCli } from './main-cli-policy.js'
 import { isTaskConversation } from './workflow-capabilities.js'
 import {
   parseScheduleScope,
@@ -100,6 +101,7 @@ export function registerProjectScheduleIpc(): void {
     assertTrustedIpcSender(event)
     if (!projectSchedules || !input) throw new Error('Project schedules are unavailable.')
     const { snapshot, permissions } = projectTarget(input.projectId, input.cli)
+    if (input.cli !== 'auto') requireEnabledCli(input.cli)
     projectSchedules.create(input, snapshot, permissions)
   })
   ipcMain.handle('desktop:project-schedule-action', (event, id: string, action: ScheduleAction) => {

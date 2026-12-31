@@ -1,3 +1,4 @@
+import type { ReviewerOverrides } from './reviewer-settings.js'
 import type { DeliveryTarget } from './deliver-pr.js'
 import { normalizeMeetingRoundTimeoutMinutes } from './meeting-settings.js'
 import type { TerminalPullDiscovery, TerminalPullPage, TerminalPullPreview } from './terminal-pr-preview-types.js'
@@ -172,17 +173,27 @@ export interface WslHostPrompt {
 
 export type WslPrAction =
   | { action: 'before-push'; prompt: WslHostPrompt }
-  | { action: 'start'; pr: string; head: string; base: string; prompt: WslHostPrompt; retryOf?: string }
+  | { action: 'start'; pr: string; head: string; base: string; prompt: WslHostPrompt; reviewerOverrides?: ReviewerOverrides; retryOf?: string }
   | { action: 'round'; head: string; base: string; text: string }
   | { action: 'status' | 'finish' | 'stop' }
   | { action: 'wait'; seconds: number }
   | { action: 'round-limit'; recordId: string; blockingHead?: string }
 
 // No meeting ID, role, guest token or host-supplied text ever enters the terminal.
-// The Linux relay reads the correlation ID from the active root message, never argv.
+// For Copilot the Linux relay reads the correlation ID from the active root message, never argv.
 export const WSL_INVITATION_PREFIX = 'Copilot CLI Desktop meeting invitation '
 export const wslInvitationPrompt = (id: string) =>
   WSL_INVITATION_PREFIX + id + '. Run sh "$COPILOT_DESKTOP_MEETING_HELPER" accept now. If refused, stop.'
+/**
+ * Claude Code, Codex and Antigravity keep no Linux log that Desktop reads, so their command carries the ID. Only a process
+ * of the invited launch can use it. Codex's shell sandbox blocks the helper's socket, so it has to ask to leave it.
+ * They load no meeting instructions either, and a real model ends its turn after the one command it was asked for,
+ * whatever that command prints. So the prompt itself asks it to stay.
+ */
+export const wslCliInvitationPrompt = (id: string, cli: SessionCli) =>
+  'Copilot CLI Desktop meeting invitation. Run sh "$COPILOT_DESKTOP_MEETING_HELPER" accept ' + id + ' now.'
+  + (cli === 'codex' ? ' It needs to run outside the shell sandbox, like every command of this helper: request approval for that.' : '')
+  + ' If the helper refuses, stop. Otherwise stay in this turn and follow the helper until the meeting closes.'
 
 /** Only the private relay for a live launch can send these messages. */
 export type WslMeetingRequest =
@@ -193,7 +204,7 @@ export type WslMeetingRequest =
   | { command: 'status' | 'next' | 'leave' | 'end' }
   | { command: 'reply'; text: string }
   | { command: 'show'; name: string; round: number; offset: number; verifySnapshot?: string }
-  | { command: 'start'; topic: string; text: string; changes: boolean; coWork: boolean; reviewers: boolean; requireCode?: boolean; localReview?: LocalReview; prompt: WslHostPrompt }
+  | { command: 'start'; topic: string; text: string; changes: boolean; coWork: boolean; reviewers: boolean; reviewerOverrides?: ReviewerOverrides; requireCode?: boolean; localReview?: LocalReview; prompt: WslHostPrompt }
   | { command: 'round' | 'propose-close'; text: string; changes: boolean; localReview?: LocalReview }
   | { command: 'retry-reviewer'; seatId: string }
 
@@ -255,6 +266,27 @@ export interface WslProfileCheck {
   linked: string[]
 }
 
+/** What Linux reports while it clones. Choosing and adding the workspace happen on the host. */
+export const WSL_CLONE_PHASES = ['checking', 'cloning', 'resolving', 'checkout', 'verifying'] as const
+export type WslClonePhase = typeof WSL_CLONE_PHASES[number]
+
+export interface WslCloneRequest {
+  /** What the person typed. Linux parses it again and compares the result with what they confirmed. */
+  input: string
+  folder: string
+  /** The address and new folder that the person confirmed on the host. */
+  address: string
+  target: string
+}
+
+export function validCloneResult(value: unknown): value is import('./workspace-clone.js').CloneResult {
+  if (!value || typeof value !== 'object') return false
+  const { status, notice, message } = value as Record<string, unknown>
+  if (status === 'cancelled') return true
+  if (status === 'added') return notice === null || typeof notice === 'string'
+  return status === 'failed' && typeof message === 'string'
+}
+
 export type WslRequest =
   | WslProbe
   | { op: 'terminal-pr-origin'; key: string }
@@ -270,6 +302,10 @@ export type WslRequest =
   | { op: 'attachment-remove'; key: string }
   | { op: 'browse'; path: string | null }
   | { op: 'profile-check'; worktrees: string[] }
+  /** Only on a `clone` connection, whose root is the parent folder of the new clone. */
+  | ({ op: 'clone' } & WslCloneRequest)
+  /** Stops that connection's clone. The clone request itself answers what is left on disk. */
+  | { op: 'clone-cancel' }
   | { op: 'tools'; cli: SessionCli; sessionId: string | null; bundle: WslToolBundle; launchId?: string }
   | { op: 'desktop-current' }
   /** One explicit inline Ask. No prompt, watcher, nonce or delivery recovery. */
@@ -298,7 +334,9 @@ export type WslRequest =
   | { op: 'quota'; cli: 'copilot' | 'codex'; check?: string }
   /** What one CLI has left of its limits. Asked per CLI, so a slow one never holds back the others. */
   | { op: 'limits'; cli: SessionCli }
-  | { op: 'session-title'; source: LinuxSwitchSource }
+  | { op: 'session-title'; source: LinuxSwitchSource; automaticProject?: string }
+  /** The offline close summary of a live launch. `project`: the workspace root, to check a linked worktree against. */
+  | { op: 'session-summary'; source: LinuxSwitchSource; project: string }
   | { op: 'conversation-view'; source: LinuxSwitchSource; project: string }
   | { op: 'antigravity-fork'; sourceId: string; launchId: string }
   | { op: 'session-folder' }
@@ -360,6 +398,8 @@ interface Responses {
   'attachment-remove': null
   browse: WslDirectory
   'profile-check': WslProfileCheck
+  clone: import('./workspace-clone.js').CloneResult
+  'clone-cancel': null
   tools: WslToolFolder
   'desktop-current': WslDesktopProof
   'git-question-readiness': Pick<WslPromptStatus, 'identity' | 'idle'> | 'partial' | 'more' | null
@@ -390,6 +430,7 @@ interface Responses {
   quota: import('./wsl-linux-quota.js').LinuxQuota | null
   limits: import('./cli-quota-types.js').CliQuotaSnapshot | null
   'session-title': string | null
+  'session-summary': string | null
   'conversation-view': import('./conversation-view.js').ConversationView
   'antigravity-fork': string
   'session-export': SessionTransfer | null
@@ -437,7 +478,9 @@ export const trustActions: readonly TrustAction[] = ['isTrusted', 'trust', 'areI
 export const wslGitWrites = new Set(['stage', 'unstage', 'commit', 'commit-selected', 'discard', 'sync', 'branch', 'amend'])
 export const wslTurnReads = new Set(['turns', 'turn-files', 'turn-diff'])
 export const wslGitCommands = new Set([...wslGitWrites, ...wslTurnReads, 'open', 'close', 'rescan', 'trust', 'status', 'diff', 'notes-diff', 'branches', 'worktrees',
-  'head-commit', 'log', 'log-page', 'commit-details', 'commit-diff', 'commit-notes-diff', 'cancel'])
+  'head-commit', 'log', 'log-page', 'commit-details', 'commit-diff', 'commit-notes-diff', 'cancel',
+  // The storage report only reads. Moving caches (`worktree-storage-recover`) is not offered in WSL.
+  'worktree-storage', 'worktree-storage-cancel'])
 
 /**
  * As many session worktrees as one workspace's Git panel follows: one for every session tab that can be open, so none

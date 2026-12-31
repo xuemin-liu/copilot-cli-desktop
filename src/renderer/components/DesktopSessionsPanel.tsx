@@ -1,16 +1,17 @@
 import { SessionCollections, SessionMembership } from './SessionCollections.js'
+import { SessionAlerts, SessionTriageControls } from './SessionTriage.js'
 import type { CollectionAction } from '../../main/session-collections.js'
 import { CatalogStatus } from './SessionStatus.js'
 import { useEffect, useState, type JSX } from 'react'
 import { SESSION_CLIS, sessionCliLabel } from '../../main/session-cli.js'
 import { MAX_SESSION_SUMMARY } from '../../main/session-name.js'
-import type { DesktopSessionQuery, DesktopSessionsPage } from '../../main/desktop-session-catalog.js'
+import type { DesktopSessionQuery, DesktopSessionRow, DesktopSessionsPage, SessionTriageAction } from '../../main/desktop-session-catalog.js'
 import type { DesktopState } from '../../main/types.js'
 import { errorMessage } from '../errors.js'
 import { SessionTransferPanel, type TransferPreview } from './SessionTransferPanel.js'
 import { formatLastUsed } from '../session-history.js'
 
-const initialQuery: DesktopSessionQuery = { collectionId: null, text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+const initialQuery: DesktopSessionQuery = { collectionId: null, text: '', workspaceId: null, cli: null, status: null, triage: null, offset: 0 }
 export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string; desktop: DesktopState; active: boolean }): JSX.Element {
   const [query, setQuery] = useState(initialQuery)
   const [page, setPage] = useState<DesktopSessionsPage | null>(null)
@@ -18,7 +19,7 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
   const [loadError, setLoadError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [pending, setPending] = useState<string | null>(null)
-  const [editing, setEditing] = useState<{ id: string; text: string } | null>(null)
+  const [editing, setEditing] = useState<{ row: DesktopSessionRow; text: string } | null>(null)
   const [preview, setPreview] = useState<TransferPreview | null>(null)
   const [notice, setNotice] = useState('')
   const [refresh, setRefresh] = useState(0)
@@ -45,6 +46,26 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
     ).finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
   }, [active, query, refresh, revision])
+
+  useEffect(() => {
+    if (!active) return
+    const reload = () => setRefresh(value => value + 1)
+    const unsubscribe = window.copilotDesktop.onSessionClockResumed(reload)
+    const deadline = page?.nextWakeAt
+    const checkDeadline = () => {
+      if (deadline != null && deadline <= Date.now()) reload()
+    }
+    window.addEventListener('focus', checkDeadline)
+    document.addEventListener('visibilitychange', checkDeadline)
+    // Re-arm on every response, including an early timeout that returned the same instant.
+    const timer = deadline == null ? undefined : window.setTimeout(reload, Math.max(50, Math.min(deadline - Date.now(), 2_147_483_647)))
+    return () => {
+      unsubscribe()
+      window.clearTimeout(timer)
+      window.removeEventListener('focus', checkDeadline)
+      document.removeEventListener('visibilitychange', checkDeadline)
+    }
+  }, [active, page])
 
   const filter = (change: Partial<DesktopSessionQuery>): void => {
     setLoading(true)
@@ -79,6 +100,20 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
     finally { setPending(null) }
   }
 
+  const triage = async (id: string, action: SessionTriageAction): Promise<void> => {
+    setPending(id)
+    setActionError(null)
+    setNotice('')
+    try {
+      await window.copilotDesktop.setSessionTriage(id, action)
+    } catch (error) { setActionError(errorMessage(error)) }
+    finally {
+      setPending(null)
+      setLoading(true)
+      setRefresh(value => value + 1)
+    }
+  }
+
   const save = async (id: string, text: string): Promise<void> => {
     setPending(id)
     setActionError(null)
@@ -104,10 +139,17 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
   const tabs = new Map(desktop.tabs.map(tab => [tab.id, tab]))
   const now = Date.now()
   const selected = page?.collections.find(item => item.id === query.collectionId)
+  // Keep an in-progress summary and its focus if a wake moves this row off the page.
+  const outside = editing && page && !page.rows.some(row => row.id === editing.row.id) ? editing.row : null
+  const rows = page && outside ? [outside, ...page.rows] : page?.rows ?? []
   const busy = loading || pending !== null || !!loadError
   const collectionProps = { collections: page?.collections ?? [], selected, edit: editCollection,
     disabled: busy || !!page?.archiveError || !!editing || !page }
   return <section id={`tool-content-${tabId}`} className="desktop-sessions-panel" role="tabpanel" aria-label="Sessions" hidden={!active}>
+    {active && <SessionAlerts desktop={desktop} activate={id => {
+      setActionError(null)
+      void window.copilotDesktop.activateTab(id).catch((error: unknown) => setActionError(errorMessage(error)))
+    }} />}
     {preview ? <SessionTransferPanel preview={preview} desktop={desktop}
       close={message => { setPreview(null); setNotice(message ?? '') }} /> : <>
     <SessionCollections key={selected?.id ?? 'all'} {...collectionProps} select={collectionId => filter({ collectionId })} />
@@ -128,6 +170,12 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
         <option value="open">Open</option>
         <option value="closed">Closed</option>
       </select>
+      <select aria-label="Filter by triage" value={query.triage ?? ''} onChange={event => filter({ triage: event.target.value as NonNullable<DesktopSessionQuery['triage']> || null })}>
+        <option value="">All triage states</option>
+        <option value="active">Active</option>
+        <option value="snoozed">Snoozed</option>
+        <option value="done">Done</option>
+      </select>
     </div>
     {page?.rows.some(row => row.wsl) && <div className="desktop-session-details">
       {page.latestWslId && <button type="button" disabled={busy || !!editing}
@@ -147,33 +195,36 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
         <SessionMembership {...collectionProps} id={id} title={'unavailable session ' + id.slice(0, 8)} />
       </div>)}
       {!page && loading && <p role="status">Loading sessions…</p>}
-      {page && page.rows.length === 0 && !loading && <p role="status">{selected && !selected.sessionIds.length
+      {page && rows.length === 0 && !loading && <p role="status">{selected && !selected.sessionIds.length
         ? 'This collection is empty. Choose All sessions to add members.' : 'No matching sessions.'}</p>}
-      {page && page.rows.length > 0 && <ul aria-label="Session list">
-        {page.rows.map(row => {
+      {page && rows.length > 0 && <ul aria-label="Session list">
+        {rows.map(row => {
           const live = row.tabId && tabs.get(row.tabId)
           const timestamp = row.wsl ? (live && live.lastActivityAt) || row.lastActivityAt || row.closedAt : row.closedAt ?? row.lastActivityAt
           const action = row.status === 'closed' || (row.wsl && ['dormant', 'completed', 'crashed'].includes(row.status)) ? 'Resume' : 'Open'
           return <li key={row.id}>
             <div className="desktop-session-row-heading">
               <strong title={row.title}>{row.title}</strong>
-              <button type="button" aria-label={`${action} ${row.title}`} disabled={busy || Boolean(row.openBlocked)}
-                title={row.openBlocked ?? undefined} onClick={() => void open(row.id)}>{action}</button>
+              {row !== outside && <button type="button" aria-label={`${action} ${row.title}`} disabled={busy || Boolean(row.openBlocked)}
+                title={row.openBlocked ?? undefined} onClick={() => void open(row.id)}>{action}</button>}
             </div>
             <p className="desktop-session-details">{row.workspaceName}{row.wsl && ` · WSL · ${row.wsl.distro} · ${row.wsl.cwd}`} · {sessionCliLabel(row.cli)} · <CatalogStatus row={row} tabs={tabs} />
               {timestamp !== null && <> · <time dateTime={new Date(timestamp).toISOString()} title={new Date(timestamp).toLocaleString()}>{formatLastUsed(timestamp, now)}</time></>}
             </p>
             {row.openBlocked && <p className="desktop-session-details">{row.openBlocked}</p>}
-            {editing?.id === row.id ? <form className="desktop-session-note" onSubmit={event => { event.preventDefault(); if (!busy && !page.archiveError) void save(row.id, editing.text) }}>
+            {row === outside && <p className="desktop-session-details">Editing a session outside the current results.</p>}
+            {editing?.row.id === row.id ? <form className="desktop-session-note" onSubmit={event => { event.preventDefault(); if (!busy && !page.archiveError) void save(row.id, editing.text) }}>
               <label>Summary<textarea rows={2} maxLength={MAX_SESSION_SUMMARY} value={editing.text} autoFocus
-                onChange={event => setEditing({ id: row.id, text: event.target.value })} /></label>
+                onChange={event => setEditing({ row, text: event.target.value })} /></label>
               <button type="submit" disabled={busy || !!page.archiveError}>Save summary</button>
               <button type="button" disabled={pending !== null} onClick={() => setEditing(null)}>Cancel</button>
             </form> : <>
+              <SessionTriageControls row={row} disabled={busy || !!page.archiveError || !!editing}
+                change={action => void triage(row.id, action)} />
               {row.summary && <p className="desktop-session-summary">{row.summary}</p>}
               <button type="button" className="desktop-session-edit" disabled={busy || !!page.archiveError}
                 aria-label={`${row.summary ? 'Edit' : 'Add'} summary for ${row.title}`}
-                onClick={() => { setEditing({ id: row.id, text: row.summary }); setActionError(null) }}>{row.summary ? 'Edit summary' : 'Add summary'}</button>
+                onClick={() => { setEditing({ row, text: row.summary }); setActionError(null) }}>{row.summary ? 'Edit summary' : 'Add summary'}</button>
               <button type="button" className="desktop-session-edit" disabled={busy || !!editing}
                 aria-label={`Export session ${row.title}`} onClick={() => void transfer(row.id)}>Export…</button>
               <SessionMembership {...collectionProps} id={row.id} title={row.title} />

@@ -1,3 +1,4 @@
+import { DisabledClis } from '../renderer/disabled-clis.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -117,4 +118,17 @@ test('the replacement button shows only where the window can pick a folder', () 
   const without = renderToStaticMarkup(<SessionStoppedNotice tab={tab} hasText={false} focused onRestart={() => undefined} onShowLog={() => undefined} />)
   assert.match(without, />Check again</)
   assert.doesNotMatch(without, /Choose replacement folder/)
+})
+
+test('disabling a CLI blocks restart but keeps logs and non-restartable notices', () => {
+  const notice = (remote: boolean, reviewer?: true) => renderToStaticMarkup(
+    <DisabledClis.Provider value={['copilot']}>
+      <SessionStoppedNotice tab={{ status: 'crashed', remote, ...(reviewer ? { reviewer } : {}) }}
+        hasText={false} focused onRestart={() => undefined} onShowLog={() => undefined} />
+    </DisabledClis.Provider>)
+  assert.match(notice(false), /Copilot CLI is disabled/)
+  assert.match(notice(false), /Show log/)
+  assert.doesNotMatch(notice(false), /Restart session/)
+  assert.match(notice(true), /connection to this remote session ended/)
+  assert.match(notice(false, true), /review session stopped unexpectedly/)
 })

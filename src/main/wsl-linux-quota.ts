@@ -50,7 +50,7 @@ export async function linuxQuota(cli: RpcCli, check?: string, stamp = accountSta
 
 const sendable = (snapshot: CliQuotaSnapshot): boolean => snapshot.windows.length <= 32 && JSON.stringify(snapshot).length <= 16384
 
-/** For Auto, which asks without a live session. */
+/** The CLI's own answer about its limits. Auto asks without a live session; a live Claude Code or Antigravity session asks for its usage card. */
 export async function linuxLimits(cli: SessionCli, fetch = probe): Promise<CliQuotaSnapshot | null> {
   const snapshot = await fetch(cli, LIMIT_CHECK_MS).catch((error): CliQuotaSnapshot => {
     if (!(error instanceof CliSignedOutError)) throw error

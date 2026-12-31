@@ -333,6 +333,21 @@ test('CloseSessionDialog renders modal semantics, pending state, and inline erro
   assert.match(errorHtml, /role="alert">Could not stop session</)
 })
 
+test('CloseSessionDialog promises model quota only where a model is asked', () => {
+  const progress = (extra: Partial<DesktopSessionTab>) => renderToStaticMarkup(
+    <CloseSessionDialog tab={makeTab('t1', 'Feature work', extra)} pending={false} error={null} showSummary summary={undefined}
+      onCancel={() => {}} onConfirm={() => {}} />)
+  assert.match(progress({}), /Generating a summary\. This may use model quota\./)
+  assert.match(progress({ cli: 'claude' }), /with this session’s model\. This may use model quota\./)
+  assert.match(progress({ cli: 'codex' }), /Generating a local summary\./)
+  // In WSL every CLI's summary is read from its Linux history.
+  for (const cli of [undefined, 'claude', 'codex', 'antigravity'] as const) {
+    const html = progress({ wslDistro: 'Ubuntu', ...(cli ? { cli } : {}) })
+    assert.match(html, /Generating a local summary\./)
+    assert.doesNotMatch(html, /quota/)
+  }
+})
+
 test('Sidebar, SessionWorkspace and SessionWindow render close controls and session headers', async () => {
   const tab = makeTab('tab-main', 'Main session')
   const side = makeTab('tab-side', 'Side chat', { sideChat: true, sideParentTabId: 'tab-main' })
@@ -532,6 +547,29 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
     assert.match(multiDocMainHtml, /aria-label="Close session Main session"/)
     assert.match(multiDocMainHtml, /title="Close session \(Shift\+click to skip confirmation\)"/)
     assert.match(multiDocMainHtml, /<button[^>]*class="icon-button session-close"[^>]*data-close-session-id="tab-main"[^>]*>×<\/button>/)
+
+    // Sleep sits right after Restart, only in a document window, and only where the session can be unloaded.
+    const sleepWindow = (extra: Partial<DesktopSessionTab> = {}, multipleDocuments = true, source = tab) => renderToStaticMarkup(
+      <SessionWindow tab={{ ...source, ...extra }} tabs={[tab, side]} multipleDocuments={multipleDocuments}
+        desktopControl={{ allowed: true, ready: true, view: undefined }} chatControl={chatControl}
+        error={null} onReturn={noop} onClose={noop} onRestart={noop} onSleep={noop} onShowLog={noop} />,
+    )
+    const sleepButton = (html: string) => html.match(/<button[^>]*session-sleep[^>]*>☾<\/button>/)?.[0]
+    assert.deepEqual(browserActions(sleepWindow()), ['Show browser', 'Open session chat', 'Restart Main session', 'Sleep Main session', 'Desktop control'])
+    assert.doesNotMatch(workspaceHtml, /session-sleep/)
+    assert.equal(sleepButton(sleepWindow({}, false)), undefined, 'a single document pop-out has no Sleep')
+    for (const extra of [
+      { status: 'dormant' }, { remote: true },
+      { reviewer: true }, { tempReviewer: { repository: 'o/r', prLabel: '#1' } },
+    ]) {
+      assert.equal(sleepButton(sleepWindow(extra as unknown as Partial<DesktopSessionTab>)), undefined, JSON.stringify(extra))
+    }
+    for (const status of ['starting', 'stopping'] as const) assert.match(sleepButton(sleepWindow({ status })) ?? '', / disabled=""/, status)
+    for (const extra of [{}, { status: 'crashed' }, { status: 'completed' }, { cli: 'codex' }, { wslDistro: 'Ubuntu' }] as Partial<DesktopSessionTab>[]) {
+      const button = sleepButton(sleepWindow(extra))
+      assert.ok(button && !/disabled/.test(button), JSON.stringify(extra))
+    }
+    assert.match(sleepButton(sleepWindow({}, true, side)) ?? '', /aria-label="Sleep Side chat"/)
 
     // Check both the terminal access button and the passive indicator in each host.
     for (const terminalAccess of ['available', 'allow-all'] as const) {

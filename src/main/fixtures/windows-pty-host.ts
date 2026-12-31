@@ -26,10 +26,10 @@ const terminal = mode === 'no-job' || mode === 'resize-close'
 const alive = (pid: number): boolean => {
   try { process.kill(pid, 0); return true } catch { return false }
 }
-async function waitFor(check: () => boolean, message: string): Promise<void> {
+async function waitFor(check: () => boolean, message: string | (() => string)): Promise<void> {
   const until = Date.now() + 12_000
   while (!check()) {
-    if (Date.now() > until) assert.fail(message)
+    if (Date.now() > until) assert.fail(typeof message === 'string' ? message : message())
     await delay(20)
   }
 }
@@ -50,6 +50,7 @@ terminal.onExit(event => {
 })
 let child: number | undefined
 let gui: string | undefined
+let guiStartedMs: number | undefined
 try {
   const shell = terminal.pid!
   if (mode === 'resize-close') {
@@ -68,24 +69,31 @@ try {
   } else if (!natural) {
     if (mode === 'kill' || mode === 'dispose' || mode === 'drain') {
       // ConPTY can send setup bytes before cmd processes its first command.
-      // Give the shell and the GUI separate waits within the host's 45 s limit.
+      // Keep the shell's 12 s limit. An early reply leaves the GUI more of the same 24 s total.
+      const token = randomUUID().slice(0, 8)
       let shellReadyMs: number | undefined
       let launchMs: number | undefined
+      let launchReplyMs: number | undefined
       const checkStartup = (timedOut = false) => {
         const shellAlive = alive(shell)
         const ptyExitReceived = exits.length > 0
-        if (shellAlive && !ptyExitReceived && !timedOut) return
+        const launchReply = launchMs === undefined ? 'none'
+          : output.includes(`pty-refused-${token}`) ? 'refused'
+          : output.includes(`pty-sent-${token}`) ? 'sent' : 'none'
+        if (launchReply !== 'none') launchReplyMs ??= elapsed()
+        if (shellAlive && !ptyExitReceived && launchReply !== 'refused' && !timedOut) return
         const reason = !shellAlive || ptyExitReceived ? 'Shell exited during startup'
+          : launchReply === 'refused' ? 'Shell refused GUI launch'
           : firstDataMs === undefined ? 'No PTY output'
           : launchMs === undefined ? 'Shell did not respond' : 'GUI child did not start'
         const now = elapsed()
         assert.fail(`${reason} (elapsedMs=${now}, firstDataMs=${firstDataMs ?? 'none'}, ` +
           `shellReadyMs=${shellReadyMs ?? 'none'}, launchMs=${launchMs ?? 'none'}, ` +
+          `launchReply=${launchReply}, launchReplyMs=${launchReplyMs ?? 'none'}, ` +
           `guiWaitMs=${launchMs === undefined ? 'none' : now - launchMs}, ` +
           `shellAlive=${shellAlive}, ptyExitReceived=${ptyExitReceived})`)
       }
-      const waitForStartup = async (ready: () => boolean) => {
-        const until = performance.now() + 12_000
+      const waitForStartup = async (until: number, ready: () => boolean) => {
         while (!ready()) {
           checkStartup(performance.now() >= until)
           await delay(20)
@@ -93,10 +101,9 @@ try {
         checkStartup()
       }
 
-      // Only cmd removes the caret. Input echo alone cannot match this reply.
-      const token = randomUUID().slice(0, 8)
+      // Only cmd removes the carets. Echoed commands cannot match the replies.
       terminal.write(`echo pty-^responsive-${token}\r`)
-      await waitForStartup(() => output.includes(`pty-responsive-${token}`))
+      await waitForStartup(startedAt + 12_000, () => output.includes(`pty-responsive-${token}`))
       shellReadyMs = elapsed()
 
       // A GUI app launched from the shell shares its watchdog job, but isn't
@@ -115,8 +122,11 @@ try {
       `)
       checkStartup()
       launchMs = elapsed()
-      terminal.write(`start "" "${windowsSystemExecutable('wscript.exe')}" //B //T:35 "${script}"\r`)
-      await waitForStartup(() => existsSync(join(gui!, 'started')))
+      // A synchronous start error can fail fast. A successful return doesn't prove the script ran.
+      terminal.write(`start "" "${windowsSystemExecutable('wscript.exe')}" //B //T:35 "${script}"` +
+        ` && echo pty-^sent-${token} || echo pty-^refused-${token}\r`)
+      await waitForStartup(startedAt + 24_000, () => existsSync(join(gui!, 'started')))
+      guiStartedMs = elapsed()
     }
     // start /b leaves a separate console client behind when cmd exits.
     terminal.write(`start "" /b "${process.execPath}" -e "console.log('ready-'+process.pid+'!');setTimeout(()=>{},35000)"\r`)
@@ -148,7 +158,9 @@ try {
   if (child) assert.equal(alive(child), mode === 'survivor', 'unexpected attached child lifetime')
   if (gui) {
     writeFileSync(join(gui, 'check'), '')
-    await waitFor(() => existsSync(join(gui!, 'survived')), 'closing the terminal killed an independent GUI app')
+    // The script's 35 s limit also includes time spent starting up.
+    await waitFor(() => existsSync(join(gui!, 'survived')), () =>
+      `GUI did not acknowledge terminal close (guiStartedMs=${guiStartedMs}, elapsedMs=${elapsed()})`)
   }
   console.log('verified PTY exit')
 } finally {

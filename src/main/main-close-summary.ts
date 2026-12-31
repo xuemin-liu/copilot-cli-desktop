@@ -12,9 +12,14 @@
 import { randomUUID } from 'node:crypto'
 import { wslLaunchIds } from './wsl-session.js'
 import { wslKey } from './wsl-location.js'
-import { validSessionTitle } from './session-title.js'
+import { AutomaticSessionTitle } from './session-auto-title.js'
+import {
+  validSavedTitle,
+  validSessionTitle,
+} from './session-title.js'
 import {
   type CloseSummaryPreview,
+  type CloseSummaryResult,
   generateCloseSummary,
   generateSessionTitle,
 } from './session-close-summary.js'
@@ -25,9 +30,13 @@ import { isForkSessionId } from './copilot-rpc.js'
 import {
   catalogNativeKey,
   isCatalogTab,
+  normalizeSessionSummary,
 } from './desktop-session-catalog.js'
 import type { SessionCatalogCache } from './session-catalog.js'
-import type { CopilotSessionName } from './session-name-sync.js'
+import {
+  type CopilotSessionName,
+  MAX_COPILOT_NAME_CHARS,
+} from './session-name-sync.js'
 import {
   setTabSessionId as updateTabSessionId,
   type TabsState,
@@ -36,10 +45,12 @@ import type { RestoredTab } from './types.js'
 import {
   ALLOWED_CLOSE_SUMMARY_OWNERSHIP_DETAILS,
   writeAppLog,
+  wsl,
 } from './main.js'
 import {
   configWritesBlocked,
   desktopConfig,
+  setTabsState,
   tabsState,
 } from './main-variables.js'
 import { renameSessionTab } from './main-tab-selection.js'
@@ -54,7 +65,9 @@ import {
   copilotNames,
   inputTransitionPending,
   knownSessionName,
+  otherCliInput,
   promptDrafts,
+  publishSessionNames,
   readSessionName,
   renamesSent,
 } from './main-session-names.js'
@@ -88,6 +101,15 @@ export function desktopCatalogId(tab: Pick<RestoredTab, 'catalogId'>): string {
   return tab.catalogId ??= randomUUID()
 }
 
+/** What a WSL summary was read for. Linux proved the owner while the CLI ran; afterwards only this is compared. */
+interface WslSummaryTarget {
+  profileId: string
+  location: string
+  worktree: string | undefined
+  launchId: string
+  cli: RestoredTab['cli']
+}
+
 interface CloseSummaryTarget {
   tabId: string
   catalogId: string
@@ -96,6 +118,7 @@ interface CloseSummaryTarget {
   session: PtySession
   noteRevision: number | undefined
   catalogNoteRevision: number | undefined
+  wsl?: WslSummaryTarget
 }
 
 export const CLOSE_SUMMARY_SAVE_FAILED = 'The session closed, but its summary could not be saved.'
@@ -182,6 +205,23 @@ export async function verifyDiscoveredCloseSummary(
   return owns
 }
 
+/**
+ * The WSL form of the check below. It is local: it never asks Linux again and does not need a running CLI, so a
+ * session that exits while the close dialog is open keeps the summary that was read from it.
+ */
+function matchesWslCloseSummary(request: Omit<CloseSummaryTarget, 'noteRevision' | 'catalogNoteRevision'>): boolean {
+  const { session, sessionId, wsl: target } = request
+  const tab = tabsState.tabs.find(tab => tab.id === request.tabId)
+  const location = tab && desktopConfig.profiles.find(profile => profile.id === tab.workspaceProfileId)?.wsl
+  return !!tab && !!target && !!location && managedTabs.get(tab.id)?.session === session && tab.catalogId === request.catalogId
+    && isCatalogTab(tab, knownReviewerSessionIds) && !tab.invalidWslWorktree
+    && session.lastSessionId === sessionId && tab.lastSessionId === sessionId && tab.cli === target.cli
+    && wslLaunchIds.get(session) === target.launchId
+    && tab.workspaceProfileId === target.profileId && location.name === tab.wslDistro && wslKey(location) === target.location
+    && tab.wslWorktree?.path === target.worktree
+    && catalogNativeKey({ ...tab, lastSessionId: sessionId }, location) === request.nativeKey
+}
+
 export async function matchesCloseSummarySession(
   request: Omit<CloseSummaryTarget, 'noteRevision' | 'catalogNoteRevision'>,
   signal?: AbortSignal,
@@ -189,6 +229,11 @@ export async function matchesCloseSummarySession(
 ): Promise<boolean> {
   const { session, sessionId } = request
   const tab = tabsState.tabs.find(tab => tab.id === request.tabId)
+  if (request.wsl) {
+    const matches = matchesWslCloseSummary(request)
+    if (!matches) onReason?.('session-changed')
+    return matches
+  }
   if (!tab || managedTabs.get(tab.id)?.session !== session || tab.catalogId !== request.catalogId) {
     onReason?.('session-changed')
     return false
@@ -222,9 +267,8 @@ export async function matchesCloseSummarySession(
 }
 
 // A request's controller is also its revision. Even renaming to the same text invalidates it.
-type TitleRequest = AbortController & { copilotName?: CopilotSessionName | null }
+type TitleRequest = AbortController & { automatic?: true; copilotName?: CopilotSessionName | null }
 export const titleRequests = new Map<string, TitleRequest>()
-const retryTitle = 'Wait for the last command to finish, then try again.'
 
 // A user-named file can be rewritten without changing its name. Even a
 // previously observed name may hide several saves between polls. The
@@ -245,37 +289,90 @@ function readyForHistoryTitle(tabId: string): boolean {
   return true
 }
 
-const titleUnavailable = 'Could not verify this chat. Wait until the session is idle and try again.'
-const noTitle = 'No usable chat history yet. Send a request first.'
+const titleErrors = {
+  unavailable: 'Could not verify this chat. Wait until the session is idle and try again.',
+  empty: 'No usable chat history yet. Send a request first.',
+  pending: 'Wait for the last command to finish, then try again.',
+  timeout: 'Naming the session timed out. Try again.',
+}
+type TitleResult = keyof typeof titleErrors | 'named' | null
+
+const automaticTitles = new WeakMap<PtySession, AutomaticSessionTitle>()
+
+export function cancelAutomaticTitle(tabId: string): void {
+  const session = managedTabs.get(tabId)?.session
+  if (session) automaticTitles.get(session)?.stop()
+  // A manual wand click must be able to claim the slot immediately, before the old promise settles.
+  const pending = titleRequests.get(tabId)
+  if (pending?.automatic) {
+    pending.abort()
+    titleRequests.delete(tabId)
+  }
+}
+
+export function startAutomaticTitle(tabId: string, session: PtySession): AutomaticSessionTitle {
+  const naming = new AutomaticSessionTitle(async controller => {
+    const tab = tabsState.tabs.find(item => item.id === tabId)
+    if (managedTabs.get(tabId)?.session !== session || ambiguousCloseSummarySessions.has(session)
+      || !tab || !isCatalogTab(tab, knownReviewerSessionIds) || tab.issueDelivery || tab.renamePending) return 'done'
+    const result = await requestHistoryTitle(tabId, { controller })
+    if (result === 'named') return 'done'
+    return result === null || result === 'timeout' ? 'later' : 'retry'
+  }, () => {
+    // Backspace after a caret move can hide a command. Wait through the existing rename guard
+    // even when the reply arrives sooner, then verify the conversation and native name again.
+    const draft = otherCliInput.get(tabId)?.draft ?? promptDrafts.get(tabId)
+    return draft?.historyTitleDelayMs() ?? 0
+  })
+  automaticTitles.set(session, naming)
+  return naming
+}
 
 export async function renameFromHistory(event: IpcMainInvokeEvent, tabId: string): Promise<string | null> {
-  const { sender } = event
+  cancelAutomaticTitle(tabId)
+  const result = await requestHistoryTitle(tabId, { event })
+  return result && result !== 'named' ? titleErrors[result] : null
+}
+
+async function requestHistoryTitle(tabId: string, source: { event: IpcMainInvokeEvent } | { controller: AbortController }): Promise<TitleResult> {
+  const event = 'event' in source ? source.event : undefined
+  const sender = event?.sender
+  const automatic = !event
   const tab = tabsState.tabs.find(item => item.id === tabId)
   const session = managedTabs.get(tabId)?.session
   if (!tab || !session || !isCatalogTab(tab, knownReviewerSessionIds) || configWritesBlocked
-    || inputTransitionPending(tabId) || ambiguousCloseSummarySessions.has(session)) return titleUnavailable
+    || inputTransitionPending(tabId) || ambiguousCloseSummarySessions.has(session)) return 'unavailable'
   if (titleRequests.has(tabId)) return null
   if (!tab.cli && promptDrafts.get(tabId)?.canNameFromHistory() === false) {
-    return retryTitle
+    return 'pending'
   }
 
-  const controller: TitleRequest = new AbortController()
+  const controller: TitleRequest = 'controller' in source ? source.controller : new AbortController()
+  if (automatic) controller.automatic = true
   titleRequests.set(tabId, controller)
   const cancel = () => controller.abort()
   const timeout = AbortSignal.timeout(30_000)
   const signal = AbortSignal.any([controller.signal, timeout])
-  const current = () => !signal.aborted && titleRequests.get(tabId) === controller && !sender.isDestroyed()
-    && ownsSessionTerminal(event, tabId) && !inputTransitionPending(tabId) && !configWritesBlocked
+  const idle = () => {
+    const draft = otherCliInput.get(tabId)?.draft ?? promptDrafts.get(tabId)
+    return session.acceptsInput && session.status === 'running'
+      && (tab.cli || tab.wslDistro ? session.screenActivity : session.activity) === 'idle'
+      && !draft?.explicitResumePending && !draft?.sessionPanelOpen && draft?.canNameFromHistory() !== false
+      && !renamesSent.has(tabId)
+  }
+  const current = () => !signal.aborted && titleRequests.get(tabId) === controller
+    && (event ? !event.sender.isDestroyed() && ownsSessionTerminal(event, tabId) : idle())
+    && !inputTransitionPending(tabId) && !configWritesBlocked
     && managedTabs.get(tabId)?.session === session && !ambiguousCloseSummarySessions.has(session)
-  const run = async (): Promise<string | null> => {
-    if (!session.lastSessionId && (tab.cli === 'codex' || tab.cli === 'antigravity')) {
+  const run = async (): Promise<TitleResult> => {
+    if (!automatic && !session.lastSessionId && (tab.cli === 'codex' || tab.cli === 'antigravity')) {
       await session.refreshDiscoveredSessionId(signal)
     }
     if (!current()) return null
     const sessionId = session.lastSessionId
-    if (!isForkSessionId(sessionId)) return noTitle
+    if (!isForkSessionId(sessionId)) return 'empty'
     const live = tabsState.tabs.find(item => item.id === tabId)
-    if (!live || !isCatalogTab(live, knownReviewerSessionIds) || live.lastSessionId !== sessionId) return titleUnavailable
+    if (!live || !isCatalogTab(live, knownReviewerSessionIds) || live.lastSessionId !== sessionId) return 'unavailable'
     const catalogId = desktopCatalogId(live)
     const cli = live.cli ?? 'copilot'
     const matches = () => {
@@ -285,71 +382,128 @@ export async function renameFromHistory(event: IpcMainInvokeEvent, tabId: string
         && next.wslDistro === live.wslDistro && next.wslWorktree?.path === live.wslWorktree?.path
         && isCatalogTab(next, knownReviewerSessionIds)
     }
+    // Auto names are Desktop labels only. Never queue /rename or set a native user name.
+    const applyAutomatic = (title: string): TitleResult => {
+      const next = tabsState.tabs.find(item => item.id === tabId)
+      if (!next || next.renamePending || (!next.cli && !next.autoTitle) || !matches()) return null
+      if (title === next.title) return 'named'
+      setTabsState({ ...tabsState, tabs: tabsState.tabs.map(item => item === next ? { ...item, title } : item) })
+      publishSessionNames(true)
+      return 'named'
+    }
+    const nativeName = () => automatic && cli === 'copilot' ? knownSessionName(live)?.name.slice(0, MAX_COPILOT_NAME_CHARS) : undefined
     let title: string | null
     if (live.wslDistro) {
       const profile = desktopConfig.profiles.find(item => item.id === live.workspaceProfileId)
       const launchId = wslLaunchIds.get(session)
-      if (!launchId || !profile?.wsl || profile.wsl.name !== live.wslDistro || !session.acceptsInput) return titleUnavailable
+      if (!launchId || !profile?.wsl || profile.wsl.name !== live.wslDistro || !session.acceptsInput) return 'unavailable'
       const location = wslKey(profile.wsl)
       const linuxCurrent = () => {
         const target = desktopConfig.profiles.find(item => item.id === profile.id)?.wsl
         return matches() && session.acceptsInput && wslLaunchIds.get(session) === launchId
           && target && target.name === live.wslDistro && wslKey(target) === location
       }
-      const client = await wslSessionClient(profile, live.wslWorktree?.path, tabId)
+      const root = live.wslWorktree?.path
+      const client = automatic ? wsl.existingSession(profile.id, root) : await wslSessionClient(profile, root, tabId)
+      if (!client || (automatic && (!client.started || client.target.guid !== profile.wsl.guid
+        || client.target.name !== profile.wsl.name || client.target.root !== (root ?? profile.wsl.root)))) return 'unavailable'
       if (!linuxCurrent()) return null
       if (cli === 'copilot') {
         // Unlike background name polling, this explicit request may reopen the Linux worker.
-        await client.open()
+        if (!automatic) await client.open()
         if (!linuxCurrent()) return null
-        if (!await readSessionName(tabId)) return titleUnavailable
+        if (!await readSessionName(tabId)) return 'unavailable'
         if (!linuxCurrent()) return null
-        if (!readyForHistoryTitle(tabId)) return retryTitle
+        const existing = nativeName()
+        if (existing) return applyAutomatic(existing)
+        if (!readyForHistoryTitle(tabId)) return 'pending'
         controller.copilotName = knownSessionName(live) ?? null
       }
-      title = await client.call({ op: 'session-title', source: { cli, id: sessionId, launchId } })
+      title = await client.call({ op: 'session-title', source: { cli, id: sessionId, launchId },
+        ...(automatic ? { automaticProject: profile.wsl.root } : {}) })
       if (!linuxCurrent()) return null
-      if (cli === 'copilot' && !await readSessionName(tabId)) return titleUnavailable
-      if (!linuxCurrent()) return null
+      if (cli === 'copilot' && !await readSessionName(tabId)) return 'unavailable'
+      if (!linuxCurrent() || (automatic && (!client.started || wsl.existingSession(profile.id, root) !== client))) return null
     } else {
       const launch = session.closeSummaryLaunch
       const nativeKey = catalogNativeKey(live)
-      if (!launch || !nativeKey) return titleUnavailable
+      if (!launch || !nativeKey) return 'unavailable'
       const target = { tabId, catalogId, session, sessionId, nativeKey }
-      if (!await matchesCloseSummarySession(target, signal)) return titleUnavailable
+      if (!await matchesCloseSummarySession(target, signal)) return 'unavailable'
       if (!matches()) return null
       if (cli === 'copilot') {
-        await readSessionName(tabId)
+        const confirmed = await readSessionName(tabId)
+        if (automatic && !confirmed) return 'unavailable'
         if (!matches()) return null
-        if (!readyForHistoryTitle(tabId)) return retryTitle
+        const existing = nativeName()
+        if (existing) return applyAutomatic(existing)
+        if (!readyForHistoryTitle(tabId)) return 'pending'
         controller.copilotName = knownSessionName(live) ?? null
       }
-      title = await generateSessionTitle(cli, sessionId, launch, signal)
+      title = await generateSessionTitle(cli, sessionId, launch, signal, automatic)
       if (!matches()) return null
-      if (!await matchesCloseSummarySession(target, signal)) return titleUnavailable
-      if (cli === 'copilot' && matches()) await readSessionName(tabId)
+      if (!await matchesCloseSummarySession(target, signal)) return 'unavailable'
+      if (cli === 'copilot' && matches()) {
+        const confirmed = await readSessionName(tabId)
+        if (automatic && !confirmed) return 'unavailable'
+      }
     }
     if (!matches()) return null
-    if (!validSessionTitle(title)) return noTitle
+    const existing = nativeName()
+    if (existing) return applyAutomatic(existing)
+    // Only Claude's automatic name can be one the CLI saved itself, which may be longer than Desktop's three words.
+    if (!title || !(automatic && cli === 'claude' ? validSavedTitle(title) : validSessionTitle(title))) return 'empty'
+    if (automatic) return applyAutomatic(title)
     titleRequests.delete(tabId)
     renameSessionTab(tabId, title, cli === 'copilot'
       ? { session, sessionId, previous: controller.copilotName ?? null } : undefined)
-    return null
+    return 'named'
   }
-  sender.on('did-navigate', cancel)
-  sender.on('destroyed', cancel)
-  sender.on('render-process-gone', cancel)
+  sender?.on('did-navigate', cancel)
+  sender?.on('destroyed', cancel)
+  sender?.on('render-process-gone', cancel)
   try {
     // An ownership probe may still be awaiting filesystem IO after cancellation.
     const stopped = new Promise<null>(resolve => signal.addEventListener('abort', () => resolve(null), { once: true }))
-    const result = await Promise.race([run().catch(() => titleUnavailable), stopped])
-    return timeout.aborted ? 'Naming the session timed out. Try again.' : controller.signal.aborted ? null : result
+    const result = await Promise.race([run().catch(() => 'unavailable' as const), stopped])
+    return timeout.aborted ? 'timeout' : controller.signal.aborted ? null : result
   } finally {
-    sender.removeListener('did-navigate', cancel)
-    sender.removeListener('destroyed', cancel)
-    sender.removeListener('render-process-gone', cancel)
+    sender?.removeListener('did-navigate', cancel)
+    sender?.removeListener('destroyed', cancel)
+    sender?.removeListener('render-process-gone', cancel)
     if (titleRequests.get(tabId) === controller) titleRequests.delete(tabId)
   }
+}
+
+/** Settles with `work`, or rejects as soon as `signal` aborts. A WSL call cannot be cancelled, so its late answer is dropped. */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  work.catch(() => {})
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(new Error('Cancelled'))
+    if (signal.aborted) return stop()
+    signal.addEventListener('abort', stop, { once: true })
+    void work.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop))
+  })
+}
+
+/**
+ * The offline summary of a WSL session, read by its own Linux worker. Closing never connects to Linux or starts a
+ * distribution: without a live connection there is no summary.
+ */
+async function linuxCloseSummary(target: CloseSummaryTarget & { wsl: WslSummaryTarget }, signal: AbortSignal): Promise<CloseSummaryResult | null> {
+  const { profileId, worktree, launchId, cli } = target.wsl
+  const location = desktopConfig.profiles.find(profile => profile.id === profileId)?.wsl
+  const client = wsl.existingSession(profileId, worktree)
+  const connected = () => !!location && !!client && client.started && wsl.existingSession(profileId, worktree) === client
+    && client.target.guid === location.guid && client.target.name === location.name && client.target.root === (worktree ?? location.root)
+  if (!location || !client || !connected()) return null
+  const text = await untilAborted(client.call({ op: 'session-summary',
+    source: { cli: cli ?? 'copilot', id: target.sessionId, launchId }, project: location.root }), signal)
+  if (!connected() || typeof text !== 'string') return null
+  // The worker is not trusted with what Desktop stores: the same limits as a summary the person types.
+  let summary: string
+  try { summary = normalizeSessionSummary(text) } catch { return null }
+  return summary ? { text: summary, source: 'local' } : null
 }
 
 export async function prepareCloseSummary(sender: CloseSummarySender, tabId: string, requestId: string): Promise<CloseSummaryPreview | null> {
@@ -360,7 +514,12 @@ export async function prepareCloseSummary(sender: CloseSummarySender, tabId: str
   const session = managedTabs.get(tabId)?.session
   const launch = session?.closeSummaryLaunch
   const cli = tab.cli ?? 'copilot'
-  if (tab.wslDistro || !session || !launch || !isCatalogTab(tab, knownReviewerSessionIds) || ambiguousCloseSummarySessions.has(session)
+  // A WSL session has no host launch. Its summary is read in Linux, for the launch that is running there.
+  const location = tab.wslDistro ? desktopConfig.profiles.find(profile => profile.id === tab.workspaceProfileId)?.wsl : undefined
+  const launchId = session && wslLaunchIds.get(session)
+  const linux: WslSummaryTarget | undefined = location && location.name === tab.wslDistro && launchId && session?.acceptsInput && !tab.invalidWslWorktree
+    ? { profileId: tab.workspaceProfileId, location: wslKey(location), worktree: tab.wslWorktree?.path, launchId, cli: tab.cli } : undefined
+  if (!session || (tab.wslDistro ? !linux : !launch) || !isCatalogTab(tab, knownReviewerSessionIds) || ambiguousCloseSummarySessions.has(session)
     || configWritesBlocked) {
     const reason = session && ambiguousCloseSummarySessions.has(session) ? 'ownership-unverified:ambiguous' : 'not-eligible'
     void writeAppLog(`Close summary unavailable (${cli}): ${reason}`).catch(() => {})
@@ -378,19 +537,22 @@ export async function prepareCloseSummary(sender: CloseSummarySender, tabId: str
   }
   try {
     if (session.lastSessionId === null && (tab.cli === 'codex' || tab.cli === 'antigravity')) {
-      await session.refreshDiscoveredSessionId(signal)
+      // In WSL this asks the Linux worker, which can take longer to give up than the dialog waits.
+      await untilAborted(session.refreshDiscoveredSessionId(signal), signal)
     }
     if (timeout.aborted && !request.controller.signal.aborted) { reportUnavailable('timeout'); return null }
     if (isSuppressed()) return null
     const sessionId = session.lastSessionId
     if (managedTabs.get(tabId)?.session !== session) { reportUnavailable('session-changed'); return null }
     if (!isForkSessionId(sessionId)) { reportUnavailable('no-session-id'); return null }
-    const nativeKey = catalogNativeKey({ ...tab, lastSessionId: sessionId })
+    const nativeKey = catalogNativeKey({ ...tab, lastSessionId: sessionId }, linux && location)
     if (!nativeKey) { reportUnavailable('not-eligible'); return null }
     const catalogId = desktopCatalogId(tab)
+    // The note revisions are read before the first await, so a summary the person saves meanwhile wins.
     const target: CloseSummaryTarget = {
       tabId, catalogId, nativeKey, sessionId, session,
       noteRevision: summaryNoteRevisions.get(nativeKey), catalogNoteRevision: summaryNoteRevisions.get(catalogId),
+      ...(linux ? { wsl: linux } : {}),
     }
     const archive = desktopSessionArchive()
     const inherited = archive.closed.find(row => closedNativeKey(row) === nativeKey)
@@ -401,7 +563,8 @@ export async function prepareCloseSummary(sender: CloseSummarySender, tabId: str
       return null
     }
     signal.throwIfAborted()
-    const summary = await generateCloseSummary(cli, sessionId, launch, signal)
+    const summary = target.wsl ? await linuxCloseSummary({ ...target, wsl: target.wsl }, signal)
+      : await generateCloseSummary(cli, sessionId, launch!, signal)
     if (timeout.aborted && !request.controller.signal.aborted) { reportUnavailable('timeout'); return null }
     if (isSuppressed()) return null
     if (!summary) { reportUnavailable('empty-or-unsupported'); return null }

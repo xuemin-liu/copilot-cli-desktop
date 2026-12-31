@@ -8,6 +8,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { realpathSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import {
   dirname,
@@ -71,6 +72,7 @@ export interface Harness {
   mockDocumentRepo(tabId: string): void
   /** The Git panel's repository is in `folder`. A WSL session also gets its notes bridge, as its launch opens it. */
   notesRepo(tabId: string, folder: string): void
+  promptRedrawWaits(): number
   setQuestionDiff(text: string, beforeRead?: () => Promise<void>): void
   replyToQuestion(tabId: string, profileId: string, noteId: string, questionId: string): Promise<unknown>
   gitNotesAction(tabId: string, profileId: string, request: unknown): Promise<unknown>
@@ -92,6 +94,10 @@ export interface Harness {
   /** Wait for every application log line written so far. */
   flushAppLog(): Promise<void>
   requestIn(tabId: string, name: string, ...args: unknown[]): Promise<any>
+  /** A request from the window a tool tab was moved to. */
+  requestTool(toolTabId: string, name: string, ...args: unknown[]): Promise<any>
+  /** Whether the Linux Git panel of a tool window still shows its repository through the same connection. */
+  wslGitSelection(holds: () => boolean): void
   configureMigration(busy: boolean, exclusive: boolean): void
   configureMigrationExport(service: MigrationService, path: string, senderDestroyed?: boolean): void
   reloadMigration(config: DesktopConfig): void
@@ -162,9 +168,10 @@ export interface Harness {
   refreshCodexCatalog(): Promise<unknown>
   configure(config: DesktopConfig, capabilities: CopilotCapabilities): void
   createMain(): Promise<DesktopState>
+  createUnnamedAutomation(): Promise<DesktopState>
   /** `worktree`: the tab runs in that Linux worktree, as one Linux has just confirmed. */
   createWslCopilot(profileId: string, intent?: WslReviewIntent, worktree?: { path: string; name: string; branch: string | null }, browserProfileId?: string): Promise<string>
-  createWslCli(profileId: string, cli: SessionCli, intent?: WslReviewIntent, worktree?: { path: string; name: string; branch: string | null }): Promise<string>
+  createWslCli(profileId: string, cli: SessionCli, intent?: WslReviewIntent, worktree?: { path: string; name: string; branch: string | null }, browserProfileId?: string): Promise<string>
   connectWslMeeting(tabId: string, policy?: 'read-only' | 'delivery' | 'review'): import('./wsl-meeting.js').WslMeeting
   startInvitationHost(tabId: string, reserved: number): string
   mockChatReviewers(reply?: string): { root: string; op: string; turn?: import('./wsl-protocol.js').LinuxReviewTurn; code?: { head: string } }[]
@@ -180,9 +187,13 @@ export interface Harness {
   /** Answers in place of a Linux worker and the WSL folder picker, which no test machine is asked to have. `root` is
    * set when the request went through a session's connection rooted in a worktree. */
   stubWsl(call: (profileId: string, request: { op: string; path?: string }, root?: string) => unknown, browse: (path: string) => string, connected?: () => boolean, options?: { existing?: () => boolean; opened?: () => void }): void
+  /** Answers in place of the connection that clones in Linux. */
+  stubWslClone(clone: (parent: string, request: { input: string; folder: string; address: string; target: string }, signal: AbortSignal,
+    progress: (phase: 'checking' | 'cloning' | 'resolving' | 'checkout' | 'verifying', percent?: number) => void) => Promise<unknown>): void
   /** After `stubWsl`: sessions can start, on an inert terminal, and nothing here ever runs wsl.exe. */
   startableWsl(connected?: boolean): void
   /** The app's own rules, without their timer. */
+  beforeNextReviewGitLookup(change: () => Promise<void>): void
   reviewRules(investigation?:boolean): Promise<import('./workflow-automations.js').WorkflowAutomations>
   reviewDelivery(tabId: string, head: string): Promise<void>
   /** Track a live delivery and signal closure of its issue and PR. */
@@ -307,7 +318,7 @@ export interface Harness {
   meetingWrite(meetingId:string,path:string,text:string):Promise<boolean>
   holdMeetingWrite(predicate:(path:string)=>boolean,work:()=>Promise<void>,started?:()=>void):void
   flushMeetingWrites(meetingId:string):Promise<void>
-  setCloseSummaryGenerator(generate: (signal: AbortSignal, cli: string, id: string) => Promise<import('./session-close-summary.js').CloseSummaryResult | null>): void
+  setCloseSummaryGenerator(generate: (signal: AbortSignal, cli: string, id: string, automatic?: boolean) => Promise<import('./session-close-summary.js').CloseSummaryResult | null>): void
   ownedCloseSummarySessions(): Set<string>
   closeSummaryOwnerReasons(): Map<string, string>
   setCloseSummaryOwnershipHook(hook: ((id: string, signal?: AbortSignal) => Promise<boolean> | boolean) | null): void
@@ -357,12 +368,12 @@ export interface Harness {
     answerNativeDelivery(tabId: string, text: string): void
   }
   concurrentReviewerHelpersForTest(): {
-    canStartReview(tag: string | null, folder: string): Promise<boolean>
+    canStartReview(tag: string | null, folder: string, reviewerOverrides?: import('./reviewer-settings.js').ReviewerOverrides): Promise<boolean>
     resolveMcp(desktopTag: string | null, folder?: string, purpose?: 'pr'): Promise<{ ok: boolean; hostTabId: string | null; checkoutFolder?: string; profileId?: string }>
     roundFromParent(groupId: string, tag: string, parent: string): Promise<MeetingResponse>
     consentGranted(id: string): boolean
     onNextForgeRead(action: () => Promise<void>): void
-    startMeeting(meetingId: string, hostTabId: string): Promise<string>
+    startMeeting(meetingId: string, hostTabId: string, reviewerOverrides?: import('./reviewer-settings.js').ReviewerOverrides): Promise<string>
     slotsInUse(): number
     reviewerContact(id: string, state: 'quiet' | 'connected' | 'left'): void
     reviewerOutcome(groupId: string, outcome: 'failed' | 'approved'): void
@@ -375,7 +386,7 @@ export interface Harness {
     finishTempGroup(groupId: string, outcome?: 'approved' | 'stopped'): Promise<MeetingResponse>
     advanceTempRound(groupId: string, head: string, base?: string, options?: { force: boolean }): Promise<{ ok: boolean; message: string }>
     writeCopilotBrief(groupId: string, nextRound: boolean): Promise<number>
-    startUrlOnlyPrOnHost(hostTabId: string | null, profileId: string, projectPath: string, prUrl: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
+    startUrlOnlyPrOnHost(hostTabId: string | null, profileId: string, projectPath: string, prUrl: string, head: string, base: string, reviewerOverrides?: import('./reviewer-settings.js').ReviewerOverrides): Promise<{ ok: boolean; message: string }>
   }
   meetingGitRunner(): Promise<import('./git-runner.js').GitRunner | null>
   captureMeetingStart(tabId: string, sessionHint?: string): MeetingStartReceipt
@@ -434,7 +445,8 @@ export interface Harness {
   blockBrowserDispose(work: Promise<void>, started: () => void): void
   request<T = DesktopState>(name: string, ...args: unknown[]): Promise<T>
   cleanup(): Promise<void>
-  spawns: { pid?: number; args: string[]; cwd: string; env: NodeJS.ProcessEnv; cols: number; rows: number; worktreeTimeoutMinutes?: number; worktreeStart?: string; stopped: boolean; written: string[]; resized: number[][]; emitData(data: string): void; emitExit(exitCode?: number): void }[]
+  readSessionLog(tabId: string): Promise<string>
+  spawns: { pid?: number; args: string[]; cwd: string; env: NodeJS.ProcessEnv; cols: number; rows: number; worktreeTimeoutMinutes?: number; worktreeStart?: string; stopped: boolean; onKill?(): void; written: string[]; resized: number[][]; emitData(data: string): void; emitExit(exitCode?: number): void }[]
 }
 
 // Compile once per test process. Each fixture still imports its own copy from a
@@ -444,6 +456,13 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
   if (!lifecycleBundle) {
     const mainPath = fileURLToPath(new URL('./main.js', import.meta.url))
     const mocks: Record<string, string> = {
+      // Count the real promptRedrawn waits in this fixture alone, leaving all other timers untouched.
+      'prompt-delay': `
+        import { setTimeout as delay } from 'node:timers/promises';
+        let waits = 0;
+        export function promptRedrawWaits() { return waits; }
+        export function setTimeout(...args) { waits++; return delay(...args); }
+      `,
       './browser-debug.js': `
         export let lastBounds;
         export const browserConfigs = [];
@@ -476,6 +495,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           async dispose() { const work = disposeWork; disposeWork = null; disposeStarted?.(); disposeStarted = null; await work; }
         }
       `,
+      // Under Node, electron-store sees no app or IPC. With our normal mock it would call the missing ipcMain.on.
+      'store-electron': 'module.exports = {}',
       electron: `
         import { EventEmitter } from 'node:events';
         import { dirname } from 'node:path';
@@ -644,7 +665,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           const record = { args, cwd: options.cwd, env: options.env, cols: options.cols, rows: options.rows, worktreeTimeoutMinutes: options.worktreeTimeoutMinutes, worktreeStart: options.worktreeStart, stopped: false, written: [], resized: [], emitExit(exitCode = 0) { for (const fn of exits) fn({ exitCode }); }, emitData(data) { for (const fn of dataListeners) fn(data); } };
           spawns.push(record);
           return { get pid() { return record.pid }, onData(fn) { dataListeners.add(fn); }, onExit(fn) { exits.add(fn); if (args.includes('--fixture-early-exit')) fn({ exitCode: 1 }); }, write(data) { record.written.push(data); }, resize(cols, rows) { record.resized.push([cols, rows]); },
-            kill() { record.stopped = true; for (const fn of exits) fn({ exitCode: 0 }); } };
+            kill() { record.stopped = true; record.onKill?.(); record.emitExit(); } };
         }
       `,
       // The real one starts Windows PowerShell for every fixture. browser-session.test.ts checks the permissions it sets.
@@ -773,7 +794,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       './session-close-summary.js': `
         let generate = async () => null;
         export function setCloseSummaryGenerator(fn) { generate = fn; }
-        export async function generateSessionTitle(cli, id, launch, signal) { return (await generate(signal, cli, id))?.text ?? null; }
+        export async function generateSessionTitle(cli, id, launch, signal, automatic) { return (await generate(signal, cli, id, automatic))?.text ?? null; }
         export function generateCloseSummary(_cli, _id, _launch, signal) { return generate(signal, _cli, _id); }
       `,
       './resolve-copilot.js': `
@@ -798,6 +819,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
     assert.ok(source.includes('void withShutdownDeadline(stopAllSessions()'))
     const testSource = source.replace('void withShutdownDeadline(stopAllSessions()', 'quitCleanupForTest = withShutdownDeadline(quitWorkForTest = stopAllSessions()')
     const harnessSource = testSource + `
+        import { promptRedrawWaits } from 'prompt-delay';
         let quitCleanupForTest, quitWorkForTest, deferredTaskEnter;
         import {
           copilotMaintenance,
@@ -1060,6 +1082,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             wsl.repoFolder = () => folder;
             wslToolsFor(desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId), tab.cli ?? 'copilot')(managedTabs.get(tabId).session);
           },
+          promptRedrawWaits,
           setQuestionDiff(text, beforeRead) {
             const entry = { id: 'entry-1', kind: 'changed', path: 'src/a.ts', originalPath: null };
             const deps = gitCommitNotes().deps;
@@ -1131,6 +1154,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           quitCalls: () => app.quitCalls,
           windowFor: (tabId) => tabId ? sessionWindows.get(tabId) : mainWindow,
           requestIn: (tabId, name, ...args) => ipcMain.invoke(name, { senderFrame: { url: shellUrl() }, sender: sessionWindows.get(tabId).webContents }, ...args),
+          requestTool: (toolTabId, name, ...args) => ipcMain.invoke(name, { senderFrame: { url: shellUrl() }, sender: toolWindows.window(toolTabId).webContents }, ...args),
+          wslGitSelection(holds) { wsl.gitSelection = () => holds; },
           configureMigration(busy, exclusive) { setMigrationService({ busy, exclusive }); },
           reloadMigration(config) { const previous = desktopConfig; setDesktopConfig(config); reconcileMigratedWorkspaces(previous); syncWorkspaceState(); },
           assertWslRepairIdle,
@@ -1158,6 +1183,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const original = discovery.check.bind(discovery)
             discovery.check = async (...args) => { await wait; return original(...args) }
           },
+          async readSessionLog(tabId) { await sessionLogs.settled(tabId); return readFile(sessionLogPath(tabId), 'utf8'); },
           blockSessionStop(tabId,work,started) { const session=managedTabs.get(tabId).session; const original=session.stop.bind(session);session.stop=async()=>{started();await work;return original()}; },
           mockOtherCliForQuotaRestart({ holdQuotaSetup, onQuotaSetupEntered }) {
             otherCliLaunchResolution = async () => ({ kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '2.1.0', error: null, pathAdditions: [] });
@@ -1266,13 +1292,18 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             deliveryJournal ?? setDeliveryJournal(new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite')));
             state.resolution = { kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '1.0.82', error: null, pathAdditions: ['C:/Program Files/nodejs'] }; syncWorkspaceState(); },
           createMain: () => createSessionTab(),
+          createUnnamedAutomation: () => createSessionTab(undefined, 'new', null, [], null, null, { authorizeAutomatic: () => true }),
           stubWsl(call, browse, connected = () => true, { existing = connected, opened = () => {} } = {}) {
             const rootOf = id => desktopConfig.profiles.find(profile => profile.id === id)?.wsl?.root;
             wsl.forProfile = id => ({ open: async () => opened(), call: async (request, beforeSend) => { beforeSend?.(); return call(id, request); } });
             wsl.forSession = (id, root) => ({ open: async () => opened(), call: async (request, beforeSend) => { beforeSend?.(); return call(id, request, root == null || root === rootOf(id) ? undefined : root); } });
+            const clients = new Map();
             wsl.existingSession = (id, root) => {
               const target = desktopConfig.profiles.find(profile => profile.id === id)?.wsl;
-              return existing() && target ? { ...wsl.forSession(id, root), started: true, target: { ...target, root: root ?? target.root } } : undefined;
+              const key = JSON.stringify([id, root, target]);
+              if (!existing() || !target) { clients.delete(key); return; }
+              if (!clients.has(key)) clients.set(key, { ...wsl.forSession(id, root), started: true, target: { ...target, root: root ?? target.root } });
+              return clients.get(key);
             };
             wsl.passive = async (id, root) => {
               if (!connected()) throw new Error('WSL disconnected');
@@ -1280,6 +1311,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             };
             wsl.browse = async (distribution, path) => { const folder = browse(path); return { path: folder, folders: [], truncated: false, target: { ...distribution, root: folder } }; };
           },
+          stubWslClone(clone) { wsl.clone = (_distribution, parent, request, signal, progress) => clone(parent, request, signal, progress); },
           startableWsl(connected = false) {
             removeWsl();
             // The fixture's app folder has no resources: these are the repository's own skills.
@@ -1299,6 +1331,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             TestRelay.prototype.call = async request => {
               if (request.op === 'meeting') return '/tmp/copilot-meeting-ABC123';
               throw new Error('No other Linux helpers');
+            };
+          },
+          beforeNextReviewGitLookup(change) {
+            const lookup = meetingGitRunner;
+            meetingGitRunner = async (...args) => {
+              meetingGitRunner = lookup;
+              await change();
+              return lookup(...args);
             };
           },
           async reviewRules(investigation=false) {
@@ -2458,7 +2498,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             },
           }),
           concurrentReviewerHelpersForTest: () => ({
-            async canStartReview(tag, folder) { return typeof await prepareMcpReview(tag, folder, false) !== 'string'; },
+            async canStartReview(tag, folder, reviewerOverrides) { return typeof await prepareMcpReview(tag, folder, false, reviewerOverrides) !== 'string'; },
             async resolveMcp(desktopTag, folder, purpose) {
               const result = await resolveMcpWorkspaceAndTab(desktopTag, folder, purpose);
               return result.ok
@@ -2480,8 +2520,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
                 return read(...args);
               };
             },
-            startMeeting(meetingId, hostTabId) {
-              return startMeetingReviewers({ meetingId, hostTabId, folder: null, desktopTag: null });
+            startMeeting(meetingId, hostTabId, reviewerOverrides) {
+              return startMeetingReviewers({ reviewerOverrides, meetingId, hostTabId, folder: null, desktopTag: null });
             },
             slotsInUse() {
               return hiddenReviewerSlotsInUse();
@@ -2560,10 +2600,11 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               const brief = await withTempSeatArea(seat, () => writeTempReviewerBrief(group, seat, seat.area, group.round));
               return brief.timeoutMs;
             },
-            startUrlOnlyPrOnHost(hostTabId, profileId, projectPath, prUrl, head, base) {
+            startUrlOnlyPrOnHost(hostTabId, profileId, projectPath, prUrl, head, base, reviewerOverrides) {
               const profile = desktopConfig.profiles.find((p) => p.id === profileId);
               if (!profile) throw new Error('Unknown profile');
               return startTempReviewersFlow({
+                reviewerOverrides,
                 hostTabId,
                 hostSessionId: null,
                 profile,
@@ -2770,6 +2811,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
     // Parts of main.ts live in main-*.ts and import shared state back from './main.js'. Build from the real file and
     // serve the test source for it, so those imports reach this one instance and never a second, untouched main.js.
     const entry = realpathSync.native(mainPath)
+    const storeEntry = realpathSync.native(createRequire(import.meta.url).resolve('electron-store'))
+    const confEntry = createRequire(storeEntry).resolve('conf')
     const bundle = await build({
       entryPoints: [mainPath],
       bundle: true, platform: 'node', format: 'esm', packages: 'external', write: false, metafile: true,
@@ -2779,6 +2822,19 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       plugins: [{ name: 'inert-os-boundaries', setup(builder) {
         // The temporary ESM entry is outside node_modules' search path.
         builder.onResolve({ filter: /^(@xterm\/headless|js-yaml|jsonc-parser)$/ }, args => ({ path: import.meta.resolve(args.path), external: true }))
+        // Bundle the store so its require('electron') cannot install Electron. Keep its own
+        // transitive Conf as an external CommonJS require, which needs a filesystem path.
+        builder.onResolve({ filter: /^electron-store$/ }, () => ({ path: storeEntry }))
+        builder.onResolve({ filter: /^(electron|conf)$/, namespace: 'file' }, args => {
+          if (realpathSync.native(args.importer) !== storeEntry) return
+          if (args.path === 'electron') return { path: 'store-electron', namespace: 'test-boundary' }
+          return { path: confEntry, external: true }
+        })
+        builder.onResolve({ filter: /^(prompt-delay|node:timers\/promises)$/, namespace: 'file' }, args => {
+          if (args.path === 'prompt-delay' || /[\\/]main-git-notes\.js$/.test(args.importer)) {
+            return { path: 'prompt-delay', namespace: 'test-boundary' }
+          }
+        })
         builder.onResolve({ filter: /^(electron|electron-updater|\.\/(switch-destination|agent-cli|codex-side-chat|codex-npm-update|antigravity-fork|antigravity-mcp|pr-workflow-skills|browser-debug|browser-session-root|background-exec-git|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|wsl-process|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
         builder.onLoad({ filter: /.*/, namespace: 'test-boundary' }, (args) => ({ contents: mocks[args.path]!, loader: 'js', resolveDir: dirname(mainPath) }))
         builder.onLoad({ filter: /[\\/]main\.js$/ }, (args) => realpathSync.native(args.path) === entry ? { contents: harnessSource, loader: 'js', resolveDir: dirname(mainPath) } : null)
@@ -2790,6 +2846,15 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
     // The same goes for main-variables.js, which holds the variables themselves.
     const variableCopies = Object.keys(bundle.metafile.inputs).filter((input) => /(^|[\\/])src[\\/]main[\\/]main-variables\.js$/.test(input))
     assert.equal(variableCopies.length, 1, `main-variables.js must be in the lifecycle bundle exactly once, found: ${variableCopies.join(', ') || 'none'}`)
+    const external = Object.values(bundle.metafile.outputs).flatMap(output => output.imports)
+    assert.ok(!external.some(item => item.external && /^(electron|electron-store)(\/|$)/.test(item.path)), 'external Electron import in lifecycle bundle')
+    const notes = Object.entries(bundle.metafile.inputs).find(([name]) => /(^|[\\/])main-git-notes\.js$/.test(name))
+    assert.ok(notes?.[1].imports.some(item => item.path === 'test-boundary:prompt-delay'), 'observe promptRedrawn waits')
+    const stores = Object.entries(bundle.metafile.inputs).filter(([name]) => /(^|[\\/])electron-store[\\/]index\.js$/.test(name))
+    assert.equal(stores.length, 1, 'bundle electron-store once')
+    const imports = stores[0]![1].imports
+    assert.ok(imports.some(item => item.path === 'test-boundary:store-electron'), 'electron-store needs an inert Electron module')
+    assert.ok(imports.some(item => item.external && item.kind === 'require-call' && item.path === confEntry), 'electron-store needs its real Conf dependency')
     lifecycleBundle = bundle.outputFiles[0]!.contents
   }
   return lifecycleBundle

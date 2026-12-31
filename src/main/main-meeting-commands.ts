@@ -317,7 +317,7 @@ async function prepareNativeLocalStart(tabId: string, request: MeetingRequest, s
   session.commitSessionBinding()
   if (!nativeCallerSettled(tabId, session, owner.sessionId)) return refuse(NATIVE_CALLER_UNVERIFIED)
   let folder = resolved.checkoutFolder
-  const issue = await meetingPreflight(resolved.profile, true)
+  const issue = await meetingPreflight(resolved.profile, true, undefined, request.reviewerOverrides)
   if (issue) return refuse(issue)
   const failure = await guestDeps.checkFolder(folder)
   if (failure) return refuse(failure)
@@ -366,7 +366,7 @@ async function runNativeLocalCommand(tabId: string, route: NativeLocalRoute, com
     if (route === 'start') {
       const prepared = await queueMeetingCommand(tabId, () => prepareNativeLocalStart(tabId, request, signal))
       if (!prepared.ok) return prepared.response
-      return await nativeHosts.start(tabId, prepared.owner, prepared.host, { topic: request.topic, text: request.text, localReview: request.localReview }, signal)
+      return await nativeHosts.start(tabId, prepared.owner, prepared.host, { topic: request.topic, text: request.text, localReview: request.localReview, reviewerOverrides: request.reviewerOverrides }, signal)
     }
     const caller = await queueMeetingCommand(tabId, async () => {
       const checked = await nativeLocalCaller(tabId, command, request)
@@ -638,7 +638,7 @@ async function startHostedMeeting(tab: DesktopSessionTab, session: PtySession, r
     const original = session.bindingDiagnostic
     const conversation = session.lastSessionId
     const profileId = host.profile.id
-    const problem = await meetingPreflight(host.profile, false, tabId)
+    const problem = await meetingPreflight(host.profile, false, tabId, request.reviewerOverrides)
     if (problem) return { ok: false, message: problem }
     if (request.changes !== null && (!request.changesRoot || !await isSameFolder(request.changesRoot, (await meetingReviewCommit(host.checkoutFolder)).project))) {
       return { ok: false, message: 'Run -Changes from the host checkout.' }
@@ -669,7 +669,7 @@ async function startHostedMeeting(tab: DesktopSessionTab, session: PtySession, r
     : `${tell}, then end your turn; the replies arrive as your next message.`
   if (request.reviewers === true) {
     // Hold the first round from the moment the meeting exists.
-    const reviewers = await startMeetingReviewers({ meetingId: meeting.id, desktopTag: null, folder: null, hostTabId: tabId }).catch((error) => `Hidden reviewers could not be started: ${error instanceof Error ? error.message : String(error)}`)
+    const reviewers = await startMeetingReviewers({ meetingId: meeting.id, desktopTag: null, folder: null, hostTabId: tabId, reviewerOverrides: request.reviewerOverrides }).catch((error) => `Hidden reviewers could not be started: ${error instanceof Error ? error.message : String(error)}`)
     return { ok: true, message: `Meeting ${meeting.id} is open. ${reviewers} ${nextStep('Tell the person the meeting id')}` }
   }
   const meetingName = meeting.coWork ? 'Co-work meeting' : 'Meeting'
@@ -1138,11 +1138,11 @@ export function completeMeetingTurn(tabId: string, delivery: MeetingDelivery, re
 }
 
 /** The session went idle: a prompt the desktop typed (if that is what it answered) is done. */
-export function onMeetingIdle(tabId: string): void {
+export function onMeetingIdle(tabId: string): CompletedTurn | null {
   const turn = meetingReaders.get(tabId)?.finish() ?? null
   settleDesktopSend(tabId, turn, managedTabs.get(tabId)?.session.sessionBindingPending === true)
   if (turn && !turn.desktop && !turn.failure && turn.reply.trim()) { sessionAnswers.set(tabId, { text: turn.reply, at: Date.now() }); broadcastState() }
-  if (managedTabs.get(tabId)?.session.sessionBindingPending) return
+  if (managedTabs.get(tabId)?.session.sessionBindingPending) return turn
   const delivery = meetingOutbox.turnEnded(tabId)
   // A closed meeting is never asked again: its agreed close's turn, however it ended, was the follow-up's only chance.
   followUpConfirmations.wakeEnded(tabId, delivery)
@@ -1161,6 +1161,7 @@ export function onMeetingIdle(tabId: string): void {
   const takenOver = meetingTurnsTakenOver.get(tabId)
   if (takenOver) { meetingTurnsTakenOver.delete(tabId); meetingHub.askAgain(tabId, takenOver) }
   scheduleMeetingPump(0)
+  return turn
 }
 
 export function forgetMeetingSession(tabId: string): void {

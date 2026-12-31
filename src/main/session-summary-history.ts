@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setImmediate } from 'node:timers/promises'
 import { antigravityDataRoot, claudeSelectionIn, codexSessionRollouts } from './agent-cli.js'
+import { typedSkill } from './conversation-claude.js'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
 import { normalizeSessionSummary } from './desktop-session-catalog.js'
 import { MEETING_MARKER_PREFIX } from './meeting-messages.js'
@@ -11,7 +12,7 @@ import { antigravitySteps, transcriptPath } from './session-transcript.js'
 import { visitSessionHistoryLines } from './session-history.js'
 import { SWITCH_CONTEXT_PREFIX, TRANSFER_END, TRANSFER_GAP, transferPreamble } from './session-transfer-format.js'
 import { messageOf, nestedCopilotRecord } from './session-transfer.js'
-import { localSessionTitle, withoutTitleGreeting } from './session-title.js'
+import { localSessionTitle, requestTitle, type TitleSource, withoutTitleGreeting } from './session-title.js'
 import { clearlyStrongerGoal, TitleCandidates } from './session-title-ranker.js'
 import { MAX_SESSION_SUMMARY } from './session-name.js'
 import type { CloseSummaryResult } from './session-close-summary.js'
@@ -40,7 +41,7 @@ interface SummaryContext {
   messages: Message[]
   local: LocalSummaryText
 }
-interface LocalSummaryText { request?: string; reply?: string; candidates?: string[] }
+interface LocalSummaryText extends TitleSource { reply?: string }
 export const row = (value: unknown): Row => value && typeof value === 'object' && !Array.isArray(value) ? value as Row : {}
 
 export function parse(text: string): Row {
@@ -168,6 +169,14 @@ function injectedCopilotPrompt(data: Row): boolean {
   return Boolean(data.isAutopilotContinuation || data.source)
 }
 
+/** messageOf drops a typed skill together with local commands such as /model. For a title its arguments are the request. */
+function claudeTitleMessage(event: Row, id: string): Message & { skill?: true } | null {
+  const message = messageOf('claude', event, id)
+  if (message || event.sessionId !== id) return message
+  const skill = typedSkill(event)
+  return skill && { role: 'user', text: skill.args.trim(), skill: true }
+}
+
 function titleSelection(choices: TitleCandidates): LocalSummaryText {
   const request = choices.request
   return request ? { request, candidates: choices.shortlist() } : {}
@@ -242,9 +251,17 @@ export function extractCloseSummaryContext(cli: ModelSummaryCli, head: string, t
       }
     } else if (forTitle) {
       // Claude also writes command output and compaction summaries as user records.
-      const message = messageOf(cli, event, sessionId)
+      const message = claudeTitleMessage(event, sessionId)
       if (message) add(message.role, message.text)
     } else {
+      // The offline text takes only what the person asked and what Claude answered: no command records, compaction
+      // summaries, or replies Claude Code wrote itself, such as an API error. The model input below stays as it was.
+      const spoken = claudeTitleMessage(event, sessionId)
+      if (spoken && !(spoken.role === 'assistant' && (row(event.message).model === '<synthetic>' || event.isApiErrorMessage))) {
+        const excerpt = localExcerpt(spoken.text)
+        if (spoken.role === 'user') local.request ||= excerpt
+        else if (excerpt) local.reply = excerpt
+      }
       if (event.isSidechain || event.isMeta || event.sessionId !== sessionId) continue
       const message = row(event.message)
       if (event.type === 'user' && message.role === 'user') add('user', messageText(message.content))
@@ -587,41 +604,64 @@ async function readCopilotTitle(path: string, id: string, signal: AbortSignal) {
 /** Claude appends siblings after a rewind. Only the final leaf determines
  * which user excerpts can compete for the title. */
 async function readClaudeTitle(path: string, id: string, env: NodeJS.ProcessEnv, signal: AbortSignal) {
-  interface Turn { offset: number; parent: Turn | undefined; goal: string | undefined }
+  interface Turn { offset: number; parent: Turn | undefined; goal: string | undefined; task: boolean }
   const nodes = new Map<string, Turn>()
   const chronological = new TitleCandidates()
+  const saved: Pick<TitleSource, 'customTitle' | 'aiTitle'> = {}
+  let madeUp: { title: string; offset: number } | undefined
+  let firstPrompt: number | undefined
+  let firstTask: number | undefined
   let tip = ''
   let linked = false
   const { recent, size } = await visitTitleHistory(path, signal, (line, offset) => {
     const event = parse(line)
     if (event.sessionId !== id || event.isSidechain) return
+    // These records have no uuid. A later one replaces the earlier name even if it was cleared or can't be shown.
+    if (!event.agentId && !event.parentToolCallId) {
+      if (event.type === 'custom-title') saved.customTitle = typeof event.customTitle === 'string' ? event.customTitle : ''
+      if (event.type === 'ai-title') {
+        const title = typeof event.aiTitle === 'string' ? event.aiTitle : ''
+        // Claude writes the same title again as the chat goes on. Keep the place where it first appeared.
+        if (title !== madeUp?.title) madeUp = { title, offset }
+      }
+    }
     if ('parentUuid' in event || 'logicalParentUuid' in event) linked = true
-    const message = messageOf('claude', event, id)
+    const message = claudeTitleMessage(event, id)
     const boundary = event.subtype === 'compact_boundary'
     const parentId = event.parentUuid ?? (boundary ? event.logicalParentUuid : null)
     const parent = typeof parentId === 'string' ? nodes.get(parentId) : undefined
     const goal = message?.role === 'user' ? titleExcerpt(message.text) : undefined
     if (!linked && goal) chronological.add(goal)
+    if (message?.role === 'user') firstPrompt ??= offset
+    // A typed skill is a task even if its arguments hold no words for a name, such as a URL.
+    const task = !!message?.skill || !!(goal && requestTitle({ request: goal }))
+    if (!linked && task) firstTask ??= offset
     if (typeof event.uuid !== 'string') return
-    nodes.set(event.uuid, { offset, parent, goal })
+    nodes.set(event.uuid, { offset, parent, goal, task })
     if (message || event.isCompactSummary || boundary) tip = event.uuid
   })
   // Older logs without parent metadata are chronological.
   const leaf = nodes.get(tip)
   const active = new Set<number>()
   const requests: string[] = []
+  if (linked) firstTask = undefined
   for (let node = leaf; node; node = node.parent) {
     active.add(node.offset)
     if (node.goal) requests.push(node.goal)
+    if (node.task) firstTask = node.offset
   }
+  // A title made up for a greeting, or for a request that was rewound, doesn't describe the task that followed.
+  // Claude names the first prompt while saving it, so that title can land just before the prompt itself.
+  if (madeUp && firstTask !== undefined && firstPrompt !== undefined
+    && (firstTask < madeUp.offset || (firstTask === firstPrompt && madeUp.offset < firstPrompt))) saved.aiTitle = madeUp.title
   const lines: string[] = []
   for (const [offset, line] of recent) {
     // A trailing /model command invalidates the model until another reply.
-    if (!linked || active.has(offset) || (leaf && offset > leaf.offset && !messageOf('claude', parse(line), id))) lines.push(line)
+    if (!linked || active.has(offset) || (leaf && offset > leaf.offset && !claudeTitleMessage(parse(line), id))) lines.push(line)
   }
   const tail = lines.join('\n')
   const context = extractCloseSummaryContext('claude', '', tail, id, true)!
-  context.local = linked ? await rankActiveTurns(requests.reverse(), signal) : titleSelection(chronological)
+  context.local = { ...linked ? await rankActiveTurns(requests.reverse(), signal) : titleSelection(chronological), ...saved }
   // A standalone /model change has no parent link. Check the chronological
   // selection too, without including any discarded messages in the prompt.
   const selected = (log: string) => modelId(claudeSelectionIn(log, size <= MAX_LOG_TAIL, id, env).selection.askedModel)
@@ -636,7 +676,7 @@ export async function readModelContext(cli: ModelSummaryCli, sessionId: string, 
   if (!log) return null
   const context = extractCloseSummaryContext(cli, log.head, log.tail, sessionId)
   if (!context) return null
-  if (cli === 'copilot' && log.truncated) {
+  if (log.truncated) {
     const headEnd = log.head.lastIndexOf('\n')
     const complete = headEnd >= 0 ? log.head.slice(0, headEnd) : ''
     const request = complete ? extractCloseSummaryContext(cli, log.head, complete, sessionId)?.local.request : undefined

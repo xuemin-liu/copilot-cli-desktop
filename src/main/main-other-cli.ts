@@ -9,6 +9,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { requireEnabledCli } from './main-cli-policy.js'
 import {
   randomBytes,
   randomUUID,
@@ -404,6 +405,7 @@ export async function forkOtherCliSideChat(parent: DesktopSessionTab, cli: SideC
   const config = otherCliModelSelection(parent.otherCliConfig)
   const launchArgs = await otherCliSideChatArgs(cli, resolution, config, cwd)
   if (shuttingDown()) throw new Error('The app is shutting down or updating')
+  requireEnabledCli(cli)
   assertSideChatParent(parent.id)
   const protectFork = switchRecipients.has(parent.id) || isProtectedSession(source)
   if (protectFork) assertProtectionWritable()

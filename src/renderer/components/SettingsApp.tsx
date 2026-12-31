@@ -1,3 +1,4 @@
+import { DisabledClis, useDisabledClis } from '../disabled-clis.js'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { JSX } from 'react'
 import { workspaceLabel, wslKey, type WslLocation } from '../../main/wsl-location.js'
@@ -188,6 +189,8 @@ function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, minEntri
   explicit?: boolean
   onChange: (entries: ReviewerEntry[]) => void
 }): JSX.Element {
+  const blocked = useDisabledClis()
+  const first = (explicit ? TIERED_REVIEW_CLIS : SUPPORTED_REVIEWER_CLIS).find(cli => !blocked.includes(cli))
   const update = (entry: ReviewerEntry): void => onChange(entries.map((other) => other.id === entry.id ? entry : other))
   // Moving keeps each reviewer as it is (its id, model and effort); only the order changes.
   const move = (index: number, by: -1 | 1): void => {
@@ -208,7 +211,7 @@ function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, minEntri
               <label>
                 CLI
                 <select value={cli} onChange={(event) => update({ id, cli: event.target.value as ReviewerCli })}>
-                  {SUPPORTED_REVIEWER_CLIS.filter(option => !explicit || TIERED_REVIEW_CLIS.some(provider => provider === option) || option === cli).map((option) => <option key={option} value={option}>{sessionCliLabel(option)}</option>)}
+                  {SUPPORTED_REVIEWER_CLIS.filter(option => !explicit || TIERED_REVIEW_CLIS.some(provider => provider === option) || option === cli).map((option) => <option key={option} value={option} disabled={blocked.includes(option)}>{sessionCliLabel(option)}{blocked.includes(option) ? ' (disabled)' : ''}</option>)}
                 </select>
               </label>
               <ModelFields
@@ -224,6 +227,9 @@ function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, minEntri
                   id, cli, ...(nextModel ? { model: nextModel } : {}), ...(effort ? { reasoningEffort: effort } : {}),
                 })}
               />
+              {blocked.includes(cli) && <p className="settings-grid-wide reviewer-settings-error" role="status">
+                Blocked. Enable {sessionCliLabel(cli)} in Enabled CLIs or choose a different CLI.
+              </p>}
               {effortError && <p className="settings-grid-wide reviewer-settings-error" role="alert">{effortError}</p>}
               <div className="reviewer-settings-remove">
                 {!checker && <><button type="button" disabled={index === 0} aria-label={`Move reviewer ${index + 1} up`} onClick={() => move(index, -1)}>Move up</button>
@@ -235,9 +241,10 @@ function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, minEntri
         )
       })}
     </ul>
-    <button type="button" disabled={disabled || entries.length >= maxEntries} onClick={() => onChange([
-      ...entries, { id: crypto.randomUUID(), cli: explicit ? 'codex' : 'copilot' },
+    <button type="button" disabled={disabled || !first || entries.length >= maxEntries} onClick={() => first && onChange([
+      ...entries, { id: crypto.randomUUID(), cli: first },
     ])}>{checker ? 'Assign checker' : 'Add reviewer'}</button>
+    {!first && <p className="settings-disclaimer">Enable a supported CLI in Enabled CLIs first.</p>}
   </>
 }
 
@@ -1399,6 +1406,7 @@ export function SettingsApp(): JSX.Element | null {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [loadAttempt, setLoadAttempt] = useState(0)
   const [reviewerDraft, setReviewerDraft] = useState<ReviewerEntry[] | null>(null)
+  const [savingClis, setSavingClis] = useState(false)
   const [savingReviewers, setSavingReviewers] = useState(false)
   const [modelCatalogs, setModelCatalogs] = useState<ModelCatalogs>({})
   const [catalogRefresh, setCatalogRefresh] = useState(0)
@@ -1632,6 +1640,7 @@ export function SettingsApp(): JSX.Element | null {
   }
 
   return (
+    <DisabledClis.Provider value={snapshot.disabledClis}>
     <div className="settings-app" ref={scrollRef}>
       <header className="settings-search-bar">
         <input
@@ -1743,7 +1752,7 @@ export function SettingsApp(): JSX.Element | null {
             <option value="conversation">Conversation Only</option>
           </select>
         </label>
-        <p className="settings-disclaimer">Conversation Only shows your prompts and confirmed final answers above the CLI input. Full Terminal appears for interactions or when the conversation is unavailable. Use the session toolbar to override this setting for one tab.</p>
+        <p className="settings-disclaimer">Conversation Only shows your prompts and the assistant’s replies above the CLI input. Full Terminal appears for interactions or when the conversation is unavailable. Use the session toolbar to override this setting for one tab.</p>
         <label className="settings-row settings-row-number">
           Most session tabs open at once
           <input
@@ -2355,6 +2364,26 @@ export function SettingsApp(): JSX.Element | null {
       </section>
 
       <section>
+        <h2>Enabled CLIs</h2>
+        <div className="settings-card">
+          <p className="settings-disclaimer">Choose which CLIs can start sessions and reviews across all workspaces.
+            Running sessions continue. A disabled reviewer blocks the review until you enable it or change the reviewer list.</p>
+          {SESSION_CLIS.map(cli => <label className="settings-row" key={cli}>
+            <input type="checkbox" disabled={savingClis} checked={!snapshot.disabledClis.includes(cli)}
+              onChange={event => {
+                const disabledClis = event.target.checked
+                  ? snapshot.disabledClis.filter(item => item !== cli)
+                  : [...snapshot.disabledClis, cli]
+                setSavingClis(true)
+                void save(window.copilotDesktopSettings.updatePreferences({ disabledClis }), 'Enabled CLIs saved.')
+                  .finally(() => setSavingClis(false))
+              }} />
+            {sessionCliLabel(cli)}
+          </label>)}
+        </div>
+      </section>
+
+      <section>
         <h2>CLI updates</h2>
         <div className="settings-card">
           <label className="settings-row">
@@ -2539,5 +2568,6 @@ export function SettingsApp(): JSX.Element | null {
         It is not affiliated with, endorsed by, or supported by GitHub or Microsoft.
       </p>
     </div>
+    </DisabledClis.Provider>
   )
 }

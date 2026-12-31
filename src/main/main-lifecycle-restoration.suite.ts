@@ -459,12 +459,29 @@ test('a restored tab whose pane measured itself before its process existed start
 test('unloading a session stops its process and keeps its tab until Resume, which resumes the same conversation', async () => fixture(async (harness, directory) => {
   const { profile } = configure(harness, directory)
   profile.defaultResumeMode = 'new'
+  harness.createTestWindow()
   const opened = await harness.createMain()
   const tabId = opened.activeTabId!
   const sessionId = opened.tabs[0]!.lastSessionId!
   await mkdir(join(directory, 'session-state', sessionId), { recursive: true })
   await writeFile(join(directory, 'session-state', sessionId, 'events.jsonl'), '{"type":"session.start"}\n')
+  const messages = harness.windowFor().messages
+  const output = () => messages.filter(m => m.channel === 'desktop:tab-output' && m.payload.tabId === tabId).map(m => m.payload)
+  const first = harness.spawns[0]!
+  first.emitData('last visible prompt')
+  const before = output().at(-1)
+  assert.equal(before.data, 'last visible prompt')
+  harness.blockSessionStop(tabId, Promise.resolve(), () => first.emitData('during stop'))
+  first.onKill = () => {
+    first.emitData('\x1b[?1049l')
+    first.emitData('resume instructions')
+  }
   const unloaded = await harness.request('desktop:unload-tab', tabId)
+  assert.ok((await harness.readSessionLog(tabId)).includes('during stop\x1b[?1049lresume instructions'))
+  const snapshot = await harness.request<{ sequence: number }>('desktop:get-tab-snapshot', tabId)
+  assert.equal(snapshot.sequence, before.sequence + 3, 'even hidden chunks advance the sequence')
+  assert.equal(output().at(-1), before, 'shutdown must not clear the last visible screen')
+  assert.ok(messages.some(m => m.channel === 'desktop:tab-exit' && m.payload.tabId === tabId))
   const tab = unloaded.tabs.find((candidate) => candidate.id === tabId)!
   assert.equal(tab.status, 'dormant')
   assert.equal(tab.processId, null)
@@ -485,9 +502,14 @@ test('unloading a session stops its process and keeps its tab until Resume, whic
   const after = resumed.tabs.find((candidate) => candidate.id === tabId)!
   assert.equal(after.status, 'running')
   assert.ok(harness.spawns[2]!.args.includes(`--resume=${sessionId}`), harness.spawns[2]!.args.join(' '))
+  harness.spawns[2]!.emitData('resumed prompt')
+  assert.equal(output().at(-1).data, 'resumed prompt')
+  assert.ok(output().at(-1).sequence > snapshot.sequence)
+  harness.spawns[2]!.onKill = () => harness.spawns[1]!.emitData('other live session')
   // Unloaded twice in a row: the second one has nothing left to stop.
   await harness.request('desktop:unload-tab', tabId)
   await harness.request('desktop:unload-tab', tabId)
+  assert.ok(messages.some(m => m.channel === 'desktop:tab-output' && m.payload.data === 'other live session'))
   assert.equal(harness.spawns[2]!.stopped, true)
   assert.equal(harness.spawns.length, 3)
 }))

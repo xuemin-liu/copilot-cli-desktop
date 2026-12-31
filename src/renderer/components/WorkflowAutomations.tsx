@@ -1,3 +1,4 @@
+import { useDisabledClis } from '../disabled-clis.js'
 import { checkoutMessage } from '../../main/checkout-failure.js'
 import {useEffect,useReducer,useState,type JSX} from 'react'
 import {deliveryEfforts, deliverySettings, type CliRun, type IssueDelivery, type PullReview} from '../../main/automation-delivery.js'
@@ -61,6 +62,7 @@ interface CliFieldsProps<T extends PullReview> {
   choice:T;profile:WorkspaceProfile|undefined;models:CliModelOption[];available:SessionCliChoice[];onChange:(choice:T)=>void
 }
 function CliFields<T extends PullReview>({choice,profile,models,available,onChange}:CliFieldsProps<T>):JSX.Element {
+  const blocked = useDisabledClis()
   const {cli}=choice
   return <>
     <label>CLI<select value={cli} onChange={e=>{
@@ -68,8 +70,9 @@ function CliFields<T extends PullReview>({choice,profile,models,available,onChan
       if(next)onChange({...choice,cli:next,model:'',reasoningEffort:''})
     }}>
       {CLI_CHOICES.map(one=>{
+        const disabled=one!==AUTO_CLI && blocked.includes(one)
         const unavailable=available.find(c=>c.cli===one)?.error
-        return <option key={one} value={one} disabled={!!unavailable}>{cliChoiceLabel(one)}{unavailable?' (unavailable)':''}</option>
+        return <option key={one} value={one} disabled={disabled || !!unavailable}>{cliChoiceLabel(one)}{disabled?' (disabled)':unavailable?' (unavailable)':''}</option>
       })}
     </select></label>
     {cli===AUTO_CLI

@@ -10,6 +10,7 @@ import { killWindowsProcessTree, taskkill } from '../process-tree.js'
 import { windowsSystemExecutable } from '../resolve-copilot.js'
 import { hasWindowsPtys, stopWindowsPtys } from '../windows-pty.js'
 import { hasConsoleClient, windowsProcessInventory } from '../windows-process-watchdog.js'
+import { confirmShell, type ShellCase, StartupCheckError } from './windows-pty-startup.js'
 import { ConsoleCheckError, observeConsole } from './windows-pty-console.js'
 import { checkFallbackTarget, FallbackCheckError, spawnFallbackTarget } from './windows-pty-fallback.js'
 
@@ -32,19 +33,21 @@ async function until(check: () => boolean, what: string | (() => string)): Promi
 }
 const options = { cwd: root, cols: 120, rows: 24, env: process.env }
 const cmd = windowsSystemExecutable('cmd.exe')
-async function startShell() {
+async function startShell(mode: ShellCase) {
   const pty = await spawnNodePty(cmd, ['/d', '/q'], options)
   let output = ''
   pty.onData(data => { output += data })
-  const done = new Promise<number>(resolve => pty.onExit(event => resolve(event.exitCode)))
+  let exited = false
+  const done = new Promise<number>(resolve => pty.onExit(event => { exited = true; resolve(event.exitCode) }))
   pty.resize(112, 30)
-  pty.write('echo hello-pty\r')
-  await until(() => output.includes('hello-pty'), 'missing shell output')
-  return { pty, done, output: () => output }
+  const launchGui = await confirmShell(mode, {
+    write: command => pty.write(command), output: () => output, alive: () => alive(pty.pid!), exited: () => exited,
+  })
+  return { pty, done, output: () => output, launchGui }
 }
 
-async function shell() {
-  const started = await startShell()
+async function shell(mode: ShellCase) {
+  const started = await startShell(mode)
   const helper = [...windowsProcessInventory()].find(([, children]) => children.some(child => child.pid === started.pty.pid))![0]
   assert.notEqual(helper, process.pid)
   return { ...started, helper }
@@ -52,7 +55,7 @@ async function shell() {
 
 async function check(): Promise<void> {
   if (process.argv[3] === 'crash') {
-    const { helper, pty } = await shell()
+    const { helper, pty } = await shell('crash')
     report({ helper, pid: pty.pid })
     return
   }
@@ -65,20 +68,20 @@ async function check(): Promise<void> {
     confirmGone: pid => until(() => !alive(pid), 'fallback left a child running without koffi'),
   })
   await assert.rejects(spawnNodePty(join(root, 'missing.exe'), [], options))
-  const plain = await startShell()
+  const plain = await startShell('plain')
   const children = observeConsole(process.pid, plain.pty.pid!, windowsProcessInventory, hasConsoleClient)
-  plain.pty.write('echo last-marker & exit 37\r')
+  plain.pty.write('echo last-^marker & exit 37\r')
   assert.equal(await plain.done, 37)
-  assert.match(plain.output(), /last-marker/)
+  if (!plain.output().includes('last-marker')) throw new StartupCheckError('Missing final shell reply (mode=plain)')
   assert.ok(!hasWindowsPtys())
   await until(children.gone, children.failure)
 
-  const lost = await shell()
+  const lost = await shell('lost')
   process.kill(lost.helper)
   assert.equal(await lost.done, 1)
   assert.ok(!alive(lost.pty.pid!))
 
-  const survivor = await shell()
+  const survivor = await shell('survivor')
   survivor.pty.write('start "" /b "' + node + '" -e "console.log(\'client-\'+process.pid+\'!\');setTimeout(()=>{},7000)"\r')
   const ready = /client-(\d+)!/
   await until(() => ready.test(survivor.output()), 'no attached client')
@@ -116,25 +119,26 @@ async function check(): Promise<void> {
   assert.ok(!alive(flood.pid!))
 
   await stopBackgroundExec()
-  const fallback = await shell()
+  const fallback = await shell('fallback')
   assert.ok(await taskkill(fallback.pty.pid!))
   await fallback.done
   assert.ok(!alive(fallback.pty.pid!))
 
-  for (const mode of ['tree', 'console']) {
-    const { pty, done } = await shell()
+  for (const mode of ['tree', 'console'] as const) {
+    const { pty, done, launchGui } = await shell(mode)
     const path = join(root, mode + '.js')
     writeFileSync(path, `
       var fs = new ActiveXObject('Scripting.FileSystemObject');
       var dir = fs.GetParentFolderName(WScript.ScriptFullName);
       fs.CreateTextFile(fs.BuildPath(dir, '${mode}-ready')).Close();
-      while (!fs.FileExists(fs.BuildPath(dir, 'check'))) WScript.Sleep(50);
+      while (fs.FolderExists(dir) && !fs.FileExists(fs.BuildPath(dir, 'check'))) WScript.Sleep(50);
+      if (!fs.FolderExists(dir)) WScript.Quit(0);
       fs.CreateTextFile(fs.BuildPath(dir, '${mode}-done')).Close();
       fs.MoveFile(fs.BuildPath(dir, '${mode}-done'), fs.BuildPath(dir, '${mode}-alive'));
     `)
     // cmd /c is a short-lived intermediary. The independent GUI outlives the session.
-    pty.write('cmd /d /c start "" "' + windowsSystemExecutable('wscript.exe') + '" //B //T:90 "' + path + '"\r')
-    await until(() => existsSync(join(root, mode + '-ready')), 'GUI app did not start')
+    await launchGui('cmd /d /c start "" "' + windowsSystemExecutable('wscript.exe') + '" //B //T:90 "' + path + '"',
+      () => existsSync(join(root, mode + '-ready')))
     if (mode === 'tree') await pty.stopTree!()
     else { pty.kill(); pty.dispose!() }
     await done
@@ -148,6 +152,7 @@ async function check(): Promise<void> {
 app.setPath('userData', join(root, 'data'))
 app.disableHardwareAcceleration()
 void app.whenReady().then(check).catch(error => {
-  report({ error: error instanceof FallbackCheckError || error instanceof ConsoleCheckError ? error.message : String(error.stack) })
+  const diagnostic = error instanceof FallbackCheckError || error instanceof ConsoleCheckError || error instanceof StartupCheckError
+  report({ error: diagnostic ? error.message : String(error.stack) })
   app.exit(1)
 })

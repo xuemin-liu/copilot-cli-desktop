@@ -18,6 +18,7 @@ if (!process.versions.electron) {
     import { createRoot } from 'react-dom/client';
     import { useState } from 'react';
     import { Sidebar } from './src/renderer/components/Sidebar';
+    import { ManualReviewProvider } from './src/renderer/components/ManualReview';
     import './src/renderer/styles.css';
     const profiles = Array.from({length: 25}, (_, index) => ({
       id: 'project-' + index, name: 'Project ' + index, path: 'D:/projects/project-' + index, general: index === 0,
@@ -27,6 +28,7 @@ if (!process.versions.electron) {
     window.fixture = { calls: [], openChanges: [], errors: [], views: [] };
     // Stands in for the preload bridge: the View menu's sidebar choices arrive and are reported here.
     window.copilotDesktop = {
+      startPrReview: async (...args) => { window.fixture.calls.push({ kind: 'review', args }); },
       enrollFollowup:(taskId,url,reviewers,checks,complete)=>{window.fixture.calls.push({kind:'followup',taskId,url,reviewers,checks,complete});return Promise.resolve();},
       openSessionHistory: id => {window.fixture.calls.push('history:'+id);return window.fixture.failHistory?Promise.reject(new Error('Unavailable')):Promise.resolve();},
       createTask:(tabId,title,replace)=>{window.fixture.calls.push({kind:'createTask',tabId,title,replace});return Promise.resolve();},
@@ -66,7 +68,7 @@ if (!process.versions.electron) {
       const [automation,setAutomation]=useState({rules:[],previews:[]});window.setAutomation=setAutomation;
       const [pausedProjects,setPausedProjects]=useState([]);window.setPausedProjects=setPausedProjects;
       window.setCollapsed = setCollapsed;
-      return <>
+      return <ManualReviewProvider desktop={{ profiles: profileList }} onError={message => window.fixture.errors.push(message)}>
         <Sidebar profiles={profileList} tabs={attentionTabs} workflowTasks={tasks} workflowFollowupDefaults={defaults} workflowAutomation={automation} workflowPausedProjects={pausedProjects} activeProfileId="project-1" activeTabId={activeTabId}
           meetings={[{id:'ABCD', hostTabId:'codex-meeting', stage:'reviewing', participants:[], waitingFor:[], round:12}]}
           installedOtherCliVersions={{codex:'1.2.0'}}
@@ -82,7 +84,7 @@ if (!process.versions.electron) {
           onCreateTabWithAttachments={() => window.fixture.calls.push('attachments')} onResumePicker={() => window.fixture.calls.push('resume')}
           onFanOut={() => window.fixture.calls.push('fan-out')} onConnectRemote={() => window.fixture.calls.push('remote')} onOpenSettings={noop} />
         <button id="outside" style={{position:'fixed',left:500,top:20}}>Outside</button>
-      </>;
+      </ManualReviewProvider>;
     }
     createRoot(document.getElementById('root')).render(<Fixture />);
   `, resolveDir: process.cwd(), loader: 'tsx' }, bundle: true, platform: 'browser', jsx: 'automatic',
@@ -667,6 +669,23 @@ if (!process.versions.electron) {
         'the PR review checkbox aligns with the first line of the wrapping consent text')
       await ui(`document.querySelector('.sidebar').style.width = '280px'`)
       checks.push('PR review consent aligns at narrow sidebar width')
+      const review = '.workflow-review-start'
+      await ui(`document.querySelector('${review} input[type=url]').focus()`)
+      await window.webContents.insertText('https://github.com/owner/repo/pull/8')
+      await ui(`document.querySelector('${review} input[type=checkbox]').click()`)
+      await until(`!document.querySelector('${review} button[type=submit]').disabled`, 'review consent enables submit')
+      await ui(`(() => {
+        const project = document.querySelector('${review} select')
+        project.value = 'project-2'
+        project.dispatchEvent(new Event('change', { bubbles: true }))
+      })()`)
+      await until(`document.querySelector('${review} button[type=submit]').disabled`, 'changing project clears review consent')
+      await ui(`document.querySelector('${review} input[type=checkbox]').click()`)
+      await ui(`document.querySelector('${review} button[type=submit]').click()`)
+      await until("window.fixture.calls.at(-1)?.kind === 'review'", 'Tasks starts a manual review')
+      assert.deepEqual(await ui('window.fixture.calls.at(-1).args'), ['https://github.com/owner/repo/pull/8', true, 'project-2', 'existing'])
+      await until(`!document.querySelector('${review} input[type=url]').value`, 'successful manual review clears the URL')
+      checks.push('Tasks manual review honors workspace changes and fresh consent')
       await click('.needs-you[aria-label="Needs you"] li:nth-child(2) button')
       await until(`window.fixture.calls.at(-1)==='history:history-a'`,'closed task navigates through History')
       await ui('window.fixture.failHistory=true')

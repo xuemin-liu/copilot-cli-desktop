@@ -8,6 +8,7 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { requireEnabledCli } from './main-cli-policy.js'
 import {
   type ReviewerArea,
   type ReviewerPolicy,
@@ -164,11 +165,11 @@ export async function wslWorktreeSession(source: WorkspaceProfile, title: string
   options(worktree: SessionWorktreeInfo): SessionTabOptions
   onCreated?(tabId: string, session: PtySession): void
 }): Promise<DesktopState> {
-  starter.check()
   const target = source.wsl
   if (!target) throw new Error('Choose a WSL workspace.')
   /** The project as it is now: its settings may be edited while Linux works. */
   const ready = (): WorkspaceProfile => {
+    starter.check()
     if (shuttingDown()) throw new Error('The app is shutting down or updating.')
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
     const current = desktopConfig.profiles.find((profile) => profile.id === source.id)
@@ -184,9 +185,7 @@ export async function wslWorktreeSession(source: WorkspaceProfile, title: string
   pendingSessionCreations++
   try {
     const launch = async (path: string, owner?: string): Promise<DesktopState> => {
-      starter.check()
       const worktree = await confirmWslWorktree(ready(), path)
-      starter.check()
       const project = ready()
       if (!worktree) throw new Error(NOT_A_PROJECT_WORKTREE)
       return createSessionTab(project, 'new', null, [], null, title, {
@@ -199,7 +198,7 @@ export async function wslWorktreeSession(source: WorkspaceProfile, title: string
     }
     const name = where.name ?? worktreeNameFor(title ?? source.name)
     return await linuxWorktrees.create(source.id, target, name, where.start, desktopConfig.worktreeTimeoutMinutes,
-      where.purpose, () => { ready(); starter.check() }, launch, starter.made, starter.ruleCheckout)
+      where.purpose, () => { ready() }, launch, starter.made, starter.ruleCheckout)
   } finally {
     pendingSessionCreations--
     release()
@@ -210,7 +209,9 @@ export async function wslWorktreeSession(source: WorkspaceProfile, title: string
 export async function startWslTab(profile: WorkspaceProfile, request: WslSession, privateOverrides: boolean, expectedActiveProfileId?: string | null,
   worktree?: SessionWorktreeInfo, checkSwitch?: (cwd: string) => Promise<void>,
   onCreated?: ((tabId: string, session: PtySession) => void) | null, files?: WslLaunchFiles, rule?: RuleLaunch,
-  side?: WslSideStart, owner?: string, checkTransfer?: (cwd: string) => Promise<void>, remoteId?: string | null): Promise<DesktopState> {
+  side?: WslSideStart, owner?: string, checkTransfer?: (cwd: string) => Promise<void>, remoteId?: string | null,
+  nameFromHistory = false): Promise<DesktopState> {
+  requireEnabledCli(request.cli)
   const target = profile.wsl
   if (!target) throw new Error('Choose a WSL workspace.')
   if (!!side !== !!request.side || (side && (remoteId || checkTransfer))) throw new Error('A side chat needs its restrictions.')
@@ -271,14 +272,14 @@ export async function startWslTab(profile: WorkspaceProfile, request: WslSession
   syncTabState()
   broadcastState()
   refreshMenus()
-  wireSessionEvents(id, session)
+  wireSessionEvents(id, session, { nameFromHistory: nameFromHistory && prepared.freshSession && !request.title && !checkTransfer })
   openDocument(id, !rule && !checkTransfer && (!onCreated || !!checkSwitch))
   try {
     await queueTabTransition(id, async () => {
       if (shuttingDown()) throw new Error('The app is shutting down or updating.')
       await files?.check(worktree)
       if (rule && !rule.authorized()) throw new Error('Automatic work was paused')
-      await session.start()
+      await session.start(async () => requireEnabledCli(request.cli))
       if (shuttingDown()) {
         await session.stop()
         throw new Error('The app is shutting down or updating.')
@@ -315,6 +316,8 @@ export async function startSessionTab(
   /** `privateOverrides`: the new-session dialog's choice; absent means the Settings default (or, restored, as saved).
    * `worktreePath`: the existing worktree chosen there, checked against the project's worktrees before anything starts. */
   sideOptions: { scheduledSpawn?: typeof spawnNodePty; sideChat?: true; sideParentTabId?: string; privateOverrides?: boolean; worktreePath?: string; issueDelivery?: true; authorizeAutomatic?:()=>boolean; cli?: OtherCli; carryStandalonePeek?: true
+    /** Only an unnamed New session dialog can request this. Never inferred from a placeholder or restored tab. */
+    nameFromHistory?: boolean
     /** Explicit dialog request only. Other CLIs never inherit Copilot's worktree setting. */
     newWorktree?: true
     /** Copilot's own new worktree, for a rule: the commit it starts from instead of the project's `HEAD`. */
@@ -345,6 +348,7 @@ export async function startSessionTab(
   onCreated: ((tabId: string, session: PtySession) => void) | null = null,
 ): Promise<DesktopState> {
   if (!profile) throw new Error('Select a workspace before starting a session')
+  requireEnabledCli(sideOptions.cli)
   if (!sideOptions.reviewer && !connectSessionId) assertSavedTabCapacity(profile.id)
   if (profile.wsl) {
     const side = sideOptions.wslSide
@@ -367,7 +371,7 @@ export async function startSessionTab(
       ...(sideOptions.checkSwitch ? { imported: true } : {}),
     }, sideOptions.privateOverrides ?? desktopConfig.browserOverrides === 'private', sideOptions.expectedActiveProfileId, sideOptions.wslWorktree,
     sideOptions.checkSwitch, onCreated, sideOptions.wslFiles, sideOptions.ruleLaunch, side, sideOptions.wslWorktreeOwner,
-    sideOptions.checkTransfer, connectSessionId)
+    sideOptions.checkTransfer, connectSessionId, sideOptions.nameFromHistory)
   }
   if (sideOptions.wslSide) throw new Error('Only a WSL side chat starts this way.')
   if (sideOptions.ruleLaunch) throw new Error('Only a WSL session starts this way.')
@@ -404,7 +408,7 @@ export async function startSessionTab(
   // would also replace the model of whichever saved session is picked.
   if (!connectSessionId && (resumeMode === 'continue' || resumeMode === 'picker') && !await anyCopilotSessionStored()) resumeMode = 'new'
   const sessionTitle = titleOverride?.trim().slice(0, 120) || profile.name
-  // Nobody named it: the tab shows the project's name until Copilot names the session from its first prompt.
+  // An unnamed tab follows Copilot's native title even if Desktop supplies a label first.
   const autoTitle = !connectSessionId && !titleOverride?.trim()
   const sessionPermissionPreset = connectSessionId
     ? null
@@ -466,6 +470,7 @@ export async function startSessionTab(
     return snapshot()
   }
   let session: PtySession
+  let nameFromHistory: boolean
   let nextTabs: typeof tabsState
   const before = selectionBeforeLaunch(profile.id)
   try {
@@ -474,7 +479,9 @@ export async function startSessionTab(
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
     assertWorkspaceListed(profile)
     if (!sideOptions.reviewer && !connectSessionId) assertSavedTabCapacity(profile.id)
-    const { args, deterministicSessionId, worktreeName } = finalizeSessionArgs(plan, resumeMode, resumeSessionId, !!sideOptions.checkSwitch, sideOptions.plannedWorktree)
+    const { args, freshSession, deterministicSessionId, worktreeName } = finalizeSessionArgs(plan, resumeMode, resumeSessionId, !!sideOptions.checkSwitch, sideOptions.plannedWorktree)
+    nameFromHistory = !!sideOptions.nameFromHistory && autoTitle && freshSession && !restoreLastSessionId
+      && !sideOptions.scheduledSpawn && !sideOptions.authorizeAutomatic && !sideOptions.issueDelivery && !sideOptions.reviewer && !sideOptions.sideChat
     if (sideOptions.sideChat) args.push('--mode=interactive')
     if (sideOptions.reviewer) args.push(...reviewerLaunchArguments(sideOptions.reviewer.area.home))
 
@@ -537,7 +544,7 @@ export async function startSessionTab(
   openDocument(id, !sideOptions.scheduledSpawn && !sideOptions.authorizeAutomatic && !onCreated)
   if (sideOptions.carryStandalonePeek) carryStandalonePeekToHost(profile.id, id)
   refreshMenus()
-  wireSessionEvents(id, session, resumeMode === 'picker' || resumeMode === 'continue')
+  wireSessionEvents(id, session, { awaitingResumeId: resumeMode === 'picker' || resumeMode === 'continue', nameFromHistory })
 
   await queueTabTransition(id, async () => {
     try {
@@ -545,7 +552,7 @@ export async function startSessionTab(
       if(sideOptions.authorizeAutomatic&&!sideOptions.authorizeAutomatic())throw new Error('Automatic work was paused')
       sessionTools?.bridge.activate()
       if (desktopEnvironment) await desktopControl!.register(id, dirname(desktopEnvironment.COPILOT_DESKTOP_CONTROL_STATE!))
-      await session.start(sideOptions.checkSwitch)
+      await session.start(async cwd => { await sideOptions.checkSwitch?.(cwd); requireEnabledCli() })
       if (shuttingDown()) {
         await session.stop()
         throw new Error('The app is shutting down or updating')
