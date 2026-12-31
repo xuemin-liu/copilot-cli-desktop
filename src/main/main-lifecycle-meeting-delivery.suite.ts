@@ -661,7 +661,17 @@ for (const repair of [false, true]) test('manual host post waits for durable sna
   const started = new Promise<void>(resolve => { snapshotStarted = resolve })
   let rejectSnapshot!: (error: Error) => void
   const deferredSnapshot = new Promise<void>((_resolve, reject) => { rejectSnapshot = reject })
-  h.holdMeetingWrite(path => path.endsWith('meeting.json'), () => deferredSnapshot, snapshotStarted)
+  const isSnapshot = (path: string) => path.endsWith('meeting.json')
+  // Without a repair the disk stays full: closing the sessions writes the snapshot again, and that must fail too.
+  // Otherwise the new round lands, and the app rightly cancels the digest this test restores.
+  const stayFull = async (): Promise<void> => {
+    h.holdMeetingWrite(isSnapshot, stayFull)
+    throw new Error('ENOSPC: snapshot write failed')
+  }
+  h.holdMeetingWrite(isSnapshot, () => {
+    if (!repair) h.holdMeetingWrite(isSnapshot, stayFull)
+    return deferredSnapshot
+  }, snapshotStarted)
 
   const post = h.meetingCommand(hostId, 'propose-close', hostSessionId, 'Four agreed findings')
   await started
@@ -688,11 +698,12 @@ for (const repair of [false, true]) test('manual host post waits for durable sna
   }
   // Verify the restart boundary: shut down the first instance and restore from the on-disk snapshot + SQLite journal.
   const meetingFolder = join(directory, 'meetings', meetingId)
+  const transcript = await readFile(join(meetingFolder, 'transcript.md'), 'utf8')
+  await h.cleanup()
+  // Read after shutdown, so the snapshot and the journal below come from the same moment.
   const saved = JSON.parse(await readFile(join(meetingFolder, 'meeting.json'), 'utf8'))
   assert.equal(saved.stage, 'host', 'on-disk snapshot remains on the old host round')
   assert.equal(saved.round, 1)
-  const transcript = await readFile(join(meetingFolder, 'transcript.md'), 'utf8')
-  await h.cleanup()
 
   const { WorkflowDeliveries } = await import('./workflow-deliveries.js')
   const { journalMeetingDelivery } = await import('./workflow-meeting-journal.js')
