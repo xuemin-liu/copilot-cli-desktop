@@ -17,6 +17,7 @@ import {
   githubPullUrlKey,
   inspectReviewCommitAgentConfigs,
   refreshAgnosticReviewWorktree,
+  reviewTipIn,
   type ReviewerArea,
 } from './pr-review-launch.js'
 import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
@@ -688,6 +689,11 @@ export async function writeTempReviewerBrief(group: TempReviewerGroup, seat: Tem
   const deferral = rememberMinorDeferral(group, round)
   // Keep this round's budget and timer in sync even if Settings changes during launch.
   const timeoutMs = reviewerTimeoutOverrideMs() ?? desktopConfig.prReviewerTimeoutMinutes * 60_000
+  const runner = await meetingGitRunner()
+  if (!runner) throw new Error('Git is not available')
+  // Worked out for each brief: a reused worktree can be at another head or base than when it was made.
+  const tip = await reviewTipIn(runner, resolve(group.projectPath), [], group.head, group.base)
+  assertCurrent()
   await writeFile(briefPath, buildReviewerBrief({
     tag: seat.tag,
     repository: group.repository,
@@ -702,6 +708,7 @@ export async function writeTempReviewerBrief(group: TempReviewerGroup, seat: Tem
     prToolsDir: tools,
     seatStateDir,
     checkoutPath: area.checkout,
+    tip,
     roundHistory: group.roundHistory,
     priorHead: seat.priorHead ?? null,
     forceFullDiff: group.baseMovedInGroup || group.skippedSeatsForHead.has(seat.id),

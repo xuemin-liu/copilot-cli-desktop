@@ -422,6 +422,18 @@ test('parseAnyPullRequestInput, repositoryLabelFromOrigin, and prReviewAndFixReq
   assert.equal(prReviewAndFixRequest('review and fix 2 bugs'), null)
 })
 
+test('the brief names the local commit and the base\'s instruction files only when the worktree has them', () => {
+  const options = { tag: '[Codex CLI]', repository: 'o/r', prLabel: 'PR #1', prNumber: 1, prUrl: 'https://github.com/o/r/pull/1', round: 1, head: HEAD, base: BASE, marker: '🤖 ' }
+  const commit = 'c'.repeat(40)
+  const swapped = buildReviewerBrief({ ...options, tip: { commit, files: ['AGENTS.md'] } })
+  assert.ok(swapped.includes(`verify \`git rev-parse HEAD\` equals \`${commit}\``))
+  assert.ok(swapped.includes('"AGENTS.md"') && swapped.includes(`git show ${HEAD}:<path>`))
+  assert.ok(swapped.includes(`Approved at ${HEAD}`) && !swapped.includes(`Approved at ${commit}`), 'the verdict is about the PR head')
+  const plain = buildReviewerBrief({ ...options, tip: { commit: HEAD, files: [] } })
+  assert.equal(plain, buildReviewerBrief(options))
+  assert.ok(plain.includes(`verify \`git rev-parse HEAD\` equals \`${HEAD}\``))
+})
+
 test('buildReviewerBrief instructs every reviewer CLI to run review-pr directly on the remote PR host and never perform local-only review', () => {
   for (const [cli, tag] of [
     ['copilot', '[Copilot CLI]'],

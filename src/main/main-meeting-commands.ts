@@ -816,7 +816,8 @@ async function runMeetingCommand(tabId: string, command: Exclude<MeetingCommand,
         // The checkout must still be clean and at the head the desktop presented when the review is posted.
         const review = grant ? reviewerTasks.get(grant.taskId) : undefined, runner = await meetingGitRunner()
         if (grant && review && validReviewerTask(grant.taskId, currentTab) && runner) {
-          const checkout = await reviewCheckoutState(runner, review.area).catch(() => null)
+          const { checkedOut: head, checkedOutBase: base } = grant
+          const checkout = head && base ? await reviewCheckoutState(runner, review.area, { head, base }).catch(() => null) : null
           if (!checkout || checkout.head !== grant.checkedOut || !checkout.clean) return { ok: false, message: 'Your checkout has local changes or is not at the head the desktop prepared. Remove the files you added and restore the ones you changed (git show HEAD:<path> > <path>), then review again.' }
         } else if (grant) return { ok: false, message: 'This review loop\'s checkout is not known to the desktop; start a new review.' }
         try {

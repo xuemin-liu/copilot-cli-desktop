@@ -957,6 +957,13 @@ The refusal leaves the round number and inspection evidence unchanged.
   asking again. Manual attendees retain separate access controls.
 - PR reviewers can use existing repository configuration. Desktop stops before launching a PR revision
   with changed CLI or MCP startup configuration or an incomplete configuration scan.
+- **A PR cannot change the rules of its own review.** When it adds, changes or deletes agent instruction files
+  (such as `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, Copilot instructions, or rules, skills, agents and commands in
+  `.claude`, `.codex`, `.gemini`, `.agents` and `.github`), its reviewers work with the base branch's version. Desktop
+  checks out a local commit on top of the PR head for this. It is never pushed. Reviewers still see and review the PR's
+  version. This applies on Windows, macOS, Linux and WSL. It does not cover files that an instruction file imports or
+  links to when only those change, links in parent folders such as `.github`, or review meetings, which have no PR base.
+  A Copilot reviewer that stays open between rounds keeps the rules it started with if only the base branch changes.
 - **Round 1 waits** until each hidden reviewer has joined, failed or been dismissed. You can adjust the join
   timeout in Settings → Automation & Review.
 - **The meeting's details** (its chip in the strip above the terminal) show each seat: joining, in the meeting, failed or

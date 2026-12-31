@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { lstat, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { reviewTip } from './review-tip.js'
 import { fullCommit, readReviewRepo } from './wsl-review-repo.js'
 import type { CodePin } from './wsl-protocol.js'
 import { repoConfigFiles } from './git-discovery.js'
@@ -48,6 +49,8 @@ export class LinuxReviewSeat {
   private activeSignal = this.abort.signal
   private directory?: { path: string; id: string; git?: string; head?: string; baseline?: string }
   private code: CodePin | null | undefined
+  /** The agent instruction files this folder has as in the PR's base. */
+  private baseFiles: string[] = []
   private command?: ReviewCommand
   private pending: Promise<unknown> | undefined
   private closing?: Promise<void>
@@ -84,17 +87,21 @@ export class LinuxReviewSeat {
     }
   }
 
-  private async git(cwd: string, args: string[], stdin?: string, cleanup = false) {
+  private async git(cwd: string, args: readonly string[], stdin?: string, cleanup = false) {
+    return (await this.gitBytes(cwd, args, stdin, cleanup)).toString('utf8')
+  }
+
+  private async gitBytes(cwd: string, args: readonly string[], stdin?: string | Buffer, cleanup = false, env: Record<string, string> = {}) {
     const result = await this.deps.runner.run({
       cwd, args, stdin, kind: 'read', disableHooks: true, timeoutMs: 120_000,
       maxStdoutBytes: 32 * 1024 * 1024, signal: cleanup ? undefined : this.activeSignal,
       environment: { extra: { GIT_NO_REPLACE_OBJECTS: '1', GIT_ALLOW_PROTOCOL: '',
-        ...(cwd === this.root ? {} : { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' }) } },
+        ...(cwd === this.root ? {} : { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' }), ...env } },
     })
     if (result.exitCode !== 0 || result.stdoutTruncated || result.cancelled || result.timedOut) {
       throw new Error('Linux Git could not complete ' + args[0] + '. Check local objects and free space in /tmp.')
     }
-    return result.stdout.toString('utf8')
+    return result.stdout
   }
 
   private async open(request: Open) {
@@ -143,9 +150,14 @@ export class LinuxReviewSeat {
       await this.git(this.root, ['pack-objects', '--quiet', '--revs', pack], tips.join('\n') + '\n')
       await this.git(path, ['rev-list', '--count', ...tips, '--'])
     }
-    await this.git(path, ['-c', 'submodule.recurse=false', 'checkout', '--quiet', '--detach', pin.head])
+    // Every CLI but Copilot reads the instruction files of this folder, and Copilot can open them.
+    const tip = this.code?.base
+      ? await reviewTip((args, options) => this.gitBytes(path, args, options?.stdin, false, options?.env), pin.head, this.code.base)
+      : { commit: pin.head, files: [] }
+    this.baseFiles = tip.files
+    await this.git(path, ['-c', 'submodule.recurse=false', 'checkout', '--quiet', '--detach', tip.commit])
     this.directory.baseline = await this.checkoutState(path, false)
-    this.directory.head = pin.head
+    this.directory.head = tip.commit
     await this.check()
     this.command = command
     return path
@@ -197,6 +209,9 @@ export class LinuxReviewSeat {
       context.history = await read('log', '-20', '--format=%H %s', pin.head, '--')
       if (pin.base) {
         context.base = pin.base
+        if (this.baseFiles.length) {
+          context.baseInstructionFiles = JSON.stringify(this.baseFiles.slice(0, 20)) + (this.baseFiles.length > 20 ? ` and ${this.baseFiles.length - 20} more` : '')
+        }
         context.diff = await read('diff', '--no-ext-diff', '--no-textconv', pin.base + '...' + pin.head, '--')
         if (!context.diff) {
           throw new Error('Missing or unreadable PR diff. Inspect the revision before retrying.')
