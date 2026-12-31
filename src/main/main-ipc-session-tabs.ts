@@ -49,6 +49,7 @@ import {
   CLOSE_SUMMARY_SAVE_FAILED,
   closeSummaryRequests,
   prepareCloseSummary,
+  refineCloseSummary,
   renameFromHistory,
 } from './main-close-summary.js'
 import {
@@ -338,6 +339,13 @@ export function registerSessionTabIpc(): void {
     assertTrustedIpcSender(event)
     if (typeof tabId !== 'string' || !isForkSessionId(requestId) || !canManageCloseSummary(event, tabId)) throw new Error('Invalid session summary request')
     return prepareCloseSummary(event.sender, tabId, requestId)
+  })
+  ipcMain.handle('desktop:refine-close-summary', (event, tabId: unknown, requestId: unknown, token: unknown) => {
+    assertTrustedIpcSender(event)
+    if (!isSessionTabId(tabId) || !isForkSessionId(requestId) || !isForkSessionId(token) || !canManageCloseSummary(event, tabId)) {
+      throw new Error('Invalid session summary request')
+    }
+    return refineCloseSummary(event.sender, tabId, requestId, token)
   })
   ipcMain.handle('desktop:cancel-close-summary', (event, requestId: unknown) => {
     assertTrustedIpcSender(event)

@@ -34,6 +34,7 @@ import {
 import { DEFAULT_MINOR_DEFERRAL_ROUNDS, isMinorDeferralRounds } from './review-deferral.js'
 import { DEFAULT_PR_REVIEW_ROUNDS, isPrReviewMaxRounds, DEFAULT_PR_REVIEWER_TIMEOUT_MINUTES, isPrReviewerTimeoutMinutes } from './pr-review-limit.js'
 import { DEFAULT_PR_VERIFICATION, isPrVerificationMode, type PrVerificationMode } from './pr-verification.js'
+import { readHistoryModel } from './wsl-history-model.js'
 import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, normalizeMaxSessionTabs } from './session-tab-limit.js'
 import type { CliUpdatePreferences } from './cli-update-preferences.js'
 import { normalizeCatalogId } from './desktop-session-catalog.js'
@@ -597,6 +598,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
       }
       const concrete = normalizeWorkspaceDefaults(profile)
       const inactive = readInactivePins(profile.inactiveLaunchPins)
+      const history = readHistoryModel(profile.wslHistoryModel, typeof normalized === 'string' ? undefined : normalized)
       profiles.push({
         ...concrete,
         ...(typeof profile.useDesktopDefaults === 'boolean' ? { useDesktopDefaults: profile.useDesktopDefaults } : {}),
@@ -609,6 +611,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
           ? profile.name.trim().slice(0, 100)
           : profileName(normalized),
         ...profileLocation(normalized),
+        ...(history ? { wslHistoryModel: history } : {}),
         ...workspaceReviewerFields(profile),
         ...(profile.general !== true && isPrVerificationMode(profile.prVerificationMode) ? { prVerificationMode: profile.prVerificationMode } : {}),
         ...tieredProfileFields(profile.tieredReview),

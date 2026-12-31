@@ -1,4 +1,5 @@
 import type { ReviewerOverrides } from './reviewer-settings.js'
+import type { HistoryAction, HistoryModelReply, WslHistoryModel } from './wsl-history-model.js'
 import type { DeliveryTarget } from './deliver-pr.js'
 import { normalizeMeetingRoundTimeoutMinutes } from './meeting-settings.js'
 import type { TerminalPullDiscovery, TerminalPullPage, TerminalPullPreview } from './terminal-pr-preview-types.js'
@@ -337,6 +338,7 @@ export type WslRequest =
   | { op: 'session-title'; source: LinuxSwitchSource; automaticProject?: string }
   /** The offline close summary of a live launch. `project`: the workspace root, to check a linked worktree against. */
   | { op: 'session-summary'; source: LinuxSwitchSource; project: string }
+  | { op: 'session-model'; source: LinuxSwitchSource; project: string; action: HistoryAction; selection: WslHistoryModel; timeoutMs: number }
   | { op: 'conversation-view'; source: LinuxSwitchSource; project: string }
   | { op: 'antigravity-fork'; sourceId: string; launchId: string }
   | { op: 'session-folder' }
@@ -431,6 +433,7 @@ interface Responses {
   limits: import('./cli-quota-types.js').CliQuotaSnapshot | null
   'session-title': string | null
   'session-summary': string | null
+  'session-model': HistoryModelReply
   'conversation-view': import('./conversation-view.js').ConversationView
   'antigravity-fork': string
   'session-export': SessionTransfer | null

@@ -120,6 +120,10 @@ export async function planWslRepair(desktop: string, repair: WslRepair, verify: 
     status: unchanged ? 'Identical' : 'Conflict', action: unchanged ? 'keep' : 'import',
     detail: unchanged ? `This workspace already uses that location. ${detail}` : `Keep “${profile.name}” and its preferences. ${detail}` })
   if (unchanged) return plan
+  if (profile.wslHistoryModel && (moved || !sameRegistration)) {
+    delete profile.wslHistoryModel
+    warnings.push('This workspace will use offline names and summaries. Enable Linux Copilot again at the new location if desired.')
+  }
   if (!sameRegistration) {
     const changed = source.name === target.name ? 'Same name, different registration.' : 'Different distribution.'
     warnings.push(profile.tabs.length

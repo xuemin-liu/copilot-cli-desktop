@@ -198,6 +198,7 @@ export function registerSettingsIpc(): void {
     changes?: unknown,
     useDesktopDefaults?: unknown,
     prVerificationMode?: unknown,
+    wslHistoryModel?: unknown,
   ) => {
     assertTrustedSettingsSender(event)
     if (
@@ -226,6 +227,7 @@ export function registerSettingsIpc(): void {
       changes,
       useDesktopDefaults,
       prVerificationMode,
+      wslHistoryModel,
     )
     return settingsSnapshot()
   })

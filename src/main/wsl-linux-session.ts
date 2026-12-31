@@ -19,7 +19,7 @@ import { copilotFolder, copilotStartedIn } from './wsl-copilot-folder.js'
 import { isForkSessionId } from './copilot-rpc.js'
 import { isRemoteSessionId } from './session-id.js'
 import { readTransfer } from './session-transfer.js'
-import { formatLocalSummary, readAntigravitySummary, readCodexSummary, readModelContext, readTitleContext } from './session-summary-history.js'
+import { formatLocalSummary, historyModelMessages, readAntigravitySummary, readCodexSummary, readModelContext, readTitleContext } from './session-summary-history.js'
 import { automaticSessionTitle, localSessionTitle } from './session-title.js'
 import { checkSourceOwner, linuxLaunchPid } from './switch-history.js'
 import { isWorkflowCliVersion } from './workflow-capabilities.js'
@@ -27,6 +27,9 @@ import { resolveProjectWorktree } from './git-discovery.js'
 import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
 import { validSnapshot, type DiscoveryStart, type LinuxCommand, type WslRequest, type WslSession } from './wsl-protocol.js'
 import { wslToolVersion } from './wsl-tools.js'
+import { generateLinuxHistoryResult } from './session-close-summary.js'
+import { validHistoryModel, type HistoryModelReply } from './wsl-history-model.js'
+import { validLinuxRoot, wslKeyRoot } from './wsl-location.js'
 
 async function isElf(path: string): Promise<boolean> {
   const file = await open(path)
@@ -109,7 +112,7 @@ export async function linuxSessionTitle(cwd: string, { cli, id, launchId }: impo
     await checkSourceOwner(source, program)
   }
   await verify()
-  const context = await readTitleContext(cli, id, process.env, AbortSignal.timeout(25_000))
+  const context = await readTitleContext(cli, id, process.env, AbortSignal.timeout(25_000), true)
   const title = automaticProject !== undefined ? automaticSessionTitle(context?.local ?? {}) : localSessionTitle(context?.local.request ?? '')
   if (await linuxLaunchPid(launchId) !== pid) throw new Error('Linux session changed.')
   await verify()
@@ -132,11 +135,54 @@ export async function linuxSessionSummary(cwd: string, { cli, id, launchId }: im
   await verify()
   const signal = AbortSignal.timeout(25_000)
   const local = cli === 'codex' ? await readCodexSummary(id, process.env, signal)
-    : cli === 'antigravity' ? await readAntigravitySummary(id, process.env, signal)
+    : cli === 'antigravity' ? await readAntigravitySummary(id, process.env, signal, false, true)
       : (await readModelContext(cli, id, process.env))?.local
   if (await linuxLaunchPid(launchId) !== pid) throw new Error('Linux session changed.')
   await verify()
   return (local && formatLocalSummary(local)?.text) ?? null
+}
+
+/** Separate from both offline reads. Neither a failed provider nor its cancellation can discard the local result. */
+export async function linuxSessionModel(cwd: string, guid: string, request: Extract<WslRequest, { op: 'session-model' }>,
+  cancelled: AbortSignal, verifyWorker: () => Promise<void>, authorize: (signal: AbortSignal) => Promise<boolean>): Promise<HistoryModelReply> {
+  const { selection, action, project, timeoutMs, source: { cli, id, launchId } } = request
+  if (!validHistoryModel(selection) || (action !== 'title' && action !== 'summary') || !selection[action]
+    || !validLinuxRoot(project) || wslKeyRoot({ guid }, selection.location) !== project
+    || !SESSION_CLIS.includes(cli) || !isForkSessionId(id) || !launchId
+    || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 20_000) return { reason: 'unavailable' }
+  const deadline = AbortSignal.timeout(timeoutMs)
+  const signal = AbortSignal.any([cancelled, deadline])
+  try {
+    signal.throwIfAborted()
+    const pid = await linuxLaunchPid(launchId)
+    const verify = async () => {
+      signal.throwIfAborted()
+      await verifyWorker()
+      if (project !== cwd && (await resolveProjectWorktree(project, cwd))?.root !== cwd) throw new Error('Worktree changed.')
+      const folder = cli === 'copilot' ? await copilotFolder(copilotSessionRoot(process.env), id)
+        : cli === 'claude' ? await claudeSessionCwd(id, process.env, true)
+          : cli === 'codex' ? await codexSessionCwd(id, process.env, true)
+            : await antigravityConversationInFolder(id, cwd, process.env, true) ? cwd : null
+      if (folder !== cwd || await linuxLaunchPid(launchId) !== pid) throw new Error('Session changed.')
+      await checkSourceOwner({ cli, id, pid }, { cwd, env: process.env })
+      signal.throwIfAborted()
+    }
+    await verify()
+    const messages = await historyModelMessages(cli, id, process.env, action, signal)
+    if (!messages.length) return { reason: 'unavailable' }
+    // Only a direct Linux binary. The normal resolver can fall back to a gh wrapper.
+    const command = await nativeProgram('copilot', process.env)
+    if (!command || (selection.auth === 'gh-cli' && !await nativeProgram('gh', process.env))) return { reason: 'unavailable' }
+    const reply = await generateLinuxHistoryResult(command, selection, action, messages, signal, async () => {
+      // Consent can change during sign-in. Ask the host again just before sending, then recheck the native owner.
+      if (!await authorize(signal)) throw new Error('History settings changed.')
+      await verify()
+    })
+    await verify()
+    return reply
+  } catch {
+    return { reason: deadline.aborted ? 'timeout' : 'changed' }
+  }
 }
 
 /** A remote connection has no local session, permissions, worktree or helper provisioning. */

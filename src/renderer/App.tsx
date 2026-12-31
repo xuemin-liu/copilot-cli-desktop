@@ -609,7 +609,12 @@ export function App(): JSX.Element {
         closeConfirmRef.current = updated
         setCloseConfirm(updated)
       }
-      void window.copilotDesktop.prepareCloseSummary(tabId, summaryRequestId).then(showSummary, () => showSummary(null))
+      void window.copilotDesktop.prepareCloseSummary(tabId, summaryRequestId).then(summary => {
+        showSummary(summary)
+        if (summary?.historyModel !== 'pending' || closeConfirmRef.current?.summaryRequestId !== summaryRequestId || closeConfirmRef.current.pending) return
+        void window.copilotDesktop.refineCloseSummary(tabId, summaryRequestId, summary.token)
+          .then(showSummary, () => showSummary({ ...summary, historyModel: 'unavailable' }))
+      }, () => showSummary(null))
     }
   }, [])
   const cancelCloseConfirm = useCallback((): void => {
@@ -621,9 +626,9 @@ export function App(): JSX.Element {
     pendingCloseFocusRef.current = target
     setCloseConfirm(null)
   }, [])
-  const confirmCloseTab = useCallback((): void => {
-    const current = closeConfirmRef.current
-    if (!current || current.pending) return
+  const confirmCloseTab = useCallback((current: CloseConfirmDialogState): void => {
+    // Use the token in the rendered dialog, even when a newer preview is queued for React.
+    if (closeConfirmRef.current?.requestId !== current.requestId || closeConfirmRef.current.pending) return
     const { requestId, tabId, source } = current
     const pendingState: CloseConfirmDialogState = { ...current, pending: true, error: null }
     closeConfirmRef.current = pendingState
@@ -1012,7 +1017,7 @@ export function App(): JSX.Element {
   const closeDialog = closeConfirm && closeConfirmTab && (
     <CloseSessionDialog tab={closeConfirmTab} context={buildSessionClosePromptContext(closeConfirmTab, state)}
       pending={closeConfirm.pending} error={closeConfirm.error} showSummary={closeConfirm.summaryRequestId !== null}
-      summary={closeConfirm.summary} onCancel={cancelCloseConfirm} onConfirm={confirmCloseTab} />
+      summary={closeConfirm.summary} onCancel={cancelCloseConfirm} onConfirm={() => confirmCloseTab(closeConfirm)} />
   )
   const meetingStrip = <MeetingStrip {...(state.multipleDocuments ? { documentId: documentTab?.id ?? null } : {})}
       meetings={state.meetings ?? []} groups={state.tempReviewerGroups ?? []} tabs={state.tabs}

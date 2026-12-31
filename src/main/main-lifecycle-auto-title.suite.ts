@@ -287,6 +287,8 @@ for (const cli of ['copilot', 'claude', 'codex', 'antigravity'] as const) {
   test('WSL automatic ' + cli + ' titles use only the live worker and launch', () => fixture(async h => {
     const profile = configureWsl(h)
     profile.permissionPreset = 'read-only'
+    profile.wslHistoryModel = { title: true, summary: true, model: 'auto', auth: 'gh-cli', login: 'tester', host: 'github.com',
+      location: 'wsl:' + profile.wsl!.guid + ':' + profile.wsl!.root }
     h.createTestWindow()
     let connected = true
     let opens = 0
@@ -298,6 +300,7 @@ for (const cli of ['copilot', 'claude', 'codex', 'antigravity'] as const) {
         const args = cli === 'copilot' ? ['--session-id=' + SOURCE] : cli === 'claude' ? ['--session-id', SOURCE] : []
         return { program: '/bin/' + cli, args, sessionId: args.length ? SOURCE : null, version: '1.0.105', warning: null }
       }
+      if (request.op === 'session-model') requests.push(request)
       if (request.op === 'session-name') return { value: null, stamp: 10, ageMs: 10, idle: null }
       if (request.op === 'session-title') {
         requests.push(request)

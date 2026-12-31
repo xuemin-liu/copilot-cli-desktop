@@ -12,6 +12,14 @@
 import { randomUUID } from 'node:crypto'
 import { wslLaunchIds } from './wsl-session.js'
 import { wslKey } from './wsl-location.js'
+import {
+  askHistoryModel,
+  effectiveHistoryModel,
+} from './main-wsl-history-model.js'
+import type {
+  WslHistoryModel,
+  HistoryTitleNotice,
+} from './wsl-history-model.js'
 import { AutomaticSessionTitle } from './session-auto-title.js'
 import {
   validSavedTitle,
@@ -132,6 +140,8 @@ interface CloseSummaryRequest {
   requestId: string
   controller: AbortController
   ready?: CloseSummaryReady
+  refine?: { selection: WslHistoryModel; deadline: number }
+  refined?: CloseSummaryReady
 }
 
 export const closeSummaryRequests = new Map<CloseSummarySender, CloseSummaryRequest>()
@@ -162,6 +172,7 @@ export function takeCloseSummary(tabId: string, token: string | undefined, sende
   const request = closeSummaryRequests.get(sender)
   if (request?.tabId !== tabId) return undefined
   cancelCloseSummary(request)
+  if (token && request.refined?.preview.token === token) return request.refined
   return request.ready?.preview.token === token ? request.ready : undefined
 }
 
@@ -295,7 +306,7 @@ const titleErrors = {
   pending: 'Wait for the last command to finish, then try again.',
   timeout: 'Naming the session timed out. Try again.',
 }
-type TitleResult = keyof typeof titleErrors | 'named' | null
+type TitleResult = keyof typeof titleErrors | 'named' | HistoryTitleNotice | null
 
 const automaticTitles = new WeakMap<PtySession, AutomaticSessionTitle>()
 
@@ -328,9 +339,10 @@ export function startAutomaticTitle(tabId: string, session: PtySession): Automat
   return naming
 }
 
-export async function renameFromHistory(event: IpcMainInvokeEvent, tabId: string): Promise<string | null> {
+export async function renameFromHistory(event: IpcMainInvokeEvent, tabId: string): Promise<string | HistoryTitleNotice | null> {
   cancelAutomaticTitle(tabId)
   const result = await requestHistoryTitle(tabId, { event })
+  if (result && typeof result === 'object') return result
   return result && result !== 'named' ? titleErrors[result] : null
 }
 
@@ -338,11 +350,13 @@ async function requestHistoryTitle(tabId: string, source: { event: IpcMainInvoke
   const event = 'event' in source ? source.event : undefined
   const sender = event?.sender
   const automatic = !event
+  const deadline = performance.now() + 30_000
   const tab = tabsState.tabs.find(item => item.id === tabId)
   const session = managedTabs.get(tabId)?.session
   if (!tab || !session || !isCatalogTab(tab, knownReviewerSessionIds) || configWritesBlocked
     || inputTransitionPending(tabId) || ambiguousCloseSummarySessions.has(session)) return 'unavailable'
   if (titleRequests.has(tabId)) return null
+  const selection = !automatic && tab.wslDistro ? effectiveHistoryModel(tab.workspaceProfileId) : undefined
   if (!tab.cli && promptDrafts.get(tabId)?.canNameFromHistory() === false) {
     return 'pending'
   }
@@ -393,6 +407,7 @@ async function requestHistoryTitle(tabId: string, source: { event: IpcMainInvoke
     }
     const nativeName = () => automatic && cli === 'copilot' ? knownSessionName(live)?.name.slice(0, MAX_COPILOT_NAME_CHARS) : undefined
     let title: string | null
+    let notice: HistoryTitleNotice | undefined
     if (live.wslDistro) {
       const profile = desktopConfig.profiles.find(item => item.id === live.workspaceProfileId)
       const launchId = wslLaunchIds.get(session)
@@ -419,11 +434,23 @@ async function requestHistoryTitle(tabId: string, source: { event: IpcMainInvoke
         if (!readyForHistoryTitle(tabId)) return 'pending'
         controller.copilotName = knownSessionName(live) ?? null
       }
-      title = await client.call({ op: 'session-title', source: { cli, id: sessionId, launchId },
+      const linuxSource = { cli, id: sessionId, launchId } as const
+      title = await client.call({ op: 'session-title', source: linuxSource,
         ...(automatic ? { automaticProject: profile.wsl.root } : {}) })
+      if (!linuxCurrent()) return null
+      const result = selection?.title ? await askHistoryModel({
+        tabId, profileId: profile.id, source: linuxSource, selection, action: 'title', worktree: root,
+        deadline, signal, current: () => !!linuxCurrent(),
+      }) : undefined
       if (!linuxCurrent()) return null
       if (cli === 'copilot' && !await readSessionName(tabId)) return 'unavailable'
       if (!linuxCurrent() || (automatic && (!client.started || wsl.existingSession(profile.id, root) !== client))) return null
+      if (result && selection) {
+        if ('text' in result && effectiveHistoryModel(profile.id) === selection) {
+          title = result.text
+          notice = { source: 'model' }
+        } else notice = { source: 'local', reason: 'reason' in result ? result.reason : 'changed' }
+      }
     } else {
       const launch = session.closeSummaryLaunch
       const nativeKey = catalogNativeKey(live)
@@ -457,7 +484,7 @@ async function requestHistoryTitle(tabId: string, source: { event: IpcMainInvoke
     titleRequests.delete(tabId)
     renameSessionTab(tabId, title, cli === 'copilot'
       ? { session, sessionId, previous: controller.copilotName ?? null } : undefined)
-    return 'named'
+    return notice ?? 'named'
   }
   sender?.on('did-navigate', cancel)
   sender?.on('destroyed', cancel)
@@ -475,7 +502,33 @@ async function requestHistoryTitle(tabId: string, source: { event: IpcMainInvoke
   }
 }
 
-/** Settles with `work`, or rejects as soon as `signal` aborts. A WSL call cannot be cancelled, so its late answer is dropped. */
+/** Upgrade only an issued local preview. The original token still saves exactly what was shown if Confirm raced the upgrade. */
+export async function refineCloseSummary(sender: CloseSummarySender, tabId: string, requestId: string, token: string): Promise<CloseSummaryPreview | null> {
+  const request = closeSummaryRequests.get(sender)
+  const local = request?.ready
+  if (!request?.refine || !local?.wsl || request.requestId !== requestId || request.tabId !== tabId || local.preview.token !== token) return null
+  const { selection, deadline } = request.refine
+  delete request.refine
+  const { cli, launchId, profileId, worktree } = local.wsl
+  const current = () => closeSummaryRequests.get(sender) === request && !sender.isDestroyed() && !shuttingDown()
+    && !ambiguousCloseSummarySessions.has(local.session) && matchesWslCloseSummary(local)
+  if (!current()) return null
+  const result = await askHistoryModel({
+    tabId, profileId, worktree, selection, action: 'summary', deadline, signal: request.controller.signal,
+    source: { cli: cli ?? 'copilot', id: local.sessionId, launchId },
+    current: () => current() && local.session.acceptsInput,
+  })
+  if (!current()) return null
+  if ('reason' in result || !local.session.acceptsInput || effectiveHistoryModel(profileId) !== selection) {
+    return { ...local.preview, historyModel: 'reason' in result ? result.reason : 'changed' }
+  }
+  const preview: CloseSummaryPreview = { text: result.text, source: 'model', token: randomUUID(),
+    ...(local.preview.previous ? { previous: local.preview.previous } : {}) }
+  request.refined = { ...local, preview }
+  return preview
+}
+
+/** Settles with `work` or drops a late offline read as soon as the signal aborts. */
 function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   work.catch(() => {})
   return new Promise<T>((resolve, reject) => {
@@ -525,6 +578,8 @@ export async function prepareCloseSummary(sender: CloseSummarySender, tabId: str
     void writeAppLog(`Close summary unavailable (${cli}): ${reason}`).catch(() => {})
     return null
   }
+  const selection = linux ? effectiveHistoryModel(linux.profileId) : undefined
+  const deadline = performance.now() + 30_000
   const request: CloseSummaryRequest = { sender, tabId, requestId, controller: new AbortController() }
   closeSummaryRequests.set(sender, request)
   const timeout = AbortSignal.timeout(30_000)
@@ -576,6 +631,10 @@ export async function prepareCloseSummary(sender: CloseSummarySender, tabId: str
     if (timeout.aborted && !request.controller.signal.aborted) { reportUnavailable('timeout'); return null }
     if (isSuppressed() || signal.aborted) return null
     const preview: CloseSummaryPreview = { ...summary, token: randomUUID(), ...(previous ? { previous } : {}) }
+    if (selection?.summary && summary.source === 'local' && effectiveHistoryModel(tab.workspaceProfileId) === selection) {
+      request.refine = { selection, deadline }
+      preview.historyModel = 'pending'
+    }
     request.ready = { ...target, preview }
     return preview
   } catch {

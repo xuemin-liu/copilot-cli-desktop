@@ -150,6 +150,55 @@ test('file polling and embedded images cannot start a worker or keep it awake', 
   assert.equal(client.closed, true)
 })
 
+test('a WSL model request stays passive and cancellation and timeouts each discard only their own reply', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const request = { op: 'session-model', action: 'summary', project: '/project', timeoutMs: 5000,
+    source: { cli: 'codex', id: 'session', launchId: 'launch' },
+    selection: { location: 'project', title: true, summary: true, auth: 'gh-cli', model: 'auto', host: 'github.com', login: 'tester' } } as const
+  const cold = createFixture('0123456789abcdef').client
+  await assert.rejects(cold.call(request))
+  assert.equal(cold.started, false)
+  cold.close()
+
+  const { client, child, flush, answer } = await connected(t)
+  const release = client.retainSession(() => assert.fail('model cancellation disconnected other tabs'))
+  const frames: Record<string, unknown>[] = []
+  const reader = new FrameReader(frame => frames.push(frame))
+  child.stdin.on('data', chunk => reader.push(chunk))
+  const already = AbortSignal.abort()
+  await assert.rejects(client.call(request, undefined, undefined, already))
+  const controller = new AbortController()
+  let permitted = true
+  Object.assign(client, { verifyDistribution: async () => {} })
+  const first = client.call(request, () => { if (!permitted) throw Error('revoked') }, undefined, controller.signal)
+  const second = client.call(request)
+  await flush()
+  const authorize = async (id: number, check: number) => {
+    child.stdout.write(encodeFrame({ event: 'history-check', id, check }))
+    await flush()
+    return frames.find(frame => frame.id === check)?.checkResult
+  }
+  assert.equal(await authorize(2, 11), true)
+  assert.equal(await authorize(3, 12), false, 'no guard registered')
+  permitted = false
+  assert.equal(await authorize(2, 13), false, 'revoked before disclosure')
+  controller.abort()
+  await assert.rejects(first, /cancelled/)
+  t.mock.timers.tick(6000)
+  await assert.rejects(second, WslReadTimeout)
+  assert.deepEqual(frames.filter(frame => frame.cancelHistoryModel), [
+    { id: 2, cancelHistoryModel: true }, { id: 3, cancelHistoryModel: true },
+  ])
+  answer(3, { text: 'Late answer' })
+  answer(2, { reason: 'changed' })
+  const next = client.call(request)
+  await flush()
+  answer(4, { text: 'Valid preview' })
+  assert.deepEqual(await next, { text: 'Valid preview' })
+  assert.equal(client.closed, false)
+  release()
+})
+
 test('a close summary read gives up alone after 30 seconds and leaves the session its connection', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { client, flush } = await connected(t)

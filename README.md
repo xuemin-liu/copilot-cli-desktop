@@ -223,16 +223,18 @@ handle, only input/output/resize events.
   Choose **Rename from chat history** (the wand beside the session name)
   to name the session in up to three words. Desktop looks for the main
   task, including a concrete request that followed some initial exploration.
-  On this computer, Copilot and Claude Code can send redacted excerpts of
+  In host sessions, Copilot and Claude Code can send redacted excerpts of
   selected requests from across the chat and recent replies to the session's
   model. The model scores possible names in one request, which can use quota.
-  Codex, Antigravity and WSL use a small offline ranking model and take words
-  from the selected request. Desktop also uses local extraction if the session
-  model or its answer is unavailable. Ranking can miss a change of direction,
+  Host Codex and Antigravity sessions rank requests offline. All four WSL
+  CLIs do this by default. A WSL workspace can also ask Linux Copilot for a
+  name. Desktop keeps the local result if the model or its answer is
+  unavailable. Ranking can miss a change of direction,
   especially in languages with few training examples. Antigravity reads only
   the first and last available index chunks and history excerpts, so it may
-  miss requests in the middle. For WSL, the session must be running and only the name
-  comes back from Linux. Remote sessions, side chats and reviewers don't
+  miss requests in the middle. In WSL the wand needs a running session.
+  Only the name and its status come back from Linux.
+  Remote sessions, side chats and reviewers don't
   have this button. If a recent command or name change is still being
   confirmed, wait two seconds and try the wand again.
   You can still double-click the sidebar name to edit it.
@@ -1521,9 +1523,18 @@ in Windows projects use their own shell settings.
   before retrying. Desktop won't substitute another folder, distribution or conversation. History covers tabs
   tracked by Desktop, excluding sessions closed before this feature or started outside Desktop. You can add and
   edit summaries in Sessions. To start with a copy of selected text, [transfer a session](#transfer-a-session).
-  When you close a running WSL session, Desktop offers a summary for it: the first request and the latest reply,
-  read from that conversation's Linux history. No model is asked, for any of the four CLIs. A session whose CLI has
-  already exited, or whose Linux connection has ended, is closed without one. Closing never reconnects.
+  When closing a running WSL session, **Local summary** shows the first usable request and a recent
+  reply when available. Close immediately to keep your existing note if no preview has arrived.
+  Once a preview appears, closing saves the text you see. Cancel leaves the session and note alone.
+  Closing never reconnects a disconnected session.
+- **Model names and close previews** are off by default. In **Settings → Workspace profiles → Session history**,
+  enable either action for a WSL workspace. Choose Linux Copilot CLI or GitHub CLI (`gh`) for sign-in,
+  enter the GitHub host and username, and specify a Copilot model ID or `auto`. Choose **Save profile**.
+  Both actions use the native Linux Copilot CLI, including for Claude Code, Codex and Antigravity chats.
+  The wand and opening a close preview can send filtered excerpts to GitHub Copilot and use the selected
+  account's quota even if you cancel. Filters can miss secrets. Automatic names stay offline.
+  The preview starts locally and can update while the dialog is open. If a check fails or the model
+  is unavailable, Desktop keeps the offline result. [See limits and test results](docs/wsl-session-model-check.md).
 - **[Chat and meetings](#joining-meetings-from-wsl)** are available in shell-enabled sessions.
 - **[Side chats](#side-chats-in-wsl)** fork a Copilot CLI, Claude Code or Codex session into a restricted pane in the same distribution.
 - **WSL terminal** is the default shell in the Linux workspace or linked worktree. Choose **Windows PowerShell**

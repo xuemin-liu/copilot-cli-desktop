@@ -20,6 +20,8 @@ for (const name of ['wsl-worker', 'wsl-tool-helper']) {
   await esbuild.build({
     entryPoints: [`src/main/${name}.ts`],
     outfile: `dist/src/main/${name}.bundle.mjs`,
+    // The UMD entry dynamically requires sibling files. The worker has only this single ESM bundle in Linux.
+    alias: { 'jsonc-parser': 'jsonc-parser/lib/esm/main.js' },
     bundle: true, platform: 'node', format: 'esm', target: 'node24', minify: release, logLevel: 'info',
   })
 }
