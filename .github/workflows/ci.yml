@@ -3,7 +3,15 @@ name: CI
 on:
   push:
   pull_request:
+  schedule:
+    # The daily release: test the newest main commit, then release it (see release-main).
+    - cron: '17 15 * * *'
   workflow_dispatch:
+    inputs:
+      release:
+        description: Release this commit after its tests pass (main only, for an urgent fix)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -253,12 +261,13 @@ jobs:
           echo 'The expected CI check did not complete successfully' >&2
           exit 1
 
+  # Once a day, or on request for an urgent fix. A merge alone releases nothing.
   # Only the tested main commit can cut a tag. No dependency install or artifact from the test jobs
   # runs with write access. The release command explicitly dispatches the new tag because a push
   # made with GITHUB_TOKEN does not start another push workflow.
   release-main:
     needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RELEASE_ON_MAIN == 'true' && vars.RELEASE_AUTO_PUBLISH == 'true'
+    if: (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.release == true)) && github.ref == 'refs/heads/main' && vars.RELEASE_ON_MAIN == 'true' && vars.RELEASE_AUTO_PUBLISH == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
@@ -277,6 +286,7 @@ jobs:
       - name: Tag the tested main commit and start its release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_DISPATCH: ${{ inputs.release }}
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'

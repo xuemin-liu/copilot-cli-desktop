@@ -83,7 +83,7 @@ for supported categories and the separate history compatibility gate.
 | Previous release rollback link | Opens the previously recorded version’s release | Equivalent |
 | Signed public releases | The [Windows workflow](../.github/workflows/release.yml) checks Authenticode on the app and installer. Without a signing certificate it marks the draft unsigned. | Signing depends on the release configuration |
 | Packaged dependency audit | Verifies ASAR, executable, native node-pty addon, Electron fuses, and exclusion of tests/maps/fixtures | Equivalent to Copilot’s runtime shape |
-| Runtime compatibility schedule | [CI](../.github/workflows/ci.yml) tests pushes, pull requests from forks and manual runs. The separate [compatibility check](workflow-capabilities.md) exercises an installed CLI against a local mock model. | No weekly CLI compatibility run |
+| Runtime compatibility schedule | [CI](../.github/workflows/ci.yml) tests pushes, pull requests from forks, manual runs and the daily release. The separate [compatibility check](workflow-capabilities.md) exercises an installed CLI against a local mock model. | No weekly CLI compatibility run |
 | Dependency update automation | Dependabot for npm and GitHub Actions | Equivalent |
 | Copilot CLI install/update | Native install, repair, update, version, and capability status | Equivalent plus recovery workflow |
 | Extension management | Native plugin/skill/MCP discovery and management backed by official Copilot commands | Equivalent |

@@ -1920,14 +1920,30 @@ Both run the same package audit as Windows. CI builds both, unsigned, on every p
 
 ## Releases
 
-Even a documentation merge can ship a new version. If a change needs a manual check before publication,
-follow the [release hold and recovery procedure](docs/release-recovery.md) **before merging**.
+A merge does not publish by itself. Everything on `main` ships with the next daily release, documentation included.
+If a change needs a manual check before publication, follow the
+[release hold and recovery procedure](docs/release-recovery.md) **before merging**.
 
-For automatic releases after merges, set both GitHub Actions repository variables
-`RELEASE_ON_MAIN=true` and `RELEASE_AUTO_PUBLISH=true`. After a push to `main` passes CI on all three
-platforms, the `release-main` job cuts the next patch tag from that tested commit and starts the
-Windows release workflow on the tag. It skips a superseded commit so a newer merge gets its own
-checks first. The version change stays on the tag and never creates another push to `main`.
+For automatic daily releases, set both GitHub Actions repository variables
+`RELEASE_ON_MAIN=true` and `RELEASE_AUTO_PUBLISH=true`. Every day at 15:17 UTC, CI tests the newest `main` commit
+on all three platforms. The `release-main` job then cuts the next patch tag from that tested commit and starts the
+Windows release workflow on the tag. Commits merged during the tests wait for the next release. Nothing is tagged
+when `main` has not changed since the last tag, or when a newer tag already contains the tested commit.
+The version change stays on the tag and never creates a push to `main`. GitHub can start a scheduled run late or
+skip it.
+
+For an urgent fix, merge it and start the same run by hand. It takes the newest `main` commit, tests it and releases it:
+
+```bash
+gh workflow run ci.yml --ref main -f release=true
+```
+
+Check that the `release-main` job ran. It is skipped, and the run still passes, on another branch or when either
+variable is off. A manual run without `release=true` only tests.
+
+If a test fails in one of these runs, rerun its failed jobs. If CI passed but a release build failed, rerunning CI
+does not help. Rerun the failed jobs of the **Windows release** run. After a macOS or Linux failure, rerun that run
+and then use `pnpm release publish <tag>`. Once `main` has a newer commit, an urgent release also replaces it.
 
 GitHub suppresses push events from the workflow token. CI therefore dispatches the new tag explicitly.
 If that dispatch fails, rerun the failed CI job. It reuses the existing tag for the same commit and

@@ -64,6 +64,10 @@ test('Linux reports its required CLI and distinguishes the tested merge from the
   assert.ok(summary.includes(head))
 })
 
+test('the daily release run is reported as scheduled', t => {
+  assert.equal(report(t, { GITHUB_EVENT_NAME: 'schedule', LINKS_OUTCOME: 'success' }).result.event, 'schedule')
+})
+
 test('non-execution and missing evidence never count as a pass', t => {
   for (const [raw, job, outcome, reason] of [
     ['skipped', 'failure', 'skipped', /earlier step failed/],

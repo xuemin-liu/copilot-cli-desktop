@@ -3,7 +3,7 @@
 Start with the [offline report](#offline-health-report), then [select checks](#selecting-checks) for the affected workflows.
 
 **Before merging**, check the exact revision and the [release policy](README.md#releases).
-Even a documentation change can ship. If the candidate needs manual verification,
+Everything on main ships with the next daily release. If the candidate needs manual verification,
 [hold publication](docs/release-recovery.md#stop-publication) first.
 
 ## What a green build covers
@@ -14,7 +14,7 @@ publish or hold. One person can fill all three roles.
 
 | When | Checks and limits |
 | --- | --- |
-| Every change | [CI](.github/workflows/ci.yml) uses the push for same-repository branches and the pull request for forks. All seven build and unit-test jobs (three Windows, two Linux, two macOS) must pass for automatic tagging. Check branch rules separately for merge enforcement. |
+| Every change | [CI](.github/workflows/ci.yml) uses the push for same-repository branches and the pull request for forks. All seven build and unit-test jobs (three Windows, two Linux, two macOS) must pass on the commit before a merge to main and again before the daily release. Branch protection names each job, so change its required checks together with the CI matrix. |
 | Once per OS in CI | Type checking includes import, IPC and style checks. Script tests and native file-tab clipboard tests run on each OS. macOS and Linux also build and audit unsigned packages. |
 | Optional CI trials | Windows terminal links and Linux parallel GUI sessions with a pinned Copilot CLI can fail without failing the job. Check the [pilot reports](#gui-pilot-reports). |
 | Packaged launch trial | After packaging, read the final macOS and Linux job summaries for the [launch result](#packaged-launch). This check can fail while the job stays green. |
@@ -35,7 +35,7 @@ local fixture. `cli:smoke` neither starts a controller nor checks its liveness.
 ## Check the revision before merging
 
 Look for **CI summary** on the push for a same-repository branch, or the pull
-request for a fork. Manual runs also get this summary. It checks all seven test
+request for a fork. Manual and daily runs also get this summary. It checks all seven test
 jobs for that run, attempt and head. A failed summary can turn CI red even if all
 seven jobs passed, for example when the [jobs API](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt)
 is unavailable. Inspect the jobs before retrying. Automatic tagging still depends
@@ -109,7 +109,7 @@ The CLI version is the required pin. A missing report is a gap, even on a green 
 
 For each pilot, observe at least **14 days and 20 executed main pushes** before
 considering promotion. Count distinct CI run IDs on attempt one with outcome
-`success` or `failure`. Exclude PRs, forks and manual runs. List skips, cancellations,
+`success` or `failure`. Exclude PRs, forks, manual runs and the daily release run. List skips, cancellations,
 missing evidence and rerun recoveries separately. Restart the window when the
 check or its CLI pin changes. Investigate unexplained gaps or false failures and
 verify a deliberate failure before promotion. Keep Linux advisory while setup

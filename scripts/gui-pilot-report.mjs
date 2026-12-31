@@ -31,7 +31,7 @@ const requiredCliVersion = linux ? env.GUI_CLI_VERSION : null
 assert.ok(/^[1-9]\d*$/.test(runId))
 assert.ok(/^[1-9]\d*$/.test(attempt))
 assert.ok(/^[\w.-]+\/[\w.-]+$/.test(env.GITHUB_REPOSITORY))
-assert.ok(['push', 'pull_request', 'workflow_dispatch'].includes(event))
+assert.ok(['push', 'pull_request', 'schedule', 'workflow_dispatch'].includes(event))
 assert.ok(/^[a-f0-9]{40}$/.test(testedSha))
 if (event === 'pull_request') assert.ok(/^[a-f0-9]{40}$/.test(prHeadSha))
 if (linux) assert.ok(/^\d+\.\d+\.\d+$/.test(requiredCliVersion))

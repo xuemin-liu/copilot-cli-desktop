@@ -31,6 +31,7 @@ import {
   isVersionTag,
   nextVersionTag,
   onlyFinalizeFailed,
+  overtakingTag,
   parseLsRemoteTags,
   pickRun,
   publishedStable,
@@ -63,6 +64,18 @@ async function gitOk(args, options) {
     return true
   } catch {
     return false
+  }
+}
+
+/** Unlike gitOk, only git's own "no" (exit code 1) is a no: a missing commit or a broken repository is an error. */
+export async function isAncestorOrEqual(a, b, root) {
+  if (a === b) return true
+  try {
+    await git(['merge-base', '--is-ancestor', a, b], { cwd: root })
+    return true
+  } catch (error) {
+    if (error.code === 1) return false
+    throw error
   }
 }
 
@@ -116,6 +129,12 @@ async function ensureCommit(sha, root) {
   }
 }
 
+async function remoteMain(root) {
+  const sha = (await git(['ls-remote', 'origin', 'refs/heads/main'], { cwd: root })).split(/\s+/)[0]
+  if (!/^[0-9a-f]{40}$/.test(sha ?? '')) throw new Error('Could not read origin main')
+  return sha
+}
+
 async function remoteTags(root) {
   return parseLsRemoteTags(await git(['ls-remote', '--tags', 'origin'], { cwd: root }))
 }
@@ -153,22 +172,14 @@ async function tagCommand(options) {
   const lock = options.testedSha ? null : await Lock.take(commonDir)
   let worktree = null
   try {
-    const mainLine = await git(['ls-remote', 'origin', 'refs/heads/main'], { cwd: root })
-    const base = mainLine.split(/\s+/)[0]
-    if (!/^[0-9a-f]{40}$/.test(base ?? '')) throw new Error('Could not read origin main')
-    if (options.testedSha && options.testedSha !== base) {
-      say('Newer main commit detected. Its own CI run will release it.')
-      return
-    }
-    await git(['fetch', '--no-tags', '--quiet', 'origin', base], { cwd: root })
+    const mainSha = await remoteMain(root)
+    // CI releases exactly the commit it tested, even when main has moved on. By hand, it is the newest one.
+    const base = options.testedSha ?? mainSha
+    await git(['fetch', '--no-tags', '--quiet', 'origin', mainSha], { cwd: root })
 
     const tags = await remoteTags(root)
     const releases = await listReleases(repo)
     const releaseTags = releases.map((release) => release.tag_name)
-    // A release (a draft made by hand, say) can name a tag that does not exist yet: its number is taken too.
-    const tag = nextVersionTag([...tags.keys(), ...releaseTags], options.version)
-    say(`next version ${tag}, from main ${base.slice(0, 12)}`)
-
     const bases = new Map()
     const baseOfTag = async (name) => {
       const sha = tags.get(name)
@@ -176,15 +187,33 @@ async function tagCommand(options) {
       if (!bases.has(name)) bases.set(name, await localReleaseBase(name, sha, root))
       return bases.get(name)
     }
+    if (options.testedSha) {
+      const newer = await overtakingTag({
+        testedSha: base,
+        mainSha,
+        tags: tags.keys(),
+        releases,
+        baseOf: baseOfTag,
+        isAncestorOrEqual: (a, b) => isAncestorOrEqual(a, b, root),
+      })
+      if (newer) {
+        say(`${newer} already contains this commit, so nothing was tagged. If its release is unfinished, continue that one.`)
+        return
+      }
+    }
+
+    // A release (a draft made by hand, say) can name a tag that does not exist yet: its number is taken too.
+    const tag = nextVersionTag([...tags.keys(), ...releaseTags], options.version)
+    say(`next version ${tag}, from main ${base.slice(0, 12)}`)
     const drafts = draftOnlyTags(releases)
     const problems = await checkReleaseOrder({
       tag,
       tagBase: base,
-      mainSha: base,
+      mainSha,
       releaseTags,
       baseOf: baseOfTag,
       isDraft: (name) => drafts.has(name),
-      isAncestorOrEqual: (a, b) => (a === b ? true : gitOk(['merge-base', '--is-ancestor', a, b], { cwd: root })),
+      isAncestorOrEqual: (a, b) => isAncestorOrEqual(a, b, root),
     })
     if (problems.length > 0) throw new Error(`${problems.join('; ')}. ${ORDER_RECOVERY}`)
 
@@ -224,9 +253,10 @@ async function tagCommand(options) {
     await git(['commit', '--quiet', '-m', `chore: release ${tag}`], { cwd: worktree })
     const commit = await git(['rev-parse', 'HEAD'], { cwd: worktree })
     lock?.check()
-    if (options.testedSha && await git(['ls-remote', 'origin', 'refs/heads/main'], { cwd: root }) !== mainLine) {
-      say('Main advanced during release preparation. Skipping the older commit.')
-      return
+    if (options.testedSha) {
+      const latest = await remoteMain(root)
+      await ensureCommit(latest, root)
+      if (!(await isAncestorOrEqual(base, latest, root))) throw new Error(`The tested commit ${base} is no longer on main (${latest})`)
     }
     try {
       await git(['push', '--quiet', 'origin', `${commit}:refs/tags/${tag}`], { cwd: root })
@@ -255,9 +285,10 @@ async function tagCommand(options) {
 
 // Never retag on a retry. If the dispatch response was lost, first look for the original run.
 export async function releaseMain(env, head, cut = tagCommand, runs = listRuns, send = gh) {
-  if (env.GITHUB_ACTIONS !== 'true' || env.GITHUB_JOB !== 'release-main' || env.GITHUB_EVENT_NAME !== 'push' ||
+  const asked = env.GITHUB_EVENT_NAME === 'workflow_dispatch' && env.RELEASE_DISPATCH === 'true'
+  if (env.GITHUB_ACTIONS !== 'true' || env.GITHUB_JOB !== 'release-main' || (env.GITHUB_EVENT_NAME !== 'schedule' && !asked) ||
       env.GITHUB_REF !== 'refs/heads/main' || !/^[a-f0-9]{40}$/.test(head) || env.GITHUB_SHA !== head) {
-    throw new Error('Expected a checked-out main CI push')
+    throw new Error('Expected a daily or requested CI run on a checked-out main commit')
   }
   const target = await cut({ testedSha: head })
   if (!target) return

@@ -1,16 +1,17 @@
 # Hold or recover a release
 
-When `RELEASE_ON_MAIN` and `RELEASE_AUTO_PUBLISH` are both `true`, even a documentation
-merge can publish a version after CI and release verification. Arrange any required
-manual review **before merging**. The release owner coordinates the following steps.
+When `RELEASE_ON_MAIN` and `RELEASE_AUTO_PUBLISH` are both `true`, a daily CI run publishes
+everything merged to main since the last release, after CI and release verification. An urgent
+release can be requested at any time. Arrange any required manual review **before merging**. The release owner coordinates the following steps.
 
 ## Stop publication
 
 1. Pause merges, tag pushes, manual publication and retries. Record the suspect commit,
    last good version and affected tags. An authorized owner records the previous values
    of both repository variables above and sets both to `false`. Queued work may still
-   use earlier values. A later merge can ship the same bad commit under a new tag.
-2. In Actions inspect **CI** on main, **Windows release** and **macOS and Linux release**.
+   use earlier values. The next daily run, an urgent run or a rerun of an older daily run can
+   ship the same bad commit under a new tag. With either variable off, urgent runs are blocked too.
+2. In Actions inspect **CI** on main (scheduled and manual runs), **Windows release** and **macOS and Linux release**.
    Check queued and running jobs for the affected commit and every later candidate
    containing it. Include the tag's version commit, which can differ from the main SHA.
    Stop pending `release-main` jobs and cancel affected Windows runs immediately.

@@ -196,13 +196,22 @@ test('Windows publish downloads the staged archive before using it', async () =>
   assert.throws(() => assertWindowsHandoff(jobs), /skip the download/)
 })
 
-test('main tagging waits for all CI platforms and only runs on opted-in main pushes', async () => {
+test('releasing waits for all CI platforms and runs once a day or on request, never for a merge alone', async () => {
   const ci = load(await readFile('.github/workflows/ci.yml', 'utf8')) as {
-    jobs: Record<string, { needs: string; if: string; permissions: unknown; concurrency: unknown; steps: { run?: string }[] }>
+    on: { push: unknown; schedule: { cron: string }[]; workflow_dispatch: { inputs: { release: { type: string; default: boolean } } } }
+    jobs: Record<string, { needs: string; if: string; permissions: unknown; concurrency: unknown
+      steps: { uses?: string; with?: Record<string, unknown>; run?: string; env?: Record<string, string> }[] }>
   }
+  assert.equal(ci.on.schedule.length, 1)
+  assert.match(ci.on.schedule[0]!.cron, /^\d+ \d+ \* \* \*$/, 'once a day')
+  const { type, default: preset } = ci.on.workflow_dispatch.inputs.release
+  assert.deepEqual({ type, preset }, { type: 'boolean', preset: false })
   const release = ci.jobs['release-main']!
   assert.equal(release.needs, 'test')
-  assert.equal(release.if, "github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RELEASE_ON_MAIN == 'true' && vars.RELEASE_AUTO_PUBLISH == 'true'")
+  assert.equal(release.if, "(github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.release == true)) && github.ref == 'refs/heads/main' && vars.RELEASE_ON_MAIN == 'true' && vars.RELEASE_AUTO_PUBLISH == 'true'")
+  // The whole history: a tested commit behind main is compared with main and with earlier releases.
+  assert.equal(release.steps.find(step => step.uses?.startsWith('actions/checkout@'))?.with?.['fetch-depth'], 0)
+  assert.equal(release.steps.at(-1)!.env?.RELEASE_DISPATCH, '${{ inputs.release }}')
   assert.deepEqual(release.permissions, { contents: 'write', actions: 'write' })
   assert.deepEqual(release.concurrency, { group: 'release-main', 'cancel-in-progress': false })
   assert.match(release.steps.at(-1)!.run!, /node scripts\/release.mjs release-main/)
@@ -230,11 +239,11 @@ async function ciResult() {
   return ci
 }
 
-test('CI reports one full result on pushes, dispatches and forks, checking only the merge lock on duplicate PR runs', async () => {
+test('CI reports one full result on pushes, daily runs, dispatches and forks, checking only the merge lock on duplicate PR runs', async () => {
   const ci = await ciResult()
   const { test: matrix, result } = ci.jobs
   const sameRepo = "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
-  assert.deepEqual(Object.keys(ci.on).sort(), ['pull_request', 'push', 'workflow_dispatch'])
+  assert.deepEqual(Object.keys(ci.on).sort(), ['pull_request', 'push', 'schedule', 'workflow_dispatch'])
   assert.equal(matrix.if, "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository")
   assert.equal(matrix['continue-on-error'], undefined)
   assert.equal(result['continue-on-error'], undefined)
