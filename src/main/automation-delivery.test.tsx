@@ -22,7 +22,11 @@ test('WSL delivery is limited to interactive Copilot with the project permission
   const project={...profile,path:null,wsl,permissionPreset:'full-access' as const}
   const choice={cli:'copilot' as const,model:'selected',reasoningEffort:'high'}
   assert.equal(deliveryProfile(project,choice).permissionPreset,'default')
-  assert.throws(()=>deliveryProfile(project,{...choice,cli:'codex'}),/requires Copilot/)
+  for(const cli of ['claude','codex','antigravity'] as const){
+    const delivery={cli,model:'',reasoningEffort:''}
+    assert.ok(validDelivery(delivery))
+    assert.throws(()=>deliveryProfile(project,delivery),/requires Copilot/)
+  }
 })
 
 for(const cli of SESSION_CLIS)test('delivery uses the registered invocation and model for '+cli,()=>{

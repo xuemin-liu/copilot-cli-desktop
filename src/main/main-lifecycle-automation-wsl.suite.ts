@@ -437,6 +437,16 @@ for (const cli of ['copilot', 'codex'] as const) test(`a new pull request starts
   assert.equal(h.reviewSlots(project.id), 0)
 }))
 
+test('WSL issue delivery refuses other CLIs and Auto before contacting Linux', async () => fixture(async (h, directory) => {
+  const { project, rules, asked } = await linuxReviews(h, directory)
+  for (const cli of ['claude', 'codex', 'antigravity', 'auto'] as const) {
+    await assert.rejects(rules.configure(project.id, 'owner/repo', 'assigned-issue', ['assigner'], undefined,
+      { cli, model: '', reasoningEffort: '' }), /Select a supported local project/)
+  }
+  assert.deepEqual(asked, [])
+  assert.deepEqual(rules.rules(), [])
+}))
+
 async function automaticWslIssue({ project, rules, answers, github }: Awaited<ReturnType<typeof linuxReviews>>, action: 'delivery' | 'investigation') {
   let assigned=false
   const issue={number:1,repository_url:'https://api.github.com/repos/owner/repo',title:'Bug',assignees:[{id:8}],state:'open',updated_at:new Date().toISOString()}

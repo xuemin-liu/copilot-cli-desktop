@@ -275,8 +275,26 @@ test('Linux workspace worker recaptures the exact CLI snapshot and refuses stale
     assert.match((await capture(repo.snapshot(untracked).snapshot)).error, /filter/i)
   })
 
-test('other Linux CLIs use their own process tree and require Desktop confirmation, including launches without a discovered id', { skip: process.platform !== 'linux' }, async t => {
+test('a Linux launch identifies descendants across conversation changes without proving delivery intent', { skip: process.platform !== 'linux' }, async t => {
   const root = await directory(t)
+  const child = spawn('sleep', ['30'])
+  t.after(() => { child.kill() })
+  await once(child, 'spawn')
+  assert.ok(child.pid)
+  for (const cli of ['claude', 'codex', 'antigravity'] as const) {
+    const id = randomUUID()
+    const binding = new LinuxMeetingBinding(root, id, cli)
+    await assert.rejects(binding.verify(child.pid, process.pid, id, 'host'), /does not belong/)
+    for (const session of [id, randomUUID(), id]) {
+      assert.deepEqual(await binding.verify(process.pid, child.pid, session, 'host'), { intent: 'confirm', offset: 0 })
+    }
+  }
+})
+
+test('other Linux CLIs get confirm intent even for a delivery plan and before-push, with or without a known session ID', { skip: process.platform !== 'linux' }, async t => {
+  const root = await directory(t)
+  const text = '<!-- deliver-pr {"repository":"org/repo","base":"main","head":"fix/task"} -->\nReview the plan'
+  await writeFile(join(root, 'meeting.md'), text)
   for (const cli of ['claude', 'codex', 'antigravity'] as const) {
     const seen: WslMeetingRequest[] = []
     const relay = new LinuxSessionRelay(root, cli === 'claude' ? randomUUID() : null, (value) => {
@@ -287,15 +305,16 @@ test('other Linux CLIs use their own process tree and require Desktop confirmati
     const dir = await relay.open()
     try {
       await writeFile(join(dir, 'pid'), String(process.pid))
-      await writeFile(join(root, 'meeting.md'), 'Review the plan')
       const run = (...args: string[]) => promisify(execFile)('sh', [join(dir, 'meeting.sh'), ...args], { cwd: root, env: { PATH: process.env.PATH } })
       await run('join', 'k7qf', '-Role', 'reviewer')
       await run('start', '-File', 'meeting.md', '-Topic', 'Plan', '-Reviewers')
+      await run('pr-reviewers', '-Action', 'before-push')
       await run('pr-reviewers', '-Action', 'start', '-Pr', 'https://github.com/org/repo/pull/1', '-Head', 'a'.repeat(40), '-Base', 'b'.repeat(40))
       const prompt = { intent: 'confirm', offset: 0 }
-      assert.deepEqual(seen, [
+      assert.deepEqual(seen.splice(0), [
         { command: 'join', id: 'K7QF', role: 'reviewer', offset: 0 },
-        { command: 'start', topic: 'Plan', text: 'Review the plan', changes: false, coWork: false, reviewers: true, prompt },
+        { command: 'start', topic: 'Plan', text, changes: false, coWork: false, reviewers: true, prompt },
+        { command: 'pr-reviewers', action: 'before-push', prompt },
         { command: 'pr-reviewers', action: 'start', pr: 'https://github.com/org/repo/pull/1', head: 'a'.repeat(40), base: 'b'.repeat(40), prompt },
       ])
       const work = await directory(t)
@@ -304,8 +323,8 @@ test('other Linux CLIs use their own process tree and require Desktop confirmati
       await promisify(execFile)('sh', [join(dir, 'meeting.sh'), 'start', '-File', join(root, 'meeting.md'),
         '-Topic', 'Review', '-Reviewers', '-RequireCode', '-LocalReview', 'local.json'], { cwd: work })
       await run('show', '-Name', 'changes', '-VerifySnapshot', localReview.snapshot)
-      assert.deepEqual(seen.slice(3), [
-        { command: 'start', topic: 'Review', text: 'Review the plan', changes: false, coWork: false, reviewers: true, requireCode: true, localReview, prompt },
+      assert.deepEqual(seen, [
+        { command: 'start', topic: 'Review', text, changes: false, coWork: false, reviewers: true, requireCode: true, localReview, prompt },
         { command: 'show', name: 'changes', round: 1, offset: 0, verifySnapshot: localReview.snapshot },
       ])
       await assert.rejects(run('join'))

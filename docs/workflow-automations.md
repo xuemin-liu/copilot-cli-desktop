@@ -96,6 +96,11 @@ Starting **deliver-pr** directly, choosing **Start issue fix** or enabling **Aut
 merge the task’s PR after plan review, PR review and successful checks. Repository protections and CLI permissions
 still apply. A direct instruction to stop before merging takes precedence.
 
+**WSL projects.** Select **Copilot** for this action in both Preview and Automatic. Choosing Claude Code,
+Codex, Antigravity or Auto disables saving the rule. The Linux helper needs to verify the original delivery
+request before a push. [Why WSL delivery requires Copilot](wsl-issue-delivery.md) explains why a meeting
+invitation or an ordinary PR review cannot give that permission.
+
 **After upgrading**, new starts from existing delivery rules and pending previews have this permission too, even if
 the rule previously required separate approval. Automatic rules stay automatic. You do not need to save the rule
 again. Sessions already started keep their original instructions.
@@ -104,9 +109,10 @@ Once the merge is confirmed, the session can delete its own task branches if the
 remaining work or dependent PR. It keeps and reports local branches still checked out in a worktree. For example,
 it can delete the remote branch while leaving the local branch in the session’s worktree.
 
-**Starting point.** Every issue delivery starts from the default-branch commit GitHub reports at that moment. If the project
-does not have it yet, Desktop fetches that branch first, so nobody has to pull. The fetch updates only
-`refs/remotes/origin/<default branch>`. Your own checkout is not used or changed: it can be behind, have unsaved work or be on
+**Starting point.** Every issue delivery starts from the default-branch commit GitHub reports at that moment.
+In WSL, keep the checkout clean and on that exact commit of the default branch. WSL rules do not fetch.
+For a local project missing the commit, Desktop fetches that branch first. The fetch updates only
+`refs/remotes/origin/<default branch>`. Your local checkout can be behind, have unsaved work or be on
 another branch. If the commit cannot be fetched, nothing starts and nothing older is used instead. Read-only investigations of
 issues and failed checks start the same way.
 
@@ -282,7 +288,10 @@ Desktop skips background polling while the distribution is stopped. Start it and
 PR and CI rules that cannot refresh during Resume wait for a fresh baseline and skip work from the pause.
 Assigned-issue rules [catch up](#pausing-assignment-rules) when the Linux source is available again.
 
-Investigations require Linux Copilot 1.0.105 with the explicit read-only tool allowlist. WSL issue delivery requires Copilot and the deliver-pr skill so Desktop can verify permission before a push. Keep the project on the clean current default branch. Open Tasks to check progress. If a handoff is uncertain, inspect the original session and checkout before taking further action.
+Investigations require Linux Copilot 1.0.105 with the explicit read-only tool allowlist. For [issue delivery](#issue-delivery),
+use Linux Copilot with the **deliver-pr** skill. Keep the original turn active through review. If the CLI asks
+for approval, inspect the request in that tab. Closing or restarting the tab ends the delivery authorization.
+Check **Tasks**, the checkout and any existing PR before [retrying an uncertain launch](#recovering-an-uncertain-issue-launch).
 
 **Slots.** A review uses a project slot until its CLI was seen working and then idle, or its tab ends. One that waits for a
 permission, or whose screen Desktop cannot read, keeps its slot. A restarted or restored tab does not get the prompt again
