@@ -5,6 +5,7 @@ import { basename, join, resolve } from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createGitFixture, type GitFixture } from './fixtures/git-fixture.js'
 import { ReviewReservations } from './pr-review-reservations.js'
+import { REVIEW_TIP_RULE } from './review-tip.js'
 import { PR_APPROVAL_GATE, REPEATED_CLAIMS, REVIEW_SEVERITY } from './review-guidance.js'
 import { cloneForReview, createReviewerArea, endedReviewNote, firstReviewPrompt, planReviewerArea, prepareAgnosticReviewWorktree, prepareMeetingReviewWorktree, projectCredentialSettings, projectOrigin, pruneReviewerAreas, refreshReviewCheckout, removeReviewerArea, removeReviewerAreaDetailed, reviewCandidateReason, reviewCheckoutState, verifyReviewerPolicy, withLocalGitWorktreeLock, writeReviewerPolicy } from './pr-review-launch.js'
 
@@ -70,7 +71,8 @@ test('the worktree moves to a new head only while clean, fetches a base that mov
     await assert.rejects(refreshReviewCheckout(f.runner, area, upstream, second, 7, 'e'.repeat(40)), /base commit could not be fetched/)
     writeFileSync(join(area.checkout, 'a.txt'), 'reviewer edit\n')
     await assert.rejects(refreshReviewCheckout(f.runner, area, upstream, second, 7, base), /has changes/, 'dirty at the same head too')
-    await assert.rejects(cloneForReview(f.runner, project, upstream, await createReviewerArea(join(f.root, 'reviewers')), { head: 'not-a-sha' }, 7), /Invalid/)
+    await assert.rejects(cloneForReview(f.runner, project, upstream, await createReviewerArea(join(f.root, 'reviewers')), { head: 'not-a-sha', base }, 7), /Invalid/)
+    await assert.rejects(cloneForReview(f.runner, project, upstream, await createReviewerArea(join(f.root, 'reviewers')), { head, base: '' }, 7), /Invalid/, 'the base decides which instruction files apply')
   } finally { f.cleanup() }
 })
 
@@ -161,6 +163,8 @@ test('the first review prompt names the head, the helper and the rules', () => {
   assert.match(text, /approve anyway/)
   assert.match(text, /try to disprove/)
   for (const rule of [REVIEW_SEVERITY, REPEATED_CLAIMS, PR_APPROVAL_GATE]) assert.equal(text.split(rule).length, 2, rule)
+  assert.ok(text.includes(REVIEW_TIP_RULE))
+  assert.doesNotMatch(text, /\.\.\.HEAD/, 'HEAD can be a local commit without the PR\'s instruction files')
   const quick = firstReviewPrompt('owner/repo', 7, 'a'.repeat(40), '🤖 ', 'quick')
   assert.match(quick, /Quick Review/)
   assert.match(quick, /required type-check, build and relevant tests/)

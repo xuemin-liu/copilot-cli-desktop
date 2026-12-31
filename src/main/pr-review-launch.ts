@@ -10,6 +10,7 @@ import { githubRemoteRepository, type GithubSnapshot } from './workflow-github.j
 import { reviewerDeniedPaths, writeReviewerHome, verifyReviewerHome, type ReviewerPathRoots } from './pr-reviewer-sandbox.js'
 import { plainFs } from './plain-fs.js'
 import { bitbucketUsernameOrigin, fullCommit } from './wsl-review-repo.js'
+import { isRepoAgentExecConfigPath, reviewTip, REVIEW_TIP_RULE, type ReviewTip } from './review-tip.js'
 
 /**
  * Where a review loop reads a pull request (docs/pr-loops-plan.md, decision 5): a detached `git worktree` of the
@@ -372,6 +373,22 @@ async function git(
   return result.stdout.toString('utf8').trim()
 }
 
+/** What a reviewer's worktree checks out for `head` reviewed against `base`. Both commits must be in the repository. */
+export function reviewTipIn(runner: Pick<GitRunner, 'run'>, cwd: string, prefix: readonly string[], head: string, base: string, signal?: AbortSignal): Promise<ReviewTip> {
+  return reviewTip(async (args, options) => {
+    const result = await runner.run({
+      cwd, args: [...prefix, ...args], kind: 'write', disableHooks: true, timeoutMs: 10 * 60_000, maxStdoutBytes: 32_000_000,
+      ...(options?.stdin === undefined ? {} : { stdin: options.stdin }),
+      ...(options?.env ? { environment: { extra: options.env } } : {}),
+      ...(signal ? { signal } : {}),
+    })
+    if (result.exitCode !== 0 || result.timedOut || result.cancelled || result.stdoutTruncated) {
+      throw new Error(`Could not prepare the base's agent instruction files for this review: ${result.stderr.trim().split('\n').at(-1) || 'Git failed'}`)
+    }
+    return result.stdout.toString('utf8')
+  }, head, base)
+}
+
 /**
  * The project checkout must be a clone of the PR's repository: its origin names it. Returns the origin URL, which the
  * reviewer's clone fetches from.
@@ -425,17 +442,18 @@ function secretInUrl(url: string): boolean {
 const reviewGit = (area: Pick<ReviewerArea, 'gitdir' | 'checkout'>, args: readonly string[]): string[] => ['--git-dir', area.gitdir, '--work-tree', area.checkout, ...args]
 
 /**
- * Fetches the PR into the project under this review's ref and adds a detached worktree of its head, hooks off. Nothing
- * is copied: the worktree uses the project's own objects.
+ * Fetches the PR into the project under this review's ref and adds a detached worktree of its head, hooks off, with the
+ * base's agent instruction files (`reviewTip`). Nothing is copied: the worktree uses the project's own objects.
  */
-export async function cloneForReview(runner: GitRunner, project: string, origin: string, area: ReviewerArea, snapshot: Pick<GithubSnapshot, 'head'> & { base?: string }, number: number): Promise<void> {
-  if (!SHA.test(snapshot.head) || !Number.isSafeInteger(number) || number < 1) throw new Error('Invalid pull request revision')
+export async function cloneForReview(runner: GitRunner, project: string, origin: string, area: ReviewerArea, snapshot: Pick<GithubSnapshot, 'head' | 'base'>, number: number): Promise<void> {
+  if (!SHA.test(snapshot.head) || !SHA.test(snapshot.base) || !Number.isSafeInteger(number) || number < 1) throw new Error('Invalid pull request revision')
   area.project = resolve(project)
   await git(runner, area.project, ['fetch', '--quiet', '--no-tags', '--', origin, `+refs/pull/${number}/head:${area.ref}`], 'network')
   const fetched = await git(runner, area.project, ['rev-parse', '--verify', area.ref], 'read')
   if (fetched !== snapshot.head) throw new Error('GitHub moved the pull request again while it was fetched; the next check tries again')
-  if (snapshot.base) await ensureCommitIn(runner, area.project, [], origin, snapshot.base)
-  await withLocalGitWorktreeLock(runner, area.project, () => git(runner, area.project, ['worktree', 'add', '--quiet', '--detach', '--', area.checkout, snapshot.head]))
+  await ensureCommitIn(runner, area.project, [], origin, snapshot.base)
+  const tip = await reviewTipIn(runner, area.project, [], snapshot.head, snapshot.base)
+  await withLocalGitWorktreeLock(runner, area.project, () => git(runner, area.project, ['worktree', 'add', '--quiet', '--detach', '--', area.checkout, tip.commit]))
   // Read once now, before any sandboxed command has run in the worktree; from then on the desktop names these itself.
   area.gitdir = await git(runner, area.project, ['-C', area.checkout, 'rev-parse', '--absolute-git-dir'], 'read')
   area.commonDir = await git(runner, area.project, ['rev-parse', '--path-format=absolute', '--git-common-dir'], 'read')
@@ -449,7 +467,7 @@ async function fetchHead(runner: GitRunner, area: Pick<ReviewerArea, 'gitdir' | 
 
 /**
  * Brings the reviewer's checkout to `head`. It must be clean (the reviewer's own scratch files count), because moving
- * a dirty checkout would mix the reviewer's edits into the next review. Returns the head now checked out.
+ * a dirty checkout would mix the reviewer's edits into the next review. Returns the PR head now under review.
  */
 export async function refreshReviewCheckout(runner: GitRunner, area: Pick<ReviewerArea, 'gitdir' | 'checkout' | 'root' | 'ref'>, origin: string, head: string, number: number, base: string): Promise<string> {
   if (!SHA.test(head) || !SHA.test(base)) throw new Error('Invalid pull request revision')
@@ -462,9 +480,11 @@ export async function refreshReviewCheckout(runner: GitRunner, area: Pick<Review
   // The reviewer diffs the head against the base it is shown, so the base must be in the clone too, also when only
   // the base moved and the head stayed.
   await ensureCommit(runner, area, origin, base)
-  if (current === head) return head
-  await fetchHead(runner, area, origin, head, number)
-  await git(runner, area.root, reviewGit(area, ['checkout', '--quiet', '--detach', head]))
+  // The head is there when the checkout is at it, or at the local commit on top of it.
+  const parent = current && current !== head ? await git(runner, area.root, reviewGit(area, ['rev-parse', '--verify', '--quiet', 'HEAD^'])).catch(() => '') : ''
+  if (current !== head && parent !== head) await fetchHead(runner, area, origin, head, number)
+  const tip = await reviewTipIn(runner, area.root, reviewGit(area, []), head, base)
+  if (current !== tip.commit) await git(runner, area.root, reviewGit(area, ['checkout', '--quiet', '--detach', tip.commit]))
   return head
 }
 
@@ -477,13 +497,6 @@ async function ensureCommitIn(runner: GitRunner, cwd: string, prefix: readonly s
   if (await present()) return
   await git(runner, cwd, [...prefix, 'fetch', '--quiet', '--no-tags', '--', origin, sha], 'network').catch(() => {})
   if (!await present()) throw new Error('The pull request\'s base commit could not be fetched; the next check tries again')
-}
-
-const ROOT_REPO_AGENT_EXEC_CONFIG_RE = /^(?:\.claude\/settings(?:\.local)?\.json$|\.claude\/hooks(?:\/|$)|\.codex\/config\.toml$|\.codex\/hooks\.json$|\.github\/copilot\/settings(?:\.local)?\.json$|\.github\/hooks(?:\/|$)|\.gemini\/(?:settings\.json$|hooks\.json$|config\/mcp_config\.json$|extensions(?:\/|$)))/i
-const ANY_DEPTH_REPO_AGENT_EXEC_CONFIG_RE = /(?:^|\/)(?:\.mcp\.json$|\.vscode\/mcp\.json$|[._]agents?\/(?:hooks\.json$|plugins\.json$|mcp_config\.json$|settings\.json$|(?:plugins|sidecars)(?:\/|$)))/i
-
-function isRepoAgentExecConfigPath(path: string): boolean {
-  return ROOT_REPO_AGENT_EXEC_CONFIG_RE.test(path) || ANY_DEPTH_REPO_AGENT_EXEC_CONFIG_RE.test(path)
 }
 
 export async function isOnOriginBranch(
@@ -623,20 +636,22 @@ export async function prepareAgnosticReviewWorktree(
   await ensureOriginBranchCommit(runner, area.project, [], origin, head, options)
   await ensureOriginBranchCommit(runner, area.project, [], origin, base, options)
   throwIfLaunchCancelled(options)
+  const tip = await reviewTipIn(runner, area.project, [], head, base, options?.signal)
+  throwIfLaunchCancelled(options)
   await withLocalGitWorktreeLock(runner, area.project, async () => {
     await git(runner, area.project, ['update-ref', area.ref, head], 'write', options?.signal)
     throwIfLaunchCancelled(options)
-    await git(runner, area.project, ['worktree', 'add', '--quiet', '--detach', '--', area.checkout, head], 'write', options?.signal)
+    await git(runner, area.project, ['worktree', 'add', '--quiet', '--detach', '--', area.checkout, tip.commit], 'write', options?.signal)
   }, options)
   area.gitdir = await git(runner, area.project, ['-C', area.checkout, 'rev-parse', '--absolute-git-dir'], 'read', options?.signal)
   area.commonDir = await git(runner, area.project, ['rev-parse', '--path-format=absolute', '--git-common-dir'], 'read', options?.signal)
-  await verifyReviewCheckout(runner, area, head, base, options?.signal)
+  await verifyReviewCheckout(runner, area, tip.commit, base, options?.signal)
 }
 
-async function verifyReviewCheckout(runner: GitRunner, area: Pick<ReviewerArea, 'checkout' | 'gitdir' | 'root'>, head: string, base: string, signal?: AbortSignal): Promise<void> {
+async function verifyReviewCheckout(runner: GitRunner, area: Pick<ReviewerArea, 'checkout' | 'gitdir' | 'root'>, commit: string, base: string, signal?: AbortSignal): Promise<void> {
   const revisions = await git(runner, area.root, reviewGit(area, ['rev-parse', 'HEAD', `${base}^{commit}`]), 'read', signal)
   const [checkedOut, target] = revisions.split(/\r?\n/)
-  if (checkedOut !== head || target !== base) throw new Error('The reviewer checkout does not match the requested head and base.')
+  if (checkedOut !== commit || target !== base) throw new Error('The reviewer checkout does not match the requested head and base.')
 }
 
 /** The private repo is the registered worktree owner even on recovery after a crash. */
@@ -706,17 +721,22 @@ export async function refreshAgnosticReviewWorktree(
   }
   await ensureOriginBranchCommit(runner, area.root, reviewGit(area, []), origin, base)
   await ensureOriginBranchCommit(runner, area.root, reviewGit(area, []), origin, head)
+  const tip = await reviewTipIn(runner, area.root, reviewGit(area, []), head, base)
   if (REVIEW_REF.test(area.ref)) {
     await withLocalGitWorktreeLock(runner, area.root, () => git(runner, area.root, reviewGit(area, ['update-ref', area.ref, head]), 'write'), undefined, reviewGit(area, []))
   }
-  if (current !== head) await git(runner, area.root, reviewGit(area, ['checkout', '--quiet', '--detach', head]))
-  await verifyReviewCheckout(runner, area, head, base)
+  if (current !== tip.commit) await git(runner, area.root, reviewGit(area, ['checkout', '--quiet', '--detach', tip.commit]))
+  await verifyReviewCheckout(runner, area, tip.commit, base)
   return head
 }
 
-/** What the reviewer checkout points at now, checked to be clean. */
-export async function reviewCheckoutState(runner: GitRunner, area: Pick<ReviewerArea, 'gitdir' | 'checkout' | 'root'>): Promise<{ head: string; clean: boolean }> {
-  const head = await git(runner, area.root, reviewGit(area, ['rev-parse', '--verify', 'HEAD']), 'read')
+/**
+ * What the reviewer checkout points at now, checked to be clean. For a review of `expected`, the local commit that
+ * keeps the base's agent instruction files counts as the PR's head.
+ */
+export async function reviewCheckoutState(runner: GitRunner, area: Pick<ReviewerArea, 'gitdir' | 'checkout' | 'root'>, expected?: { head: string; base: string }): Promise<{ head: string; clean: boolean }> {
+  let head = await git(runner, area.root, reviewGit(area, ['rev-parse', '--verify', 'HEAD']), 'read')
+  if (expected && (await reviewTipIn(runner, area.root, reviewGit(area, []), expected.head, expected.base)).commit === head) head = expected.head
   const status = await git(runner, area.root, reviewGit(area, ['status', '--porcelain=v1', '--untracked-files=normal']), 'read')
   return { head, clean: status === '' }
 }
@@ -724,7 +744,7 @@ export async function reviewCheckoutState(runner: GitRunner, area: Pick<Reviewer
 /** The first prompt of a review loop: the full role, then the first review. */
 export function firstReviewPrompt(repository: string, number: number, head: string, marker: string, mode?: PrVerificationMode): string {
   return `Review ${repository} pull request #${number} at head ${head}, in this sandboxed worktree of it that the desktop prepared. You are the reviewer in a review loop that the desktop keeps going: it wakes you when the author replies or pushes.
-1. Read the PR with the meeting helper's pr-read command, run as ${REVIEW_HELPER_COMMAND} pr-read and read all pages using -Page <nextPage> until nextPage is null. Diff the head against its base (git diff <base sha>...HEAD); read changed files in full where needed.
+1. Read the PR with the meeting helper's pr-read command, run as ${REVIEW_HELPER_COMMAND} pr-read and read all pages using -Page <nextPage> until nextPage is null. Diff the head against its base (git diff <base sha>...${head}); read changed files in full where needed. ${REVIEW_TIP_RULE}
 2. Run the project's required type-check, build and relevant tests that the sandbox allows (on Windows use npm.cmd, not npm). Say which ones you could not run and why.
 ${sandboxVerificationInstructions(mode)}
 3. Look for correctness bugs, security and privacy problems, data loss, missing tests and convention breaks. Every finding is something you want changed, marked Blocking, Non-blocking or Nit.

@@ -3,6 +3,7 @@ import {redactDiagnosticText} from './desktop-diagnostics.js'
 import {deliveryBatchIdentity,makeDeliveryBatch,type WorkflowDelivery} from './workflow-deliveries.js'
 import type {GithubFeedback} from './workflow-github.js'
 import type {PrLoopRole} from './pr-loop-rules.js'
+import { REVIEW_TIP_RULE } from './review-tip.js'
 import { followUpReview, sandboxVerificationInstructions, type PrVerificationMode } from './pr-verification.js'
 
 export interface BatchRole { role: PrLoopRole; marker: string; repository: string; number: number
@@ -24,7 +25,7 @@ function authorRules(role:BatchRole):string{
 /** The review loop's rules, repeated every turn for the same reason as the author's (decision 10). */
 export function reviewerRules(role:BatchRole,head:string):string{
   const marker=role.marker.trimEnd(),since=followUpReview(head,role.reviewedHead)
-  return `You are the reviewer of ${role.repository} pull request #${role.number}, in its review loop, in a sandboxed worktree the desktop moved to head ${head}. ${since} Read the PR's comments with the meeting helper's pr-read command until nextPage is null (use -Page <nextPage>). Answer author replies on their original thread with pr-reply -To <root comment id> -File <file>. Run the checks the sandbox allows (on Windows use npm.cmd, not npm) and say which ones you could not run. Post with the meeting helper's pr-review command only, never with gh; run the helper as ${REVIEW_HELPER_COMMAND}. Every finding is something you want changed, marked Blocking, Non-blocking or Nit. A review with findings never approves. Approve, as its own pr-review JSON with approve set to true, only a head you reviewed in full with nothing left open; its body starts "Approved at <full head sha>". Replies from the author start with "${marker}"; your own posts never do. You are the reviewer: never fix the code, push, merge or touch another PR.
+  return `You are the reviewer of ${role.repository} pull request #${role.number}, in its review loop, in a sandboxed worktree the desktop moved to head ${head}. ${REVIEW_TIP_RULE} ${since} Read the PR's comments with the meeting helper's pr-read command until nextPage is null (use -Page <nextPage>). Answer author replies on their original thread with pr-reply -To <root comment id> -File <file>. Run the checks the sandbox allows (on Windows use npm.cmd, not npm) and say which ones you could not run. Post with the meeting helper's pr-review command only, never with gh; run the helper as ${REVIEW_HELPER_COMMAND}. Every finding is something you want changed, marked Blocking, Non-blocking or Nit. A review with findings never approves. Approve, as its own pr-review JSON with approve set to true, only a head you reviewed in full with nothing left open; its body starts "Approved at <full head sha>". Replies from the author start with "${marker}"; your own posts never do. You are the reviewer: never fix the code, push, merge or touch another PR.
 ${sandboxVerificationInstructions(role.prVerificationMode)}`
 }
 

@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {githubBatchInput} from './workflow-feedback-batch.js'
 import {WorkflowDeliveries} from './workflow-deliveries.js'
+import {REVIEW_TIP_RULE} from './review-tip.js'
 import {PR_APPROVAL_GATE,REPEATED_CLAIMS,REVIEW_SEVERITY} from './review-guidance.js'
 test('batch excerpts redact before truncation, retain source versions and fit the stored limit',async()=>{
   const directory=await mkdtemp(join(tmpdir(),'workflow-batch-text-')),journal=new WorkflowDeliveries(join(directory,'journal.sqlite'))
@@ -17,7 +18,7 @@ test('batch excerpts redact before truncation, retain source versions and fit th
       {role:'reviewer',repository:'owner/repo',number:12,marker:'🤖 ',reviewedHead:'b'.repeat(40),prVerificationMode:'deep'})
     const review=journal.enqueue(reviewer)
     assert.match(review.text,/Deep Review/)
-    for(const rule of [REVIEW_SEVERITY,REPEATED_CLAIMS,PR_APPROVAL_GATE])assert.equal(review.text.split(rule).length,2,rule)
+    for(const rule of [REVIEW_SEVERITY,REPEATED_CLAIMS,PR_APPROVAL_GATE,REVIEW_TIP_RULE])assert.equal(review.text.split(rule).length,2,rule)
     assert.ok(review.text.length<=12000)
     assert.doesNotMatch(review.text,/fixture-secret/)
     for(const event of events)assert.ok(review.text.includes(event.source))

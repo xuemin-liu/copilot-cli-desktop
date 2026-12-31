@@ -14,6 +14,7 @@ import type { PermissionPreset } from './permission-presets.js'
 import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
 import { reviewOriginMatchesPull } from './pr-forge-evidence.js'
 import type { ReviewerArea } from './pr-review-launch.js'
+import { reviewTipNote, type ReviewTip } from './review-tip.js'
 import type { ReviewReservation, ReviewReservations } from './pr-review-reservations.js'
 import { sessionCliLabel, type ReviewerCli } from './session-cli.js'
 import { minorDeferralActive, prReviewerDeferralSection, prReviewerPendingFollowUpsSection } from './review-deferral.js'
@@ -555,6 +556,8 @@ export function buildReviewerBrief(options: {
   prToolsDir?: string
   seatStateDir?: string
   checkoutPath?: string
+  /** Set when the worktree is at a local commit that keeps the base's agent instruction files. */
+  tip?: ReviewTip | undefined
   roundHistory?: readonly { round: number; head: string; base: string; summary: string }[]
   priorHead?: string | null
   forceFullDiff?: boolean
@@ -582,6 +585,7 @@ export function buildReviewerBrief(options: {
   const receiptHint = options.prToolsDir && options.seatReceiptConfigPath
     ? `\n   - Immediately after your review or approval comment lands on the PR host, register its numeric remote review/comment ID with Desktop via \`node "${options.prToolsDir}/pr-seat-receipt.mjs" --kind <approved|findings> --id <remote-id> --kind-type <review|inline|issue>\`.`
     : ''
+  const tipNote = options.tip ? reviewTipNote(options.tip, options.head, options.base) : ''
   const checkoutNote = options.checkoutPath
     ? `\`${options.checkoutPath}\``
     : 'this current working directory'
@@ -613,7 +617,7 @@ ${verification}
 
 ## Instructions
 1. ${skillRef}
-   - **Reuse this detached worktree (${checkoutNote}) directly** — verify \`git rev-parse HEAD\` equals \`${options.head}\` and do **not** run \`git worktree add\` or create nested worktrees.
+   - **Reuse this detached worktree (${checkoutNote}) directly** — verify \`git rev-parse HEAD\` equals \`${options.tip?.commit ?? options.head}\` and do **not** run \`git worktree add\` or create nested worktrees.${tipNote && `\n   - ${tipNote}`}
 2. **Access the PR directly on its remote repository host**: inspect \`git remote -v\` and use the matching CLI or REST API available in this session (\`gh pr view\` / \`gh api\` on GitHub; \`tea\`, \`pr-poll.mjs --snapshot\`, or \`/api/v1/repos/<owner>/<repo>/pulls/<index>\` + \`git credential fill\` on Gitea/Forgejo; \`glab\`, \`pr-poll.mjs --snapshot\`, or \`/api/v4/projects/<encoded-path>/merge_requests/<iid>\` on GitLab; or the matching API on other hosts).
    - Check the exact source and target branch tips against this brief before work and before posting. The PR base SHA can lag the target branch. If the branches or tips changed, report the movement to the host and stop this turn. Do not follow a new revision, post a verdict or send a receipt for it.
 3. **Post all reviews, inline findings, thread replies, and approvals directly onto the PR on its remote host** — never do a local-only review or leave findings only in terminal output:
