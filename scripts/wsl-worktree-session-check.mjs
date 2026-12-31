@@ -209,8 +209,9 @@ if (!process.versions.electron) {
   const moduleUrl = new URL('../dist/src/main/wsl-process.js', import.meta.url).href
   const launches = []
   globalThis.wslWorktreeCheckLaunches = launches
-  const provider = port ? ['COPILOT_OFFLINE=true', 'COPILOT_PROVIDER_TYPE=openai',
-    'COPILOT_PROVIDER_BASE_URL=http://127.0.0.1:' + port + '/v1', 'OPENAI_API_KEY=local-check-only', 'COPILOT_MODEL=ui-check-model'] : []
+  // Always offline, so that no sign-in or network is involved. Only --turns sends a message, so only it needs a listening model.
+  const provider = ['COPILOT_OFFLINE=true', 'COPILOT_PROVIDER_TYPE=openai',
+    'COPILOT_PROVIDER_BASE_URL=http://127.0.0.1:' + (port ?? '1') + '/v1', 'OPENAI_API_KEY=local-check-only', 'COPILOT_MODEL=ui-check-model']
   const isolated = `
     import * as real from ${JSON.stringify(moduleUrl)}
     export * from ${JSON.stringify(moduleUrl)}
