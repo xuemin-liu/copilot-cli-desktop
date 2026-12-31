@@ -14,7 +14,7 @@ for supported categories and the separate history compatibility gate.
 | Collapsible sidebar rail | Sidebar collapse/expand control with a compact action rail | Equivalent |
 | New Session action | + beside each workspace, Ctrl+T, the File menu and the tray ask for a session name (the project's name by default), then start a PTY-backed Copilot CLI session there using its default resume mode | Equivalent |
 | Workspace list | Recent path-keyed workspace profiles | Equivalent |
-| Workspace/session search | Sidebar search filters names, paths, and live session titles | Equivalent |
+| Workspace/session search | Sidebar search filters names, paths, live session titles and session IDs | Equivalent |
 | Group/order view options | Workspace vs one-list grouping and manual vs last-activity ordering | Equivalent |
 | Add workspace | Native directory picker | Equivalent |
 | Session list and native tabs | Sidebar session rows plus top tabs, lifecycle indicators, close/activate shortcuts | Equivalent |

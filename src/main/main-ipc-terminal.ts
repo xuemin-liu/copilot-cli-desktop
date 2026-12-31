@@ -45,6 +45,11 @@ import {
 import { activeWorkspaceProfile } from './desktop-config.js'
 import { isSessionTabId } from './external-targets.js'
 import { fanOutReadiness } from './fan-out-readiness.js'
+import {
+  menuPosition,
+  parseItemMenu,
+  showItemMenu,
+} from './native-item-menu.js'
 import { isRemoteSessionId } from './session-id.js'
 import { taskPasteSequence } from './session-task.js'
 import { sessionDialogMayBeOpen } from './main-meeting-delivery.js'
@@ -174,6 +179,13 @@ export function registerTerminalIpc(): void {
     Menu.buildFromTemplate([
       { label: 'Copy', click: () => clipboard.writeText(text) },
     ]).popup(owner ? { window: owner } : {})
+  })
+  ipcMain.handle('desktop:show-item-menu', (event, items: unknown, position: unknown): Promise<string | null> => {
+    assertMainWindowSender(event)
+    const entries = parseItemMenu(items)
+    const at = menuPosition(position, event.sender.getZoomFactor())
+    const owner = BrowserWindow.fromWebContents(event.sender)
+    return owner ? showItemMenu<BrowserWindow>(entries, owner, at, template => Menu.buildFromTemplate(template)) : Promise.resolve(null)
   })
   type PullAction = { page: TerminalPullPage | null } | { target: TerminalPullTarget }
   const localPullRuntime = async () => {

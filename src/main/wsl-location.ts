@@ -62,6 +62,17 @@ export function workspaceIdentity(profile: WorkspaceLocation & { id: string }): 
   return JSON.stringify([profile.id, profile.path, profile.wsl?.guid, profile.wsl?.name, profile.wsl?.root])
 }
 
+const WINDOWS_DEVICE = /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³]) *(\.|$)/i
+
+/** A Linux path as Windows names it on the WSL share, or null when Windows cannot use one of its names or its length. */
+export function wslSharePath(distribution: string, path: string): string | null {
+  if (!validDistroName(distribution) || !validLinuxRoot(path) || path === '/') return null
+  const parts = [distribution, ...path.slice(1).split('/')]
+  if (parts.some(part => /[<>:"|?*\uF000-\uF0FF]|[. ]$/.test(part) || WINDOWS_DEVICE.test(part))) return null
+  const share = '\\\\wsl.localhost\\' + parts.join('\\')
+  return share.length > 259 ? null : share
+}
+
 export function workspaceLabel(location: WorkspaceLocation): string {
   return location.wsl ? 'WSL · ' + location.wsl.name + ' · ' + location.wsl.root : location.path
 }

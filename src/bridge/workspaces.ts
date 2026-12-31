@@ -37,6 +37,8 @@ export interface WorkspacesBridge {
   createGeneralWorkspace(name: string): Promise<DesktopState>
   activateProfile(profileId: string): Promise<DesktopState>
   removeProfile(profileId: string): Promise<DesktopState>
+  /** Shows the workspace's folder in the file manager. */
+  revealWorkspace(profileId: string): Promise<void>
   /** Tells the main process the sidebar's current view so the View menu shows it checked. */
   reportSidebarView(view: SidebarView): Promise<void>
 }
@@ -57,5 +59,6 @@ export const workspacesBridge = ({ ipcRenderer, listen }: DesktopBridgeParts): W
   createGeneralWorkspace: (name) => ipcRenderer.invoke('desktop:create-general-workspace', name),
   activateProfile: (profileId) => ipcRenderer.invoke('desktop:activate-profile', profileId),
   removeProfile: (profileId) => ipcRenderer.invoke('desktop:remove-profile', profileId),
+  revealWorkspace: (profileId) => ipcRenderer.invoke('desktop:reveal-workspace', profileId),
   reportSidebarView: (view) => ipcRenderer.invoke('desktop:sidebar-view-changed', view),
 })

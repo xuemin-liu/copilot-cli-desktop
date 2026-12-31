@@ -15,9 +15,11 @@ import {
   listWslDistributions,
 } from './wsl-process.js'
 import { validDistribution } from './wsl-location.js'
+import { workspaceRevealPath } from './workspace-reveal.js'
 import {
   dialog,
   ipcMain,
+  shell,
 } from 'electron'
 import type { SidebarView } from './types.js'
 import { refreshMenus } from './main-window-tray.js'
@@ -148,5 +150,12 @@ export function registerWorkspaceIpc(): void {
     if (typeof profileId !== 'string') throw new Error('Invalid workspace profile')
     await removeWorkspace(profileId)
     return snapshot()
+  })
+  ipcMain.handle('desktop:reveal-workspace', async (event, profileId: unknown) => {
+    assertMainWindowSender(event)
+    const find = () => desktopConfig.profiles.find(profile => profile.id === profileId) ?? null
+    const profile = find()
+    if (!profile) throw new Error('Invalid workspace profile')
+    shell.showItemInFolder(await workspaceRevealPath(profile, { platform: process.platform, checkDistribution, current: find }))
   })
 }
