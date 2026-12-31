@@ -1,15 +1,49 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { JSX } from 'react'
 import { GitPanel } from './GitPanel.js'
 import { FilePanel } from './FilePanel.js'
 import { ToolTerminalPanel } from './ToolTerminalPanel.js'
 import { OperationError } from './OperationError.js'
 import { isTerminalKind, toolWindowTabTitle } from '../../main/tool-tabs.js'
+import { terminalQuote, type TerminalExcerpt } from '../../main/terminal-quote.js'
 import { isShortcutModifier, isWindows } from '../platform.js'
 import { errorMessage } from '../errors.js'
 import { flushGitDrafts } from '../git-drafts.js'
 import { flushTerminalHandoff } from '../tool-terminal-handoff.js'
 import { TOOL_WINDOW_PROMPT_UNAVAILABLE, type ToolWindowState } from '../tool-window-state.js'
+
+interface QuotePreview {
+  tabId: string
+  title: string
+  recipient: string
+  excerpt: TerminalExcerpt
+  text: string
+  quote: string
+}
+
+/** Multiline pastes may collapse to a chip in the CLI. Show the whole frozen quote here before confirmation. */
+function TerminalQuotePreview({ preview, stale, close, confirm }: {
+  preview: QuotePreview; stale: boolean; close(): void; confirm(): void
+}): JSX.Element {
+  const dialog = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const node = dialog.current!
+    node.showModal()
+    return () => node.close()
+  }, [])
+  const lines = preview.quote.split('\n').length
+  return <dialog ref={dialog} className="input-dialog terminal-quote" aria-labelledby="terminal-quote-title" onCancel={close}>
+    <h2 id="terminal-quote-title">Review text for “{preview.title}”</h2>
+    <p>Check for secrets and untrusted instructions. The session may show only a summary of this paste.</p>
+    <pre tabIndex={0}>{preview.quote}</pre>
+    <small>{lines} lines · {Array.from(preview.quote).length.toLocaleString()} characters · Nothing will be sent</small>
+    {stale && <p role="alert">The target session changed. Cancel and review a new selection.</p>}
+    <div className="input-dialog-actions">
+      <button type="button" onClick={close}>Cancel</button>
+      <button type="button" className="primary-button" disabled={stale} onClick={confirm}>Continue…</button>
+    </div>
+  </dialog>
+}
 
 /**
  * A window that shows one Git, File or terminal tab of the workspace panel on its own. Return to panel (or Ctrl+W) puts the
@@ -19,6 +53,7 @@ export function ToolWindow({ initial }: { initial: ToolWindowState }): JSX.Eleme
   const [state, setState] = useState(initial)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [preview, setPreview] = useState<QuotePreview | null>(null)
   const { profileId, tab } = state
   useEffect(() => window.copilotDesktop.onToolWindowChanged(next => { if (next.tab.id === tab.id) setState(next) }), [tab.id])
   useEffect(() => window.copilotDesktop.onToolWindowNotice(setNotice), [])
@@ -47,6 +82,21 @@ export function ToolWindow({ initial }: { initial: ToolWindowState }): JSX.Eleme
     return () => window.removeEventListener('keydown', keydown, true)
   }, [act])
   const title = toolWindowTabTitle(tab, isWindows)
+  const target = state.promptTarget
+  const previewQuote = (text: string, excerpt: TerminalExcerpt): void => {
+    if (!target?.terminalRecipient) throw new Error('The target session changed. Try again.')
+    const { quote } = terminalQuote(tab, excerpt, text)
+    setError(null)
+    setPreview({ tabId: target.id, title: target.title, recipient: target.terminalRecipient, text, excerpt, quote })
+  }
+  const confirmQuote = (): void => {
+    if (!preview || target?.terminalRecipient !== preview.recipient) return
+    setPreview(null)
+    const { tabId, text, recipient, excerpt } = preview
+    void window.copilotDesktop.insertToolPrompt({ tabId, text, terminal: { recipient, excerpt } }).then(result => {
+      if (result.result === 'refused') setError(result.message)
+    }).catch(cause => setError(errorMessage(cause)))
+  }
   const insert = async (tabId: string, text: string, repoId?: string): Promise<boolean> => {
     const result = await window.copilotDesktop.insertToolPrompt({ tabId, text, ...(repoId ? { repoId } : {}) })
     if (result.result === 'refused') throw new Error(result.message)
@@ -73,7 +123,12 @@ export function ToolWindow({ initial }: { initial: ToolWindowState }): JSX.Eleme
         onClose={() => act('close')} />}
       {tab.kind === 'file' && <FilePanel profileId={profileId} tab={tab} active onClose={() => act('close')} />}
       {isTerminalKind(tab.kind) && <div className="tool-terminal-host"><ToolTerminalPanel profileId={profileId} tab={tab} active
-        promptTargetId={state.promptTarget?.id ?? null} promptUnavailable={TOOL_WINDOW_PROMPT_UNAVAILABLE} insert={insert} /></div>}
+        promptTargetId={target?.id ?? null} insert={insert}
+        {...(state.wsl ? { previewQuote, promptUnavailable: tab.ownerId
+          ? 'This terminal needs its own running WSL session' : 'Shared terminals have no session to add to' }
+          : { promptUnavailable: TOOL_WINDOW_PROMPT_UNAVAILABLE })} /></div>}
     </div>
+    {preview && <TerminalQuotePreview preview={preview} stale={target?.terminalRecipient !== preview.recipient}
+      close={() => setPreview(null)} confirm={confirmQuote} />}
   </main>
 }

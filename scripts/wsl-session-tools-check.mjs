@@ -306,9 +306,10 @@ async function checkGitWindow({ win, ipc, ui, until, id, tab, confirmPrompt, wor
     await ipc('writeTab', tab.id, '\x03')
     await until(idle, 'Linux Copilot prompt cleared after the notes request')
 
-    // A terminal in its own window still has no Linux session to add to.
+    // Its own terminal can quote to this session only, with a separate recipient binding.
     const terminal = await ownTab('wsl')
-    assert.equal(terminal.state.promptTarget, null)
+    assert.equal(terminal.state.promptTarget?.id, tab.id)
+    assert.ok(terminal.state.promptTarget.terminalRecipient)
     for (const own of [terminal, git]) {
       // The window closes while its own request is still open.
       await own.window.webContents.executeJavaScript('window.copilotDesktop.toolsAction(' + JSON.stringify(id) + ', ' + JSON.stringify({ type: 'close', id: own.id }) + ')').catch(() => {})

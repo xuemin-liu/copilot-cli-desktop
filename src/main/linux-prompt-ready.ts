@@ -1,3 +1,5 @@
+import type { ToolTab } from './tool-tabs.js'
+
 /**
  * What Desktop knows about a Linux session's prompt at one moment. WSL has no host session monitor, so a paste that the
  * person does not type themselves needs all of this before it may go into the prompt.
@@ -40,11 +42,14 @@ export function linuxPromptReady(state: LinuxPromptState): boolean {
   return !state.relay || (state.relay.own && state.relay.connected && state.relay.idle !== false)
 }
 
-/**
- * Whether a tool tab in its own window may add text to this Linux session. Only a Git tab does: a terminal has no prompt
- * target in a WSL workspace, docked or not, because the Linux agent has no access to the Windows shell.
- */
-export function linuxToolTarget(kind: string, tab: { wslDistro?: string; remote: boolean; sideChat?: true; invalidWslWorktree?: true },
+/** Manual quotation from a terminal window never gives the agent access to the shell.
+ * A terminal can only quote into its owner. Shared Git windows keep their own selection rules. */
+export function linuxToolTarget(source: Pick<ToolTab, 'kind' | 'ownerId' | 'terminal' | 'windowsShell'>,
+  tab: { browserProfileId?: string; wslDistro?: string; remote: boolean; sideChat?: true; invalidWslWorktree?: true },
   distribution: string | undefined): boolean {
-  return kind === 'git' && !!tab.wslDistro && tab.wslDistro === distribution && !tab.remote && !tab.sideChat && !tab.invalidWslWorktree
+  if (!distribution || tab.wslDistro !== distribution || tab.remote || tab.sideChat || tab.invalidWslWorktree) return false
+  if (source.kind === 'git') return true
+  if (!source.ownerId || tab.browserProfileId !== source.ownerId) return false
+  return source.kind === 'wsl' ? source.terminal?.distro === distribution
+    : source.kind === 'local' ? source.windowsShell === true : source.kind === 'ssh'
 }

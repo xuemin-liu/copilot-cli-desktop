@@ -101,7 +101,8 @@ handle, only input/output/resize events.
   session and shells in host workspaces can list terminals, read output, and send input through the project terminal helper.
   In eligible Codex sessions, choose **Allow terminal** in the session header to grant access to its local terminals
   outside Codex’s sandbox. Use **Revoke terminal** to stop access. Codex `/permissions` is separate.
-  **Add to prompt** always targets the current session. See [workspace terminals](docs/workspace-terminals.md).
+  In a WSL workspace, open a session’s terminal in its own window to [add output to that session’s prompt](docs/workspace-terminals.md#add-terminal-output-to-a-wsl-prompt).
+  Review the text and confirm the destination. Desktop leaves the draft unsent.
 - **File tabs**: click a file path printed in a session and the file opens in a tab in the right panel, at the line the
   path points to (`src/app.ts:42:7`). Markdown is shown rendered, with a **Source** switch; code and text get line
   numbers, colors and **Find** (Ctrl+F); PDFs are shown page by page, with text you can select and find, and zoom;

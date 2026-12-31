@@ -273,6 +273,8 @@ export interface Harness {
   reviewLaunchIdsForTest():{ live:string[]; run:string[] }
   openFollowupsForTest():Promise<import('./workflow-followups.js').WorkflowFollowups>
   seedHeldInputForTest(tabId:string,items:string[]):void
+  setDesktopSendStarting(tabId: string, starting: boolean): void
+  prepareLinuxTab(tabId: string): void
   readHeldInputForTest(tabId:string):string[]|undefined
   /** One pass of the keep-going and schedule timer, which the app runs every second. */
   desktopSendTick():void
@@ -1983,6 +1985,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             return openFollowups();
           },
           seedHeldInputForTest: (tabId, items) => { heldInput.set(tabId, [...items]); },
+          setDesktopSendStarting: (id, starting) => { if (starting) desktopSendsStarting.add(id); else desktopSendsStarting.delete(id); },
           readHeldInputForTest: (tabId) => heldInput.get(tabId),
           desktopSendTick: () => desktopSendTick(),
           reopenSchedules() {

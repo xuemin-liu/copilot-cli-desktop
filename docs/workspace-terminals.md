@@ -2,8 +2,8 @@
 
 Use **New tab** in the session toolbar or **+** in the right panel to choose Browser, Git, Local terminal,
 WSL terminal (Windows), or SSH. Terminal tabs use MyTerminal's search, filtering, colorization,
-font zoom, context-menu paste, and focus handling, plus **Add to prompt** for the
-selection or recent output. No destination session needs to be selected.
+font zoom, context-menu paste, and focus handling. **Add to prompt** quotes a selection or
+recent output. In a WSL workspace, use [the terminal’s own window](#add-terminal-output-to-a-wsl-prompt).
 
 Local terminals open PowerShell on Windows or the configured shell on macOS/Linux in the owning session’s working folder or worktree. Workspace shells default to the project folder. Splits and reconnects reuse the tab’s starting folder.
 In a Windows project, WSL opens the default distribution or the distribution you enter. In a
@@ -46,6 +46,55 @@ a fresh shell. **Reconnect** after an exit starts a new process, not a resumed s
 can exist at once, including split panes. Managed SSH uses MyTerminal's bounded reconnect countdown even while
 its tab/panel is hidden or another project is active. This includes SSH split panes. The five-attempt policy resets after a successful connection;
 Cancel or closing the tab stops a pending retry. Native shells reconnect explicitly. Terminal bells use MyTerminal's five-second notification cooldown while the app is unfocused, including hidden tabs and other projects. Split panes close with their parent and are not restored on restart.
+
+## Add terminal output to a WSL prompt
+
+1. In your WSL session, open a **WSL terminal**, **Windows PowerShell** or **SSH** tab. Choose
+   **Open in new window**. The tab must belong to just one running session in this workspace.
+   Shared tabs and docked terminals have **Add to prompt** disabled in WSL.
+2. Select text in one pane, then choose **Add to prompt**. With no selection, Desktop takes up to
+   the last 80 rows of the main pane. If both panes have a selection, clear one first.
+3. Read the full quote, including the source and pane. Check for private data and instructions
+   embedded in the output, especially from remote hosts. Concealed terminal text can appear here.
+   Some CLIs display only a paste summary once the text reaches the prompt.
+4. Choose **Continue…** and check the session and workspace in the confirmation. **Cancel** is the
+   default. **Add to prompt** brings the owning session forward and pastes once. Desktop never
+   presses Enter. You decide whether to edit, discard or send the draft.
+
+Switching to another session does not redirect the paste. A restart can keep the same title and
+terminal, but you must review and confirm again for the new process. Closing the owning session
+closes its terminal window. If the CLI has no conversation ID yet, Desktop warns you to check
+the conversation yourself. A change in the observed recipient cancels the request.
+
+The prompt must be idle and empty with bracketed paste enabled. Close menus, finish any pending
+approval and wait at least two seconds after typing before trying again. Desktop displays control
+and invisible formatting characters as codes, preserves line breaks and tabs, and refuses likely
+secrets. That check can miss secrets. Select less text if the excerpt exceeds 11,000 characters
+or the formatted quote exceeds 12,000. Quoting text gives the agent no additional terminal access.
+
+### Checking the destination and the draft
+
+After building on Windows, run `node scripts/wsl-terminal-prompt-check.mjs Ubuntu copilot`.
+Substitute the installed distribution and one of `copilot`, `claude`, `codex` or `antigravity`.
+The check needs native Linux Node.js, Git and the selected CLI. It opens two real Desktop
+sessions with a disposable Linux home. It checks both panes, Cancel, the exact bracketed paste
+and absence of Enter, then restarts and closes the owner while the other session stays open.
+All four CLIs use a loopback test provider. Antigravity uses its
+[custom Gemini endpoint](https://antigravity.google/docs/install/?tab=cli) in the disposable home.
+The check completes the initial theme picker with optional data sharing off, then closes that
+setup session before starting the two sessions under test. Pass `--expect-login` separately
+to check that a sign-in menu without a configured provider refuses a paste.
+
+At `128377cd`, WSL terminals were disabled both docked and in their own window. To repeat that
+investigation, copy this check beside that build’s other scripts and pass `--baseline`. It
+checks that terminal requests fail, then tests a named destination separately through the
+shared confirmation and paste code. On Ubuntu, Copilot 1.0.129, Claude Code 2.1.358,
+Codex 0.180.0 and Antigravity 1.6.6 each collapsed an 80-line paste into a summary.
+A restart kept the same tab and title but changed the CLI process. The preview therefore
+shows the entire quote and a replacement process needs a new confirmation.
+
+Check the prompt after clearing a paste. In Antigravity 1.6.6, Ctrl+C left the pasted text
+in place. Backspace removed a paste summary in one step.
 
 ## Updates and recovery
 
