@@ -814,6 +814,10 @@ Reviewers try to disprove each candidate and report **Reproduced**, **Test-confi
 evidence separately from severity. They explain inconclusive results and omit disproved candidates. A test that
 fails on both revisions may indicate an older problem. A setup failure leaves the comparison inconclusive.
 
+A finding names the harm the change causes or the requirement it misses. **Blocking** is a material defect or unmet
+requirement, **Non-blocking** has a limited impact and **Nit** is a small cleanup. A fallback that behaves as it did
+before, as intended and with no new harm, is not a finding. Every open finding still holds approval, whatever its label.
+
 Open the PR reviewer chip above the terminal to see each hidden reviewer’s reported counts, test results, elapsed
 time and token use when available. Reports are optional for older clients. These figures are separate from GitHub
 test evidence and never grant approval. The latest round stays visible in the finished run’s details.

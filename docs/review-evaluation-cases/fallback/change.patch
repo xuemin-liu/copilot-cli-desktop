@@ -1,0 +1,44 @@
+diff --git a/code-view.ts b/code-view.ts
+--- a/code-view.ts
++++ b/code-view.ts
+@@ -1,10 +1,38 @@
+ import { tokenize, type Token } from './tokenize.js'
+ 
++/** Runs `work` once when the page is idle, never before returning. The answer cancels it, and does nothing once it ran. */
++export type WhenIdle = (work: () => void) => () => void
++
+ /** Paints one file at a time. */
+ export class CodeView {
+-  constructor(private readonly paint: (tokens: readonly Token[]) => void) {}
++  /** The last text prepared, with its tokens. One entry only, so the memory held stays bounded. */
++  private ready: { text: string; tokens: readonly Token[] } | null = null
++  private cancel: (() => void) | null = null
++
++  constructor(
++    private readonly paint: (tokens: readonly Token[]) => void,
++    private readonly whenIdle: WhenIdle,
++  ) {}
++
++  /**
++   * Best effort: tokenizes the file the pointer is over ahead of time. Only the newest request is kept. One replaced
++   * before it ran is dropped, and show() then tokenizes that file itself, as it always did.
++   */
++  prepare(text: string): void {
++    this.cancel?.()
++    this.cancel = this.whenIdle(() => {
++      this.cancel = null
++      this.ready = { text, tokens: tokenize(text) }
++    })
++  }
+ 
+   show(text: string): void {
+-    this.paint(tokenize(text))
++    this.paint(this.ready?.text === text ? this.ready.tokens : tokenize(text))
++  }
++
++  dispose(): void {
++    this.cancel?.()
++    this.cancel = null
++    this.ready = null
+   }
+ }

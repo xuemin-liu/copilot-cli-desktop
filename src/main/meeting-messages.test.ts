@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { changesLine, cleanRole, digestMessage, discussionMessage, MEETING_HELPER_COMMAND, MEETING_HELPER_NOTE, nativeChangesCall, nativeLocalReviewMessage, parseVote, partyLabel, postMessage, roundPaths, shareablePatch, voteMessage } from './meeting-messages.js'
 import { guestMessage } from './meeting-guests.js'
-import { REVIEW_DISCOVERY } from './review-guidance.js'
+import { PR_APPROVAL_GATE, REPEATED_CLAIMS, REVIEW_DISCOVERY, REVIEW_SEVERITY } from './review-guidance.js'
 
 test('on Windows the helper runs inside the agent shell, and a nested powershell.exe is only the named fallback', { skip: process.platform !== 'win32' }, () => {
   assert.equal(MEETING_HELPER_COMMAND, '& "$env:COPILOT_DESKTOP_MEETING_HELPER"')
@@ -197,7 +197,7 @@ test('only review posts with attached changes ask reviewers to trace the patch',
     postMessage({ ...message, hasChanges: false }), postMessage({ ...message, coWork: true }),
     postMessage({ ...message, chat: true }), discussionMessage({ ...message, others: [] }),
     voteMessage({ ...message, summary: 'agreed' }),
-  ]) assert.ok(!text.includes(REVIEW_DISCOVERY))
+  ]) for (const rule of [REVIEW_DISCOVERY, REVIEW_SEVERITY, REPEATED_CLAIMS]) assert.ok(!text.includes(rule))
 })
 
 test('one round of a verified local review words the changes for each kind of reviewer', () => {
@@ -227,7 +227,8 @@ test('one round of a verified local review words the changes for each kind of re
   // The same round for a reviewer on the meeting tools is untouched by this, and still names meeting_show.
   const tools = guestMessage(post, folder, 2, { via: 'mcp' })
   for (const text of [post, native, tools]) {
-    assert.equal(text.split(REVIEW_DISCOVERY).length, 2)
+    for (const rule of [REVIEW_DISCOVERY, REVIEW_SEVERITY, REPEATED_CLAIMS]) assert.equal(text.split(rule).length, 2, rule)
+    assert.ok(!text.includes(PR_APPROVAL_GATE), 'a meeting closes by a vote')
     assert.match(text, /unchanged checkout cannot validate the attached changes/)
     assert.match(text, /expected result for the host to assess independently/)
   }

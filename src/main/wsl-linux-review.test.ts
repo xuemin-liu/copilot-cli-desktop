@@ -10,7 +10,7 @@ import { LinuxReviewSeat, linuxReviewPin } from './wsl-linux-review.js'
 import { linuxReviewPrompt, linuxReviewReply, reviewArgs, runLinuxReview, type ReviewCommand } from './wsl-review-command.js'
 import { linuxMeetingBudget } from './wsl-protocol.js'
 import { EVIDENCE_RULE } from './meeting-messages.js'
-import { REGRESSION_ATTRIBUTION, REVIEW_DISCOVERY } from './review-guidance.js'
+import { PR_APPROVAL_GATE, REGRESSION_ATTRIBUTION, REPEATED_CLAIMS, REVIEW_DISCOVERY, REVIEW_SEVERITY } from './review-guidance.js'
 import { LinuxReview } from './wsl-local-review.js'
 
 const linux = { skip: process.platform !== 'linux' }
@@ -155,18 +155,27 @@ test('Linux discovery follows current patches, verified snapshots and source-onl
     const prompt = linuxReviewPrompt(turn, 'end')
     assert.equal(prompt.split(REVIEW_DISCOVERY).length, 2)
     assert.equal(prompt.split(EVIDENCE_RULE).length, 2)
+    for (const rule of [REVIEW_SEVERITY, REPEATED_CLAIMS]) assert.equal(prompt.split(rule).length, 2, rule)
+    assert.ok(!prompt.includes(PR_APPROVAL_GATE))
     assert.match(prompt, /Never edit, run commands/)
   }
   for (const turn of [meeting, local]) {
     for (const kind of ['vote', 'discussion'] as const) {
-      assert.ok(!linuxReviewPrompt({ ...turn, kind }, 'end').includes(REVIEW_DISCOVERY))
+      const prompt = linuxReviewPrompt({ ...turn, kind }, 'end')
+      for (const rule of [REVIEW_DISCOVERY, REVIEW_SEVERITY, REPEATED_CLAIMS]) assert.ok(!prompt.includes(rule))
     }
   }
-  assert.ok(!linuxReviewPrompt({ ...meeting, round: 2 }, 'end').includes(REVIEW_DISCOVERY))
-  assert.ok(!linuxReviewPrompt({ ...meeting, changes: '' }, 'end').includes(REVIEW_DISCOVERY))
-  assert.ok(!linuxReviewPrompt({ ...post, mode: 'chat' }, 'end').includes(REVIEW_DISCOVERY))
+  // The host answers in text only: this fresh CLI has not seen the finding rules, but the patch is not new.
+  const answered = linuxReviewPrompt({ ...meeting, round: 2 }, 'end')
+  assert.ok(!answered.includes(REVIEW_DISCOVERY))
+  for (const rule of [REVIEW_SEVERITY, REPEATED_CLAIMS]) assert.equal(answered.split(rule).length, 2, rule)
+  for (const turn of [{ ...meeting, changes: '' }, { ...post, mode: 'chat' } as const]) {
+    const prompt = linuxReviewPrompt(turn, 'end')
+    for (const rule of [REVIEW_DISCOVERY, REVIEW_SEVERITY, REPEATED_CLAIMS]) assert.ok(!prompt.includes(rule))
+  }
   const pr = linuxReviewPrompt({ ...post, mode: 'pr', changes: '', verification: 'deep' }, 'end')
   assert.ok(pr.includes(REVIEW_DISCOVERY) && pr.includes(REGRESSION_ATTRIBUTION))
+  for (const rule of [REVIEW_SEVERITY, REPEATED_CLAIMS, PR_APPROVAL_GATE]) assert.equal(pr.split(rule).length, 2, rule)
   assert.match(pr, /Execution is unavailable/)
   assert.match(pr, /Review the full diff/)
   assert.doesNotMatch(pr, /run a focused check|temporary reproduction|git merge-base/)
