@@ -51,10 +51,13 @@ if (!process.versions.electron) {
   git(project, 'worktree', 'add', '-q', '-b', 'a', join(worktrees, 'a'))
   git(project, 'worktree', 'add', '-q', '-b', 'b', join(worktrees, 'b'))
   // The stand-in knows the word only when the request carries the conversation from before the rename.
+  // It also notes the folder Copilot says it works in: Copilot's own resume record no longer names one.
+  const askedFrom = []
   const modelServer = createCheckModelServer({ reply: (request) => {
     const texts = (request.messages ?? []).map((message) => JSON.stringify(message.content ?? ''))
     const asked = texts.findLastIndex((text) => text.includes(question))
     if (asked < 0) return { role: 'assistant', content: 'ok' }
+    askedFrom.push(...texts.flatMap((text) => text.split('Current working directory: ').slice(1).map((rest) => JSON.parse('"' + rest.split(String.raw`\n`)[0] + '"'))))
     return { role: 'assistant', content: texts.slice(0, asked).some((text) => text.includes(remembered)) ? 'HERON' : 'unknown' }
   } })
   const base = await checkEnvironment(join(run, 'private'), await listenForCheck(modelServer), 'ui-check-model')
@@ -69,16 +72,17 @@ if (!process.versions.electron) {
   try {
     for (const phase of ['repair', 'restart']) {
       const before = (await resumes(home, sessionId)).length
+      askedFrom.length = 0
       const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), phase], { env, stdio: 'inherit', windowsHide: true })
       const timer = setTimeout(() => child.kill(), 600_000)
       try { assert.equal(await new Promise((done, fail) => { child.once('error', fail); child.once('exit', done) }), 0, `phase ${phase}`) }
       finally { clearTimeout(timer) }
       // Read once Copilot has stopped and let go of its files.
-      const opened = (await resumes(home, sessionId)).slice(before)
-      assert.ok(opened.length > 0, `${phase}: Copilot recorded a new resume`)
-      for (const event of opened) assert.ok(same(event.data?.context?.cwd ?? '', renamed), `${phase}: Copilot opened the session in the new folder: ${event.data?.context?.cwd}`)
+      assert.ok((await resumes(home, sessionId)).length > before, `${phase}: Copilot recorded a new resume`)
+      assert.ok(askedFrom.length > 0 && askedFrom.every((folder) => same(folder, renamed)), `${phase}: Copilot works in the new folder: ${askedFrom}`)
     }
-    assert.ok(same(await workspaceCwd(home, sessionId) ?? '', renamed), 'after a turn, Copilot keeps the new folder for the session')
+    // Copilot 1.0.129 leaves the first folder in workspace.yaml after a resume elsewhere, so that file is not checked.
+    console.log(`Copilot's workspace.yaml names ${await workspaceCwd(home, sessionId)}`)
   } finally {
     await closeCheckServer(modelServer)
   }
@@ -101,7 +105,7 @@ if (!process.versions.electron) {
   const asked = []
   dialog.showOpenDialog = async () => (picked ? { canceled: false, filePaths: [picked] } : { canceled: true, filePaths: [] })
   dialog.showMessageBox = async (...args) => { const options = args.at(-1); asked.push(options); return { response: confirm, checkboxChecked: false } }
-  void main().then(() => app.exit(0), (error) => { console.error(error); app.exit(1) })
+  void main().then(() => app.quit(), (error) => { console.error(error); app.exit(1) })
 
   async function main() {
     if (phase === 'repair') {
@@ -162,6 +166,11 @@ if (!process.versions.electron) {
       await delay(1000)
       await ui(`window.copilotDesktop.writeTab(${JSON.stringify(id)}, "\\r")`)
       await until(async () => await answers() > before, `${title} answers from the conversation before the rename`)
+        .catch(async (error) => {
+          console.error(await ui('[...document.querySelectorAll(".session-pane-visible .xterm-rows")].map((rows) => rows.innerText).join("\\n")'))
+          await shot('no-answer')
+          throw error
+        })
     }
 
     if (phase === 'repair') {

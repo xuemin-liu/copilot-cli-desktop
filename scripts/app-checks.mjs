@@ -26,9 +26,12 @@ export const APP_CHECKS = [
   { script: 'electron-output-check.mjs', minutes: 3 },
   { script: 'git-panel-app-check.mjs', minutes: 10 },
   { script: 'terminal-paste-check.mjs', minutes: 3 },
-  { script: 'sidebar-projects-check.mjs', minutes: 3 },
+  // It measures text, and the Linux runner has no font of the usual width.
+  { script: 'sidebar-projects-check.mjs', minutes: 3, systems: ['win32'] },
   { script: 'usage-electron-check.mjs', minutes: 3 },
-  { script: 'migration-electron-check.mjs', minutes: 4 },
+  // Settings offers Migration on Windows only.
+  { script: 'migration-electron-check.mjs', minutes: 4, systems: ['win32'] },
+  { script: 'missing-folder-recovery-check.mjs', minutes: 21 },
 ]
 export const WSL_CHECKS = [
   { script: 'wsl-worktree-session-check.mjs', minutes: 13 },
