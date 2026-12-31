@@ -85,6 +85,8 @@ if (!process.versions.electron) {
     console.log(`Copilot's workspace.yaml names ${await workspaceCwd(home, sessionId)}`)
   } finally {
     await closeCheckServer(modelServer)
+    // The unpacked CLI in the private home takes 300 MB. Copilot's own records are beside it and stay with the screenshots.
+    await rm(join(run, 'private', 'home'), { recursive: true, force: true, maxRetries: 5 }).catch((error) => console.error(`Left behind: ${error.message}`))
   }
   if (!out) await rm(run, { recursive: true, force: true, maxRetries: 5 })
   console.log(`PASS: missing workspace and worktree folders recover in the real app${out ? ` (${run})` : ''}`)
@@ -207,7 +209,7 @@ if (!process.versions.electron) {
       assert.equal(repaired.id, profileBefore.id, 'the workspace keeps its id')
       assert.ok(same(repaired.path, renamed), repaired.path)
       await answerTrust('Root', renamed)
-      // Where Copilot resumed it is read from its event log once the app has quit: Copilot writes new records out late.
+      // The folder it resumed in is read from this question's model request, and the new resume record once the app has quit.
       await recall('Root')
       const view = await ui(`window.copilotDesktop.gitOpen(${JSON.stringify(repaired.id)})`)
       assert.ok(view.repos.some((repo) => same(repo.folder, renamed)), `the Git panel reads the new checkout: ${view.repos.map((repo) => repo.folder).join(', ')}`)
