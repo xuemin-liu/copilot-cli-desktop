@@ -117,10 +117,17 @@ function fixture() {
     fs.writeFileSync(other + '/package.json', '{}\n')
     fs.mkdirSync(other + '/node_modules/pkg', { recursive: true })
     fs.writeFileSync(other + '/node_modules/.package-lock.json', '{}')
-    fs.writeFileSync(other + '/node_modules/pkg/index.js', Buffer.alloc(300 * 1024, 'a'))
+    fs.writeFileSync(other + '/node_modules/pkg/index.js', 'module.exports = 42\n//' + 'a'.repeat(300 * 1024))
     fs.mkdirSync(other + '/.cache')
     fs.writeFileSync(other + '/.cache/CACHEDIR.TAG', 'Signature: 8a477f597d28d172789f06886806bc55\n# Desktop check\n')
     fs.writeFileSync(other + '/.cache/data', Buffer.alloc(100 * 1024, 'b'))
+    return
+  }
+  if (action === 'move-test-cache') {
+    // Only the test harness moves a folder, into a fresh sibling of this disposable checkout.
+    if (fs.realpathSync(other) !== other) throw Error('Unexpected test checkout.')
+    const recovery = fs.mkdtempSync(base + '/repo.worktrees/recovery-')
+    fs.renameSync(other + '/node_modules', recovery + '/node_modules')
     return
   }
   if (action === 'cleanup') {
@@ -142,6 +149,69 @@ async function until(check, label, timeout = 30_000) {
     await delay(200)
   } while (Date.now() < end)
   throw new Error('Timed out waiting for ' + label)
+}
+
+// Linux Node runs outside the linked checkout. Compile its dependency repeatedly without changing
+// anything in the tree being measured. Each dot acknowledges a successful build at the same path.
+function buildDependency() {
+  const fs = require('node:fs')
+  const { Script } = require('node:vm')
+  const cache = 'repo.worktrees/other/node_modules'
+  const inode = () => fs.statSync(cache, { bigint: true }).ino
+  const original = inode()
+  function compile() {
+    const source = fs.readFileSync(cache + '/pkg/index.js', 'utf8')
+    fs.writeFileSync('compiled.bin', new Script(source).createCachedData())
+    process.stdout.write('.')
+  }
+  const timer = setInterval(compile, 100)
+  process.stdin.resume().once('end', () => {
+    clearInterval(timer)
+    // Always attempt one read after the parent finishes inspection or the test rename.
+    compile()
+    if (inode() !== original) throw Error('The dependency folder was replaced.')
+  })
+}
+
+async function checkDuringBuild(base, inspect) {
+  const launch = wslLaunch({ ...distro, root: base }, 'node', ['-e', '(' + buildDependency.toString() + ')()'])
+  for (const move of [false, true]) {
+    const child = spawn(launch.file, launch.args, { cwd: launch.cwd, env: launch.env, windowsHide: true, timeout: 150_000 })
+    let builds = 0, errors = '', failure
+    child.once('error', error => { failure = error })
+    const closed = new Promise(resolve => child.once('close', resolve))
+    child.stdout.on('data', data => { if (/^\.+$/.test(data)) builds += data.length })
+    child.stderr.on('data', data => { errors += data })
+    const nextBuild = async () => {
+      const before = builds
+      await until(() => {
+        if (failure) throw failure
+        if (child.exitCode !== null || child.signalCode) throw Error('External build stopped early. ' + errors)
+        return builds > before
+      }, 'the external Linux build to compile the dependency')
+    }
+    let code
+    try {
+      await nextBuild()
+      if (move) linux('move-test-cache', base)
+      else {
+        await inspect()
+        await nextBuild()
+      }
+    } finally {
+      child.stdin.end()
+      code = await closed
+    }
+    if (failure) throw failure
+    if (move) {
+      assert.equal(code, 1, errors)
+      assert.match(errors, /ENOENT.*node_modules\/pkg\/index\.js/)
+      console.log('Test harness rename during the external build reproduced ENOENT on the next dependency read.')
+    } else {
+      assert.equal(code, 0, errors)
+      console.log('External build continued with the same dependency folder after Desktop refused recovery.')
+    }
+  }
 }
 
 // --turns runs the installed CLI against a loopback model with no sign-in. Only the CLI edits the file.
@@ -594,13 +664,16 @@ if (!process.versions.electron) {
       const rowOf = path => "[...document.querySelectorAll('.git-panel .git-worktree-row')].find(li => li.querySelector('.git-worktree-path')?.title === " + JSON.stringify(path) + ')'
       const inspectOf = path => '[...(' + rowOf(path) + "?.querySelectorAll('.git-worktree-storage button') ?? [])].find(b => b.textContent === 'Inspect storage')"
       await until(() => ui('Boolean(' + rowOf(other) + ')'), 'the worktrees in the Git panel', 60_000)
-      try {
+      await checkDuringBuild(temporary, async () => {
         assert.deepEqual([await ui('Boolean(' + inspectOf(other) + ')'), await ui('Boolean(' + inspectOf(feature) + ')'), await ui('Boolean(' + inspectOf(root) + ')')],
           [true, false, false], 'only the unused linked checkout offers Inspect storage')
         assert.match(await ui(rowOf(feature) + '.innerText'), /used by/)
+        assert.doesNotMatch(await ui(rowOf(other) + '.innerText'), /used by/)
         await ui(inspectOf(other) + '.click()')
         const shown = await until(() => ui('(() => { const li = ' + rowOf(other) + "; return li?.querySelector('.git-storage-report')?.innerText || li?.querySelector('.git-worktree-storage [role=alert]')?.innerText || '' })()"),
           'the storage report from Linux', 90_000)
+        await ui(rowOf(other) + ".scrollIntoView({ block: 'center', behavior: 'instant' })")
+        await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
         await capture('5-storage-report')
         assert.match(shown, /Moving caches is unavailable in WSL\. This report is read-only\./, shown)
         assert.match(shown, /node_modules\/ · \d[\s\S]*Reinstall with the project/)
@@ -618,7 +691,7 @@ if (!process.versions.electron) {
         await ui('[...' + rowOf(other) + ".querySelectorAll('.git-worktree-storage button')].find(b => b.textContent === 'Dismiss').click()")
         await until(() => ui('!' + rowOf(other) + "?.querySelector('.git-storage-report')"), 'the dismissed storage report')
         console.log('Verified the read-only storage report of ' + other + ' from Linux: ' + JSON.stringify(shown.replace(/\s+/g, ' ').slice(0, 400)))
-      } catch (error) { await capture('5-storage-failed'); throw error }
+      }).catch(async error => { await capture('5-storage-failed'); throw error })
       linux('caches-done', temporary)
       await tools({ type: 'close', id: gitTab.id })
       app.quit()

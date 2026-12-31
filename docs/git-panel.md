@@ -542,9 +542,14 @@ repository's config names programs, the worktree asks for the same review before
 In a WSL workspace, inspection is read-only and runs in Linux. It needs an open connection to the
 distribution and never starts one. Linux refuses a checkout that an open session of the same workspace
 runs in. The panel also hides the button for a checkout used by a saved tab or a session of another
-workspace. Desktop's WSL terminals are not checked for this report, and other Linux shells and programs
-cannot be detected. A linked checkout with Git settings of its own must match the reviewed repository,
-or the report asks for a review. Moving caches is unavailable in WSL.
+workspace. A linked checkout with Git settings of its own must match the reviewed repository,
+or the report asks for a review.
+
+**A complete WSL report does not mean the folders are idle.** Inspection does not check Desktop's
+WSL terminals. An external build can close a dependency between steps and open it again after a
+check. In [tests with a running build](wsl-worktree-cache-check.md), Linux allowed a move while a
+file was open. The next write went into recovery and the next compile failed at the old path.
+Confirming the folder and its size cannot prevent that race. Desktop leaves WSL caches in place.
 
 On this computer, an open WSL session or a session
 whose folder is unknown can also block a check, even for a different workspace.
