@@ -25,7 +25,7 @@ import { sessionCloseButtonTitle, shouldSkipCloseConfirm, type SessionCloseOptio
 import type { ItemMenuEntry } from '../../main/native-item-menu.js'
 import { errorMessage } from '../errors.js'
 import { isMac, isWindows } from '../platform.js'
-import { sessionActions, sessionMenu, sessionSearchText, workspaceActions, workspaceMenu, type Available, type DesktopPlatform, type SessionAction, type WorkspaceAction } from '../sidebar-menus.js'
+import { matchesSessionId, sessionActions, sessionMenu, workspaceActions, workspaceMenu, type Available, type DesktopPlatform, type SessionAction, type WorkspaceAction } from '../sidebar-menus.js'
 
 const PLATFORM: DesktopPlatform = isMac ? 'mac' : isWindows ? 'windows' : 'other'
 
@@ -843,9 +843,9 @@ export function Sidebar({
             <section className="workspace-group">
               <div className="workspace-sessions workspace-sessions-flat" aria-label="All sessions">
                 {orderTabs(regularTabs.filter((tab) => {
-                  if (!normalizedQuery) return true
+                  if (!normalizedQuery || matchesSessionId(tab, normalizedQuery)) return true
                   const profile = profiles.find((item) => item.id === tab.workspaceProfileId)
-                  return `${sessionSearchText(tab)}\n${profile?.name ?? ''}\n${profile ? workspaceLabel(profile) : ''}`.toLowerCase().includes(normalizedQuery)
+                  return `${tab.title}\n${profile?.name ?? ''}\n${profile ? workspaceLabel(profile) : ''}`.toLowerCase().includes(normalizedQuery)
                 })).map((tab) => renderSessionWithReviewers(tab, workspaceName(tab)))}
                 {orphanReviewers.length > 0 && renderReviewerDisclosure(orphanReviewers, 'orphan-reviewers')}
               </div>
@@ -861,7 +861,7 @@ export function Sidebar({
           ))
           const profileMatches = `${profile.name}\n${workspaceLabel(profile)}`.toLowerCase().includes(normalizedQuery)
           const filteredProfileTabs = normalizedQuery && !profileMatches
-            ? allProfileTabs.filter((tab) => sessionSearchText(tab).includes(normalizedQuery))
+            ? allProfileTabs.filter((tab) => tab.title.toLowerCase().includes(normalizedQuery) || matchesSessionId(tab, normalizedQuery))
             : allProfileTabs
           const profileTabs = orderTabs(filteredProfileTabs)
           if (normalizedQuery && !profileMatches && profileTabs.length === 0 && standaloneReviewers.length === 0) return null

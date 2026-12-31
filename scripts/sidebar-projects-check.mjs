@@ -563,8 +563,13 @@ if (!process.versions.electron) {
       await until(`JSON.stringify(${found}.filter(name => !name.includes('reviewer'))) === '["Sidebar host"]'`, 'a pasted session ID finds its session among the workspaces')
       await ui(`window.fixture.requestView({ group: 'list' })`)
       await until(`!!document.querySelector('.workspace-sessions-flat') && JSON.stringify(${found}.filter(name => !name.includes('reviewer'))) === '["Sidebar host"]'`, 'a pasted session ID finds its session in the list')
+      // "4" is in this ID but in no name, path or title: a short search must not match what the row does not show.
+      await ui(`document.querySelector('.sidebar-search').select()`)
+      await window.webContents.insertText('4')
+      await until(`document.querySelector('.sidebar-search').value === '4' && ${found}.every(name => name.includes('reviewer'))`, 'a short search ignores the hidden ID in the list')
       await ui(`window.fixture.requestView({ group: 'workspace' })`)
       await until('!document.querySelector(".workspace-sessions-flat")', 'grouped view is back')
+      assert.equal(await ui(`${found}.every(name => name.includes('reviewer'))`), true, 'a short search ignores the hidden ID among the workspaces')
       await click(searchButton)
 
       await ui('window.setCollapsed(true)')

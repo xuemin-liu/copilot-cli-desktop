@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { ItemMenuEntry } from './native-item-menu.js'
 import type { DesktopSessionTab } from './types.js'
-import { sessionActions, sessionMenu, sessionSearchText, workspaceActions, workspaceMenu } from '../renderer/sidebar-menus.js'
+import { matchesSessionId, sessionActions, sessionMenu, workspaceActions, workspaceMenu } from '../renderer/sidebar-menus.js'
 
 type Row = Parameters<typeof sessionActions>[0]
 const ID = '11111111-2222-4333-8444-555555555555'
@@ -57,8 +57,8 @@ test('a workspace menu reveals only a folder the file manager can show', () => {
   for (const root of ['/', '/home/sam/a:b', '/home/sam/aux', '/home/sam/dot.', '/' + 'x'.repeat(260)]) assert.equal(workspaceActions(linux(root), can).reveal, false, root)
 })
 
-test('a pasted session ID finds its session, in any case', () => {
-  assert.ok(sessionSearchText({ title: 'Fix Login', lastSessionId: ID.toUpperCase() }).includes(ID))
-  assert.ok(sessionSearchText({ title: 'Fix Login', lastSessionId: null }).includes('fix login'))
-  assert.ok(!sessionSearchText({ title: 'Fix Login', lastSessionId: null }).includes('null'))
+test('a pasted session ID finds its session, and a short search never matches an ID by chance', () => {
+  for (const query of [ID, ID.slice(0, 8), ID.slice(0, 20)]) assert.equal(matchesSessionId({ lastSessionId: ID.toUpperCase() }, query), true, query)
+  for (const query of ['', '1', '4', '1111111', '-2222-4333', 'fix login']) assert.equal(matchesSessionId({ lastSessionId: ID }, query), false, query)
+  assert.equal(matchesSessionId({ lastSessionId: null }, ID), false)
 })

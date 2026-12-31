@@ -65,7 +65,10 @@ export function workspaceMenu(available: Available<WorkspaceAction>, platform: D
   ])
 }
 
-/** The text the sidebar search looks in for a session. The ID finds a session whose copied ID was pasted. */
-export function sessionSearchText(tab: Pick<DesktopSessionTab, 'title' | 'lastSessionId'>): string {
-  return `${tab.title}\n${tab.lastSessionId ?? ''}`.toLowerCase()
+/** The first group of a session ID. Anything shorter, such as "4" or "add", is in almost every ID by chance. */
+const ID_SEARCH_LENGTH = 8
+
+/** Whether a lower-case search is a pasted session ID, or the start of one. The row does not show the ID, so a chance match would look wrong. */
+export function matchesSessionId(tab: Pick<DesktopSessionTab, 'lastSessionId'>, query: string): boolean {
+  return query.length >= ID_SEARCH_LENGTH && tab.lastSessionId?.toLowerCase().startsWith(query) === true
 }

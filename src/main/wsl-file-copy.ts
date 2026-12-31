@@ -20,7 +20,7 @@ export function wslCopyPath(target: WslLocation, relative: string): string | nul
 
 /** The target's own folder on the share. The distribution's root has no name there. */
 export function wslFolderPath(target: WslLocation): string | null {
-  return wslCopyPath({ ...target, root: '/' }, target.root.slice(1))
+  return readWslLocation(target) && wslCopyPath({ ...target, root: '/' }, target.root.slice(1))
 }
 
 export function validCopySize(size: number): boolean {

@@ -45,7 +45,7 @@ test('a WSL workspace is revealed on the share of the distribution that was save
   await assert.rejects(workspaceRevealPath(location, deps(location, { lstat: async () => { throw new Error('EIO') } })), /missing in Ubuntu/)
   await assert.rejects(workspaceRevealPath(location, deps(location, { lstat: never, wslLimitMs: 10 })), /missing in Ubuntu/)
   await assert.rejects(workspaceRevealPath(location, deps(location, { platform: 'linux', lstat })), /Only Windows/)
-  for (const root of ['/', '/home/sam/a:b']) {
+  for (const root of ['/', '/home/sam/a:b', 'home/sam', '/home/../sam']) {
     const odd: WorkspaceLocation = { path: null, wsl: { name: 'Ubuntu', guid, root } }
     await assert.rejects(workspaceRevealPath(odd, deps(odd, { lstat })), /cannot show this Linux folder/)
   }

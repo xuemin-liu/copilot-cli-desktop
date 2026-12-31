@@ -244,7 +244,7 @@ handle, only input/output/resize events.
   / completed / crashed) and are restored per workspace profile.
 - **Right-click a session or workspace** in the sidebar (or press Shift+F10 on it) for its actions.
   **Copy session ID** copies the ID its CLI stores the conversation under, which stays the same when the name changes.
-  Paste it into the sidebar search to find the open session again, or give it to an agent that investigates the session.
+  Paste it (or at least its first 8 characters) into the sidebar search to find the open session again, or give it to an agent that investigates the session.
   Desktop copies the last ID it knows, so after `/resume` or `/new` inside a CLI it can be the earlier one.
   **Show session log** opens Desktop's own log of the session. A workspace offers **Copy path** (the Linux path
   for WSL) and **Reveal in File Explorer**, which for WSL needs a folder whose names Windows can use.
