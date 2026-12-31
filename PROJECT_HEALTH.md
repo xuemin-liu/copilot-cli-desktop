@@ -35,7 +35,7 @@ local fixture. `cli:smoke` neither starts a controller nor checks its liveness.
 ## Check the revision before merging
 
 Look for **CI summary** on the push for a same-repository branch, or the pull
-request for a fork. Manual runs also get this summary. It checks all seven test
+request for a fork. Manual and daily runs also get this summary. It checks all seven test
 jobs for that run, attempt and head. A failed summary can turn CI red even if all
 seven jobs passed, for example when the [jobs API](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt)
 is unavailable. Inspect the jobs before retrying. Automatic tagging still depends

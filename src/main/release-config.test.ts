@@ -239,11 +239,11 @@ async function ciResult() {
   return ci
 }
 
-test('CI reports one full result on pushes, dispatches and forks, checking only the merge lock on duplicate PR runs', async () => {
+test('CI reports one full result on pushes, daily runs, dispatches and forks, checking only the merge lock on duplicate PR runs', async () => {
   const ci = await ciResult()
   const { test: matrix, result } = ci.jobs
   const sameRepo = "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
-  assert.deepEqual(Object.keys(ci.on).sort(), ['pull_request', 'push', 'workflow_dispatch'])
+  assert.deepEqual(Object.keys(ci.on).sort(), ['pull_request', 'push', 'schedule', 'workflow_dispatch'])
   assert.equal(matrix.if, "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository")
   assert.equal(matrix['continue-on-error'], undefined)
   assert.equal(result['continue-on-error'], undefined)
