@@ -31,7 +31,7 @@ export const APP_CHECKS = [
   { script: 'usage-electron-check.mjs', minutes: 3 },
   // Settings offers Migration on Windows only.
   { script: 'migration-electron-check.mjs', minutes: 4, systems: ['win32'] },
-  { script: 'missing-folder-recovery-check.mjs', minutes: 21 },
+  { script: 'missing-folder-recovery-check.mjs', args: ['--out', 'test-results/missing-folder'], minutes: 21 },
 ]
 export const WSL_CHECKS = [
   { script: 'wsl-worktree-session-check.mjs', minutes: 13 },
