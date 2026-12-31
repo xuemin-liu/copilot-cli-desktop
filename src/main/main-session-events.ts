@@ -224,6 +224,8 @@ export function wireSessionEvents(id: string, session: PtySession, options: { aw
       const other = otherCliInput.get(id)
       wslPromptActivity(wiredTab.cli ?? 'copilot', session.screenActivity, promptDrafts.get(id),
         other?.session === session ? other.draft : undefined)
+      // Claude Code, Codex and Antigravity keep no Linux log: the screen says whether an invited turn ran and ended.
+      if (wiredTab.cli) wslMeetings.get(session)?.invitation?.screen(session.screenActivity)
     }
     // Linux Copilot has no host event log to end approval suppression.
     if (wiredTab?.wslDistro && !wiredTab.cli) {

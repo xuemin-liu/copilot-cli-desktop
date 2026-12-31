@@ -714,6 +714,7 @@ A meeting lets several sessions review one session's plan or local changes witho
    untested, to do the same for each point when reviewers answer each other, and to name what supports each open item
    when it objects to closing.
    [WSL Copilot tabs](#joining-meetings-from-wsl) with shell access can accept a direct invitation or join by message.
+   WSL Claude Code, Codex and Antigravity tabs can accept a direct invitation or join with the helper command.
 3. The desktop does the rest, in rounds. It types the host's post (and its uncommitted changes, as a patch) into every
    reviewer, collects their replies, and gives them all to the host in one message. The host answers or revises, and the
    next round goes out, with what the other reviewers said. When the open items are settled the host proposes to close;
@@ -1355,6 +1356,9 @@ Add `--past-eleven` to delay the single Gemini invocation by 675 seconds before 
 That exercises both historical timeouts under a 20-minute setting. The delay is part of the reported elapsed time.
 The check runs the Windows meeting and WSL worker code without opening the Electron UI.
 Use `--meeting-chat` for two private Chat rounds and a direct invitation from a Windows host.
+`corepack pnpm wsl:cli-invite-check Rocky10 claude` (or `codex`) sends a direct invitation to a real Linux
+Claude Code or Codex in a private home, with a stand-in model. Codex runs with its default sandbox and has
+to ask before the helper may leave it.
 Set `WSL_CHECK_COPILOT` to the absolute Linux path of the Copilot version listed in the WSL toolbar
 if your distribution defaults to a different version.
 
@@ -1764,11 +1768,31 @@ From a Windows or WSL host tab, open the meeting in the strip. Enter a role if n
 Approve the Linux shell command if prompted. The helper reads the invitation from that conversation.
 Only a joined guest gets meeting messages. Sharing a patch still needs separate approval.
 
-Direct invitations require a running WSL Copilot tab with shell access, a verified CLI version and a
+Direct invitations to Copilot require a running WSL Copilot tab with shell access, a verified CLI version and a
 live conversation. Complete a turn, leave the prompt empty and idle, and stop Keep going. Busy tabs,
 reviewers, automated tasks and tabs already in meetings are excluded. If a session declines, disconnects
 or finishes without joining, check its prompt. Choose **Retry invitation** when the same conversation is
 ready again, or select a new session. An invitation expires after five minutes.
+
+**Add session…** also lists running WSL Claude Code, Codex and Antigravity tabs. Desktop types one line
+with a one-time ID into the prompt and presses Enter once the prompt shows exactly that line. The agent
+runs the command, and the session joins without a second confirmation. The line also asks the agent to
+stay in its turn and follow the helper until the meeting closes.
+
+- Desktop confirms the launch, not the conversation. These CLIs report no conversation change, so the
+  invitation goes to the conversation on screen. After `/new` or `/clear`, that is the new one. After a
+  typed `/resume`, restart the tab before you invite it.
+- A busy tab is listed. Desktop refuses it when you select it and types nothing. It also types nothing
+  into a prompt that holds text, or after a command such as `/model` until a turn ran or you pressed Esc.
+- If the strip says **Check the prompt in that tab and press Enter**, Desktop left the line in the prompt
+  because it could not see it there in time.
+- The CLI may ask you to approve the shell command. The shell sandbox of Codex and of Antigravity blocks the
+  helper, so they ask to run it outside the sandbox, for `accept` and again for `next` and `reply`. Answer in
+  that tab, or allow the command for the conversation. Codex's automatic approval review can answer for you.
+  A Codex tab started with **Never prompt** is listed only with the **Full access** sandbox.
+- A session that cannot leave its sandbox, such as plan mode or a read-only sandbox, cannot run the helper.
+  Its invitation ends as **Session finished without joining**.
+- The seat belongs to the launch. Windows tabs of these CLIs use the meeting tools or **Invite outside agent…**.
 
 You can also join manually. In a WSL Copilot CLI tab, type **"join meeting K7QF"** or **"join meeting K7QF as tester"** with the ID from the
 host on this Desktop. Approve the shell command if prompted. The tab appears as a guest in the meeting strip.
@@ -1784,8 +1808,8 @@ If the agent stops checking in, ask it to continue with `sh "$COPILOT_DESKTOP_ME
 Restricted Copilot sessions disable the shell.
 
 **Copy WSL join request** copies the meeting ID and optional role as a message to paste and send in
-a WSL Copilot tab. Claude Code, Codex and Antigravity use the manual helper command above because
-Desktop can verify their process tree but cannot verify an invitation in the active conversation.
+a WSL Copilot tab. Claude Code, Codex and Antigravity use **Add session…** or the manual helper command
+above. Desktop can verify their process tree, but it cannot read a typed request from their conversation.
 
 Restart a tab that was open before the update or whose helper disconnected, then ask to join again.
 The helper is tied to the conversation launched by Desktop. Switching conversations inside Copilot does

@@ -118,8 +118,11 @@ export interface MeetingDetailsProps {
 
 const invitationLabels = {
   confirming: 'Awaiting your decision', sending: 'Sending invitation', waiting: 'Waiting for the session to join',
+  pasted: 'Check the prompt in that tab and press Enter.',
   joined: 'Joined', declined: 'Invitation declined', disconnected: 'Session disconnected',
-  failed: 'Delivery unconfirmed. Check the session before retrying.', cancelled: 'Invitation cancelled',
+  failed: 'Delivery unconfirmed. Check the session before retrying.',
+  refused: 'Not sent: the session was busy, its prompt was not empty, or it could not be verified. Retry when it is idle.',
+  cancelled: 'Invitation cancelled',
   expired: 'Invitation expired', unanswered: 'Session finished without joining',
 }
 
@@ -130,7 +133,7 @@ export function MeetingDetails({ ownsReviewers = true, meeting, meetings, tabs, 
     .flatMap((candidate) => [
       candidate.hostTabId,
       ...(candidate.hostDesktopTabId ? [candidate.hostDesktopTabId] : []),
-      ...(candidate.wslInvitations ?? []).filter(i => ['confirming', 'sending', 'waiting'].includes(i.state)).map(i => i.tabId),
+      ...(candidate.wslInvitations ?? []).filter(i => ['confirming', 'sending', 'waiting', 'pasted'].includes(i.state)).map(i => i.tabId),
       ...candidate.participants.flatMap((participant) => (
         participant.desktopTabId ? [participant.tabId, participant.desktopTabId] : [participant.tabId]
       )),
@@ -145,7 +148,8 @@ export function MeetingDetails({ ownsReviewers = true, meeting, meetings, tabs, 
   const host = meeting.hostDesktopTabId ?? meeting.hostTabId
   const canInvite = meeting.canInviteWsl && (host === activeTabId || (meeting.hostGuest && !meeting.hostDesktopTabId))
   const candidates = tabs.filter(tab => !busy.has(tab.id) && (tab.wslDistro
-    ? canInvite && tab.wslInvite && tab.status === 'running' && wslJoinEligible(tab)
+    // Main decides which Claude Code, Codex and Antigravity launches can be invited. The Copilot rule is repeated here.
+    ? canInvite && tab.wslInvite && tab.status === 'running' && (tab.cli ? true : wslJoinEligible(tab))
     : !tab.remote && !tab.cli && !tab.tempReviewer && !tab.reviewer && (tab.status === 'running' || tab.status === 'approval-needed')))
   // Bind the selection to a conversation, even when the same tab is restarted while the menu is open.
   const optionId = (tab: DesktopSessionTab) => tab.wslInvite?.target ?? tab.id
@@ -217,6 +221,9 @@ export function MeetingDetails({ ownsReviewers = true, meeting, meetings, tabs, 
         const retry = candidates.find(tab => tab.id === invitation.tabId && tab.wslInvite?.target === invitation.target)
         return <p className="meeting-bar-note" role="status" key={invitation.tabId}>
           {invitation.label}{invitation.role && ` (${invitation.role})`} · {invitationLabels[invitation.state]}
+          {/* Codex and Antigravity ask before the helper may leave their sandbox, and Desktop does not always see that question. */}
+          {invitation.state === 'waiting' && tabs.some(tab => tab.id === invitation.tabId && tab.cli)
+            && '. If it asks to run the meeting helper, answer in that tab.'}
           {retry && <button type="button" className="meeting-bar-button"
             onClick={() => actions.meeting(meeting, 'invite-wsl', invitation.tabId, invitation.role ?? undefined, invitation.target)}>Retry invitation</button>}
         </p>

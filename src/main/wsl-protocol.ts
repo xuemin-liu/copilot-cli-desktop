@@ -180,10 +180,20 @@ export type WslPrAction =
   | { action: 'round-limit'; recordId: string; blockingHead?: string }
 
 // No meeting ID, role, guest token or host-supplied text ever enters the terminal.
-// The Linux relay reads the correlation ID from the active root message, never argv.
+// For Copilot the Linux relay reads the correlation ID from the active root message, never argv.
 export const WSL_INVITATION_PREFIX = 'Copilot CLI Desktop meeting invitation '
 export const wslInvitationPrompt = (id: string) =>
   WSL_INVITATION_PREFIX + id + '. Run sh "$COPILOT_DESKTOP_MEETING_HELPER" accept now. If refused, stop.'
+/**
+ * Claude Code, Codex and Antigravity keep no Linux log that Desktop reads, so their command carries the ID. Only a process
+ * of the invited launch can use it. Codex's shell sandbox blocks the helper's socket, so it has to ask to leave it.
+ * They load no meeting instructions either, and a real model ends its turn after the one command it was asked for,
+ * whatever that command prints. So the prompt itself asks it to stay.
+ */
+export const wslCliInvitationPrompt = (id: string, cli: SessionCli) =>
+  'Copilot CLI Desktop meeting invitation. Run sh "$COPILOT_DESKTOP_MEETING_HELPER" accept ' + id + ' now.'
+  + (cli === 'codex' ? ' It needs to run outside the shell sandbox, like every command of this helper: request approval for that.' : '')
+  + ' If the helper refuses, stop. Otherwise stay in this turn and follow the helper until the meeting closes.'
 
 /** Only the private relay for a live launch can send these messages. */
 export type WslMeetingRequest =
