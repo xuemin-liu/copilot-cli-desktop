@@ -524,14 +524,16 @@ export async function readAntigravitySummary(sessionId: string, env: NodeJS.Proc
   const index = await readAntigravityIndex(root, id, signal, forTitle, linux)
   const history = await readTranscript(join(root, 'history.jsonl')).catch(() => null)
   let firstGoal = ''
+  let sawConversation = false
   const historyRequests: { text: string; timestamp: unknown }[] = []
   let latestTask: { kind: 'plain' | 'slash'; text: string; timestamp?: number } | undefined
   let taskCount = 0
   const scanHistory = (records: string): void => {
     for (const line of records.split('\n')) {
       const entry = parse(line)
-      if (typeof entry.conversationId !== 'string' || entry.conversationId.toLowerCase() !== id
-        || typeof entry.display !== 'string') continue
+      if (typeof entry.conversationId !== 'string' || entry.conversationId.toLowerCase() !== id) continue
+      sawConversation = true
+      if (typeof entry.display !== 'string') continue
       const kind = classifyAntigravityHistoryDisplay(entry.display)
       if (!kind) continue
       const text = forTitle ? titleExcerpt(entry.display) : localExcerpt(entry.display)
@@ -546,7 +548,8 @@ export async function readAntigravitySummary(sessionId: string, env: NodeJS.Proc
     if (headEnd >= 0) scanHistory(history.head.slice(0, headEnd))
   }
   if (history) scanHistory(history.tail)
-  if (!history && index?.preview) return { request: index.preview }
+  // history.jsonl is shared. Other conversations cannot disqualify this launch's native preview.
+  if (!sawConversation && index?.preview) return { request: index.preview }
   const indexRequest = hasUsableSummaryText(index?.request) ? index.request : ''
   const request = indexRequest || firstGoal
   const singleTurnMatches = taskCount === 1 && index?.initialPrompt !== undefined

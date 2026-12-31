@@ -186,7 +186,11 @@ async function summarizeWithGitHubCopilot(launch: CloseSummaryLaunch, directory:
   if (linux) linux.failure = 'account'
   const account = gh ? linux.selection : await stageCopilotAccount(launch, directory, env, linux?.selection)
   if (!account) return null
-  if (gh) env.GH_CONFIG_DIR = launch.env.GH_CONFIG_DIR || join(launch.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'gh')
+  if (gh) {
+    env.COPILOT_GH_HOST = linux.selection.host.toLowerCase()
+    env.GH_CONFIG_DIR = launch.env.GH_CONFIG_DIR || join(launch.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'gh')
+  }
+  if (linux) linux.failure = 'unavailable'
   signal.throwIfAborted()
   const rpc = new CopilotRpc({ kind: 'direct', command: launch.command, prefixArgs: [...launch.prefixArgs],
     version: launch.version, resolvedPath: null, error: null }, directory, env)
@@ -197,6 +201,7 @@ async function summarizeWithGitHubCopilot(launch: CloseSummaryLaunch, directory:
   try {
     // Protocol 4 defines the nested tool allowlist and options used below.
     if (row(await rpc.request('ping')).protocolVersion !== 4) return null
+    if (linux) linux.failure = 'account'
     const status = row(await rpc.request('auth.getStatus', {}, 5_000))
     if (linux) {
       if (!matchesLinuxAccount(status, linux.selection, !!env.COPILOT_GITHUB_TOKEN)) return null
@@ -220,7 +225,9 @@ async function summarizeWithGitHubCopilot(launch: CloseSummaryLaunch, directory:
     const { sessionId } = result
     if (!isForkSessionId(sessionId)) return null
     const session = { sessionId }
+    if (linux) linux.failure = 'policy'
     if (!hasNoCopilotManagedPolicy(await rpc.request('session.managedSettings.get', session))) return null
+    if (linux) linux.failure = 'unavailable'
     if (row(await rpc.request('session.model.getCurrent', session)).modelId !== model) return null
     await rpc.request('session.tools.initializeAndValidate', session)
     const { tools } = row(await rpc.request('session.tools.getCurrentMetadata', session))
@@ -248,19 +255,29 @@ async function summarizeWithGitHubCopilot(launch: CloseSummaryLaunch, directory:
 /** Linux always uses native, verified Copilot RPC. No provider CLI, selected session model or inherited helper environment. */
 export async function generateLinuxHistoryResult(command: string, selection: WslHistoryModel, action: HistoryAction,
   messages: Message[], signal: AbortSignal, verify: () => Promise<void>): Promise<HistoryModelReply> {
+  signal.throwIfAborted()
   const launch = { command, prefixArgs: [], version: null, cwd: '/tmp', env: process.env }
   // Even an empty or unreadable provider registration is not consent to switch to GitHub.
   const providers = join(dirname(copilotSessionRoot(launch.env)), 'providers.json')
   try { await lstat(providers); return { reason: 'policy' } } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return { reason: 'policy' }
   }
-  if (Object.keys(launch.env).some(key => key.startsWith('COPILOT_PROVIDER_') || key === 'COPILOT_PROVIDERS_CONFIG')
-    || !await routeSupported('copilot', launch, signal)) return { reason: 'policy' }
+  if (Object.keys(launch.env).some(key => key.startsWith('COPILOT_PROVIDER_') || key === 'COPILOT_PROVIDERS_CONFIG')) {
+    return { reason: 'policy' }
+  }
+  // A malformed or unreadable configuration means we cannot verify the provider.
+  const allowed = await routeSupported('copilot', launch, signal).catch(() => false)
   signal.throwIfAborted()
+  if (!allowed) return { reason: 'policy' }
   const directory = await mkdtemp('/tmp/desktop-close-summary-')
   const linux: LinuxHistoryRequest = { selection, verify, failure: 'unavailable' }
   try {
     const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: directory, TMPDIR: directory, GH_PROMPT_DISABLED: '1' }
+    // Honor the Linux network route and trust store without importing token overrides, hooks or TLS bypasses.
+    for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+      'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR']) {
+      if (launch.env[key] !== undefined) env[key] = launch.env[key]
+    }
     await prepareCopilotSummaryWorker(directory, env)
     const prompt = action === 'summary'
       ? instruction + ' A request is a goal. Do not infer progress, completion or remaining work. If only a request is shown, summarize the goal alone.'

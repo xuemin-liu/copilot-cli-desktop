@@ -96,11 +96,21 @@ test('only a Linux root Antigravity session may use the filtered preview when th
     db.exec('CREATE TABLE conversation_summaries (conversation_id, preview, step_count, non_top_level, parent_conversation_id, nesting_depth)')
     db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, 2, 1, '', 0)").run(id, request)
     assert.deepEqual(await readAntigravitySummary(id, env, signal()), {})
-    for (const action of ['title', 'summary'] as const) {
-      const input = await historyModelMessages('antigravity', id, env, action, signal())
-      assert.match(input[0]?.text ?? '', /Repair timer scheduling/)
-      assert.doesNotMatch(JSON.stringify(input), /ghp_|PRIVATE_|1234567890/)
+    const checkPreview = async () => {
+      for (const action of ['title', 'summary'] as const) {
+        const input = await historyModelMessages('antigravity', id, env, action, signal())
+        assert.match(input[0]?.text ?? '', /Repair timer scheduling/)
+        assert.doesNotMatch(JSON.stringify(input), /ghp_|PRIVATE_|1234567890/)
+      }
     }
+    await checkPreview()
+    const history = join(folder, 'history.jsonl')
+    await jsonl(history, [{ conversationId: 'other', display: 'PRIVATE_FOREIGN' }])
+    await checkPreview()
+    // A filtered record for this conversation must still prevent resurrecting an older preview.
+    await jsonl(history, [{ conversationId: id.toUpperCase(), display: '/logout' }])
+    assert.deepEqual(await readAntigravitySummary(id, env, signal(), false, true), {})
+    await rm(history)
     for (const update of ["parent_conversation_id='other'", 'nesting_depth=1', 'step_count=0', "preview='/logout PRIVATE_COMMAND'"]) {
       db.prepare("UPDATE conversation_summaries SET parent_conversation_id='', nesting_depth=0, step_count=2, " + update).run()
       assert.deepEqual(await historyModelMessages('antigravity', id, env, 'summary', signal()), [])
@@ -119,6 +129,17 @@ assert.equal(env.TMPDIR, env.HOME)
 assert.equal(env.COPILOT_HOME, env.HOME)
 assert.equal(env.GH_PROMPT_DISABLED, '1')
 assert.equal(env.GH_CONFIG_DIR, (mode === 'native' || mode === 'token' ? env.HOME : __dirname) + '/gh')
+const host = mode === 'enterprise' ? 'example.ghe.com' : 'github.com'
+assert.equal(env.COPILOT_GH_HOST, host)
+assert.equal(env.GH_HOST, undefined)
+for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY']) {
+  assert.equal(env[key], key + '-upper')
+  assert.equal(env[key.toLowerCase()], key + '-lower')
+}
+assert.equal(env.NODE_EXTRA_CA_CERTS, '/etc/ssl/certs/ca-certificates.crt')
+assert.equal(env.SSL_CERT_FILE, '/etc/ssl/certs/ca-certificates.crt')
+assert.equal(env.SSL_CERT_DIR, '/etc/ssl/certs')
+assert.equal(env.NODE_TLS_REJECT_UNAUTHORIZED, undefined)
 for (const key of ['GH_TOKEN', 'GITHUB_TOKEN', 'COPILOT_DESKTOP_MEETING_HELPER', 'COPILOT_MODEL']) assert.equal(env[key], undefined)
 assert.equal(Boolean(env.COPILOT_GITHUB_TOKEN), mode === 'token')
 assert.equal(JSON.parse(fs.readFileSync('settings.json')).disableAllHooks, true)
@@ -132,7 +153,7 @@ function handle({ method, id, params }) {
   const authType = mode === 'native' ? 'user' : mode === 'token' ? 'env' : mode === 'foreign' ? 'api-key' : 'gh-cli'
   const results = {
     ping: { protocolVersion: mode === 'protocol' ? 3 : 4 },
-    'auth.getStatus': { isAuthenticated: mode !== 'signed-out', authType, host: mode === 'host' ? 'http://github.com' : 'https://GITHUB.COM/',
+    'auth.getStatus': { isAuthenticated: mode !== 'signed-out', authType, host: mode === 'host' ? 'http://github.com' : 'https://' + host.toUpperCase() + '/',
       login: mode === 'login' || (mode === 'switched' && authReads > 1) ? 'different' : 'TEST' },
     'managedSettings.resolve': { account: 'test', resolved: policy, diagnostics: mode === 'diagnostic' ? ['failure'] : [] },
     'session.create': { sessionId: '00000000-1111-4222-8333-444444444444' },
@@ -185,6 +206,13 @@ test('Linux history RPC checks sign-in twice, rejects unsafe routes before sendi
       HOME: home, COPILOT_HOME: home, GH_CONFIG_DIR: file('gh'), PATH: dirname(process.execPath) + ':/usr/bin:/bin',
       GH_TOKEN: 'unrelated', GITHUB_TOKEN: 'unrelated', COPILOT_GITHUB_TOKEN: 'unrelated',
       COPILOT_DESKTOP_MEETING_HELPER: 'unrelated', COPILOT_MODEL: 'unrelated',
+      COPILOT_GH_HOST: 'wrong.example', GH_HOST: 'wrong.example', NODE_TLS_REJECT_UNAUTHORIZED: '0',
+      NODE_EXTRA_CA_CERTS: '/etc/ssl/certs/ca-certificates.crt', SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt',
+      SSL_CERT_DIR: '/etc/ssl/certs',
+    }
+    for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY']) {
+      process.env[key] = key + '-upper'
+      process.env[key.toLowerCase()] = key + '-lower'
     }
     t.after(async () => {
       process.env = original
@@ -212,25 +240,32 @@ test('Linux history RPC checks sign-in twice, rejects unsafe routes before sendi
     for (const mode of ['signed-out', 'foreign', 'host', 'login', 'switched', 'diagnostic', 'protocol', 'policy', 'model', 'tool', 'changed', 'quota']) {
       await ready(mode)
       const result = await run(grant, signal(), async () => { if (mode === 'changed') throw Error('PRIVATE_DETAILS') })
-      assert.ok('reason' in result, mode)
+      const expected = ['signed-out', 'foreign', 'host', 'login', 'switched'].includes(mode) ? 'account'
+        : ['policy', 'diagnostic'].includes(mode) ? 'policy' : mode === 'changed' ? 'changed' : 'unavailable'
+      assert.deepEqual(result, { reason: expected }, mode)
       assert.doesNotMatch(JSON.stringify(result), /PRIVATE_/)
       assert.equal(await sent(), mode === 'quota' ? 'quota' : '', mode)
       await cleaned()
     }
-    for (const mode of ['normal', 'auto', 'native', 'token']) {
+    for (const mode of ['normal', 'auto', 'enterprise', 'native', 'token']) {
       await ready(mode)
       const native = mode === 'native' || mode === 'token'
       const account = { host: 'https://github.com/', login: 'test' }
       if (native) await writeFile(file('config.json'), JSON.stringify({
         lastLoggedInUser: account, loggedInUsers: [{ ...account, ...(mode === 'token' ? { token: 'gho_fixture' } : {}) }],
       }))
-      assert.deepEqual(await run({ ...grant, model: mode === 'auto' ? mode : grant.model, title: !native, auth: native ? 'copilot' : 'gh-cli' }),
+      const host = mode === 'enterprise' ? 'EXAMPLE.ghe.com' : 'github.com'
+      assert.deepEqual(await run({ ...grant, host, model: mode === 'auto' ? mode : grant.model, title: !native, auth: native ? 'copilot' : 'gh-cli' }),
         { text: 'Timer Repair' }, mode)
       assert.equal(await sent(), mode)
       await cleaned()
     }
     await ready('native')
     assert.deepEqual(await run({ ...grant, auth: 'copilot', login: 'other' }), { reason: 'account' })
+    await writeFile(file('config.json'), '{broken')
+    assert.deepEqual(await run(), { reason: 'policy' })
+    await rm(file('config.json'))
+    await assert.rejects(run(grant, AbortSignal.abort()), { name: 'AbortError' })
     await writeFile(file('providers.json'), '')
     assert.deepEqual(await run(), { reason: 'policy' })
     await rm(file('providers.json'))
