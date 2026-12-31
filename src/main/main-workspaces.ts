@@ -57,6 +57,8 @@ import {
 import { validateOtherCliConfig } from './agent-cli-settings.js'
 import { copilotSessionRoot } from './session-fork.js'
 import { isPrVerificationMode } from './pr-verification.js'
+import { readHistoryModel } from './wsl-history-model.js'
+import { pendingHistorySettings } from './main-wsl-history-model.js'
 import { MAX_MAX_SESSION_TABS } from './session-tab-limit.js'
 import type { DesktopSessionTab } from './types.js'
 import {
@@ -310,6 +312,7 @@ export async function updateWorkspaceProfile(
   changes?: unknown,
   useDesktopDefaults?: unknown,
   prVerificationMode?: unknown,
+  wslHistoryModel?: unknown,
 ): Promise<void> {
   const profile = desktopConfig.profiles.find((candidate) => candidate.id === profileId)
   if (!profile) throw new Error('The selected workspace profile no longer exists')
@@ -326,6 +329,10 @@ export async function updateWorkspaceProfile(
   if (useDesktopDefaults !== undefined && typeof useDesktopDefaults !== 'boolean') throw new Error('Invalid launch mode')
   if (prVerificationMode !== undefined && (profile.general || (prVerificationMode !== null && !isPrVerificationMode(prVerificationMode)))) {
     throw new Error('Invalid PR verification mode')
+  }
+  const history = readHistoryModel(wslHistoryModel, profile.wsl)
+  if (wslHistoryModel !== undefined && (!profile.wsl || profile.general || (wslHistoryModel !== null && !history))) {
+    throw new Error('Check the WSL workspace, model ID and GitHub account for session history.')
   }
   // Accept pre-inheritance callers, pinning only the values they actually changed.
   const edits: WorkspaceChanges = changes ?? {}
@@ -364,6 +371,7 @@ export async function updateWorkspaceProfile(
   }
   await persistReviewerSettings(requiredClis, (catalogs) => {
     assertWorkspaceListed(profile)
+    if (history && !readHistoryModel(history, profile.wsl)) throw new Error('The WSL workspace changed. Reopen Settings.')
     const { settings, checks } = draft()
     checks.validate(catalogs)
     const next = nextReviewers()
@@ -388,6 +396,11 @@ export async function updateWorkspaceProfile(
     else if (next) setWorkspaceReviewers(profile, next.override, next.own)
     if (prVerificationMode === null) delete profile.prVerificationMode
     else if (prVerificationMode !== undefined) profile.prVerificationMode = prVerificationMode
+    if (wslHistoryModel === null) delete profile.wslHistoryModel
+    else if (history) {
+      pendingHistorySettings.add(history)
+      profile.wslHistoryModel = history
+    }
     syncWorkspaceState()
   }, () => {
     // The settings were not saved: they must neither stay in effect nor be written by the next save.
@@ -398,9 +411,12 @@ export async function updateWorkspaceProfile(
     restoreReviewers(saved.reviewers)
     if (saved.profile.prVerificationMode === undefined) delete profile.prVerificationMode
     else profile.prVerificationMode = saved.profile.prVerificationMode
+    if (saved.profile.wslHistoryModel) profile.wslHistoryModel = saved.profile.wslHistoryModel
+    else delete profile.wslHistoryModel
     syncWorkspaceState()
     // A window sent state while the write was pending holds the unsaved profile until told again.
     broadcastState()
   })
+  if (history) pendingHistorySettings.delete(history)
   broadcastState()
 }

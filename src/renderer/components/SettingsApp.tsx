@@ -1,4 +1,5 @@
 import { DisabledClis, useDisabledClis } from '../disabled-clis.js'
+import { validHistoryModel, type WslHistoryModel } from '../../main/wsl-history-model.js'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { JSX } from 'react'
 import { workspaceLabel, wslKey, type WslLocation } from '../../main/wsl-location.js'
@@ -875,6 +876,60 @@ function VerificationDepth({ mode, inherited, disabled, onChange }: {
   </div>
 }
 
+function WslHistorySettings({ value, change, saving }: {
+  value: WslHistoryModel
+  change: (value: WslHistoryModel) => void
+  saving: boolean
+}): JSX.Element {
+  const disabled = useDisabledClis().includes('copilot')
+  const enabled = value.title || value.summary
+  return <div className="other-cli-settings wsl-history-settings">
+    <div className="other-cli-heading">
+      <strong>Session history</strong>
+      <span>Use Linux Copilot for this workspace. Automatic names always stay offline.</span>
+    </div>
+    <p className="settings-disclaimer">
+      Both options send short conversation excerpts from Copilot, Claude Code, Codex and Antigravity to GitHub Copilot.
+      The selected Linux account may use quota even if you cancel. Offline results remain available if the model fails.
+    </p>
+    {disabled && <p className="settings-warning">Copilot is disabled. All names and previews will stay offline.</p>}
+    <label className="settings-row">
+      <input type="checkbox" disabled={saving} checked={value.title} onChange={e => change({ ...value, title: e.target.checked })} />
+      Use Linux Copilot for Rename from chat history
+    </label>
+    <label className="settings-row">
+      <input type="checkbox" disabled={saving} checked={value.summary} onChange={e => change({ ...value, summary: e.target.checked })} />
+      Use Linux Copilot for close previews
+    </label>
+    {enabled && <>
+      <div className="settings-form-grid">
+        <label>Linux sign-in
+          <select disabled={saving} value={value.auth} onChange={e => change({ ...value, auth: e.target.value === 'gh-cli' ? 'gh-cli' : 'copilot' })}>
+            <option value="copilot">Copilot CLI</option>
+            <option value="gh-cli">GitHub CLI (gh)</option>
+          </select>
+        </label>
+        <label>GitHub host
+          <input disabled={saving} value={value.host} onChange={e => change({ ...value, host: e.target.value.trim() })} />
+        </label>
+        <label>GitHub username
+          <input disabled={saving} value={value.login} maxLength={100} onChange={e => change({ ...value, login: e.target.value.trim() })} />
+        </label>
+        <label>Copilot model ID
+          <input disabled={saving} value={value.model} maxLength={200} onChange={e => change({ ...value, model: e.target.value.trim() })} />
+        </label>
+      </div>
+      <p className="settings-disclaimer">
+        Enter <code>auto</code> to let GitHub Copilot choose the underlying model, or specify a model ID.
+        Desktop checks your Linux sign-in and account before sending excerpts.
+      </p>
+      {!validHistoryModel(value) && <p className="reviewer-settings-error" role="alert">
+        Enter a GitHub username, github.com or a host ending in .ghe.com, and a model ID.
+      </p>}
+    </>}
+  </div>
+}
+
 function WorkspaceProfileEditor({
   profile,
   active,
@@ -909,6 +964,12 @@ function WorkspaceProfileEditor({
   // own only once it is edited or saved with the override on, so trying the switch leaves nothing behind.
   const [reviewerOverride, setReviewerOverride] = useState(profile.reviewerOverride === true)
   const [verification, setVerification] = useState<PrVerificationMode | null>()
+  const [historyEdit, setHistoryEdit] = useState<WslHistoryModel>()
+  const history = historyEdit ?? profile.wslHistoryModel ?? {
+    location: profile.wsl ? wslKey(profile.wsl) : '', title: false, summary: false,
+    auth: 'copilot' as const, login: '', host: 'github.com', model: '',
+  }
+  const useHistory = history.title || history.summary
   const [ownReviewers, setOwnReviewers] = useState<ReviewerEntry[] | null>(() => {
     const own = profile.reviewerOverride ? profile.reviewerEntries ?? [] : profile.inactiveReviewerEntries
     return own ? [...own] : null
@@ -963,6 +1024,7 @@ function WorkspaceProfileEditor({
       {!follow && <LaunchFields settings={settings} wsl={!!profile.wsl}
         modelCatalogs={profile.wsl ? { copilot: [], claude: [], codex: [], antigravity: [] } : modelCatalogs}
         update={patch => setChanges(current => ({ ...current, ...patch }))} />}
+      {profile.wsl && <WslHistorySettings value={history} saving={saving} change={setHistoryEdit} />}
       <div className="other-cli-settings">
         <div className="other-cli-heading">
           <strong>Reviewers</strong>
@@ -1012,7 +1074,7 @@ function WorkspaceProfileEditor({
       <div className="settings-actions">
         <button
           type="button"
-          disabled={saving || effortErrors.length > 0}
+          disabled={saving || effortErrors.length > 0 || (useHistory && !validHistoryModel(history))}
           onClick={() => {
             // Saving the override on makes the shown copy of the global list the workspace's own.
             const savedOwnReviewers = ownReviewers ?? (reviewerOverride ? defaultReviewers.map((entry) => ({ ...entry })) : null)
@@ -1031,11 +1093,13 @@ function WorkspaceProfileEditor({
                 follow ? {} : changes,
                 follow,
                 verification,
+                historyEdit && !useHistory ? null : historyEdit,
               ).then((next) => {
                 // Do not discard a draft edit made while the previous save was pending.
                 const saved = next.profiles.find(item => item.id === profile.id)
                 if (saved) setModeDraft(undefined)
                 if (saved) setVerification(undefined)
+                if (saved) setHistoryEdit(undefined)
                 if (saved) setChanges(current => {
                   if (follow) return {}
                   const remaining = { ...current }

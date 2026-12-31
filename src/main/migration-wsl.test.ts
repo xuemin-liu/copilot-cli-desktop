@@ -11,6 +11,7 @@ import { fileEntry, jsonBytes, portableDesktop } from './migration-inventory.js'
 import { MigrationService } from './migration-service.js'
 import type { MigrationChoices, MigrationManifest, MigrationRoots } from './migration-types.js'
 import { planWslRepair, wslSources } from './migration-wsl.js'
+import { wslKey } from './wsl-location.js'
 import type { WslProfileCheck } from './wsl-protocol.js'
 
 const source = { name: 'Ubuntu', guid: '11111111-1111-1111-1111-111111111111', root: '/home/user/Project one' }
@@ -29,6 +30,7 @@ const saved = () => normalizeDesktopConfig({ profiles: [
   { path: null, wsl: source, name: 'Team project', permissionPreset: 'full-access', launch: { mode: 'autopilot', worktree: true,
     remoteControl: 'enable', model: 'chosen-model', reasoningEffort: 'high' }, otherCli: { codex: { model: 'chosen-codex', approval: 'never', sandbox: 'workspace-write' } },
     tabs: [{ title: 'Private session', lastSessionId: '01234567-1234-1234-1234-0123456789ab' }, { title: 'Linked session', lastSessionId: null, wslWorktree: feature }],
+    wslHistoryModel: { location: wslKey(source), title: true, summary: true, model: 'auto', auth: 'gh-cli', host: 'github.com', login: 'example' },
     reviewerOverride: true, reviewerEntries: [], prVerificationMode: 'deep' },
 ] })
 async function fixture(t: TestContext) {
@@ -115,6 +117,7 @@ test('same-machine restore and another distribution verify twice, keep host jour
     assert.notEqual(added.id, existing.id)
     assert.equal(added.name, 'Team project')
     assert.deepEqual(added.wsl, destination)
+    assert.equal(added.wslHistoryModel, undefined, 'portable workspace settings never grant history permission')
     assert.equal(added.path, null)
     assert.deepEqual(added.tabs, [])
     assert.equal(added.manualSessionStart, true)
@@ -197,6 +200,7 @@ test('repair preserves a moved repository and rename, but drops saved session id
     const written = (await read()).profiles[0]!
     assert.equal(written.id, sourceId)
     assert.deepEqual(written.wsl, target)
+    assert.deepEqual(written.wslHistoryModel, wslKey(source) === wslKey(target) ? config.profiles[0]!.wslHistoryModel : undefined)
     assert.equal(written.name, config.profiles[0]!.name)
     assert.deepEqual(written.launch, config.profiles[0]!.launch)
     assert.equal(written.reviewerOverride, true)

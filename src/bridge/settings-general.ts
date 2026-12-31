@@ -50,6 +50,7 @@ export interface SettingsGeneralBridge {
     useDesktopDefaults?: boolean,
     /** Omitted preserves the setting. Null restores inheritance. */
     prVerificationMode?: DesktopPreferences['prVerificationMode'] | null,
+    wslHistoryModel?: import('../main/wsl-history-model.js').WslHistoryModel | null,
   ): Promise<DesktopSettingsSnapshot>
   removeWorkspaceProfile(profileId: string): Promise<DesktopSettingsSnapshot>
   updateProvider(provider: CopilotProviderConfig): Promise<DesktopSettingsSnapshot>
@@ -76,8 +77,8 @@ export const settingsGeneralBridge = ({ ipcRenderer }: SettingsBridgeParts): Set
   clearBrowserHistory: () => ipcRenderer.invoke('desktop-settings:clear-browser-history'),
   clearMeetingPermissions: () => ipcRenderer.invoke('desktop-settings:clear-meeting-permissions'),
   updateWorkspaceDefaults: (edit) => ipcRenderer.invoke('desktop-settings:update-workspace-defaults', edit),
-  updateWorkspaceProfile: (profileId, name, permissionPreset, defaultResumeMode, launch, otherCli, reviewerEntries, reviewerOverride, changes, useDesktopDefaults, prVerificationMode) =>
-    ipcRenderer.invoke('desktop-settings:update-workspace-profile', profileId, name, permissionPreset, defaultResumeMode, launch, otherCli, reviewerEntries, reviewerOverride, changes, useDesktopDefaults, prVerificationMode),
+  updateWorkspaceProfile: (profileId, name, permissionPreset, defaultResumeMode, launch, otherCli, reviewerEntries, reviewerOverride, changes, useDesktopDefaults, prVerificationMode, wslHistoryModel) =>
+    ipcRenderer.invoke('desktop-settings:update-workspace-profile', profileId, name, permissionPreset, defaultResumeMode, launch, otherCli, reviewerEntries, reviewerOverride, changes, useDesktopDefaults, prVerificationMode, wslHistoryModel),
   removeWorkspaceProfile: (profileId) => ipcRenderer.invoke('desktop-settings:remove-workspace-profile', profileId),
   updateProvider: (provider) => ipcRenderer.invoke('desktop-settings:update-provider', provider),
   checkForUpdates: () => ipcRenderer.invoke('desktop-settings:check-for-updates'),

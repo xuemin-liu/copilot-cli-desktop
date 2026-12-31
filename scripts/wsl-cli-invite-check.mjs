@@ -5,7 +5,7 @@
 // prove that a real model follows the invitation, or that a real Codex model asks to leave its sandbox: a stand-in that
 // follows the helper's output hid that a real model ends its turn after `accept` unless the prompt asks it to stay.
 // The CLI runs in a private home without the person's settings or sign-in. Codex keeps its default sandbox and approval.
-// Append --session-history to exercise offline names and close previews instead of sending a meeting invitation.
+// Append --session-history for the history controls. This mode also supports antigravity in stream-json mode.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -14,14 +14,15 @@ import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { listWslDistributions, wslLaunch } from '../dist/src/main/wsl-process.js'
-import { checkSessionHistory, historyPrompt } from './wsl-session-history-check.mjs'
+import { checkSessionHistory, historyModelCheck, historyPrompt } from './wsl-session-history-check.mjs'
 import { taskPasteSequence } from '../dist/src/main/session-task.js'
 
 const [name, cli, workdir, temporary, port] = process.argv.slice(2)
 const mode = (process.versions.electron ? process.argv[7] : workdir) ?? ''
 const historyOnly = mode === '--session-history'
 assert.equal(process.platform, 'win32', 'This check needs Windows and a local WSL distribution.')
-assert.ok(['claude', 'codex'].includes(cli), 'Pass a distribution and claude or codex.')
+assert.ok(['claude', 'codex'].includes(cli) || (historyOnly && cli === 'antigravity'),
+  'Pass a distribution and claude or codex, or antigravity with --session-history.')
 const distro = (await listWslDistributions()).find(d => d.name === name)
 assert.ok(distro, 'Choose an installed WSL distribution.')
 const KEY = 'local-check-only-0123456789abcdef'
@@ -32,11 +33,19 @@ const REPLY = 'wsl-invite-reply'
 function fixture() {
   const fs = require('node:fs')
   const { execFileSync } = require('node:child_process')
-  const [, action, cli, base, program, port, key, mode] = process.argv
+  const [, action, cli, base, program, port, key, mode, historyProvider] = process.argv
   if (action === 'create') return process.stdout.write(fs.mkdtempSync('/tmp/desktop-cli-invite-'))
   if (!/^\/tmp\/desktop-cli-invite-[a-zA-Z0-9]{6}$/.test(base) || fs.lstatSync(base).isSymbolicLink()) throw Error('Invalid test directory.')
   if (action === 'cleanup') return fs.rmSync(base, { recursive: true, maxRetries: 10, retryDelay: 300 })
   if (action === 'log') return process.stdout.write(fs.existsSync(base + '/model.log') ? fs.readFileSync(base + '/model.log', 'utf8') : '')
+  if (action === 'indexed') {
+    const db = new (require('node:sqlite').DatabaseSync)(base + '/.gemini/antigravity-cli/conversation_summaries.db', { readOnly: true })
+    try {
+      const row = db.prepare('SELECT step_count, preview FROM conversation_summaries WHERE conversation_id = ?').get(program)
+      if (row?.step_count >= 2 && row.preview) process.stdout.write('ready')
+    } finally { db.close() }
+    return
+  }
   const root = base + '/project'
   const write = (path, text) => { fs.mkdirSync(path.replace(/\/[^/]*$/, ''), { recursive: true }); fs.writeFileSync(path, text) }
   write(root + '/a.txt', 'One\n')
@@ -47,18 +56,33 @@ function fixture() {
   git('add', '.')
   git('commit', '-q', '-m', 'Start')
   const bin = base + '/.local/bin'
-  const path = program || execFileSync('sh', ['-c', 'command -v ' + cli], { encoding: 'utf8' }).trim()
+  const command = cli === 'antigravity' ? 'agy' : cli
+  const path = program || execFileSync('sh', ['-c', 'command -v ' + command], { encoding: 'utf8' }).trim()
   if (!path.startsWith('/') || path.startsWith('/mnt/')) throw Error('Install a native Linux ' + cli + ' or set WSL_CHECK_CLI.')
   fs.mkdirSync(bin, { recursive: true })
   fs.symlinkSync(process.execPath, bin + '/node')
-  fs.symlinkSync(path, bin + '/' + cli)
+  if (cli === 'antigravity') {
+    // Keep the native process alive for Desktop's ownership checks, without signing in or accepting onboarding.
+    fs.symlinkSync(path, bin + '/agy-native')
+    write(base + '/.gemini/antigravity-cli/settings.json', JSON.stringify({ modelProvider: 'gemini' }))
+    write(bin + '/agy', `#!/bin/sh
+case " $* " in *" --version "*|*" --help "*) exec "$HOME/.local/bin/agy-native" "$@" ;; esac
+export GEMINI_API_KEY=${key} GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:${Number(port)}
+exec "$HOME/.local/bin/agy-native" --input-format stream-json --output-format stream-json --print-timeout 60s
+`)
+    fs.chmodSync(bin + '/agy', 0o700)
+  } else fs.symlinkSync(path, bin + '/' + cli)
+  if (historyProvider === 'model') {
+    const copilot = execFileSync('sh', ['-c', 'command -v copilot'], { encoding: 'utf8' }).trim()
+    fs.symlinkSync(copilot, bin + '/copilot')
+  }
   if (cli === 'claude') {
     write(base + '/.claude.json', JSON.stringify({ hasCompletedOnboarding: true, theme: 'dark', autoUpdates: false,
       customApiKeyResponses: { approved: [key.slice(-20)], rejected: [] },
       projects: { [root]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } } }))
     // The person allowed the shell. Auto mode would ask a real server whether each command is safe.
     write(base + '/.claude/settings.json', JSON.stringify({ permissions: { defaultMode: 'default', allow: mode === '--session-history' ? [] : ['Bash'] } }))
-  } else {
+  } else if (cli === 'codex') {
     // No sandbox or approval setting: a trusted project gets Codex's own defaults, which block the helper's socket.
     write(base + '/.codex/config.toml', `model = "gpt-5-codex"\nmodel_provider = "check"\ncheck_for_update_on_startup = false\n`
       + `[model_providers.check]\nname = "Check"\nbase_url = "http://127.0.0.1:${port}/v1"\nenv_key = "OPENAI_API_KEY"\nwire_api = "responses"\n`
@@ -66,7 +90,7 @@ function fixture() {
   }
 }
 
-// Serialized into Linux. Speaks as much of both streaming protocols as these CLIs need.
+// Serialized into Linux. Speaks only the streaming responses needed by these checks.
 function serveModel() {
   const { createServer } = require('node:http')
   const { appendFileSync } = require('node:fs')
@@ -130,7 +154,7 @@ function serveModel() {
       let body = {}
       try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { /* A probe without a body. */ }
       const json = value => { response.writeHead(200, { 'Content-Type': 'application/json' }); response.end(JSON.stringify(value)) }
-      const answers = url.endsWith('/messages') || url.endsWith('/responses')
+      const answers = url.endsWith('/messages') || url.endsWith('/responses') || url.endsWith(':streamGenerateContent')
       if (!answers) return json(url.endsWith('count_tokens') ? { input_tokens: 10 } : { object: 'list', data: [], models: [] })
       let answer
       if (mode === '--session-history') {
@@ -143,6 +167,11 @@ function serveModel() {
         appendFileSync(log, JSON.stringify({ url, answer, output: outputs.at(-1) }).replace(/accept [0-9a-f]{32}/g, 'accept <id>') + '\n')
       }
       const id = 'check' + ++calls
+      if (cli === 'antigravity') {
+        const candidate = { content: { role: 'model', parts: [{ text: answer.text }] }, finishReason: 'STOP', index: 0 }
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        return response.end('data: ' + JSON.stringify({ candidates: [candidate] }) + '\n\n')
+      }
       if (cli === 'claude') {
         const block = answer.tool ? { type: 'tool_use', ...answer.tool } : { type: 'text', text: answer.text }
         const stop = answer.tool ? 'tool_use' : 'end_turn'
@@ -194,14 +223,14 @@ if (!process.versions.electron) {
       once(model, 'exit').then(([code]) => { throw Error('The stand-in model exited early: ' + code) }),
     ]))[0]).trim()
     assert.match(listening, /^\d+$/)
-    linux('setup', cli, base, process.env.WSL_CHECK_CLI ?? '', listening, KEY, mode)
+    linux('setup', cli, base, process.env.WSL_CHECK_CLI ?? '', listening, KEY, mode, historyOnly && process.env.WSL_HISTORY_MODEL ? 'model' : '')
     const env = { ...process.env }
     delete env.ELECTRON_RUN_AS_NODE
     const electron = (await import('electron')).default
     const child = spawn(electron, [fileURLToPath(import.meta.url), name, cli, directory, base, listening, mode], { env, stdio: 'inherit', windowsHide: true })
     const timer = setTimeout(() => { console.error('Timed out'); child.kill() }, 240_000)
     try { assert.equal((await once(child, 'exit'))[0], 0) } finally { clearTimeout(timer) }
-    console.log('PASS:', historyOnly ? 'offline name and close preview for' : 'direct meeting invitation to', cli, 'in', name)
+    console.log('PASS:', historyOnly ? 'name and close preview for' : 'direct meeting invitation to', cli, 'in', name)
   } catch (error) {
     console.error('The model saw: ' + linux('log', cli, base).trim().split('\n').slice(-4).join('\n'))
     throw error
@@ -222,7 +251,8 @@ if (!process.versions.electron) {
   app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion')
   assert.match(temporary, /^\/tmp\/desktop-cli-invite-\w{6}$/)
   const root = temporary + '/project'
-  const variables = ['HOME=' + temporary, ...(cli === 'claude'
+  const history = historyModelCheck(historyOnly, { ...distro, root })
+  const variables = ['HOME=' + temporary, ...(cli === 'antigravity' ? [] : cli === 'claude'
     ? ['ANTHROPIC_BASE_URL=http://127.0.0.1:' + port, 'ANTHROPIC_API_KEY=' + KEY, 'DISABLE_AUTOUPDATER=1', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1']
     : ['OPENAI_API_KEY=' + KEY])]
   // Only the environment differs from the product's launch.
@@ -234,7 +264,7 @@ if (!process.versions.electron) {
       const actual = real.wslLaunch(...args)
       const index = actual.args.indexOf('--exec')
       if (index < 0) throw Error('Expected a native WSL launch.')
-      actual.args.splice(index + 1, 0, '/usr/bin/env', ...${JSON.stringify(variables)})
+      actual.args.splice(index + 1, 0, '/usr/bin/env', ...${JSON.stringify(variables)}, ...(args[1] === 'worker' ? ${JSON.stringify(history.worker)} : []))
       return actual
     }`)
   const { registerHooks } = await import('node:module')
@@ -251,7 +281,7 @@ if (!process.versions.electron) {
   await mkdir(process.env.COPILOT_HOME, { recursive: true })
   const { DEFAULT_DESKTOP_CONFIG, writeDesktopConfig, createWorkspaceProfile } = await import('../dist/src/main/desktop-config.js')
   await writeDesktopConfig(join(data, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG,
-    profiles: [{ ...createWorkspaceProfile({ ...distro, root }), manualSessionStart: true }],
+    profiles: [{ ...createWorkspaceProfile({ ...distro, root }), ...history.profile, manualSessionStart: true }],
     closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
   dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
   // Every question Desktop puts to the person, and the answer this check gives.
@@ -307,6 +337,14 @@ if (!process.versions.electron) {
     const { wslMeetings } = await import('../dist/src/main/main-wsl-meetings.js')
     const session = managedTabs.get(tabId).session
     state = () => JSON.stringify({ activity: session.screenActivity, composer: session.composer?.state ?? null, quietMs: Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) })
+    if (cli === 'antigravity') {
+      await until(async () => (await tab())?.lastSessionId, 'the Antigravity conversation ID')
+      await ipc('writeTab', tabId, JSON.stringify({ event: 'user', message: { content: historyPrompt } }) + '\r')
+      await until(async () => (await backlog()).replace(/\s/g, '').includes('Thetimerstopsafteronetick.'), 'loopback reply')
+      await until(() => linux('indexed', cli, temporary, session.lastSessionId) === 'ready', 'Antigravity history flush')
+      const calls = () => linux('log', cli, temporary).length
+      return checkSessionHistory({ ipc, ui, until, click, id: profile.id, cli, live: tab, calls, capture })
+    }
     const idle = label => until(() => session.screenActivity !== 'working' && session.composer?.state === 'empty'
       && Date.now() - sessionLastOutputAt.get(tabId) > 2000, 'an idle, empty prompt box ' + label, 40_000)
     // Claude Code can first ask whether auto mode should be the default, also after it showed its prompt box. Escape declines.

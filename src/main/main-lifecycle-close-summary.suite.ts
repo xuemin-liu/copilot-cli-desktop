@@ -7,6 +7,7 @@ import {
 import { join } from 'node:path'
 import { shardedTest as test } from './fixtures/sharded-test.js'
 import { DEFAULT_DESKTOP_CONFIG } from './desktop-config.js'
+import { wslKey } from './wsl-location.js'
 import type { DesktopState } from './types.js'
 import type { DesktopSessionsPage } from './desktop-session-catalog.js'
 import {
@@ -665,13 +666,13 @@ const SESSIONS = { text: '', workspaceId: null, cli: null, status: null, offset:
 
 /** A WSL workspace whose worker answers `session-summary` with `reply`. Nothing here runs wsl.exe. */
 function wslSummaries(h: Harness, reply: (request: import('./wsl-protocol.js').WslRequest, root?: string) => unknown) {
-  const profile = configureWsl(h)
+  const profile = configureWsl(h, false)
   h.createTestWindow()
   const state = { connected: true, opens: 0, requests: [] as { request: unknown; root: string | undefined }[] }
   h.stubWsl((_id, raw, root) => {
     const request = raw as import('./wsl-protocol.js').WslRequest
     if (request.op === 'session-name') return { value: null, stamp: 10, ageMs: 10, idle: null }
-    if (request.op !== 'session-summary') return undefined
+    if (request.op !== 'session-summary' && request.op !== 'session-model') return undefined
     state.requests.push({ request, root })
     return reply(request, root)
   }, path => path, () => state.connected, { opened: () => { state.opens++ } })
@@ -716,6 +717,157 @@ for (const cli of ['copilot', 'claude', 'codex', 'antigravity'] as const) {
     assert.deepEqual((await rows()).map(row => [row.status, row.summary]), [['closed', 'Keep this note']])
   }))
 }
+
+function enableHistoryModel(profile: ReturnType<typeof configureWsl>) {
+  return profile.wslHistoryModel = {
+    location: wslKey(profile.wsl!), auth: 'gh-cli', login: 'tester', host: 'github.com', model: 'auto', title: true, summary: true,
+  }
+}
+
+for (const cli of ['copilot', 'claude', 'codex', 'antigravity'] as const) {
+  test('a WSL ' + cli + ' model upgrade keeps both preview tokens and the correct conversation', async () => fixture(async h => {
+    const { profile, state, rows, prepare } = wslSummaries(h, request => request.op === 'session-summary'
+      ? 'Local result' : { text: 'Model preview' })
+    const selection = enableHistoryModel(profile)
+    const tree = cli === 'claude' ? { path: '/home/u/repo.worktrees/example', name: 'example', branch: 'example' } : undefined
+    const tabId = await h.createWslCli(profile.id, cli, undefined, tree)
+    const current = (await h.request('desktop:get-state')).tabs.find(tab => tab.id === tabId)!
+    assert.equal(current.wslHistory?.summary, true)
+    const local = (await prepare(tabId, SOURCE))!
+    assert.equal(local.historyModel, 'pending')
+    assert.equal(local.text, 'Local result')
+    const refine = (key: string, token: string) => h.request<Preview | null>('desktop:refine-close-summary', tabId, key, token)
+    assert.equal(await refine(FORK, local.token), null)
+    assert.equal(await refine(SOURCE, FORK), null)
+    assert.equal(state.requests.length, 1)
+    const model = (await refine(SOURCE, local.token))!
+    assert.equal(await refine(SOURCE, local.token), null, 'the same local result authorizes only one model call')
+    assert.equal(model.source, 'model')
+    assert.equal(model.text, 'Model preview')
+    assert.notEqual(model.token, local.token)
+    assert.equal(state.opens, 0)
+    assert.equal(state.requests.length, 2)
+    const second = state.requests[1]!
+    assert.equal(second.root, tree?.path)
+    const sent = second.request as Extract<import('./wsl-protocol.js').WslRequest, { op: 'session-model' }>
+    assert.equal(sent.op, 'session-model')
+    assert.equal(sent.action, 'summary')
+    assert.equal(sent.project, profile.wsl!.root)
+    assert.deepEqual(sent.selection, selection)
+    assert.deepEqual(sent.source, (state.requests[0]!.request as typeof sent).source)
+    // Confirm can race a response that main has already returned, but React has not rendered.
+    const shown = cli === 'claude' || cli === 'copilot' ? local : model
+    await h.request('desktop:close-tab', tabId, shown.token)
+    assert.equal((await rows())[0]?.summary, shown.text)
+  }))
+}
+
+test('WSL model failures and /exit preserve the local preview, while cancel drops a late reply', async () => fixture(async h => {
+  let result: unknown = { reason: 'account', stderr: 'not a public diagnostic' }
+  const { profile, state, prepare, rows } = wslSummaries(h, request => request.op === 'session-summary' ? 'Local preview' : result)
+  enableHistoryModel(profile)
+  const tabId = await h.createWslCli(profile.id, 'claude')
+  const refine = (token: string) => h.request<Preview | null>('desktop:refine-close-summary', tabId, SOURCE, token)
+  const local = (await prepare(tabId, SOURCE))!
+  assert.deepEqual(await refine(local.token), { ...local, historyModel: 'account' })
+  result = { reason: 'raw native error' }
+  const invalid = (await prepare(tabId, SOURCE))!
+  assert.deepEqual(await refine(invalid.token), { ...invalid, historyModel: 'unavailable' })
+  const pending = titleGate<object>()
+  result = pending.promise
+  const old = (await prepare(tabId, SOURCE))!
+  const late = refine(old.token)
+  await waitFor(() => state.requests.length, value => value === 6, 'Linux model request')
+  await h.request('desktop:cancel-close-summary', SOURCE)
+  const next = (await prepare(tabId, SOURCE))!
+  pending.resolve({ text: 'Old model reply' })
+  assert.equal(await late, null)
+  const exit = titleGate<object>()
+  result = exit.promise
+  const inFlight = refine(next.token)
+  await waitFor(() => state.requests.length, value => value === 8, 'Linux model request')
+  h.spawns.at(-1)!.emitExit()
+  exit.resolve({ text: 'Late reply' })
+  assert.equal((await inFlight)?.text, next.text)
+  await h.request('desktop:close-tab', tabId, next.token)
+  assert.equal((await rows())[0]?.summary, next.text)
+}))
+
+test('WSL workspace settings validate the account and keep a failed opt-in inactive throughout a write', async () => fixture(async h => {
+  const { profile, prepare } = wslSummaries(h, () => 'Offline preview')
+  const tabId = await h.createWslCli(profile.id, 'claude')
+  const selection = enableHistoryModel(profile)
+  delete profile.wslHistoryModel
+  const save = (value: unknown) => h.requestSettings('desktop-settings:update-workspace-profile', profile.id, profile.name,
+    profile.permissionPreset, profile.defaultResumeMode, profile.launch, undefined, undefined, undefined, {}, undefined, undefined, value)
+  await assert.rejects(save({ ...selection, location: selection.location + '-other' }), /Check the WSL workspace/)
+  await assert.rejects(save({ ...selection, login: '' }), /Check the WSL workspace/)
+  await h.flushConfig()
+  const gate = titleGate<void>()
+  const started = titleGate<void>()
+  h.holdDesktopConfigWrite(config => !!config.profiles.find(item => item.id === profile.id)?.wslHistoryModel,
+    async () => { await gate.promise; throw new Error('No space') }, () => started.resolve())
+  const failed = assert.rejects(save(selection))
+  await started.promise
+  try {
+    assert.equal((await prepare(tabId, SOURCE))?.historyModel, undefined)
+  } finally { gate.resolve() }
+  await failed
+  assert.equal(profile.wslHistoryModel, undefined)
+  await save(selection)
+  assert.equal((await prepare(tabId, SOURCE))?.historyModel, 'pending')
+  await save(null)
+  assert.equal((await prepare(tabId, SOURCE))?.historyModel, undefined)
+}))
+
+test('Linux Copilot is never asked after opt-out or when disabled, even for another CLI', async () => fixture(async h => {
+  const { profile, state, prepare } = wslSummaries(h, () => 'Offline preview')
+  enableHistoryModel(profile)
+  const tabId = await h.createWslCli(profile.id, 'codex')
+  const local = (await prepare(tabId, SOURCE))!
+  delete profile.wslHistoryModel
+  const old = await h.request<Preview>('desktop:refine-close-summary', tabId, SOURCE, local.token)
+  assert.equal(old.historyModel, 'changed')
+  const selection = enableHistoryModel(profile)
+  profile.wslHistoryModel = { ...selection, summary: false }
+  assert.equal((await prepare(tabId, SOURCE))!.historyModel, undefined)
+  enableHistoryModel(profile)
+  await h.requestSettings('desktop-settings:update-preferences', { disabledClis: ['copilot'] })
+  assert.equal((await prepare(tabId, SOURCE))!.historyModel, undefined)
+  assert.equal(state.requests.length, 3, 'only the three offline reads')
+  await h.request('desktop:close-tab', tabId)
+}))
+
+test('a manual WSL wand prefers a valid Linux model name and keeps the local title on invalid or obsolete results', async () => fixture(async h => {
+  const profile = configureWsl(h)
+  h.createTestWindow()
+  const selection = enableHistoryModel(profile)
+  let reply: unknown = { text: 'Model name' }
+  let count = 0
+  h.stubWsl((_id, request) => {
+    if (request.op === 'session-title') return 'Local choice'
+    if (request.op === 'session-model') { count++; return reply }
+  }, path => path)
+  const tabId = await h.createWslCli(profile.id, 'claude')
+  const title = async () => (await h.request('desktop:get-state')).tabs.find(tab => tab.id === tabId)!.title
+  const rename = () => h.request('desktop:rename-from-history', tabId)
+  assert.deepEqual(await rename(), { source: 'model' })
+  assert.equal(await title(), 'Model name')
+  reply = { text: 'Too many words here' }
+  assert.deepEqual(await rename(), { source: 'local', reason: 'unavailable' })
+  assert.equal(await title(), 'Local choice')
+  const late = titleGate<object>()
+  reply = late.promise
+  const naming = rename()
+  await waitFor(() => count, value => value === 3, 'Linux model request')
+  profile.wslHistoryModel = { ...selection, model: 'other' }
+  late.resolve({ text: 'Stale reply' })
+  assert.deepEqual(await naming, { source: 'local', reason: 'changed' })
+  assert.equal(await title(), 'Local choice')
+  profile.wslHistoryModel = { ...selection, title: false }
+  assert.equal(await rename(), null)
+  assert.equal(count, 3)
+}))
 
 test('a WSL close summary keeps a note the person saved after the preview, and survives a CLI that exits first', async () => fixture(async h => {
   const { profile, rows, prepare } = wslSummaries(h, () => 'Linux summary')

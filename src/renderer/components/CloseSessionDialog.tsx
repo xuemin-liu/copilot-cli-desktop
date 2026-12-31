@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, type JSX } from 'react'
 import type { DesktopSessionTab } from '../../main/types.js'
+import { historyModelFailures } from '../../main/wsl-history-model.js'
 import type { CloseSummaryPreview } from '../../main/session-close-summary.js'
 import { describeSessionClosePrompt, type SessionClosePromptContext } from '../session-close-confirm.js'
 
@@ -27,8 +28,9 @@ export function CloseSessionDialog({ tab, context, pending, error, showSummary, 
   onCancelRef.current = onCancel
 
   const copy = describeSessionClosePrompt(tab, context)
-  // A WSL session's summary is read from its Linux history. No model is asked, whichever CLI it runs.
-  const summaryProgress = tab.wslDistro || tab.cli === 'codex' || tab.cli === 'antigravity'
+  const summaryProgress = tab.wslHistory?.summary
+    ? 'Reading a local summary first. Linux Copilot may use quota even if you cancel.'
+    : tab.wslDistro || tab.cli === 'codex' || tab.cli === 'antigravity'
     ? 'Generating a local summary.'
     : tab.cli === 'claude' ? 'Generating a summary with this session’s model. This may use model quota.'
       : 'Generating a summary. This may use model quota.'
@@ -118,7 +120,10 @@ export function CloseSessionDialog({ tab, context, pending, error, showSummary, 
           {summary === undefined ? summaryProgress
             : summary === null ? 'A summary is unavailable for this session.'
               : <>
-                <strong>{summary.source === 'local' ? 'Local summary' : 'Session summary'}</strong><p>{summary.text}</p>
+                <strong>{summary.source === 'local' ? 'Local summary' : tab.wslDistro ? 'Linux Copilot summary' : 'Session summary'}</strong><p>{summary.text}</p>
+                {summary.historyModel === 'pending'
+                  ? <small>{pending ? 'Saving the local summary.' : 'Asking Linux Copilot. Close now to save this text. Cancel may still use quota.'}</small>
+                  : summary.historyModel && <small>{historyModelFailures[summary.historyModel]}</small>}
                 {summary.previous && <><small>Closing replaces the saved summary.</small><p>{summary.previous}</p></>}
                 <small>Edit it later in the Sessions tab.</small>
               </>}

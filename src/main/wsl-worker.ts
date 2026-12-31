@@ -34,7 +34,7 @@ import { GitRunner } from './git-runner.js'
 import { inspectLinuxTools, linuxCliVersion, resolveLinuxGit, verifyLinuxToolDirectories } from './wsl-linux-tools.js'
 import { wslToolDirectories, WslToolDirectoryError } from './wsl-tools.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
-import { linuxClis, LinuxDiscoveries, linuxRemoteSession, linuxSession, linuxSessionExport, linuxSessionSummary, linuxSessionTitle, resolveCli } from './wsl-linux-session.js'
+import { linuxClis, LinuxDiscoveries, linuxRemoteSession, linuxSession, linuxSessionExport, linuxSessionModel, linuxSessionSummary, linuxSessionTitle, resolveCli } from './wsl-linux-session.js'
 import { linuxConversationView, linuxSessionName, linuxTransferReady } from './wsl-linux-conversation.js'
 import { linuxSideFork, linuxSideSession } from './wsl-linux-side-chat.js'
 import { LinuxAttachments } from './wsl-linux-attachments.js'
@@ -65,7 +65,7 @@ const configuredPath = directories.length > 0
 // before operations that mask errors or change state. Git checks at its own resolution point.
 const cliRequests: ReadonlySet<WslRequest['op']> = new Set([
   'launch', 'connect', 'side-fork', 'antigravity-fork', 'cli-version', 'clis', 'quota', 'limits', 'tier-catalog',
-  'switch-read', 'switch-create', 'packs', 'change-pack', 'plugins', 'change-plugin',
+  'session-model', 'switch-read', 'switch-create', 'packs', 'change-pack', 'plugins', 'change-plugin',
 ])
 const picker = profileId === 'picker'
 const migration = profileId === 'migration'
@@ -153,7 +153,8 @@ const writes = new Map<string, PendingWrite>()
 const additions = new Set<AbortController>()
 let removal: { controller: AbortController; sender: number | undefined } | undefined
 const checks = new Map<number, (answer: boolean) => void>()
-function checkGitWrite(prompt?: object, signal = writeRequest.getStore()?.controller.signal, id = writeRequest.getStore()?.id): Promise<boolean> {
+function checkHost(prompt?: object, signal = writeRequest.getStore()?.controller.signal, id = writeRequest.getStore()?.id,
+  event: 'git-check' | 'history-check' = 'git-check'): Promise<boolean> {
   if (stopping || id === undefined || !signal || signal.aborted) return Promise.resolve(false)
   return new Promise(resolve => {
     const check = ++approvalId
@@ -168,7 +169,7 @@ function checkGitWrite(prompt?: object, signal = writeRequest.getStore()?.contro
     const timer = prompt ? undefined : setTimeout(() => finish(false), 10_000)
     signal.addEventListener('abort', abort, { once: true })
     checks.set(check, finish)
-    send({ event: 'git-check', id, check, prompt })
+    send({ event, id, check, prompt })
   })
 }
 
@@ -189,12 +190,12 @@ const git = new GitService({
     const write = writeRequest.getStore()
     if (write) write.started = true
   },
-  confirmSwitch: (prompt, signal) => checkGitWrite(prompt, signal),
+  confirmSwitch: (prompt, signal) => checkHost(prompt, signal),
   recovery: Object.assign(new WslRecovery(root, undefined, repo => sessionFolders.includes(repo)), {
-    confirm: (repo: string, tracked: string[], untracked: string[]) => checkGitWrite({ repo, tracked, untracked }),
+    confirm: (repo: string, tracked: string[], untracked: string[]) => checkHost({ repo, tracked, untracked }),
   }),
   sessionActivity: async () => ({
-    busy: !await checkGitWrite(), detail: 'A WSL session may be working or Desktop could not verify its activity',
+    busy: !await checkHost(), detail: 'A WSL session may be working or Desktop could not verify its activity',
   }),
   trustStore,
   unavailableMessage: 'Install Git in this WSL distribution to use the Git panel.',
@@ -491,6 +492,14 @@ async function handle(request: WslRequest, id: number, checkout?: CheckoutContex
       await verifyRoot()
       return data
     }
+    case 'session-model': {
+      const controller = historyModels.get(id)
+      if (!controller) throw new Error('Invalid history request.')
+      return linuxSessionModel(root, guid, request, controller.signal, async () => {
+        await verifyRoot()
+        if (configuredPath) await verifyLinuxToolDirectories(directories)
+      }, signal => checkHost(undefined, signal, id, 'history-check'))
+    }
     case 'session-summary': {
       const summary = await linuxSessionSummary(root, request.source, request.project)
         .catch(() => { throw new Error('Could not verify Linux session history.') })
@@ -637,7 +646,7 @@ async function handle(request: WslRequest, id: number, checkout?: CheckoutContex
         // A storage report of this checkout is stopped and drained first, and none starts until the cleanup ends.
         return await git.withWorktreeRemoval(request.attempt.plan.path, () => removeLinuxWorktree(root, request.attempt,
           request.expected, request.deleteBranch, runner, trustStore,
-          controller.signal, () => checkGitWrite(undefined, controller.signal, id), () => {
+          controller.signal, () => checkHost(undefined, controller.signal, id), () => {
             // Once removal has started, let Git finish even if the panel goes away.
             if (removal) removal.sender = undefined
           }))
@@ -688,13 +697,15 @@ async function handle(request: WslRequest, id: number, checkout?: CheckoutContex
 
 const checkouts = new WslCheckoutRequests()
 let stopping = false
-const packWrites = new Set<Promise<unknown>>()
+const historyModels = new Map<number, AbortController>()
+const draining = new Set<Promise<unknown>>()
 /** Aborted at the end, so a fork under way publishes nothing more and removes its private copy. */
 const sideForks = new AbortController()
 async function stop(): Promise<void> {
   if (stopping) return
   stopping = true
   checkouts.stop()
+  for (const controller of historyModels.values()) controller.abort()
   terminalPulls.close()
   removal?.controller.abort()
   for (const controller of additions) controller.abort()
@@ -703,7 +714,7 @@ async function stop(): Promise<void> {
   clone?.controller.abort()
   // Give receipt and file changes time to finish before the host's eight-second shutdown deadline. A stopped clone
   // gets the same time to end Git and remove its folder if that is still empty.
-  const closing = [...packWrites, ...(clone ? [clone.done] : [])]
+  const closing = [...draining, ...(clone ? [clone.done] : [])]
   if (closing.length) await Promise.race([Promise.allSettled(closing), new Promise(resolve => setTimeout(resolve, 6000))])
   await transferring?.catch(() => {})
   await attachments?.close().catch(() => {})
@@ -720,7 +731,7 @@ async function stop(): Promise<void> {
   process.exit()
 }
 
-const reader = new FrameReader(({ id, request, cancelCheckout, publishResult, approvalResult, checkResult, relayResult, toolChunk }) => {
+const reader = new FrameReader(({ id, request, cancelCheckout, cancelHistoryModel, publishResult, approvalResult, checkResult, relayResult, toolChunk }) => {
   if (typeof id !== 'number' || !Number.isSafeInteger(id)) throw new Error('Invalid request.')
   if (profileId === 'tools' && typeof toolChunk === 'string') {
     relay?.chunk(id, toolChunk)
@@ -744,16 +755,25 @@ const reader = new FrameReader(({ id, request, cancelCheckout, publishResult, ap
   }
   if (stopping) return
   if (cancelCheckout === true) return checkouts.cancel(id)
+  if (cancelHistoryModel === true) return historyModels.get(id)?.abort()
+  const model = (request as WslRequest).op === 'session-model'
+  // Register before even the first async root check. Cancel may be in the same pipe read.
+  if (model) historyModels.set(id, new AbortController())
   const work = checkouts.run(id, request as WslRequest, checkout => handle(request as WslRequest, id, checkout))
-  if (['change-pack', 'side-fork', 'antigravity-fork', 'worktree', 'worktree-cleanup'].includes((request as WslRequest).op)) packWrites.add(work)
+  if (model || ['change-pack', 'side-fork', 'antigravity-fork', 'worktree', 'worktree-cleanup'].includes((request as WslRequest).op)) draining.add(work)
   void work.then(result => send({ id, result })).catch(error => {
+    // Even a cancelled model answers its ID. Neither native errors nor file paths belong in this response.
+    if (model) return send({ id, result: { reason: 'unavailable' } })
     if (error instanceof CheckoutFailure) return send({ id, checkoutFailure: error.diagnostic })
     // Use the bootstrap signal so a long path cannot crowd the recovery steps out of the error frame.
     if (error instanceof WslToolDirectoryError) {
       return send({ id, event: 'invalid-directory', index: directories.indexOf(error.directory) })
     }
     send({ id, error: (error instanceof Error ? error.message : 'WSL request failed.').slice(0, 2048) })
-  }).finally(() => packWrites.delete(work))
+  }).finally(() => {
+    if (model) historyModels.delete(id)
+    draining.delete(work)
+  })
 })
 process.stdin.on('data', (chunk: Buffer) => { try { reader.push(chunk) } catch { void stop() } })
 process.stdin.on('end', stop).on('error', stop)

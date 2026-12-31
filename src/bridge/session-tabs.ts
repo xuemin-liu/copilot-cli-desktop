@@ -75,10 +75,11 @@ export interface SessionTabsBridge {
   navigateSession(direction: SessionNavigationDirection): Promise<DesktopState>
   popOutTab(tabId: string): Promise<DesktopState>
   dockTab(tabId: string): Promise<DesktopState>
-  renameFromHistory(tabId: string): Promise<string | null>
+  renameFromHistory(tabId: string): Promise<string | import('../main/wsl-history-model.js').HistoryTitleNotice | null>
   renameTab(tabId: string, title: string): Promise<DesktopState>
   closeTab(tabId: string, summaryToken?: string): Promise<DesktopState>
   prepareCloseSummary(tabId: string, requestId: string): Promise<import('../main/session-close-summary.js').CloseSummaryPreview | null>
+  refineCloseSummary(tabId: string, requestId: string, token: string): Promise<import('../main/session-close-summary.js').CloseSummaryPreview | null>
   cancelCloseSummary(requestId: string): Promise<void>
   onStateChanged(listener: (state: DesktopState) => void): () => void
 }
@@ -161,6 +162,7 @@ export const sessionTabsBridge = ({ ipcRenderer }: DesktopBridgeParts): SessionT
   renameTab: (tabId, title) => ipcRenderer.invoke('desktop:rename-tab', tabId, title),
   closeTab: (tabId, summaryToken) => ipcRenderer.invoke('desktop:close-tab', tabId, summaryToken),
   prepareCloseSummary: (tabId, requestId) => ipcRenderer.invoke('desktop:prepare-close-summary', tabId, requestId),
+  refineCloseSummary: (tabId, requestId, token) => ipcRenderer.invoke('desktop:refine-close-summary', tabId, requestId, token),
   cancelCloseSummary: (requestId) => ipcRenderer.invoke('desktop:cancel-close-summary', requestId),
   onStateChanged: (listener) => {
     const handler: IpcListener = (_event, state) => listener(state)

@@ -16,6 +16,8 @@ import { localSessionTitle, requestTitle, type TitleSource, withoutTitleGreeting
 import { clearlyStrongerGoal, TitleCandidates } from './session-title-ranker.js'
 import { MAX_SESSION_SUMMARY } from './session-name.js'
 import type { CloseSummaryResult } from './session-close-summary.js'
+import type { SessionCli } from './session-cli.js'
+import { explicitModelId as modelId, type HistoryAction } from './wsl-history-model.js'
 
 export type ModelSummaryCli = 'copilot' | 'claude'
 const MAX_LOG_TAIL = 2 * 1024 * 1024
@@ -46,11 +48,6 @@ export const row = (value: unknown): Row => value && typeof value === 'object' &
 
 export function parse(text: string): Row {
   try { return row(JSON.parse(text)) } catch { return {} }
-}
-
-function modelId(value: unknown): string | null {
-  return typeof value === 'string' && /^[a-z0-9][a-z0-9._:/@-]{0,199}$/i.test(value)
-    && !['auto', 'default', 'synthetic'].includes(value.toLowerCase()) ? value : null
 }
 
 function redactText(text: string): string {
@@ -300,7 +297,8 @@ async function readTranscript(path: string) {
 
 /** A deep rollback can remove every top choice. Keep one short excerpt per
  * turn (even an empty slot counts) and only shortlist the surviving turns. */
-async function codexTitleGoal(path: string, id: string, signal: AbortSignal): Promise<LocalSummaryText> {
+async function codexTitleGoal(path: string, id: string, signal: AbortSignal, summary: boolean): Promise<LocalSummaryText> {
+  let reply: string | undefined
   const turns: string[] = []
   let previous: string | undefined
   await visitSessionHistoryLines(path, (line, offset) => {
@@ -316,27 +314,36 @@ async function codexTitleGoal(path: string, id: string, signal: AbortSignal): Pr
       const count = payload.num_turns
       if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1 || count > turns.length) throw new Error('Invalid Codex rollback')
       turns.length -= count
+      reply = undefined
       previous = undefined
       return
     }
     if (event.type === 'event_msg' && payload.type === 'task_started') previous = undefined
     const message = messageOf('codex', event, id)
     if (!message) return
-    if (message.role === 'assistant') { previous = undefined; return }
+    if (message.role === 'assistant') {
+      if (summary && turns.length && (!payload.phase || payload.phase === 'final_answer')) reply = localExcerpt(message.text)
+      previous = undefined
+      return
+    }
     if (message.text === previous) return
     previous = message.text
     turns.push(titleExcerpt(message.text))
   }, { allowPartial: true, allowEmpty: true })
+  if (summary) {
+    const request = turns.find(hasUsableSummaryText)
+    return request ? { request, ...(reply ? { reply } : {}) } : {}
+  }
   return rankActiveTurns(turns, signal)
 }
 
-export async function readCodexSummary(sessionId: string, env: NodeJS.ProcessEnv, signal: AbortSignal, forTitle = false): Promise<LocalSummaryText> {
+export async function readCodexSummary(sessionId: string, env: NodeJS.ProcessEnv, signal: AbortSignal, forTitle: boolean | 'model' = false): Promise<LocalSummaryText> {
   let path: string | undefined
   for await (const candidate of codexSessionRollouts(sessionId, env, signal)) {
     if (path) return {}
     path = candidate
   }
-  if (forTitle) return path ? codexTitleGoal(path, sessionId, signal) : {}
+  if (forTitle) return path ? codexTitleGoal(path, sessionId, signal, forTitle === 'model') : {}
   const log = path && await readTranscript(path)
   if (!log) return {}
   const first = firstRecord(log.head)
@@ -424,7 +431,7 @@ function classifyAntigravityHistoryDisplay(display: string): 'plain' | 'slash' |
   return ANTIGRAVITY_CONTROL_COMMANDS.has(command) ? null : 'slash'
 }
 
-async function readAntigravityIndex(root: string, id: string, signal: AbortSignal, forTitle: boolean) {
+async function readAntigravityIndex(root: string, id: string, signal: AbortSignal, forTitle: boolean, linux: boolean) {
   const path = join(root, 'conversation_summaries.db')
   const [info, wal] = await Promise.all([path, path + '-wal'].map(file => lstat(file).catch(() => null)))
   if (!info?.isFile() || (wal && !wal.isFile()) || info.size + (wal?.size ?? 0) > MAX_ANTIGRAVITY_INDEX_BYTES) return null
@@ -439,6 +446,19 @@ async function readAntigravityIndex(root: string, id: string, signal: AbortSigna
       // The CLI can publish a new chunk while the dialog is reading. Use one read snapshot for both roles and activity metadata.
       connection.exec('PRAGMA trusted_schema = OFF; BEGIN')
       const indexedRequests = new Map<number, string>()
+      // Linux Antigravity 1.6.6 can store a user's first prompt in the preview without creating
+      // a search table or history.jsonl. Stream mode marks even a root session non_top_level.
+      // Use the same parent and depth check as native session discovery.
+      if (linux && !connection.prepare("SELECT 1 FROM sqlite_master WHERE name = 'conversations_fts'").get()) {
+        const entries = connection.prepare(`
+          SELECT CASE WHEN length(CAST(preview AS BLOB)) <= ? THEN preview END AS preview
+          FROM conversation_summaries WHERE conversation_id = ? AND step_count > 0
+            AND parent_conversation_id = '' AND nesting_depth = 0 LIMIT 2
+        `).all(MAX_ANTIGRAVITY_CHUNK_BYTES, id)
+        const raw = entries.length === 1 ? entries[0]?.preview : null
+        const preview = typeof raw === 'string' && classifyAntigravityHistoryDisplay(raw) ? titleExcerpt(raw) : ''
+        return { preview, indexedRequests, lastInput: Number.NaN, verifiesLatestPrompt: false }
+      }
       const indexedStep = (role: 'user' | 'agent', latest: boolean, requireUsable = false) => {
         const body = role + '_body'
         const offsets = role + '_step_byte_offsets'
@@ -498,10 +518,10 @@ async function readAntigravityIndex(root: string, id: string, signal: AbortSigna
   }
 }
 
-export async function readAntigravitySummary(sessionId: string, env: NodeJS.ProcessEnv, signal: AbortSignal, forTitle = false): Promise<LocalSummaryText> {
+export async function readAntigravitySummary(sessionId: string, env: NodeJS.ProcessEnv, signal: AbortSignal, forTitle = false, linux = false): Promise<LocalSummaryText> {
   const root = antigravityDataRoot(env)
   const id = sessionId.toLowerCase()
-  const index = await readAntigravityIndex(root, id, signal, forTitle)
+  const index = await readAntigravityIndex(root, id, signal, forTitle, linux)
   const history = await readTranscript(join(root, 'history.jsonl')).catch(() => null)
   let firstGoal = ''
   const historyRequests: { text: string; timestamp: unknown }[] = []
@@ -526,6 +546,7 @@ export async function readAntigravitySummary(sessionId: string, env: NodeJS.Proc
     if (headEnd >= 0) scanHistory(history.head.slice(0, headEnd))
   }
   if (history) scanHistory(history.tail)
+  if (!history && index?.preview) return { request: index.preview }
   const indexRequest = hasUsableSummaryText(index?.request) ? index.request : ''
   const request = indexRequest || firstGoal
   const singleTurnMatches = taskCount === 1 && index?.initialPrompt !== undefined
@@ -603,7 +624,7 @@ async function readCopilotTitle(path: string, id: string, signal: AbortSignal) {
 
 /** Claude appends siblings after a rewind. Only the final leaf determines
  * which user excerpts can compete for the title. */
-async function readClaudeTitle(path: string, id: string, env: NodeJS.ProcessEnv, signal: AbortSignal) {
+async function readClaudeTitle(path: string, id: string, env: NodeJS.ProcessEnv, signal: AbortSignal, crossProvider: boolean) {
   interface Turn { offset: number; parent: Turn | undefined; goal: string | undefined; task: boolean }
   const nodes = new Map<string, Turn>()
   const chronological = new TitleCandidates()
@@ -656,6 +677,10 @@ async function readClaudeTitle(path: string, id: string, env: NodeJS.ProcessEnv,
     && (firstTask < madeUp.offset || (firstTask === firstPrompt && madeUp.offset < firstPrompt))) saved.aiTitle = madeUp.title
   const lines: string[] = []
   for (const [offset, line] of recent) {
+    if (crossProvider) {
+      const event = parse(line)
+      if (event.isApiErrorMessage || row(event.message).model === '<synthetic>') continue
+    }
     // A trailing /model command invalidates the model until another reply.
     if (!linked || active.has(offset) || (leaf && offset > leaf.offset && !claudeTitleMessage(parse(line), id))) lines.push(line)
   }
@@ -685,16 +710,31 @@ export async function readModelContext(cli: ModelSummaryCli, sessionId: string, 
   return context
 }
 
-export async function readTitleContext(cli: 'codex' | 'antigravity' | ModelSummaryCli, id: string, env: NodeJS.ProcessEnv, signal: AbortSignal) {
+/** The WSL cross-provider route uses the title reader's active turns, code and command filters.
+ * A short list of actual requests and the latest reply is sufficient for either action. */
+export async function historyModelMessages(cli: SessionCli, id: string, env: NodeJS.ProcessEnv, action: HistoryAction, signal: AbortSignal): Promise<Message[]> {
+  const context = action === 'summary' && (cli === 'codex' || cli === 'antigravity')
+    ? { local: cli === 'codex' ? await readCodexSummary(id, env, signal, 'model') : await readAntigravitySummary(id, env, signal, false, true), messages: [] }
+    : await readTitleContext(cli, id, env, signal, true)
+  const request = context?.local.request
+  if (!context || !hasUsableSummaryText(request)) return []
+  const clean = (text: string) => localExcerpt(text).replace(/\d{7,}/g, '[REDACTED]')
+  const requests = (context.local.candidates ?? [request]).map(clean).filter(hasUsableSummaryText)
+  const messages: Message[] = requests.slice(0, MAX_MESSAGES - 1).map(text => ({ role: 'user', text }))
+  const reply = context.local.reply ?? context.messages.findLast(message => message.role === 'assistant')?.text
+  if (messages.length && reply && hasUsableSummaryText(clean(reply))) messages.push({ role: 'assistant', text: clean(reply) })
+  return messages
+}
+
+export async function readTitleContext(cli: 'codex' | 'antigravity' | ModelSummaryCli, id: string, env: NodeJS.ProcessEnv, signal: AbortSignal, linux = false) {
   signal.throwIfAborted()
   if (cli === 'codex' || cli === 'antigravity') {
-    const read = cli === 'codex' ? readCodexSummary : readAntigravitySummary
-    const local = await read(id, env, signal, true)
+    const local = cli === 'codex' ? await readCodexSummary(id, env, signal, true) : await readAntigravitySummary(id, env, signal, true, linux)
     return { local, model: null, messages: [] }
   }
   const path = await transcriptPath(cli, id, env)
   if (!path) return null
-  if (cli === 'claude') return readClaudeTitle(path, id, env, signal)
+  if (cli === 'claude') return readClaudeTitle(path, id, env, signal, linux)
   try {
     return await readCopilotTitle(path, id, signal)
   } catch (error) {

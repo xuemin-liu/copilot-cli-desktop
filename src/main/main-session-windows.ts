@@ -49,6 +49,7 @@ import {
   titleRequests,
 } from './main-close-summary.js'
 import { coldCatalogTabs } from './main-session-catalog.js'
+import { effectiveHistoryModel } from './main-wsl-history-model.js'
 import {
   broadcastState,
   guestMcp,
@@ -175,6 +176,7 @@ export function sessionWindowData(): { tabs: DesktopSessionTab[]; reviewerGroups
     const wslCliCheck = tab.wslDistro && running && wslVersions.view(tab.id,
       desktopConfig.profiles.find(profile => profile.id === tab.workspaceProfileId)?.wsl, tab.cli ?? 'copilot')
     const invite = wslInviteTarget(tab)
+    const history = tab.wslDistro && effectiveHistoryModel(tab.workspaceProfileId)
     return { ...tab, gitNotesReady,
       ...(!tab.reviewer && !tab.tempReviewer && (tab.conversationOnly ?? desktopConfig.conversationOnly)
         ? { conversationOnly: true } : {}),
@@ -186,6 +188,7 @@ export function sessionWindowData(): { tabs: DesktopSessionTab[]; reviewerGroups
       } : {}),
       ...(tab.wslDistro ? {
         ...(wslCliCheck ? { wslCliCheck } : {}),
+        ...(history ? { wslHistory: { title: history.title, summary: history.summary, model: history.model } } : {}),
         wslChat: wslChatAvailability(tab),
         wslSessionTools: !eligible ? 'restricted' as const : running && projectToolService?.wslToolsReady(tab.id) ? 'ready' as const : 'restart' as const,
       } : {}) }

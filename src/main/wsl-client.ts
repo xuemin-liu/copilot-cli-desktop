@@ -56,7 +56,7 @@ const READ_OPS: ReadonlySet<WslRequest['op']> = new Set([
   'desktop-current', 'prompt-status', 'git-question-readiness', 'packs', 'plugins', 'browse', 'profile-check',
   'list', 'open', 'read', 'file-proof', 'file-worktree', 'file-asset', 'quote-source', 'reveal-size',
   'clis', 'limits', 'session-title', 'session-summary', 'session-folder', 'connect', 'session-export', 'transfer-ready', 'session-name', 'conversation-view',
-  'switch-read', 'fan-out-base', 'fan-out-inspect',
+  'session-model', 'switch-read', 'fan-out-base', 'fan-out-inspect',
   'worktrees', 'worktree-prepare', 'worktree-evidence', 'worktree-preview', 'session-worktrees',
   'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'workflow-pull-check',
   'rule-worktree', 'issue-checkout', 'workflow-read', 'workflow-observe', 'workflow-checkout',
@@ -69,7 +69,7 @@ const GIT_ENDINGS = new Set(['close', 'cancel', 'worktree-storage-cancel'])
 
 /** These reads must neither start a distribution nor extend an otherwise idle connection. */
 function passiveFileRead(request: WslRequest): boolean {
-  return (request.op === 'session-title' && request.automaticProject !== undefined) || request.op === 'session-summary'
+  return (request.op === 'session-title' && request.automaticProject !== undefined) || request.op === 'session-summary' || request.op === 'session-model'
     || request.op === 'conversation-view' || request.op === 'file-worktree' || request.op === 'file-asset' || (request.op === 'read' && request.poll === true)
 }
 
@@ -168,7 +168,7 @@ function switchPrompt(value: unknown, repo: string, args: unknown[], distro: str
 }
 
 interface Pending {
-  checkRemoval?: () => void
+  recheck?: () => void
   reviewStep?: number
   confirmation?: { subscription: symbol; controller: AbortController; prompted: boolean }
   resolve(value: unknown): void
@@ -422,7 +422,7 @@ export class WslClient {
       })
       return
     }
-    if (event === 'git-check') { void this.checkGitWrite(message); return }
+    if (event === 'git-check' || event === 'history-check') { void this.checkRequest(message); return }
     if (event === 'approval') { void this.approval(message); return }
     if (event === 'changed' || event === 'progress') {
       if (typeof sender === 'number' && this.subscriptions.has(sender)) {
@@ -498,14 +498,16 @@ export class WslClient {
     this.child?.stdin.write(encodeFrame({ id, relayResult }))
   }
 
-  private async checkGitWrite({ id, check, prompt }: Record<string, unknown>): Promise<void> {
+  private async checkRequest({ event, id, check, prompt }: Record<string, unknown>): Promise<void> {
     if (typeof id !== 'number' || typeof check !== 'number' || !Number.isSafeInteger(check)) return
     let checkResult = false
     try {
       const pending = this.pending.get(id)
-      if (pending?.request.op === 'worktree-cleanup' && pending.checkRemoval && prompt === undefined) {
+      if (event === 'history-check' || pending?.request.op === 'worktree-cleanup') {
+        const expected = event === 'history-check' ? 'session-model' : 'worktree-cleanup'
+        if (pending?.request.op !== expected || !pending.recheck || prompt !== undefined) return
         await this.verifyDistribution()
-        pending.checkRemoval()
+        pending.recheck()
         checkResult = this.pending.get(id) === pending && !this.stopped
         return
       }
@@ -591,6 +593,12 @@ export class WslClient {
     pending.reject(error)
   }
 
+  private cancelHistoryModel(id: number, reason: Error): void {
+    if (!this.pending.has(id)) return
+    this.expireRequest(id, reason)
+    this.child?.stdin.write(encodeFrame({ id, cancelHistoryModel: true }))
+  }
+
   private requestTimer(id: number, request: WslRequest): NodeJS.Timeout {
     const budget = checkoutBudget(request)
     const meeting = request.op === 'reviewer-turn' ? linuxMeetingBudget(request) : null
@@ -605,6 +613,7 @@ export class WslClient {
         this.child?.stdin.write(encodeFrame({ id, cancelCheckout: true }))
         return
       }
+      if (request.op === 'session-model') return this.cancelHistoryModel(id, new WslReadTimeout(message))
       if (meeting) {
         // Leave the channel open for reviewer-close to stop the seat and confirm cleanup.
         this.expireRequest(id, new Error(`WSL timed out waiting ${meeting.hostMs / 60_000} minutes for the Linux reviewer. Retry the seat.`))
@@ -631,6 +640,7 @@ export class WslClient {
       : request.op === 'usage' || request.op === 'session-name' || request.op === 'conversation-view' ? 3000 : request.op === 'quota' ? 25_000
       // The close dialog gives up after the same 30 seconds.
       : request.op === 'session-summary' ? 30_000
+      : request.op === 'session-model' ? request.timeoutMs + 1000
       // Linux stops the CLI itself after LIMIT_CHECK_MS, and can first need a while to find it.
       : request.op === 'limits' ? LIMIT_CHECK_MS + 20_000
       : request.op === 'change-plugin' ? 240_000
@@ -661,10 +671,11 @@ export class WslClient {
 
   private readonly publications = new Map<number, () => Promise<boolean>>()
 
-  async call<T extends WslRequest>(request: T, beforeSend?: () => void, authorizePublish?: () => Promise<boolean>, checkoutSignal?: AbortSignal): Promise<WslResponse<T>> {
+  async call<T extends WslRequest>(request: T, beforeSend?: () => void, authorizePublish?: () => Promise<boolean>, signal?: AbortSignal): Promise<WslResponse<T>> {
     const budget = checkoutBudget(request)
     const check = () => {
-      if (budget && checkoutSignal?.aborted) throw checkoutFailure(budget.operation, 'cancelled', budget.hostMs)
+      if (request.op === 'session-model') signal?.throwIfAborted()
+      if (budget && signal?.aborted) throw checkoutFailure(budget.operation, 'cancelled', budget.hostMs)
     }
     check()
     if (this.stopped) throw this.stopped
@@ -699,9 +710,12 @@ export class WslClient {
         const timer = this.requestTimer(id, request)
         const state = subscription ? { confirmation: { subscription, controller: new AbortController(), prompted: false } } : {}
         if (request.op === 'pull-publish' && authorizePublish) this.publications.set(id, authorizePublish)
-        const cleanup = request.op === 'worktree-cleanup' && beforeSend ? { checkRemoval: beforeSend } : {}
-        this.pending.set(id, { timer, request, ...state, ...cleanup, resolve: result => resolve(result as WslResponse<T>), reject })
-        if (checkoutSignal && budget) {
+        const guard = (request.op === 'worktree-cleanup' || request.op === 'session-model') && beforeSend ? { recheck: beforeSend } : {}
+        this.pending.set(id, { timer, request, ...state, ...guard, resolve: result => resolve(result as WslResponse<T>), reject })
+        if (signal && request.op === 'session-model') {
+          cancel = () => this.cancelHistoryModel(id, new Error('Linux history model cancelled.'))
+          signal.addEventListener('abort', cancel, { once: true })
+        } else if (signal && budget) {
           const started = performance.now()
           cancel = () => {
             const pending = this.pending.get(id)
@@ -714,12 +728,12 @@ export class WslClient {
               Math.max(0, Math.min(8_000, budget.hostMs - (performance.now() - started))))
             this.child?.stdin.write(encodeFrame({ id, cancelCheckout: true }))
           }
-          checkoutSignal.addEventListener('abort', cancel, { once: true })
+          signal.addEventListener('abort', cancel, { once: true })
         }
         this.child!.stdin.write(frame)
       })
     } finally {
-      if (cancel) checkoutSignal?.removeEventListener('abort', cancel)
+      if (cancel) signal?.removeEventListener('abort', cancel)
       if (!passive) this.armIdle()
     }
   }

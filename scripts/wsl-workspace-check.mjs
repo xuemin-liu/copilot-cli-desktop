@@ -15,7 +15,7 @@ import { localReviewProvider } from './wsl-local-review-check.mjs'
 import { startReviewForge } from './wsl-pr-check.mjs'
 import { checkDiffQuestions, diffQuestionReply } from './git-questions-check.mjs'
 import { checkSessionTools, startToolsModel } from './wsl-session-tools-check.mjs'
-import { checkCopilotHistory, historyReply } from './wsl-session-history-check.mjs'
+import { checkCopilotHistory, historyModelCheck, historyReply } from './wsl-session-history-check.mjs'
 
 const [name, phase, workdir, temporary] = process.argv.slice(2)
 const chatOnly = phase === '--meeting-chat' || process.argv[7] === '--meeting-chat'
@@ -344,7 +344,7 @@ async function runWorkspaceCheck(afterSlash = false) {
         await until(() => JSON.parse(linux('processes', base)).length === 0, 'Linux session and helper shutdown', 15_000)
       }
     }
-    if (historyOnly) console.log('PASS: offline WSL session names and close summaries in ' + name)
+    if (historyOnly) console.log('PASS: WSL session names and close summaries in ' + name)
     else if (localReview) console.log('PASS: WSL local review with native Copilot reviewers in ' + name)
     else if (chatOnly) console.log('PASS: WSL reviewer Chat and direct invitation in ' + name)
     else if (reviewOnly) console.log('PASS: WSL review meetings in ' + name)
@@ -364,6 +364,7 @@ if (!process.versions.electron) {
   // after --exec in this test process only. Keep the production executable, argv, cwd and Windows env.
   assert.match(temporary, /^\/tmp\/desktop-wsl-\w{6}$/)
   const restricted = phase === 'restricted'
+  const history = historyModelCheck(historyOnly, { ...distro, root: location(temporary) })
   const afterSlash = gitQuestions && process.argv[8] === 'after-slash'
   const port = process.argv[6]
   if (port) assert.match(port, /^\d{1,5}$/)
@@ -390,7 +391,8 @@ if (!process.versions.electron) {
       const isPicker = args[1] === 'worker' && args[2].includes('picker')
       if (isPicker) picker.inject?.(actual.args, index)
       const home = args[1] === 'worker' && !isPicker ? [${JSON.stringify('HOME=' + temporary)}] : []
-      actual.args.splice(index + 1, 0, '/usr/bin/env', ...home, 'COPILOT_DISABLE_KEYTAR=1', ${JSON.stringify('COPILOT_HOME=' + temporary + '/copilot-home')}, ...${JSON.stringify(provider)})
+      const extra = home.length && ${history.worker.length > 0} ? ${JSON.stringify(history.worker)} : ${JSON.stringify(provider)}
+      actual.args.splice(index + 1, 0, '/usr/bin/env', ...home, 'COPILOT_DISABLE_KEYTAR=1', ${JSON.stringify('COPILOT_HOME=' + temporary + '/copilot-home')}, ...extra)
       if (${Boolean(port) && !restricted && !historyOnly && (!gitPrompts || gitQuestions)} && args[2]?.some(a => /^--(session-id|resume)=/.test(a))) actual.args.push('--allow-tool=shell', '--allow-tool=write')
       return actual
     }`
@@ -619,7 +621,8 @@ if (!process.versions.electron) {
       if (win.isMinimized()) win.restore()
       if (!win.isVisible()) win.showInactive()
       console.log('Desktop visible', win.isVisible(), 'minimized', win.isMinimized())
-      if (historyOnly) await checkCopilotHistory({ ipc, ui, until, click, id, live, linux, temporary, capture })
+      if (historyOnly) await checkCopilotHistory({ ipc, ui, until, click, id, live, linux, temporary, capture,
+        BrowserWindow, selection: history.profile.wslHistoryModel })
       else if (gitPrompts) await checkGitPrompts(live)
       else await checkSessionTools({ win, ipc, ui, until, phase, click, id, live, name, linux, temporary, processes, capture,
         confirmPrompt: answer => { promptAnswer = answer }, workdir })

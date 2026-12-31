@@ -113,6 +113,7 @@ export type WorkspaceProfile = import('./wsl-location.js').WorkspaceLocation & {
   inactiveReviewerEntries?: ReviewerEntry[]
   /** Omit to follow the Desktop verification depth independently of the reviewer list. */
   prVerificationMode?: import('./pr-verification.js').PrVerificationMode
+  wslHistoryModel?: import('./wsl-history-model.js').WslHistoryModel
   tieredReview?: TieredReviewSettings
   tabs: RestoredTab[]
   /** An empty workspace waits for an explicit session start, including after the last tab closes. Saved. */
@@ -131,6 +132,8 @@ export interface DesktopSessionTab {
   wslAttachmentError?: boolean
   /** Set from the owning profile, never from a saved session or renderer. */
   wslDistro?: string
+  /** Effective permissions displayed in both session toolbars. */
+  wslHistory?: { title: boolean; summary: boolean; model: string }
   /** Present only while this tab retains its Linux launch channel. Never persisted. */
   wslCliCheck?: import('./wsl-tools.js').WslCliCheck
   wslPromptRecipient?: string | null

@@ -10,7 +10,6 @@ const [cli, mode] = process.argv.slice(2)
 assert.equal(process.platform, 'linux')
 assert.ok(['copilot', 'claude', 'codex', 'antigravity'].includes(cli))
 assert.ok(['signed-out', 'rate'].includes(mode), 'Choose signed-out or rate')
-assert.ok(mode !== 'rate' || cli !== 'antigravity', 'No verified Antigravity loopback provider')
 
 // Keep cleanup in the parent. Even an escaped process group cannot outlive the private PID namespace.
 const base = mkdtempSync('/tmp/desktop-wsl-model-')
@@ -72,7 +71,11 @@ async function probe(cli, mode, args, base) {
     response.setHeader('Content-Type', 'application/json')
     if (!raw.includes(marker)) return response.end(JSON.stringify({ object: 'list', data: [{ id: 'test-model', object: 'model' }], models: [] }))
     requests++
-    for (const tool of JSON.parse(raw).tools ?? []) tools.add(tool.function?.name ?? tool.name ?? tool.type)
+    for (const tool of JSON.parse(raw).tools ?? []) {
+      const declarations = tool.functionDeclarations ?? tool.function_declarations
+      if (declarations) for (const item of declarations) tools.add(item.name)
+      else tools.add(tool.function?.name ?? tool.name ?? tool.type)
+    }
     response.statusCode = 429
     response.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'synthetic quota limit', code: 'rate_limit_exceeded' } }))
   })
@@ -87,6 +90,12 @@ async function probe(cli, mode, args, base) {
     } else if (cli === 'claude') {
       Object.assign(process.env, { ANTHROPIC_BASE_URL: url, ANTHROPIC_API_KEY: 'local-check-only-0123456789abcdef' })
       args.push('--model', 'claude-opus-5-5')
+    } else if (cli === 'antigravity') {
+      const folder = process.env.HOME + '/.gemini/antigravity-cli'
+      const { mkdirSync, writeFileSync } = await import('node:fs')
+      mkdirSync(folder, { recursive: true, mode: 0o700 })
+      writeFileSync(folder + '/settings.json', '{"modelProvider":"gemini"}', { mode: 0o600 })
+      Object.assign(process.env, { GOOGLE_GEMINI_BASE_URL: url, GEMINI_API_KEY: 'local-check-only' })
     } else {
       process.env.OPENAI_API_KEY = 'local-check-only'
       const config = ['model_provider="check"', 'model_providers.check.name="Check"', 'model_providers.check.base_url="' + url + '/v1"',
