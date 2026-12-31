@@ -1,6 +1,7 @@
 import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { createGitFixture, type GitFixture } from './fixtures/git-fixture.js'
 import { createReviewerArea, cloneForReview, inspectReviewCommitAgentConfigs, prepareAgnosticReviewWorktree, refreshAgnosticReviewWorktree, refreshReviewCheckout, removeReviewerAreaDetailed, reviewCheckoutState, reviewTipIn } from './pr-review-launch.js'
@@ -92,6 +93,8 @@ test('the worktree has the base\'s instruction files, stays clean, and the PR di
   assert.equal(await refreshAgnosticReviewWorktree(f.runner, area, upstream, next, moved), next)
   assert.deepEqual([text(at, 'AGENTS.md'), status(f, at)], ['stricter base rules\n', ''])
   assert.notEqual((await reviewCheckoutState(f.runner, area, { head: next, base })).head, next, 'a tip for another base is not this review')
+  f.plain(at, 'checkout', '-q', '--detach', next)
+  assert.notEqual((await reviewCheckoutState(f.runner, area, { head: next, base: moved })).head, next, 'the bare PR head, with the PR\'s rules on disk, is not this review')
   assert.equal((await removeReviewerAreaDetailed(area, f.runner)).outcome, 'removed')
 })
 
@@ -132,7 +135,7 @@ test('without a difference in instruction files the PR head itself is checked ou
 })
 
 test('links, folders, case-only renames and clashing names are handled in the commit', async (t) => {
-  const s = await setup(t, { 'a.ts': 'one\n', 'AGENTS.md': 'base rules\n', '.agents/rules/r.md': 'base rule\n' })
+  const s = await setup(t, { 'a.ts': 'one\n', 'AGENTS.md': 'base rules\n', '.agents/rules/r.md': 'base rule\n', 'sub/AGENTS.md': 'base sub\n' })
   if (!s) return
   const { f, upstream, base, change } = s
   const files = (commit: string): string[] => f.plain(upstream, 'ls-tree', '-r', '--name-only', commit).trim().split('\n').sort()
@@ -149,7 +152,7 @@ test('links, folders, case-only renames and clashing names are handled in the co
     return made
   }
   const tip = (head: string, against = base) => reviewTipIn(f.runner, upstream, [], head, against)
-  const initial = ['.agents/rules/r.md', 'AGENTS.md', 'a.ts']
+  const initial = ['.agents/rules/r.md', 'AGENTS.md', 'a.ts', 'sub/AGENTS.md']
 
   const link = await tip(commit('link', ['120000 .claude']))
   assert.deepEqual([link.files, files(link.commit)], [['.claude'], initial], 'a link in place of a rules folder is removed')
@@ -160,11 +163,52 @@ test('links, folders, case-only renames and clashing names are handled in the co
   const odd = await tip(commit('odd', ['100644 -x/CLAUDE.md', '100644 é/CLAUDE.md']))
   assert.deepEqual(files(odd.commit), initial)
   await assert.rejects(tip(commit('clash', ['0 AGENTS.md', '100644 AGENTS.md/notes.txt'])), /cannot be combined with this pull request's AGENTS\.md\/notes\.txt/)
+  // Names that differ only in case share one place on Windows and macOS.
+  await assert.rejects(tip(commit('case', ['0 AGENTS.md', '100644 agents.md/notes.txt'])), /cannot be combined with this pull request's agents\.md\/notes\.txt/)
+  await assert.rejects(tip(commit('parent', ['0 sub', '100644 SUB'])), /cannot be combined with this pull request's SUB\./)
+  assert.deepEqual(files((await tip(commit('beside', ['0 sub', '100644 Sub/readme.txt']))).commit), ['Sub/readme.txt', ...initial].sort(), 'folders that differ only in case are merged on disk')
 
   const head = change('again', { 'AGENTS.md': 'pr\n' }, base)
   assert.deepEqual(await tip(head), await tip(head), 'the same head and base give the same commit')
   const missing = 'd'.repeat(40)
   await assert.rejects(tip(head, missing), /Could not prepare the base's agent instruction files/)
+})
+
+test('a PR that normalizes line endings does not make an untouched checkout look edited', async (t) => {
+  const binary = 'PNG\0\r\n'
+  const s = await setup(t, { 'a.ts': 'one\n', 'AGENTS.md': 'base\r\nrules\r\n', '.claude/skills/z/SKILL.md': 'lf\nand\r\ncrlf\r\n', '.claude/skills/z/icon.png': binary })
+  if (!s) return
+  const { f, upstream, project, base, change } = s
+  for (const attributes of ['* text eol=lf\n*.png -text\n', '*.md text\n', '* text=auto\n', '*.md text eol=crlf\n']) {
+    const head = change('pr', { '.gitattributes': attributes, 'AGENTS.md': 'pr\n', '.claude/skills/z/SKILL.md': 'pr\n', '.claude/skills/z/icon.png': 'x' }, base)
+    const area = await createReviewerArea(join(f.root, 'reviewers'))
+    await cloneForReview(f.runner, project, upstream, area, { head, base }, 7)
+    // Git compares contents, not only times, once the file is newer than the index.
+    const later = new Date(Date.now() + 5000)
+    for (const path of ['AGENTS.md', '.claude/skills/z/SKILL.md', '.claude/skills/z/icon.png']) utimesSync(join(area.checkout, path), later, later)
+    assert.equal(status(f, area.checkout), '', attributes)
+    assert.equal(text(area.checkout, 'AGENTS.md'), 'base\nrules\n')
+    assert.equal(text(area.checkout, '.claude/skills/z/SKILL.md'), 'lf\nand\ncrlf\n')
+    assert.equal(readFileSync(join(area.checkout, '.claude/skills/z/icon.png'), 'latin1'), binary, 'a binary file keeps its bytes')
+    assert.deepEqual(await reviewCheckoutState(f.runner, area, { head, base }), { head, clean: true })
+    assert.equal(await refreshReviewCheckout(f.runner, area, upstream, head, 7, base), head)
+    assert.equal((await removeReviewerAreaDetailed(area, f.runner)).outcome, 'removed')
+  }
+})
+
+test('a file name that is not valid UTF-8 is handled by its bytes', async (t) => {
+  const s = await setup(t, { 'AGENTS.md': 'base rules\n' })
+  if (!s) return
+  const { f, upstream, base } = s
+  const git = (args: string[], input?: Buffer): string => execFileSync(f.git.path, args, { cwd: upstream, env: { ...f.env, GIT_INDEX_FILE: join(f.root, 'bytes-index') }, input, encoding: 'latin1' })
+  const name = Buffer.from('.claude/skills/b\xffd/SKILL.md', 'latin1'), blob = git(['rev-parse', `${base}:AGENTS.md`]).trim()
+  git(['read-tree', base])
+  git(['update-index', '-z', '--index-info'], Buffer.concat([Buffer.from(`100644 ${blob}\t`), name, Buffer.from('\0')]))
+  const head = git(['commit-tree', git(['write-tree']).trim(), '-p', base, '-m', 'pr']).trim()
+  assert.ok(git(['ls-tree', '-r', '-z', '--name-only', head]).includes('b\xffd'))
+  const tip = await reviewTipIn(f.runner, upstream, [], head, base)
+  assert.equal(git(['ls-tree', '-r', '-z', '--name-only', tip.commit]), 'AGENTS.md\0')
+  assert.deepEqual(tip.files, ['.claude/skills/b\ufffdd/SKILL.md'])
 })
 
 test('it works in a SHA-256 repository and in a sparse checkout', async (t) => {

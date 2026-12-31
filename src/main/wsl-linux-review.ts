@@ -87,7 +87,11 @@ export class LinuxReviewSeat {
     }
   }
 
-  private async git(cwd: string, args: readonly string[], stdin?: string, cleanup = false, env: Record<string, string> = {}) {
+  private async git(cwd: string, args: readonly string[], stdin?: string, cleanup = false) {
+    return (await this.gitBytes(cwd, args, stdin, cleanup)).toString('utf8')
+  }
+
+  private async gitBytes(cwd: string, args: readonly string[], stdin?: string | Buffer, cleanup = false, env: Record<string, string> = {}) {
     const result = await this.deps.runner.run({
       cwd, args, stdin, kind: 'read', disableHooks: true, timeoutMs: 120_000,
       maxStdoutBytes: 32 * 1024 * 1024, signal: cleanup ? undefined : this.activeSignal,
@@ -97,7 +101,7 @@ export class LinuxReviewSeat {
     if (result.exitCode !== 0 || result.stdoutTruncated || result.cancelled || result.timedOut) {
       throw new Error('Linux Git could not complete ' + args[0] + '. Check local objects and free space in /tmp.')
     }
-    return result.stdout.toString('utf8')
+    return result.stdout
   }
 
   private async open(request: Open) {
@@ -148,7 +152,7 @@ export class LinuxReviewSeat {
     }
     // Every CLI but Copilot reads the instruction files of this folder, and Copilot can open them.
     const tip = this.code?.base
-      ? await reviewTip((args, options) => this.git(path, args, options?.stdin, false, options?.env), pin.head, this.code.base)
+      ? await reviewTip((args, options) => this.gitBytes(path, args, options?.stdin, false, options?.env), pin.head, this.code.base)
       : { commit: pin.head, files: [] }
     this.baseFiles = tip.files
     await this.git(path, ['-c', 'submodule.recurse=false', 'checkout', '--quiet', '--detach', tip.commit])

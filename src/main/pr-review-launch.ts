@@ -385,7 +385,7 @@ export function reviewTipIn(runner: Pick<GitRunner, 'run'>, cwd: string, prefix:
     if (result.exitCode !== 0 || result.timedOut || result.cancelled || result.stdoutTruncated) {
       throw new Error(`Could not prepare the base's agent instruction files for this review: ${result.stderr.trim().split('\n').at(-1) || 'Git failed'}`)
     }
-    return result.stdout.toString('utf8')
+    return result.stdout
   }, head, base)
 }
 
@@ -736,7 +736,12 @@ export async function refreshAgnosticReviewWorktree(
  */
 export async function reviewCheckoutState(runner: GitRunner, area: Pick<ReviewerArea, 'gitdir' | 'checkout' | 'root'>, expected?: { head: string; base: string }): Promise<{ head: string; clean: boolean }> {
   let head = await git(runner, area.root, reviewGit(area, ['rev-parse', '--verify', 'HEAD']), 'read')
-  if (expected && (await reviewTipIn(runner, area.root, reviewGit(area, []), expected.head, expected.base)).commit === head) head = expected.head
+  if (expected) {
+    const tip = await reviewTipIn(runner, area.root, reviewGit(area, []), expected.head, expected.base)
+    // The PR's head itself does not count when the review needs the base's instruction files on top of it.
+    if (head === tip.commit) head = expected.head
+    else if (head === expected.head) head = ''
+  }
   const status = await git(runner, area.root, reviewGit(area, ['status', '--porcelain=v1', '--untracked-files=normal']), 'read')
   return { head, clean: status === '' }
 }
