@@ -114,8 +114,7 @@ Cancelling a push cannot undo changes already accepted by the remote.
 Switching branches opens a confirmation in Desktop and checks again for active sessions before changing
 files. Git refuses to switch to a branch checked out in another worktree. To resolve a failed pull or
 merge conflict with a writable WSL Copilot session, open the docked panel and choose **Add resolution
-request to prompt**. Review and send the request yourself. Desktop does not lock the repository during
-this manual task. Wait for Copilot to finish and check the result before pushing.
+request to prompt**. [Review and send the request yourself](#resolve-with-copilot).
 
 Under the branch name are **Fetch**, **Pull** and **Push**. Expand **Live Git output** beside these controls to follow a running command. **Cancel** stops the whole process tree. Two minutes is the limit.
 
@@ -126,7 +125,7 @@ Under the branch name are **Fetch**, **Pull** and **Push**. Expand **Live Git ou
 - **Pull** is fetch followed by a **fast-forward only** merge of the upstream, so it is available whenever the branch has an
   upstream, without a Fetch first; when the fetch finds nothing new the panel says "Already up to date." If the branches have
   each moved on, nothing changes and the panel says so. Git itself refuses a pull that would overwrite local changes. In both cases the panel offers
-  **Resolve with Copilot** (below), so you don't have to merge in a terminal.
+  a [resolution request](#resolve-with-copilot) for Copilot.
 - **Push** sends the confirmed commit of the current branch to the branch of the same name on its upstream, with an explicit refspec,
   so a push the remote would have to overwrite is refused (the panel never forces, and ignores a configured `+` refspec). A branch that tracks a
   differently named branch is not pushed from the panel.
@@ -152,9 +151,23 @@ Under the branch name are **Fetch**, **Pull** and **Push**. Expand **Live Git ou
 
 ## Resolve with Copilot
 
-When a pull stops because the branches have diverged or because local changes are in the way, or while a merge has stopped on
-conflicts, the panel shows **Resolve with Copilot**. Conflicts left by a cherry-pick, revert or rebase are not a merge (there is no
-`MERGE_HEAD`), and finishing them like one would leave that operation half done, so the button is not offered for them. It gives the active session the task you would otherwise type in its terminal.
+The panel can prepare a request when a pull stops because the branches have diverged or local changes are in the way,
+or when a merge stops on conflicts. The button is unavailable for a cherry-pick, revert or rebase. Those operations
+have no `MERGE_HEAD` and need their own steps to finish.
+
+**In WSL**, choose **Add resolution request to prompt** in the docked panel with a writable Copilot session active.
+This adds an editable draft. Review and send the request yourself. Desktop does not lock the repository while
+Copilot works. See [why confirmation alone is insufficient](wsl-task-prompts.md).
+
+1. Pause other sessions and Git operations that could change the same work. Check the folder, branch, upstream
+   and conflicts against the draft. Check `git status` and `git diff --cached` for unrelated staged changes.
+   If the state changed, discard the stale draft, refresh the panel and prepare a new request.
+2. Check that the terminal is waiting for a prompt, read the whole draft, then press Enter. If Copilot stops to
+   ask a question, check the repository again before continuing.
+3. Before pushing, check the final status, the files in the merge commit and the test results. An idle session
+   can still have an unfinished merge.
+
+**In a local session outside WSL**, the button is **Resolve with Copilot**.
 
 - **The task** names the repository's folder, the branch, its upstream and what Git printed (redacted). It tells Copilot to:
   - merge (never rebase, force, `reset --hard`, discard or push);
@@ -165,17 +178,15 @@ conflicts, the panel shows **Resolve with Copilot**. Conflicts left by a cherry-
 
   The panel names the folder because the repository you selected (often the main worktree) may not be the session's own folder.
   When it is outside, the button says so: Copilot may ask for permission to work there.
-- **Sent only when that is safe.** The task is typed into the session and sent only while it is idle, nothing is typed in its prompt
-  box, and no key was pressed just now, the same moment a rename from the desktop waits for. Keys you press meanwhile are held
-  back, then passed on. Otherwise the task is pasted into the prompt box and you press Enter when Copilot is ready.
+- **Sending.** Desktop checks for an idle, empty prompt and recent input before automatic submission. It waits
+  briefly before sending Enter and then passes on keys you pressed during the wait. If the panel leaves a draft, review it and
+  press Enter when Copilot is ready.
 - **Which session.** The active session in this window, so the model is the one it runs. The button is disabled, with the reason,
   when there is no session here, or the session is read-only, a side chat, remote or not running.
-- **While Copilot works** on the repository, the panel's own writes to it (Fetch, Pull, Push, stage, commit, switch, discard) are refused,
-  so the two never write at once. The app remembers which session was asked, not the panel: closing and reopening the panel, or
-  switching projects, keeps the claim. It holds from the moment a task is sent until that turn ends (or for a minute if the turn never
-  shows up). A task that was only pasted holds only while its own turn runs. When the session goes idle the list refreshes and the
-  panel says it has finished. **Push stays
-  your click:** check the changes, History and Copilot's report first.
+- **While Copilot works**, Desktop blocks the panel's own writes to that folder, even if you reopen the panel.
+  For a sent task, the block starts immediately and expires after a minute if no turn starts. For a draft it
+  starts only when Desktop observes the turn. The block ends when that turn goes idle or the session closes.
+  Other sessions, editors and terminals can still change the repository. Review the result before pushing.
 
 ## Discarding changes
 
@@ -314,7 +325,8 @@ In WSL, the docked Git panel uses the active session in the same workspace and d
 an idle Linux Copilot prompt on screen before attaching a line. During a turn, or if the prompt is uncertain after a
 command, Enter goes through unchanged. Use **Add to prompt** beside the selected line to paste the excerpt manually
 when the CLI is ready. Other WSL CLIs always use that manual action. All eligible WSL sessions can paste diffs,
-comments and commit-message requests for review. Unattended automatic tasks remain unavailable in WSL. **Ask**,
+comments and commit-message requests for review. Send free-form tasks and conflict drafts yourself.
+[Scheduled prompts](scheduled-prompts.md) and [Keep going](keep-going.md) have separate Copilot checks. **Ask**,
 **Confirm & Send**, **This is wrong**, **Add notes** and **Explain all changes** send directly to an idle, empty prompt
 of every CLI in a docked WSL session.
 

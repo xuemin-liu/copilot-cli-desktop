@@ -126,6 +126,25 @@ for (const where of ['host', 'wsl'] as const) {
     }
   }
 
+  if (where === 'wsl') test('an idle WSL Copilot that can take a Git question still refuses generic tasks', async () => fixture(async (h, directory) => {
+    const { id, spawn, directLine, typed, echo } = await notesPanel(h, directory)
+    h.sessionActivity(id, 'idle')
+    await passTime(2_100)
+    h.deferTaskEnter()
+    assert.equal(h.composedPaste(id).result, 'refused')
+    assert.equal(h.automaticPaste(id, () => assert.fail('WSL must refuse before authorizing a host task')).result, 'refused')
+    h.flushTaskEnter()
+    assert.deepEqual(spawn.written, [])
+
+    // The refusal is specific to task delivery. The same empty prompt accepts a verified Git question.
+    const pending = directLine()
+    await typed()
+    assert.equal(spawn.written.length, 1)
+    echo()
+    assert.deepEqual(await pending, { result: 'sent' })
+    assert.deepEqual(spawn.written.slice(1), ['\r'])
+  }))
+
   if (where === 'wsl') test('a Git tab in its own window gets the notes request of a WSL Copilot session to paste, and nothing is typed', async () => fixture(async (h, directory) => {
     const { id, spawn, report, line } = await notesPanel(h, directory)
     const noteId = await h.seedNote(id, report.profileId)
@@ -994,6 +1013,16 @@ async function ownGitWindow(h: Harness, report: { profileId: string; toolTabId: 
 }
 
 const newLine = { kind: 'line', side: 'new', line: 1, text: '+new' }
+for (const cli of OTHER_CLIS) test('WSL ' + cli + ' withholds Enter when an approval replaces the prompt after paste', async () => fixture(async (h, directory) => {
+  const { ask, typed, write, approval, spawn } = await otherCliPanel(h, directory, 'wsl', cli)
+  const outcome = ask(newLine, 'What changed?')
+  const question = await typed(outcome)
+  await write('\r')
+  await approval()
+  assert.equal((await outcome).result, 'unconfirmed')
+  assert.deepEqual(spawn.written, ['\x1b[200~' + question + '\x1b[201~'], 'neither the automatic nor the held Enter reaches the approval')
+}))
+
 test('a Git tab in its own window gets the notes request and a follow-up of a WSL claude session to paste, and nothing is typed', async () => fixture(async (h, directory) => {
   const panel = await otherCliPanel(h, directory, 'wsl', 'claude')
   await panel.idle()

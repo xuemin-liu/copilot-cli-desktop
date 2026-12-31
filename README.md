@@ -1552,6 +1552,9 @@ in Windows projects use their own shell settings.
   in your home folder or a folder that contains it, and when your home folder path goes through a link. Untracked
   files on a Windows drive (`/mnt/c`) cannot be discarded. The folder picker notes these limits.
   The [Git panel](docs/git-panel.md) also syncs and publishes branches, switches and creates branches, and amends unpublished commits using Linux Git.
+  For a stopped merge, **Add resolution request to prompt** prepares a draft in the active WSL Copilot session.
+  [Review and send it yourself](docs/git-panel.md#resolve-with-copilot). Keep other sessions from changing the
+  same files or staging changes until you have checked the result.
 - **[Git → Turns](docs/git-panel.md#turns)** shows each captured Copilot prompt, the files that changed and their
   diffs for the selected repository or linked worktree. Snapshots require Linux Git 2.32 or later and are kept
   under `~/.copilot-desktop-checkpoints` in that distribution. A new Linux user or home folder gets a separate
