@@ -139,6 +139,8 @@ test('synthetic cohorts separate queue, cleanup and abandoned waits, union overl
   assert.deepEqual(before.elapsedMs, { n: 2, median: 400, p95: 500 })
   assert.equal(before.queueMs.median, 50)
   assert.equal(before.mergesPerHour, 2)
+  assert.equal(before.mergedPrReviews.unknownReason, 2, 'older logs omit the reason')
+  assert.equal(before.mergedPrReviews.baseOnlyActiveMs.n, 0)
   assert.equal(before.settlementToReleaseMs.n, 4)
   assert.equal(before.cleanupMs.median, 10)
   assert.equal(before.phasesMs.wait.median, 30)
@@ -149,6 +151,10 @@ test('synthetic cohorts separate queue, cleanup and abandoned waits, union overl
   assert.equal(after.elapsedMs.n, 1)
   assert.equal(after.withoutMerge, 1)
   assert.equal(after.missingOrInvalid, 1)
+  assert.equal(after.concurrency.excluded, 2, 'exclude the duplicate start and the unfinished worker')
+  assert.equal(after.concurrency.peak, 1, 'other groups in the same window do not count')
+  assert.equal(after.batch, null)
+  assert.equal(after.mergedPrReviews.starts, 1)
   assert.equal(after.incompleteWaits, 2)
   assert.equal(after.obsolete, 1)
 
@@ -158,6 +164,72 @@ test('synthetic cohorts separate queue, cleanup and abandoned waits, union overl
   gap.push({ ...second, at: 300, event: 'pr-start' }, { ...second, at: 330, event: 'pr-settled' })
   assert.deepEqual(report(study, gap).groups[0].phasesMs.pr, { n: 1, median: 30, p95: 30 })
   assert.throws(() => report(study, [...rows, { ...row, token: 'excluded' }]), /Invalid timing data/)
+})
+
+test('observed delivery overlap and batch rate use completed intervals, not the configured worker count', async () => {
+  const { report } = await import(pathToFileURL(resolve('scripts/report-delivery-timing.mjs')).href)
+  const keys = [1, 2, 3, 4].map(n => deliveryKey('worker-' + n))
+  const group = { size: 'small', workers: 4, variant: 'baseline', from: 1, until: 3_600_001, keys }
+  const measure = (...times: [number, number?][]) => {
+    const rows = times.flatMap(([at, stop], index) => {
+      const worker = { ...row, run: keys[index], at }
+      return [worker, { ...worker, event: 'pr-start', pr: index + 1, round: 1, head, base },
+        ...(stop === undefined ? [] : [{ ...worker, at: stop, source: 'author', event: 'merged', pr: index + 1, head }])]
+    })
+    return report({ kind: 'synthetic', groups: [group] }, rows.reverse()).groups[0]
+  }
+
+  const serial = measure([1, 600001], [600001, 1200001], [1200001, 1800001], [1800001, 2400001])
+  const parallel = measure([1, 600001], [1, 600001], [1, 600001], [1, 600001])
+  assert.equal(serial.mergesPerHour, 4)
+  assert.equal(parallel.mergesPerHour, 4)
+  assert.deepEqual(serial.concurrency, { completed: 4, excluded: 0, peak: 1, windowMean: 2 / 3 })
+  assert.deepEqual(parallel.concurrency, { completed: 4, excluded: 0, peak: 4, windowMean: 2 / 3 })
+  assert.deepEqual(serial.batch, { spanMs: 2400000, meanWorkers: 1, mergesPerHour: 6 })
+  assert.deepEqual(parallel.batch, { spanMs: 600000, meanWorkers: 4, mergesPerHour: 24 })
+
+  const gaps = measure([1, 600001], [300001, 900001], [1200001, 1500001], [1500001, 1800001])
+  assert.equal(gaps.concurrency.peak, 2)
+  assert.deepEqual(gaps.batch, { spanMs: 1800000, meanWorkers: 1, mergesPerHour: 8 })
+  const partial = measure([1, 900001], [1, 3600001], [1])
+  assert.deepEqual(partial.concurrency, { completed: 1, excluded: 3, peak: 1, windowMean: 0.25 })
+  assert.equal(partial.withoutMerge, 2, 'a merge at the exclusive end is outside the window')
+  assert.equal(partial.missingOrInvalid, 1)
+  assert.equal(partial.batch, null)
+  assert.equal(measure([1, 1], [1, 1], [1, 1], [1, 1]).batch, null)
+  assert.deepEqual(measure([1]).concurrency, { completed: 0, excluded: 4, peak: null, windowMean: null })
+})
+
+test('base-only review cost follows the merged PR and original round reason across retries', async () => {
+  const { report } = await import(pathToFileURL(resolve('scripts/report-delivery-timing.mjs')).href)
+  const group = { size: 'medium', workers: 1, variant: 'candidate', from: 1, until: 1000, keys: [run] }
+  const start = (at: number, round: number, reason?: string, pr = 9) =>
+    ({ ...row, at, event: 'pr-start', head, base, pr, round, ...(reason && { reason }) })
+  const settled = (at: number, round: number, pr = 9) => ({ ...row, at, event: 'pr-settled', pr, round })
+  const retry = (at: number, round: number) => ({ ...row, at, event: 'pr-retry', reason: 'retry', pr: 9, round })
+  const rows = [
+    row, start(105, 1, 'initial'), settled(115, 1),
+    start(120, 2, 'base'), start(121, 2, 'base', 8), settled(126, 2, 8), retry(130, 2), settled(140, 2),
+    settled(150, 2), retry(200, 2), settled(210, 2), // 20 + 10 active, excluding idle time
+    start(230, 3), settled(270, 3), start(280, 4, 'both'), settled(310, 4),
+    start(320, 5, 'base'), start(350, 6, 'base'), settled(370, 6), // lost settlement for round 5
+    start(380, 1, 'base'), start(400, 1, 'blocker'), settled(450, 1), // reused ID
+    start(460, 2, 'base'), settled(470, 2), retry(480, 2), // lost retry settlement
+    { source: 'author', run, event: 'merged', at: 500, pr: 9, head }, settled(510, 2), start(550, 3, 'base'),
+  ]
+  const result = report({ kind: 'synthetic', groups: [group] }, rows).groups[0]
+  assert.equal(result.rounds, 10, 'the existing total still includes other PRs')
+  assert.deepEqual(result.mergedPrReviews, {
+    starts: 9, unknownReason: 1, baseOnly: 5, incompleteBaseOnly: 3,
+    baseOnlyActiveMs: { n: 2, median: 25, p95: 30 },
+  })
+  const unpaired = report({ kind: 'synthetic', groups: [group] }, [
+    row, { ...row, at: 120, event: 'pr-start', pr: 9, head, base, reason: 'base' },
+    { ...row, at: 130, event: 'pr-settled', pr: 9 },
+    { source: 'author', run, event: 'merged', at: 140, pr: 9, head },
+  ]).groups[0]
+  assert.equal(unpaired.mergedPrReviews.incompleteBaseOnly, 1)
+  assert.equal(unpaired.mergedPrReviews.baseOnlyActiveMs.n, 0)
 })
 
 test('local observations distinguish attempts, retries, queue timeouts and bypass from reviewer waits', async () => {
