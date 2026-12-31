@@ -17,6 +17,7 @@ publish or hold. One person can fill all three roles.
 | Every change | [CI](.github/workflows/ci.yml) uses the push for same-repository branches and the pull request for forks. All seven build and unit-test jobs (three Windows, two Linux, two macOS) must pass on the commit before a merge to main and again before the daily release. Branch protection names each job, so change its required checks together with the CI matrix. |
 | Once per OS in CI | Type checking includes import, IPC and style checks. Script tests and native file-tab clipboard tests run on each OS. macOS and Linux also build and audit unsigned packages. |
 | Optional CI trials | Windows terminal links and Linux parallel GUI sessions with a pinned Copilot CLI can fail without failing the job. Check the [pilot reports](#gui-pilot-reports). |
+| Every day | [Daily checks](#daily-checks) audit all packages and run the real app on Windows, Linux and in WSL. They are separate from CI. A red run blocks no merge and no release. |
 | Packaged launch trial | After packaging, read the final macOS and Linux job summaries for the [launch result](#packaged-launch). This check can fail while the job stays green. |
 | Windows release build | Tags, changes to the Windows release workflow on a PR and manual build checks exercise Windows packaging and packaged startup. `smoke` checks a short CLI launch and shutdown when available. It can use `gh copilot`. `cli:smoke` checks for a controller state entry and skips direct CLI discovery if present. Neither requires an interactive prompt. |
 | Affected changes | Verify session start, resume, independent fork, restart and stop, paste and focus across pop-outs, crash recovery, migration and worktree cleanup as applicable. Use a disposable workspace, a registered WSL distribution for Linux sessions on Windows, and actual packaged launch on macOS and Linux. Record untested combinations. |
@@ -114,6 +115,50 @@ missing evidence and rerun recoveries separately. Restart the window when the
 check or its CLI pin changes. Investigate unexplained gaps or false failures and
 verify a deliberate failure before promotion. Keep Linux advisory while setup
 depends on live package installs.
+
+## Daily checks
+
+[app-checks.yml](.github/workflows/app-checks.yml) runs every day at 09:23 UTC, about six hours
+before the daily release, and on demand from the Actions page. It uses no account, no secret and
+no paid call. A push that changes the workflow or its runner also starts it.
+
+| Job | What it covers |
+| --- | --- |
+| `audit` | `pnpm audit` for every package in the lockfile, development packages included |
+| `app` | The checks listed in [app-checks.mjs](scripts/app-checks.mjs), on Windows and on Linux under X11 |
+| `wsl` | Sessions and side chats of the Windows app in a new Ubuntu distribution |
+
+Reading a red run:
+
+- The summary has one line per check. The runner goes on after a failure, so one run shows all of
+  them. Screenshots are kept for seven days.
+- A failed `audit` names an advisory, or could not reach the registry. Rerun the second kind. For an
+  advisory without a fixed version, record why it does or does not affect the app. Do not silence the job.
+- A failure in the setup steps of `wsl` says nothing about the app.
+- Do the same as for a [red main](#respond-to-failures). A failure on two days in a row is not a flake.
+- GitHub can start a scheduled run late, and it stops the schedule after 60 days without a commit.
+
+To run the same checks here, one at a time and with windows opening on the screen:
+
+```sh
+corepack pnpm app:checks
+corepack pnpm app:checks --wsl Ubuntu
+```
+
+Each check gets a private Copilot home without any sign-in. A missing Copilot CLI is a failure, not a
+skip. When a new check needs no sign-in and passes three times on a system, add it to the list. Two
+are listed for Windows only. Migration is offered only there. `sidebar-projects-check` measures text
+and fails with the wide fallback font of the Linux runner.
+
+These scripts stay manual:
+
+| Script | Why |
+| --- | --- |
+| `auto-cli-check` | Reads the real limits of signed-in CLIs |
+| `switch-recall-check` | Uses signed-in CLIs and model quota |
+| `local-review-copilot-real-check` | Paid model calls. A person reads the evidence |
+| `wsl-terminal-update-check` | Needs a distribution with interactive Bash set up |
+| `pr-temp-reviewers-spike` | A finished experiment, kept for its measurements |
 
 ## Respond to failures
 

@@ -1,0 +1,125 @@
+# A daily look at what CI does not cover: known vulnerabilities in the installed packages, and the real app on each system.
+# Separate from CI on purpose. A red run here blocks no merge and no release. PROJECT_HEALTH.md says how to read one.
+name: Daily checks
+
+on:
+  schedule:
+    # About six hours before the daily release in ci.yml. GitHub can start a scheduled run late.
+    - cron: '23 9 * * *'
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/app-checks.yml
+      - scripts/app-checks.mjs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GUI_CLI_VERSION: '1.0.129'
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - run: corepack enable
+      # Development packages count too: several are bundled into the app or build it.
+      - name: Audit all packages in the lockfile
+        run: corepack pnpm audit
+
+  app:
+    name: app (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - run: corepack enable
+      - run: corepack pnpm install --frozen-lockfile
+      - name: Install the pinned Copilot CLI
+        run: npm install --global --no-fund --no-audit "@github/copilot@${{ env.GUI_CLI_VERSION }}"
+      - run: corepack pnpm build
+      - name: Real-app checks
+        if: runner.os == 'Windows'
+        run: node scripts/app-checks.mjs
+      - name: Real-app checks (X11)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth dbus-x11 openbox
+          # The hosted runner cannot use the sandbox helper in the npm Electron build.
+          ELECTRON_DISABLE_SANDBOX=1 NO_AT_BRIDGE=1 dbus-run-session -- xvfb-run -a -s "-screen 0 1680x1050x24 -nolisten tcp" \
+            bash -c 'openbox & node scripts/app-checks.mjs'
+      - name: Keep the screenshots of a failed run
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: app-checks-${{ runner.os }}-${{ github.run_attempt }}
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  wsl:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      DISTRIBUTION: Ubuntu-24.04
+      NODE_VERSION: 24.14.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - run: corepack enable
+      - run: corepack pnpm install --frozen-lockfile
+      - run: corepack pnpm build
+      - name: Install a distribution with Node and the pinned Copilot CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:WSL_UTF8 = '1'
+          wsl.exe --version
+          wsl.exe --install --distribution $env:DISTRIBUTION --no-launch --web-download
+          wsl.exe --list --verbose
+          $setup = @'
+          set -euo pipefail
+          uname -r
+          command -v git xz curl >/dev/null || { apt-get update -qq; apt-get install -y --no-install-recommends git xz-utils curl ca-certificates; }
+          cd /tmp
+          file="node-v$1-linux-x64.tar.xz"
+          curl -fsSLO "https://nodejs.org/dist/v$1/$file"
+          curl -fsSL "https://nodejs.org/dist/v$1/SHASUMS256.txt" | grep " $file\$" | sha256sum --check
+          tar -xJf "$file" -C /usr/local --strip-components=1
+          npm install --global --no-fund --no-audit "@github/copilot@$2"
+          node --version
+          copilot --version
+          '@
+          Set-Content -Path "$env:RUNNER_TEMP/setup.sh" -Value ($setup -replace "`r", '') -NoNewline
+          $script = wsl.exe -d $env:DISTRIBUTION -u root --exec wslpath -a "$env:RUNNER_TEMP/setup.sh".Replace('\', '/')
+          wsl.exe -d $env:DISTRIBUTION -u root --exec bash $script $env:NODE_VERSION $env:GUI_CLI_VERSION
+      - name: Real-app checks in WSL
+        run: node scripts/app-checks.mjs --wsl $env:DISTRIBUTION
+      - name: Keep the screenshots of a failed run
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: app-checks-WSL-${{ github.run_attempt }}
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 7

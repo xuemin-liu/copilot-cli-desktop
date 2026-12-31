@@ -33,6 +33,7 @@ const scenarios = {
 const otherScripts = new Set([
   'clean', 'build', 'icon', 'check:imports', 'typecheck', 'start', 'dev', 'test', 'test:scripts',
   'release', 'side-chat:preview', 'cli', 'pack:win', 'dist:win', 'dist:mac', 'dist:linux', 'health',
+  'app:checks',
 ])
 
 function entry(path) {

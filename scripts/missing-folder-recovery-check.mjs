@@ -1,60 +1,46 @@
 // Real Electron, real git and the real Copilot CLI: saved sessions whose workspace or worktree folder is missing are not
 // started anywhere else, and recover through Check again or a replacement folder (issue #392).
 //
-//   npm run build && node scripts/missing-folder-recovery-check.mjs [--out D:\copilot-desktop-test-data\missing-folder]
+//   npm run build && node scripts/missing-folder-recovery-check.mjs [--out <folder to keep the run and its screenshots in>]
 //
-// It creates one real Copilot session (a short `copilot -p` prompt), so Copilot must be signed in. The app runs with its
-// own userData under --out and its own meeting port; the folder picker and confirmation boxes are answered in-process.
+// Copilot runs in a private home against a local stand-in model, so it needs no sign-in and leaves the person's own
+// sessions and settings alone. The app has its own userData and meeting port. The folder picker and confirmation boxes
+// are answered in-process.
 import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync as writeFileSyncNow } from 'node:fs'
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const option = (name, fallback) => { const index = process.argv.indexOf(`--${name}`); return index >= 0 ? process.argv[index + 1] : fallback }
-const out = resolve(option('out', 'D:\\copilot-desktop-test-data\\missing-folder'))
+const out = option('out', '')
 const delay = (ms) => new Promise((done) => setTimeout(done, ms))
-const sessionState = join(process.env.COPILOT_HOME ?? join(homedir(), '.copilot'), 'session-state')
+const remembered = 'Remember the word HERON. Reply with exactly: ok'
+const question = 'What word did I ask you to remember? Reply with just that word.'
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 const same = (left, right) => resolve(left).toLowerCase() === resolve(right).toLowerCase()
 
-async function workspaceCwd(id) {
-  const yaml = await readFile(join(sessionState, id, 'workspace.yaml'), 'utf8').catch(() => '')
+async function workspaceCwd(home, id) {
+  const yaml = await readFile(join(home, 'session-state', id, 'workspace.yaml'), 'utf8').catch(() => '')
   return /^cwd:\s*(.+)$/m.exec(yaml)?.[1]?.trim().replace(/^['"]|['"]$/g, '') ?? null
 }
 
-/** The folder of the session's latest start or resume, as Copilot records it in its event log the moment it opens. */
-async function launchedCwd(id) {
-  const events = await readFile(join(sessionState, id, 'events.jsonl'), 'utf8').catch(() => '')
-  let cwd = null
-  for (const line of events.split('\n')) {
-    if (!/"type":"session\.(start|resume)"/.test(line)) continue
-    try { cwd = JSON.parse(line).data?.context?.cwd ?? cwd } catch { /* a partly written line */ }
-  }
-  return cwd
+/** The session's records as Copilot saved them. A resume is recorded only with the next message, so the check asks one. */
+async function events(home, id) {
+  const text = await readFile(join(home, 'session-state', id, 'events.jsonl'), 'utf8').catch(() => '')
+  return text.split('\n').flatMap((line) => { try { return line ? [JSON.parse(line)] : [] } catch { return [] /* a partly written line */ } })
 }
-
-/** Removes Copilot's trusted-folder entries under `prefix` (its config.json has comment lines, so it is edited by line). */
-function untrust(prefix) {
-  const path = join(process.env.COPILOT_HOME ?? join(homedir(), '.copilot'), 'config.json')
-  if (!existsSync(path)) return
-  const lines = readFileSync(path, 'utf8').split('\n')
-  const kept = lines.filter((line) => {
-    const match = /^\s*"((?:[^"\\]|\\.)*)",?\s*\r?$/.exec(line)
-    return !(match && JSON.parse(`"${match[1]}"`).toLowerCase().startsWith(prefix.toLowerCase()))
-  })
-  if (kept.length === lines.length) return
-  // A removed last entry leaves a trailing comma before the closing bracket.
-  for (let index = 0; index < kept.length - 1; index++) if (/^\s*\]/.test(kept[index + 1])) kept[index] = kept[index].replace(/,(\s*\r?)$/, '$1')
-  writeFileSyncNow(path, kept.join('\n'))
-}
+const resumes = async (home, id) => (await events(home, id)).filter((event) => event.type === 'session.resume')
 
 if (!process.versions.electron) {
   // ---- setup, outside Electron: a real repository with two linked worktrees and one stored Copilot session ----------
-  const run = join(out, `run-${Date.now()}`)
+  const { checkCli, checkEnvironment, closeCheckServer, listenForCheck, seedConversation } = await import('../dist/scripts/check-conversation.js')
+  const { createCheckModelServer } = await import('./check-model-server.mjs')
+  const run = out ? join(resolve(out), `run-${Date.now()}`) : await mkdtemp(join(await realpath(tmpdir()), 'missing-folder-'))
   const project = join(run, 'project')
   const worktrees = join(run, 'project.worktrees')
   await mkdir(project, { recursive: true })
@@ -64,36 +50,46 @@ if (!process.versions.electron) {
   git(project, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-q', '-m', 'fixture')
   git(project, 'worktree', 'add', '-q', '-b', 'a', join(worktrees, 'a'))
   git(project, 'worktree', 'add', '-q', '-b', 'b', join(worktrees, 'b'))
-  const before = new Set(await readdir(sessionState).catch(() => []))
-  execFileSync('copilot', ['-p', 'Remember the word HERON. Reply with exactly: ok', '--allow-all-tools'], { cwd: project, stdio: 'ignore', timeout: 180_000 })
-  const created = (await readdir(sessionState)).filter((id) => !before.has(id))
-  assert.equal(created.length, 1, `one new Copilot session: ${created.join(', ')}`)
-  const sessionId = created[0]
-  assert.ok(same(await workspaceCwd(sessionId), project), 'Copilot recorded the project folder')
+  // The stand-in knows the word only when the request carries the conversation from before the rename.
+  // It also notes the folder Copilot says it works in: Copilot's own resume record no longer names one.
+  const askedFrom = []
+  const modelServer = createCheckModelServer({ reply: (request) => {
+    const texts = (request.messages ?? []).map((message) => JSON.stringify(message.content ?? ''))
+    const asked = texts.findLastIndex((text) => text.includes(question))
+    if (asked < 0) return { role: 'assistant', content: 'ok' }
+    askedFrom.push(...texts.flatMap((text) => text.split('Current working directory: ').slice(1).map((rest) => JSON.parse('"' + rest.split(String.raw`\n`)[0] + '"'))))
+    return { role: 'assistant', content: texts.slice(0, asked).some((text) => text.includes(remembered)) ? 'HERON' : 'unknown' }
+  } })
+  const base = await checkEnvironment(join(run, 'private'), await listenForCheck(modelServer), 'ui-check-model')
+  const home = base.COPILOT_HOME
+  const sessionId = randomUUID()
+  await seedConversation(await checkCli(base), base, project, sessionId, remembered, 'ok')
+  assert.ok(same(await workspaceCwd(home, sessionId), project), 'Copilot recorded the project folder')
   // The workspace is renamed outside the app before it starts.
   await rename(project, join(run, 'project-renamed'))
-  const env = { ...process.env, MISSING_FOLDER_RUN: run, MISSING_FOLDER_SESSION: sessionId, COPILOT_DESKTOP_MEETING_MCP_PORT: '47977' }
-  delete env.ELECTRON_RUN_AS_NODE
+  const env = { ...base, MISSING_FOLDER_RUN: run, MISSING_FOLDER_SESSION: sessionId, COPILOT_DESKTOP_MEETING_MCP_PORT: '47977' }
   const renamed = join(run, 'project-renamed')
   try {
     for (const phase of ['repair', 'restart']) {
+      const before = (await resumes(home, sessionId)).length
+      askedFrom.length = 0
       const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), phase], { env, stdio: 'inherit', windowsHide: true })
       const timer = setTimeout(() => child.kill(), 600_000)
       try { assert.equal(await new Promise((done, fail) => { child.once('error', fail); child.once('exit', done) }), 0, `phase ${phase}`) }
       finally { clearTimeout(timer) }
       // Read once Copilot has stopped and let go of its files.
-      assert.ok(same(await launchedCwd(sessionId) ?? '', renamed), `after ${phase}, Copilot last opened the session in the new folder: ${await launchedCwd(sessionId)}`)
+      assert.ok((await resumes(home, sessionId)).length > before, `${phase}: Copilot recorded a new resume`)
+      assert.ok(askedFrom.length > 0 && askedFrom.every((folder) => same(folder, renamed)), `${phase}: Copilot works in the new folder: ${askedFrom}`)
     }
-    // The conversation is the same one: resumed in the new folder, Copilot still knows the word from before the rename.
-    const answer = execFileSync('copilot', [`--resume=${sessionId}`, '-p', 'What word did I ask you to remember? Reply with just that word.', '--allow-all-tools'],
-      { cwd: renamed, encoding: 'utf8', timeout: 180_000 })
-    assert.match(answer, /HERON/i, answer)
-    assert.ok(same(await workspaceCwd(sessionId) ?? '', renamed), 'after a turn, Copilot keeps the new folder for the session')
+    // Copilot 1.0.129 leaves the first folder in workspace.yaml after a resume elsewhere, so that file is not checked.
+    console.log(`Copilot's workspace.yaml names ${await workspaceCwd(home, sessionId)}`)
   } finally {
-    // Copilot's trust prompt was answered for the test folders: take them out of its trusted folders again.
-    untrust(run)
+    await closeCheckServer(modelServer)
+    // The unpacked CLI in the private home takes 300 MB. Copilot's own records are beside it and stay with the screenshots.
+    await rm(join(run, 'private', 'home'), { recursive: true, force: true, maxRetries: 5 }).catch((error) => console.error(`Left behind: ${error.message}`))
   }
-  console.log(`PASS: missing workspace and worktree folders recover in the real app (${run})`)
+  if (!out) await rm(run, { recursive: true, force: true, maxRetries: 5 })
+  console.log(`PASS: missing workspace and worktree folders recover in the real app${out ? ` (${run})` : ''}`)
 } else {
   const { app, BrowserWindow, dialog } = await import('electron')
   const phase = process.argv.at(-1)
@@ -111,7 +107,8 @@ if (!process.versions.electron) {
   const asked = []
   dialog.showOpenDialog = async () => (picked ? { canceled: false, filePaths: [picked] } : { canceled: true, filePaths: [] })
   dialog.showMessageBox = async (...args) => { const options = args.at(-1); asked.push(options); return { response: confirm, checkboxChecked: false } }
-  void main().then(() => app.exit(0), (error) => { console.error(error); app.exit(1) })
+  // Quit as a person does, also after a failure: app.exit alone leaves the Copilot sessions running.
+  void main().catch((error) => { console.error(error); app.once('will-quit', () => app.exit(1)) }).finally(() => app.quit())
 
   async function main() {
     if (phase === 'repair') {
@@ -163,6 +160,22 @@ if (!process.versions.electron) {
       throw new Error(`Timed out: ${title} runs with no question showing: ${JSON.stringify(await tabNamed(title))}`)
     }
 
+    // The conversation is the same one: asked in the app's own terminal, it still knows the word from before the rename.
+    const recall = async (title) => {
+      const answers = async () => (await events(process.env.COPILOT_HOME, sessionId)).filter((event) => event.type === 'assistant.message' && event.data?.content === 'HERON').length
+      const before = await answers()
+      const { id } = await tabNamed(title)
+      await ui(`window.copilotDesktop.writeTab(${JSON.stringify(id)}, ${JSON.stringify(question)})`)
+      await delay(1000)
+      await ui(`window.copilotDesktop.writeTab(${JSON.stringify(id)}, "\\r")`)
+      await until(async () => await answers() > before, `${title} answers from the conversation before the rename`)
+        .catch(async (error) => {
+          console.error(await ui('[...document.querySelectorAll(".session-pane-visible .xterm-rows")].map((rows) => rows.innerText).join("\\n")'))
+          await shot('no-answer')
+          throw error
+        })
+    }
+
     if (phase === 'repair') {
       // ---- 1. The renamed workspace: nothing starts anywhere; the shown tab says why --------------------------------
       await until(async () => (await tabNamed('Root'))?.folderMissing?.kind === 'workspace', 'Root reports its missing workspace folder')
@@ -196,7 +209,8 @@ if (!process.versions.electron) {
       assert.equal(repaired.id, profileBefore.id, 'the workspace keeps its id')
       assert.ok(same(repaired.path, renamed), repaired.path)
       await answerTrust('Root', renamed)
-      // Where Copilot resumed it is read from its event log once the app has quit: Copilot writes new records out late.
+      // The folder it resumed in is read from this question's model request, and the new resume record once the app has quit.
+      await recall('Root')
       const view = await ui(`window.copilotDesktop.gitOpen(${JSON.stringify(repaired.id)})`)
       assert.ok(view.repos.some((repo) => same(repo.folder, renamed)), `the Git panel reads the new checkout: ${view.repos.map((repo) => repo.folder).join(', ')}`)
       await shot('2-workspace-repaired')
@@ -242,6 +256,7 @@ if (!process.versions.electron) {
       assert.equal(root.lastSessionId, sessionId, 'the Desktop session keeps its identity')
       assert.equal(root.folderMissing, undefined)
       await answerTrust('Root', renamed)
+      await recall('Root')
       await shot('4-after-restart')
     }
   }
