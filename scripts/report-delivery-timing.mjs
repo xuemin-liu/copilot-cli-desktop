@@ -21,6 +21,69 @@ function union(intervals) {
   return total
 }
 
+// Count only intervals with both endpoints. A missing merge gives no evidence
+// that a worker stayed active until the end of the observation window.
+function workerOverlap(samples, planned, windowMs) {
+  const points = []
+  let first = Infinity, last = -Infinity, workerMs = 0, completed = 0
+  for (const { start, elapsed } of samples) {
+    if (elapsed === undefined) continue
+    completed++
+    first = Math.min(first, start)
+    last = Math.max(last, start + elapsed)
+    workerMs += elapsed
+    if (elapsed > 0) points.push([start, 1], [start + elapsed, -1])
+  }
+  // Half-open intervals: a merge at the next start frees its worker first.
+  points.sort(([a, x], [b, y]) => a - b || x - y)
+  let peak = 0, active = 0
+  for (const [, delta] of points) {
+    active += delta
+    peak = Math.max(peak, active)
+  }
+  const spanMs = last - first
+  return {
+    concurrency: { completed, excluded: planned - completed, peak: completed ? peak : null,
+      windowMean: completed ? workerMs / windowMs : null },
+    batch: completed === planned && spanMs > 0
+      ? { spanMs, meanWorkers: workerMs / spanMs, mergesPerHour: completed * 3600000 / spanMs }
+      : null,
+  }
+}
+
+// Only one round of a given PR is current at a time. A new run can reuse
+// round numbers. A retry reopens the current round without changing its cause.
+function mergedRounds(events, pr) {
+  const rounds = []
+  let current
+  for (const row of events) {
+    if (row.pr !== pr) continue
+    if (row.event === 'pr-start') {
+      current = { round: row.round, reason: row.reason, since: row.at, activeMs: 0 }
+      rounds.push(current)
+    } else if (current && row.round && row.round === current.round) {
+      if (row.event === 'pr-retry') current.since ??= row.at
+      if (row.event === 'pr-settled' && current.since !== null) {
+        current.activeMs += row.at - current.since
+        current.since = null
+      }
+      if (row.event === 'pr-release') current = undefined
+    }
+  }
+  return rounds
+}
+
+function reviewCosts(rounds) {
+  const known = ['initial', 'blocker', 'head', 'base', 'both', 'repeat']
+  const baseOnly = rounds.filter(round => round.reason === 'base')
+  const settled = baseOnly.filter(round => round.since === null)
+  return {
+    starts: rounds.length, unknownReason: rounds.filter(round => !known.includes(round.reason)).length,
+    baseOnly: baseOnly.length, incompleteBaseOnly: baseOnly.length - settled.length,
+    baseOnlyActiveMs: distribution(settled.map(round => round.activeMs)),
+  }
+}
+
 // Pair by invocation, never by command text, check number or reviewer round. The pilot
 // log can be truncated independently of the older delivery and review logs.
 function localChecks(rows) {
@@ -120,7 +183,8 @@ function sample(events, from, until) {
   }
   const intervals = Object.values(phases).flat()
   return {
-    elapsed: merge && merge.at - start, queue: queue && start - queue.at, cleanup: cleanup && cleanup.at - merge.at,
+    start, elapsed: merge && merge.at - start, queue: queue && start - queue.at, cleanup: cleanup && cleanup.at - merge.at,
+    mergedRounds: merge ? mergedRounds(during, merge.pr) : [],
     phases, measured: intervals.length ? union(intervals) : undefined,
     incompleteWaits: [...pending.keys()].filter(key => key.endsWith('/wait')).length,
     local: during.filter(row => row.source === 'local'),
@@ -154,6 +218,8 @@ export function report(study, rows) {
     return {
       variant, size, workers, planned: keys.length, workersObserved: complete.length,
       missingOrInvalid: keys.length - complete.length, withoutMerge: complete.length - elapsed.n,
+      ...workerOverlap(complete, keys.length, until - from),
+      mergedPrReviews: reviewCosts(complete.flatMap(run => run.mergedRounds)),
       elapsedMs: elapsed, queueMs: stats('queue'), cleanupMs: stats('cleanup'), phasesMs,
       measuredUnionMs: stats('measured'), settlementToReleaseMs: distribution(complete.flatMap(run => run.delays)),
       incompleteWaits: sum('incompleteWaits'), rounds: sum('rounds'), obsolete: sum('obsolete'),

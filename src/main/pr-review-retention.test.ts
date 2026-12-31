@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { forgeMergeable } from '../../resources/pr-workflows/pr-revision.mjs'
+import { createGitFixture } from './fixtures/git-fixture.js'
 import { GitRunner, resolveGitExecutable, type GitRunOptions } from './git-runner.js'
 import { confirmLivePair, inspectTargetAdvance, requireCleanAdvance, retentionAdvice, RetentionRefused, type TargetAdvance } from './pr-review-retention.js'
 import { ReviewMoved, type ReviewEvidence } from './pr-review-revision.js'
@@ -98,6 +99,39 @@ test('the exact pair decides: clean, conflicting, rewritten and missing targets'
   // A replace ref must not turn a rewritten or conflicting target into a clean one.
   git('replace', conflict, clean)
   assert.deepEqual(await inspect(clean, conflict), { ancestry: 'ancestor', merge: 'conflict' })
+})
+
+test('a clean target advance can still break a caller introduced by the PR', async t => {
+  const fixture = await createGitFixture()
+  assert.ok(fixture)
+  t.after(() => fixture.cleanup())
+  const folder = fixture.repo('contract')
+  const git = (...args: string[]) => fixture.plain(folder, ...args).trim()
+  const commit = async (file: string, contents: string) => {
+    await writeFile(join(folder, file), contents + '\n')
+    git('add', file)
+    git('commit', '-qm', file)
+    return git('rev-parse', 'HEAD')
+  }
+  const reviewedBase = await commit('settings.json', '{"delayMs":1000}')
+  git('checkout', '-qb', 'feature')
+  const reviewedHead = await commit('caller.cjs', "console.log(require('./settings.json').delayMs)")
+  const runCaller = () => execFileSync(process.execPath, ['caller.cjs'], { cwd: folder, encoding: 'utf8' }).trim()
+  assert.equal(runCaller(), '1000')
+  git('checkout', '-q', 'main')
+  const compatible = await commit('settings.json', '{"delayMs":1000,"seconds":1}')
+  const breaking = await commit('settings.json', '{"seconds":1}')
+
+  for (const [target, expected] of [[compatible, '1000'], [breaking, 'undefined']] as const) {
+    const pair = { head: reviewedHead, base: target }
+    const advance = await inspectTargetAdvance(fixture.runner, folder, reviewedBase, pair)
+    assert.deepEqual(advance, { ancestry: 'ancestor', merge: 'clean' })
+    requireCleanAdvance(advance, reviewedBase, pair)
+    // Exercise the actual merge result in the disposable repository, with the same PR head in both cases.
+    const tree = git('merge-tree', '--write-tree', target, reviewedHead)
+    git('checkout', tree, '--', 'settings.json', 'caller.cjs')
+    assert.equal(runCaller(), expected)
+  }
 })
 
 test('Git without merge-tree --write-tree and a failed Git call prove nothing', async () => {
