@@ -1,0 +1,27 @@
+diff --git a/profile-store.ts b/profile-store.ts
+--- a/profile-store.ts
++++ b/profile-store.ts
+@@ -11,10 +11,22 @@ export interface ProfileServer {
+  * save or a newer one.
+  */
+ export class ProfileStore {
++  private readonly loading = new Map<string, Promise<Profile>>()
++
+   constructor(private readonly server: ProfileServer) {}
+ 
++  /**
++   * Several panels load the same profile at once, so a load joins one that is still under way. One that comes too late to
++   * join asks the server itself, as every load did before.
++   */
+   load(id: string): Promise<Profile> {
+-    return this.server.get(id)
++    const current = this.loading.get(id)
++    if (current) return current
++    const load = this.server.get(id).finally(() => {
++      if (this.loading.get(id) === load) this.loading.delete(id)
++    })
++    this.loading.set(id, load)
++    return load
+   }
+ 
+   async save(profile: Profile): Promise<void> {

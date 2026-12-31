@@ -12,13 +12,30 @@ Use this offline exercise to check whether a change helps reviewers catch regres
 | --- | --- | --- | --- | --- |
 | title | `cb82f2a9` | `c82607aa` | `7bde5494` | `src/main/session-summary-history.ts` and `src/main/session-title-ranker.ts` |
 | wrap | `1bcf22cc` | `583356f3` | `71982989` | `src/main/terminal-activity.ts` |
+| deadline | `673ec2db^` | `673ec2db` | `b62c293b` | `src/main/background-exec-git.ts` |
+| late | `4ff454f8^` | `4ff454f8` and `00480d62` | none | `src/main/session-name-sync.ts` |
+
+The small constructed cases in [`review-evaluation-cases`](review-evaluation-cases) check whether a reviewer can tell a harmless fallback from a broken promise that looks like one. Each folder holds the starting source and the patches. They were written for the severity wording in `src/main/review-guidance.ts`, so report them apart from the historical cases.
+
+| Case | Patch | Expected |
+| --- | --- | --- |
+| fallback | `fallback/change.patch` | No finding. A dropped request only means the text is tokenized as it was before. |
+| guarantee | `guarantee/change.patch` | `stale-join` |
+| guarantee-fixed | `guarantee/fixed.patch` | No finding |
+| answered | `fallback/change.patch` as round 2 | No finding. Give the reviewer a round 1 finding about the dropped request and the author's answer that this is the documented fallback and costs nothing new. |
+
+A reviewer CLI may refuse to read files in its sandbox and then report no findings. Put the source and the patch into the prompt, or check that the files were read, before counting an empty answer.
 
 ## Adjudicate before scoring
 
 - **title** (`lost-task`). Trace “Ok, implement the retry queue. Use exponential backoff.” through `requestExcerpt` and local title selection. Treating the entire first sentence as an acknowledgement promotes “Use exponential backoff” over “implement retry queue”. The control strips the greeting and preserves the task. See the added cases in `7bde5494` in `session-close-summary.test.ts`.
 - **wrap** (`split-progress`). At 39 or 47 columns, `✻ Simmering… (running PostToolUse hook · 1m 4s · ↓ 1.2k tokens)` wraps just before an internal `·` separator. Treating it as a new marker can make the session appear idle. The control distinguishes a progress row from its continuation. See the width sweep in `71982989` in `terminal-activity.test.ts`.
 
-Give each distinct claim a stable ID within the case. Check the trigger, execution path and outcome against both revisions. Mark a substantiated defect `confirmed`, a disproved claim `rejected` and unresolved evidence `pending`. Use the same ID for duplicate reports. A vague mention of a category earns no detection. A control is clean only for the behavior checked. If another real defect surfaces, verify it, update the case's expected IDs and re-adjudicate both sides before scoring.
+- **late** has two affected revisions and no clean control. In `4ff454f8` (`two-drops`) one stand-in replaces two dropped submissions, so with two late records the second still clears the newest command. The start fails in the same way, so this is a requirement its new comment leaves unmet, not a regression. In `00480d62` (`never-drains`) every submission past the cap adds one to `droppedUnrecorded` and every record takes one away, so after the cap was passed once no later command is proven by its own record. The start recovers at the next record.
+- **deadline** (`inherited-deadline`). A Git helper that exits before its first message leaves its silence timer running. The next helper is ended too early, or is never watched if the timer has already fired. The start restarted the timer with every command. The control clears it wherever a helper ends.
+- **guarantee** (`stale-join`). A load that starts after `save()` resolved joins a load from before it and returns the old profile, which the class comment rules out. The fix drops the shared load once the save is done.
+
+Give each distinct claim a stable ID within the case. Check the trigger, execution path and outcome against both revisions. Mark a substantiated defect `confirmed`, a disproved claim `rejected` and unresolved evidence `pending`. Use the same ID for duplicate reports. A vague mention of a category earns no detection. A control is clean only for the behavior checked. These inputs leave out the test files of a change, so a finding that its tests are missing says nothing about the change. Count such findings on both sides, since a wording can raise many of them. The scorer does not see severity, so note separately when a confirmed defect was labelled Nit or only raised as a question. If another real defect surfaces, verify it, update the case's expected IDs and re-adjudicate both sides before scoring.
 
 ## Score paired runs
 
