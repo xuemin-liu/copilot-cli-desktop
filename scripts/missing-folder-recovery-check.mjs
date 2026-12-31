@@ -105,7 +105,8 @@ if (!process.versions.electron) {
   const asked = []
   dialog.showOpenDialog = async () => (picked ? { canceled: false, filePaths: [picked] } : { canceled: true, filePaths: [] })
   dialog.showMessageBox = async (...args) => { const options = args.at(-1); asked.push(options); return { response: confirm, checkboxChecked: false } }
-  void main().then(() => app.quit(), (error) => { console.error(error); app.exit(1) })
+  // Quit as a person does, also after a failure: app.exit alone leaves the Copilot sessions running.
+  void main().catch((error) => { console.error(error); app.once('will-quit', () => app.exit(1)) }).finally(() => app.quit())
 
   async function main() {
     if (phase === 'repair') {
