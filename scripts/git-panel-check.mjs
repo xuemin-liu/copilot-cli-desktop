@@ -122,6 +122,16 @@ if (!process.versions.electron) {
     await mkdir(workspace, { recursive: true })
     await writeFile(join(directory, 'gitconfig'), '[user]\n\tname = Check\n\temail = check@example.com\n[init]\n\tdefaultBranch = main\n')
     const git = (cwd, ...args) => execFileSync('git', args, { cwd, env: process.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+    const stopOnConflict = async repo => {
+      git(repo, 'branch', 'recovery-conflict')
+      await writeFile(join(repo, 'a.txt'), 'ours\n')
+      git(repo, 'commit', '-qam', 'Our version')
+      git(repo, 'switch', '-q', 'recovery-conflict')
+      await writeFile(join(repo, 'a.txt'), 'theirs\n')
+      git(repo, 'commit', '-qam', 'Their version')
+      git(repo, 'switch', '-q', '-')
+      assert.throws(() => git(repo, 'merge', 'recovery-conflict'), { status: 1 })
+    }
     // These focused checks only use alpha. Skip the unrelated history and trust fixtures.
     const singleRepo = storageOnly || navigationOnly || refreshNotes
     for (const name of singleRepo ? ['alpha'] : ['alpha', 'beta', 'gamma']) {
@@ -684,8 +694,24 @@ ${point.missing}`)
       await until(async () => (await text(browserNotice)).includes('Console errors and failed requests added'), 'WSL console success notice')
       assert.equal(await ui(`!!document.querySelector('${browserError}')`), false)
       await checkCount('one WSL console insertion')
+
+      // A real stopped merge with a WSL session in the renderer. The only handoff is the editable draft.
+      git(alpha, 'commit', '-qam', 'Keep the test changes')
+      await stopOnConflict(alpha)
+      await ui('window.__setTool("git")')
+      service.requestRefresh(PROFILE)
+      await until('document.querySelector(".git-resolve button:enabled")?.textContent === "Add resolution request to prompt"', 'WSL conflict draft available')
+      const writesBefore = terminalWrites.length
+      await click('.git-resolve button')
+      const request = await expectInsert('tab-1', 'the WSL conflict request reaches the current prompt once')
+      assert.match(request.text, /a merge into `main` has stopped on conflicts/)
+      assert.match(request.text, /Conflicted files: a\.txt\./)
+      await until('document.querySelector(".git-feedback[data-area=sync]")?.textContent.includes("press Enter")', 'the person submits the draft')
+      assert.equal(resolveRequests, 0, 'no host resolver task')
+      assert.equal(terminalWrites.length, writesBefore, 'no terminal keys from the Git panel')
+      await checkCount('only one WSL resolution draft')
       await service.dispose()
-      await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, activeSession: true, noPicker: true, retainedGit: true, unavailableGuards: true }, null, 2))
+      await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, activeSession: true, noPicker: true, retainedGit: true, unavailableGuards: true, wslConflictDraft: true }, null, 2))
       app.quit()
       return
     }
@@ -2883,14 +2909,7 @@ ${point.missing}`)
 
       // Create an actual stopped merge in the fixture. The task handler uses the real subscription lookup.
       git(beta, 'commit', '-qm', 'Keep the staged test file')
-      git(beta, 'branch', 'recovery-conflict')
-      await writeFile(join(beta, 'a.txt'), 'ours\n')
-      git(beta, 'commit', '-qam', 'Our version')
-      git(beta, 'switch', '-q', 'recovery-conflict')
-      await writeFile(join(beta, 'a.txt'), 'theirs\n')
-      git(beta, 'commit', '-qam', 'Their version')
-      git(beta, 'switch', '-q', '-')
-      assert.throws(() => git(beta, 'merge', 'recovery-conflict'), { status: 1 })
+      await stopOnConflict(beta)
       service.requestRefresh(PROFILE)
       await until('!!document.querySelector(".git-resolve button:enabled")', 'the stopped merge can be resolved')
       service.unsubscribeAll(window.webContents.id)
