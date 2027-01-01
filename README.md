@@ -571,6 +571,8 @@ Run `pnpm project-tools:check` for the native lifecycle and real-app layout chec
 
 **Session Chat.** Use the speech bubble in the session header to open Chat. Before your first message, use **Chat with** to choose one configured reviewer or leave **All reviewers** selected. Follow-ups go to the same participants. To change reviewers, stop the chat and start a new one. Your choice leaves workspace and Desktop reviewer settings unchanged.
 
+Press Enter or Ctrl+Enter (Cmd+Enter on macOS) to send, and Shift+Enter or Alt+Enter for a new line.
+
 When you close a Chat tab with an open conversation, choose **Stop chat and close** to end its background sessions, **Keep running** to reopen the same conversation later, or **Cancel** to leave the tab open. Closing the tab discards any unsent message. Hiding the panel or switching sessions keeps your draft and reviewer choice.
 
 Once Chat is ready for another question, its background sessions stop after 30 minutes without a new message. Sending a follow-up starts a fresh 30 minutes once the replies and discussion finish. Reading or typing a draft does not reset the timer. After an idle timeout, reopen Chat in the same session to read the answers or open the transcript before starting another chat.

@@ -4,18 +4,19 @@ import type { Terminal } from '@xterm/xterm'
 import type { ConversationTurn, ConversationView } from '../../main/conversation-view.js'
 import { sessionCliLabel, type SessionCli } from '../../main/session-cli.js'
 import type { DesktopSessionTab } from '../../main/types.js'
-import { conversationNoticeSlot, conversationScreen } from '../conversation-screen.js'
+import { conversationNoticeSlot, conversationScreen, resizeComposer, resizeHold, type ResizeHold } from '../conversation-screen.js'
 import { loadViewer, type TextViewer } from '../file-viewers.js'
 
 type TerminalRef = RefObject<Terminal | null>
 type Layout = { height: number; working: boolean }
 
-/** The terminal stays full size and receives input directly. Uncover it on
- * the first ambiguous frame. Wait briefly before covering a redraw again. */
-function useComposer(terminal: TerminalRef, cli: SessionCli) {
+/** The terminal stays full size and receives input directly. Only a resize
+ * can keep an existing reader over an incomplete frame. */
+function useComposer(terminal: TerminalRef, cli: SessionCli, reader: RefObject<HTMLElement | null>) {
   const [layout, setLayout] = useState<Layout | null>(null)
   useEffect(() => {
     let timer = 0
+    let fallback = 0
     let shown = false
     const disposables: { dispose(): void }[] = []
     // The parent opens xterm in its mount effect.
@@ -24,24 +25,55 @@ function useComposer(terminal: TerminalRef, cli: SessionCli) {
       const screen = term?.element?.querySelector('.xterm-screen')
       const pane = term?.element?.closest('.terminal-pane')
       if (!term || !screen || !pane) return
+      let { cols, rows: rowCount } = term
+      let resizedAt: number | undefined
+      let hold: ResizeHold | null = null
+      let last: { top: number; reserve: number; working: boolean } | undefined
       const measure = (): Layout | null => {
+        const now = performance.now()
+        // The old composer can still be valid at fit time. The PTY gets
+        // its new size afterwards and may clear the screen in a later write.
+        if (term.cols !== cols || term.rows !== rowCount) {
+          cols = term.cols
+          rowCount = term.rows
+          if (reader.current) resizedAt = now
+        }
         const buffer = term.buffer.active
         if (buffer.viewportY !== buffer.baseY || term.rows > 256 || term.cols > 512) return null
         const rows = Array.from({ length: term.rows }, (_, i) => buffer.getLine(buffer.baseY + i)?.translateToString(true) ?? '')
         const controls = conversationScreen(cli, rows)
-        if (!controls) return null
+        let top: number
+        if (controls) {
+          top = controls.top
+          // Empty rows below the footer disappear first on a vertical shrink.
+          const reserve = rows.findLastIndex(row => row.trim()) + 1 - top
+          last = { top, reserve, working: controls.activity === 'working' }
+          hold = null
+        } else {
+          if (!last || !reader.current || resizedAt === undefined) return null
+          const estimate = resizeComposer(cli, rows, buffer.cursorY, Math.min(last.top, term.rows - last.reserve))
+          if (!estimate) return null
+          hold = resizeHold(now, resizedAt, hold, estimate.uncertain)
+          if (!hold) return null
+          top = estimate.top
+        }
         const bounds = screen.getBoundingClientRect()
-        const height = Math.floor(bounds.top - pane.getBoundingClientRect().top + bounds.height * controls.top / term.rows)
-        return height >= 120 ? { height, working: controls.activity === 'working' } : null
+        const height = Math.floor(bounds.top - pane.getBoundingClientRect().top + bounds.height * top / term.rows)
+        return height >= 120 ? { height, working: last.working } : null
       }
       const update = () => {
+        clearTimeout(fallback)
         const next = measure()
         if (!next) {
+          resizedAt = undefined
+          hold = null
+          last = undefined
           clearTimeout(timer)
           timer = 0
           shown = false
           setLayout(null)
         } else if (shown) {
+          if (hold) fallback = window.setTimeout(update, hold.until - performance.now())
           setLayout(old => old?.height === next.height && old.working === next.working ? old : next)
         } else if (!timer) {
           timer = window.setTimeout(() => { timer = 0; shown = true; update() }, 100)
@@ -53,9 +85,10 @@ function useComposer(terminal: TerminalRef, cli: SessionCli) {
     return () => {
       cancelAnimationFrame(frame)
       clearTimeout(timer)
+      clearTimeout(fallback)
       for (const listener of disposables) listener.dispose()
     }
-  }, [terminal, cli])
+  }, [terminal, cli, reader])
   return layout
 }
 
@@ -179,14 +212,15 @@ function explanation(tab: DesktopSessionTab, view: ConversationView | undefined,
 export function ConversationPane({ tab, terminal }: { tab: DesktopSessionTab; terminal: TerminalRef }) {
   const [notice, setNotice] = useState<HTMLElement | null>(null)
   useEffect(() => { setNotice(document.getElementById(conversationNoticeSlot(tab.id))) }, [tab.id])
-  const layout = useComposer(terminal, tab.cli ?? 'copilot')
+  const reader = useRef<HTMLElement>(null)
+  const layout = useComposer(terminal, tab.cli ?? 'copilot', reader)
   const view = useConversation(tab.id, tab.status === 'running' && !tab.remote && !tab.sideChat)
   const reason = explanation(tab, view, layout)
   if (reason || !layout || view?.kind !== 'ready') {
     return notice && createPortal(<span role="status" title={reason}>{reason}</span>, notice)
   }
   const working = layout.working || tab.activity === 'working' || tab.screenActivity === 'working'
-  return <section className="conversation-reader" style={{ height: layout.height }} aria-label="Conversation Only">
+  return <section ref={reader} className="conversation-reader" style={{ height: layout.height }} aria-label="Conversation Only">
     <header><strong>Conversation Only</strong>
       <span role="status">{working && 'Working…'}</span>
       <button type="button" onClick={() => {
