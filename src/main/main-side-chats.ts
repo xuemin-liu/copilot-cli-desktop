@@ -9,6 +9,7 @@
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
 import { meetingEntries } from './main-wsl-meetings.js'
+import { chatReviewerOverride } from './session-chat-reviewers.js'
 import { requireEnabledCli } from './main-cli-policy.js'
 import { randomUUID } from 'node:crypto'
 import { wslLaunchIds } from './wsl-session.js'
@@ -322,7 +323,7 @@ export function wslChatAvailability(tab: DesktopSessionTab): NonNullable<Desktop
   return { target: promptHash(JSON.stringify([launch, tab.lastSessionId, tab.workspaceProfileId, wslKey(profile.wsl), tab.wslWorktree?.path])) }
 }
 
-export function startWslChat(tab: DesktopSessionTab, target: unknown, text: string): void {
+export function startWslChat(tab: DesktopSessionTab, target: unknown, text: string, reviewerKey: unknown): void {
   const availability = wslChatAvailability(tab)
   if ('problem' in availability) throw new Error(availability.problem)
   if (availability.target !== target || shuttingDown()) throw new Error('The Linux session changed. Reopen Chat.')
@@ -331,6 +332,7 @@ export function startWslChat(tab: DesktopSessionTab, target: unknown, text: stri
   const root = tab.wslWorktree?.path
   const project = root ?? profile.wsl!.root
   const settings = reviewSettings(profile)
+  const overrides = chatReviewerOverride(profile, desktopConfig.reviewerEntries, reviewerKey)
   const id = meetingHub.startChat({ tabId: tab.id, title: tab.title, folder: project }, text)
   // The roster belongs to the open chat. Later settings edits affect only the next chat.
   const current = () => meetingHub.isOpen(id) && wslMeetings.get(session)?.available === true
@@ -343,7 +345,7 @@ export function startWslChat(tab: DesktopSessionTab, target: unknown, text: stri
     return code
   }
   const start = async () => {
-    const roster = await meetingRoster(profile, true)
+    const roster = await meetingRoster(profile, true, overrides)
     const code = await read()
     const live = desktopConfig.profiles.find(p => p.id === profile.id)
     if (!live || !current() || reviewSettings(live) !== settings) throw new Error('The session or reviewer settings changed. Start a new chat.')

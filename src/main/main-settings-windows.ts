@@ -851,6 +851,8 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     if (shortcutChanged) applyGlobalShortcut(desktopConfig.globalShortcutEnabled)
     updateTrayVisibility()
     broadcastSettingsPreferences()
+    // A session window may have seen the staged list in an unrelated state update.
+    if (validatedReviewerEntries) broadcastState()
   })
   // A later queued save may already be staging its own group. Only publish ours.
   if (desktopConfig.scheduleLimits === stagedScheduleLimits) previousScheduleLimits = undefined
@@ -859,7 +861,7 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
   const scheduleChanged = AUTOMATION_FIELDS.some(({ key }) => key in values)
   if (scheduleChanged) automations?.setSchedule(automationSchedule(desktopConfig))
   if (scheduleChanged || 'scheduleLimits' in values || overridesChanged || isReopenShortcut(values.reopenShortcut)
-    || 'conversationOnly' in values || REVIEWER_LIMIT_FIELDS.some(({ key }) => key in values)) broadcastState()
+    || validatedReviewerEntries || 'conversationOnly' in values || REVIEWER_LIMIT_FIELDS.some(({ key }) => key in values)) broadcastState()
   if (typeof values.multipleDocuments === 'boolean') await changeDocumentMode(values.multipleDocuments)
   if (disabledClis) { broadcastState(); refreshMenus() }
   if (maxTabsChanged) { syncWorkspaceState(); broadcastState(); refreshMenus() }

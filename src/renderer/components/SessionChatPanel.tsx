@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState, type FormEvent, type JSX, type ReactNode } from 'react'
-import { MAX_SESSION_CHAT_POST_CHARS, SESSION_CHAT_IDLE_MINUTES, type SessionChatAction, type SessionChatView } from '../../main/session-chat-types.js'
+import { MAX_SESSION_CHAT_POST_CHARS, SESSION_CHAT_IDLE_MINUTES, type SessionChatAction, type SessionChatReviewer, type SessionChatView } from '../../main/session-chat-types.js'
 import type { TempReviewerGroupView } from '../../main/types.js'
 import { errorMessage } from '../errors.js'
 import { GIT_PANEL_DEFAULT_WIDTH, ProjectDock, type ProjectDockProps } from './ProjectDock.js'
@@ -81,7 +81,11 @@ const STAGE_LABEL: Record<SessionChatView['stage'], string> = {
   closed: 'Chat closed.',
 }
 
-export function SessionChatPanel({ draft, setDraft, onSent, tabId, title, chat, group, canStart, active, focusRequest, wslTarget }: {
+export function SessionChatPanel({ draft, setDraft, onSent, tabId, title, chat, group, canStart, active, focusRequest, wslTarget,
+  reviewers, reviewerKey, selectReviewer }: {
+  reviewers: SessionChatReviewer[]
+  reviewerKey: string
+  selectReviewer(key: string): void
   wslTarget?: string | undefined
   tabId: string
   title: string
@@ -105,7 +109,9 @@ export function SessionChatPanel({ draft, setDraft, onSent, tabId, title, chat, 
   const [seatBusy, setSeatBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const open = chat !== undefined && chat.stage !== 'closed'
-  const canSend = open ? chat.stage === 'ready' : canStart
+  const selected = reviewers.find(reviewer => reviewer.key === reviewerKey)
+  const stale = reviewerKey !== '' && !selected
+  const canSend = open ? chat.stage === 'ready' : canStart && !stale && reviewers.length > 0
   const lastMessageId = chat?.messages.at(-1)?.id
 
   const scrollToLatest = useCallback(() => {
@@ -144,7 +150,7 @@ export function SessionChatPanel({ draft, setDraft, onSent, tabId, title, chat, 
     followLatest.current = true
     try {
       await act(open ? { type: 'send', chatId: chat.id, round: chat.round, text }
-        : { type: 'start', text, ...(wslTarget ? { wslTarget } : {}) })
+        : { type: 'start', text, ...(reviewerKey ? { reviewerKey } : {}), ...(wslTarget ? { wslTarget } : {}) })
       onSent()
     } catch (cause) {
       setError(errorMessage(cause))
@@ -208,6 +214,19 @@ export function SessionChatPanel({ draft, setDraft, onSent, tabId, title, chat, 
       </p>}
       {error && <p className="input-dialog-error" role="alert">{error}</p>}
       <form className="session-chat-composer" onSubmit={event => { void submit(event) }}>
+        {!open && (reviewers.length ? (
+          <label className="session-chat-reviewer">
+            Chat with
+            <select value={reviewerKey} title={selected?.label} disabled={busy} onChange={event => {
+              selectReviewer(event.target.value)
+              setError(null)
+            }}>
+              {stale && <option value={reviewerKey} disabled>Reviewer unavailable. Choose again.</option>}
+              <option value="">All reviewers</option>
+              {reviewers.map(({ key, label }) => <option key={key} value={key}>{label}</option>)}
+            </select>
+          </label>
+        ) : <p className="session-chat-status">Add a reviewer in Settings to start a chat.</p>)}
         <label htmlFor="session-chat-message">Message</label>
         <textarea id="session-chat-message" ref={composer} rows={3} value={draft} maxLength={MAX_SESSION_CHAT_POST_CHARS}
           onChange={event => setDraft(event.target.value)} />

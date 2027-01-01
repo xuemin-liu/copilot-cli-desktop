@@ -1,7 +1,25 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { bindChatTabSelection, editChatDraft, chatTabSelected, closeChatTab, dockToggleSendsTools, replayPendingDockShow, openChatTab, pruneChatTabs, setChatTabVisible, type ChatTabs } from '../renderer/session-chat-tabs.js'
+import { bindChatTabSelection, editChatDraft, chatTabSelected, closeChatTab, dockToggleSendsTools, replayPendingDockShow, openChatTab, pruneChatTabs, resetAnsweredChatReviewer, selectChatReviewer, setChatTabVisible, type ChatTabs } from '../renderer/session-chat-tabs.js'
 import { swapSelectionRevision } from './tool-tabs.js'
+
+test('reviewer choices stay with the draft across switches and failed starts, then reset after an answer', () => {
+  let tabs = selectChatReviewer(openChatTab({}, 'A', 1), 'A', 'one')
+  tabs = openChatTab(tabs, 'B', 2)
+  assert.equal(tabs.B?.reviewer, undefined)
+  tabs = selectChatReviewer(tabs, 'B', 'two')
+  tabs = openChatTab(tabs, 'A', 3)
+  const failed = { id: 'FAIL', ownerTabId: 'A', stage: 'closed' as const, messages: [], round: 1, earlierMessages: false, closeReason: 'Checkout failed' }
+  tabs = resetAnsweredChatReviewer(tabs, failed)
+  assert.equal(tabs.A?.reviewer?.key, 'one')
+  const answered = { ...failed, id: 'DONE', messages: [{ id: 2, kind: 'answer' as const, author: 'One', text: 'Hello' }] }
+  tabs = resetAnsweredChatReviewer(tabs, answered)
+  assert.equal(tabs.A?.reviewer, undefined)
+  assert.equal(tabs.B?.reviewer?.key, 'two')
+  tabs = selectChatReviewer(tabs, 'A', 'new', answered.id)
+  assert.equal(resetAnsweredChatReviewer(tabs, answered), tabs)
+  assert.equal(openChatTab(closeChatTab(tabs, 'A'), 'A', 4).A?.reviewer, undefined)
+})
 
 test('opening, hiding and closing a Chat tab change only that session', () => {
   let tabs: ChatTabs = openChatTab(openChatTab({}, 'A', 1), 'B', 2)

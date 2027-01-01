@@ -6,7 +6,7 @@ import type { SessionLaunchConfig } from './session-launch.js'
 import type { SessionActivity } from './session-activity.js'
 import type { ActivityDetail } from './activity-label.js'
 import type { MeetingView } from './meeting.js'
-import type { SessionChatView } from './session-chat-types.js'
+import type { SessionChatReviewer, SessionChatView } from './session-chat-types.js'
 import type { ReviewerEntry } from './reviewer-settings.js'
 import type { TieredReviewSettings } from './tiered-review-settings.js'
 import type { TieredReviewView } from './tiered-review.js'
@@ -480,6 +480,7 @@ export interface DesktopState {
   /** Review meetings between sessions, open ones and recently closed ones. Runtime-only. */
   meetings?: MeetingView[]
   sessionChats?: SessionChatView[]
+  sessionChatReviewers?: SessionChatReviewer[]
   /** Temporary PR reviewer groups attached to host fix-pr sessions. Runtime-only. */
   tempReviewerGroups?: TempReviewerGroupView[]
   tieredReviews?: TieredReviewView[]

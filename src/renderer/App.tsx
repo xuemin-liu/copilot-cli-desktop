@@ -45,7 +45,7 @@ import { WslPicker } from './components/WslPicker.js'
 import { useWorkspaceClone } from './components/WorkspaceClone.js'
 import { workspaceIdentity, workspaceLabel, type WslDistribution } from '../main/wsl-location.js'
 import { isNewTabKey, isReopenKey, tabShortcutOwner } from './tab-shortcuts.js'
-import { bindChatTabSelection, canOpenSessionChat, editChatDraft, chatTabSelected, closeChatTab, dockToggleSendsTools, openChatTab, pruneChatTabs, replayPendingDockShow, setChatTabVisible, type ChatTabs, type ChatToolsInfo } from './session-chat-tabs.js'
+import { bindChatTabSelection, canOpenSessionChat, editChatDraft, chatTabSelected, closeChatTab, dockToggleSendsTools, openChatTab, pruneChatTabs, replayPendingDockShow, resetAnsweredChatReviewer, selectChatReviewer, setChatTabVisible, type ChatTabs, type ChatToolsInfo } from './session-chat-tabs.js'
 import { buildSessionClosePromptContext, type SessionCloseOptions, type SessionCloseSource } from './session-close-confirm.js'
 import type { CloseSummaryPreview } from '../main/session-close-summary.js'
 
@@ -224,6 +224,9 @@ export function App(): JSX.Element {
     target?.focus()
   }, [currentChatTab])
   const chat = state.sessionChats?.find(view => view.ownerTabId === chatOwner?.id)
+  useLayoutEffect(() => {
+    if (chat && currentChatTab?.reviewer) setChatTabs(tabs => resetAnsweredChatReviewer(tabs, chat))
+  }, [chat, currentChatTab?.reviewer])
   const chatControl = chatOwnerId && chatOwner && canOpenSessionChat(canStartChat(chatOwner), chat) ? (
     <button type="button" aria-expanded={chatVisible} aria-label="Open session chat"
       className="icon-button session-chat-toggle" title="Open session chat"
@@ -233,6 +236,8 @@ export function App(): JSX.Element {
   ) : null
   const chatPanel = currentChatTab && chatOwner ? (
     <SessionChatPanel draft={currentChatTab.draft?.text ?? ''}
+      reviewers={state.sessionChatReviewers ?? []} reviewerKey={currentChatTab.reviewer?.key ?? ''}
+      selectReviewer={key => setChatTabs(tabs => selectChatReviewer(tabs, chatOwner.id, key, chat?.id))}
       setDraft={text => setChatTabs(tabs => editChatDraft(tabs, chatOwner.id, text))}
       onSent={() => setChatTabs(tabs => editChatDraft(tabs, chatOwner.id, '', currentChatTab.draft))}
       key={chatOwner.id} tabId={chatOwner.id} title={chatOwner.title} chat={chat}

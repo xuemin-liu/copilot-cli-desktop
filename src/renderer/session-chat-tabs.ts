@@ -14,6 +14,8 @@ export interface ChatTabState {
   visible: boolean
   /** Renderer only. A completed send can clear its own draft, never a newer edit. */
   draft?: { text: string }
+  /** A pick made while the previous conversation (if any) was closed. */
+  reviewer?: { key: string; previousChatId: string | undefined }
 }
 export type ChatTabs = Readonly<Record<string, ChatTabState>>
 /** What the Chat selection needs from the owner's project tools; null where there is no tools panel to compete with. */
@@ -30,6 +32,20 @@ export function editChatDraft(tabs: ChatTabs, ownerId: string, text: string, sub
   const current = tabs[ownerId]
   if (!current || (submitted && submitted !== current.draft)) return tabs
   return { ...tabs, [ownerId]: { ...current, draft: { text } } }
+}
+
+export function selectChatReviewer(tabs: ChatTabs, ownerId: string, key: string, previousChatId?: string): ChatTabs {
+  const current = tabs[ownerId]
+  if (!current) return tabs
+  const { reviewer: _previous, ...tab } = current
+  return { ...tabs, [ownerId]: key ? { ...tab, reviewer: { key, previousChatId } } : tab }
+}
+
+// A start can fail asynchronously after IPC succeeds. Keep the pick for retries until an answer arrives.
+export function resetAnsweredChatReviewer(tabs: ChatTabs, chat: SessionChatView): ChatTabs {
+  const pick = tabs[chat.ownerTabId]?.reviewer
+  if (!pick || pick.previousChatId === chat.id || !chat.messages.some(message => message.kind === 'answer')) return tabs
+  return selectChatReviewer(tabs, chat.ownerTabId, '')
 }
 
 export function closeChatTab(tabs: ChatTabs, ownerId: string): ChatTabs {

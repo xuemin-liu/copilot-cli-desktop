@@ -152,7 +152,10 @@ if (!process.versions.electron) {
     const configPath = join(userData, 'desktop.json')
     await writeDesktopConfig(configPath, {
       ...DEFAULT_DESKTOP_CONFIG, profiles: [project], activeProfileId: project.id, multipleDocuments: documents,
-      reviewerEntries: chatPhase ? [{ id: 'antigravity', cli: 'antigravity' }, { id: 'antigravity-chat-two', cli: 'antigravity' }] : [{ id: 'antigravity', cli: 'antigravity' }],
+      reviewerEntries: chatPhase ? [
+        { id: 'antigravity', cli: 'antigravity' },
+        { id: 'antigravity-chat-two', cli: 'antigravity', model: 'second-reviewer-with-a-long-model-name-for-compact-layout' },
+      ] : [{ id: 'antigravity', cli: 'antigravity' }],
       reviewerAllowAll: true, reviewerStartPrompt: true,
       meetingRoundTimeoutMinutes: 1, closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false,
     })
@@ -327,6 +330,7 @@ if (!process.versions.electron) {
       const chatTab = '[role="tab"][data-tab-id="session-chat"]'
       const visibleChat = '.project-dock-panel .session-chat-panel:not([hidden])'
       const composer = '#session-chat-message'
+      const picker = "document.querySelector('.session-chat-reviewer select')"
       const openChat = async (evaluate) => {
         await until('the Chat button', () => evaluate(`Boolean(document.querySelector('[aria-label="Open session chat"]'))`))
         await evaluate(`document.querySelector('[aria-label="Open session chat"]').click()`)
@@ -398,6 +402,9 @@ if (!process.versions.electron) {
       }
       main.setContentSize(1350, 760)
       await openChat(ui)
+      assert.equal(await ui(`${picker}.selectedOptions[0].text`), 'All reviewers')
+      assert.equal(await ui(`${picker}.options.length`), 3)
+      assert.match(await ui(`${picker}.options[2].text`), /Antigravity CLI 2 .*second-reviewer/)
       assert.equal(await ui(`document.querySelector(${JSON.stringify(chatTab)}).getAttribute('aria-selected')`), 'true')
       assert.ok(await ui(`Boolean(document.querySelector('.project-dock-main .session-pane-visible').getClientRects().length)`), 'terminal remains visible beside Chat')
       const initial = await chatLayout(ui)
@@ -571,6 +578,7 @@ if (!process.versions.electron) {
       await until('the host Chat tab to leave the strip when switching sessions', () => ui(`!document.querySelector(${JSON.stringify(chatTab)})`))
       await openChat(ui)
       assert.equal(await ui(`document.querySelectorAll('.session-chat-message-answer').length`), 0, 'another session gets its own chat')
+      await ui(`${picker}.selectedIndex = 2; ${picker}.dispatchEvent(new Event('change', { bubbles: true }))`)
       await selectFolder()
       await openChat(ui)
       await returnToChat(chatHost)
@@ -579,6 +587,20 @@ if (!process.versions.electron) {
       await openChat(ui)
       await returnToChat(other)
       assert.equal(await ui(`document.querySelectorAll('.session-chat-message-answer').length`), 0)
+      assert.equal(await ui(`${picker}.selectedIndex`), 2)
+      const { desktopConfig } = await import('../dist/src/main/main-variables.js')
+      const { broadcastState } = await import('../dist/src/main/main.js')
+      const savedReviewers = desktopConfig.reviewerEntries
+      try {
+        await writeDraft(ui, 'Only for reviewer two')
+        desktopConfig.reviewerEntries = savedReviewers.slice(0, 1)
+        broadcastState()
+        await until('a stale choice to require reselection', () => ui(`${picker}.selectedOptions[0].disabled &&
+          document.querySelector('.session-chat-composer button[type="submit"]').disabled`))
+      } finally {
+        desktopConfig.reviewerEntries = savedReviewers
+        broadcastState()
+      }
       await ui(`window.copilotDesktop.closeTab(${JSON.stringify(other.id)})`)
       await returnToChat(chatHost)
       await openChat(ui)
@@ -700,6 +722,38 @@ if (!process.versions.electron) {
       }, 60_000)
       assert.match(await readFile(join(userData, 'meetings', chat.id, 'transcript.md'), 'utf8'), /A follow-up from the detached window/)
       await assert.rejects(stat(join(userData, 'meetings', chat.id, 'meeting.json')), { code: 'ENOENT' })
+      await openChat(detachedUi)
+      await detachedUi(`${picker}.selectedIndex = 2; ${picker}.dispatchEvent(new Event('change', { bubbles: true }))`)
+      detached.setSize(500, 360)
+      detached.webContents.setZoomFactor(1.5)
+      const compact = await until('compact reviewer picker', async () => {
+        const layout = await chatLayout(detachedUi)
+        return layout.viewport.width < 360 ? layout : null
+      })
+      await detachedUi(`${picker}.scrollIntoView({ block: 'nearest' })`)
+      assert.ok(roomFor(compact.panel, await detachedUi(`${picker}.getBoundingClientRect().toJSON()`)))
+      assert.equal(await detachedUi(`${picker}.selectedIndex`), 2)
+      detached.webContents.setZoomFactor(1)
+      detached.setContentSize(1000, 760)
+      for (const round of [1, 2]) {
+        await sendChat(detachedUi, 'Solo question ' + round)
+        const solo = await until('one reviewer for round ' + round, async () => {
+          const state = await detachedUi('window.copilotDesktop.getState()')
+          const view = state.sessionChats[0]
+          return view?.id !== chat.id && view?.stage === 'ready' && view.round === round ? state : null
+        }, 45_000)
+        const view = solo.sessionChats[0]
+        const seats = solo.tempReviewerGroups.find(group => group.meetingId === view.id).seats
+        assert.equal(seats.length, 1)
+        assert.match(seats[0].label, /second-reviewer/)
+        assert.equal(view.messages.filter(message => message.kind === 'answer').length, round)
+        assert.ok(!view.messages.some(message => message.kind === 'discussion'))
+        assert.equal(await detachedUi(`Boolean(${picker})`), false)
+      }
+      await detachedUi("document.querySelector('.session-chat-stop').click()")
+      await until('a new chat to default to everyone', () => detachedUi(`${picker}?.selectedOptions[0].text === 'All reviewers'`))
+      await detachedUi(`document.querySelector('[aria-label="Close Chat tab"]').click()`)
+      await until('solo chat cleanup', async () => worktrees() === 1 && await leftovers() === 0, 60_000)
       await closeDetachedViaMenu('.session-window .xterm-helper-textarea')
       await until('the menu accelerator on the terminal to return the running session', async () => {
         const state = await getState()
