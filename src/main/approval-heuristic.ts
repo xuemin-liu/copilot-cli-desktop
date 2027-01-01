@@ -1,9 +1,9 @@
 import { isValidSessionId } from './session-id.js'
 
 /**
- * HEURISTIC, NOT A PROTOCOL. GitHub Copilot CLI does not publish a structured
- * event stream for approval prompts (unlike, say, a JSON event line a desktop
- * app could parse reliably). This module does a best-effort regex scan of raw
+ * HEURISTIC, NOT A PROTOCOL. The separate edit preview verifies a narrow
+ * subset of requests in the native session journal. Never use a match here
+ * as evidence for it. This module does a best-effort regex scan of raw
  * pty output chunks for text patterns that resemble an approval prompt, so the
  * desktop app can badge a session tab as "needs approval" and raise a
  * notification. It WILL both miss real prompts (false negative) and misfire on

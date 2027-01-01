@@ -1,10 +1,11 @@
 // Linux-only checks for the interactive tab. Never expose a session-store path, terminal contents or raw events.
-import { lstat, realpath } from 'node:fs/promises'
+import { lstat, readFile, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isForkSessionId } from './copilot-rpc.js'
 import { ConversationReader } from './conversation-reader.js'
 import type { ConversationView } from './conversation-view.js'
 import { resolveProjectWorktree } from './git-discovery.js'
+import { readPendingEdit } from './pending-edit-reader.js'
 import { SessionBindingReader } from './session-binding.js'
 import { SESSION_CLIS } from './session-cli.js'
 import { copilotSessionRoot } from './session-fork.js'
@@ -18,6 +19,25 @@ import type { WslRequest, WslNameRead } from './wsl-protocol.js'
 
 // Keep incremental cursors only for recently visible sessions in this worker.
 const readers = new Map<string, { reader: ConversationReader; expires: NodeJS.Timeout }>()
+
+/** Only the marked Linux launch (or its direct native child for npm) can own
+ * the lock. No host paths, process-list commands or new worker launches. */
+export async function linuxPendingEdit(root: string, { id, launchId, project, since }: Extract<WslRequest, { op: 'pending-edit' }>) {
+  if (!isForkSessionId(id) || !isForkSessionId(launchId)) return null
+  const pid = await linuxLaunchPid(launchId)
+  const store = copilotSessionRoot(process.env)
+  const processes = async () => {
+    const children = await readFile('/proc/' + pid + '/task/' + pid + '/children', 'utf8')
+    return new Set([pid, ...children.split(/\s+/).map(Number).filter(n => n > 1)])
+  }
+  const binding = new SessionBindingReader(store, pid, processes)
+  return readPendingEdit({ store, id, project, root, since, owns: async owner => {
+    if (await linuxLaunchPid(launchId) !== pid || await realpath('/proc/' + pid + '/cwd') !== root) return false
+    const proof = await binding.read(id, undefined, true)
+    return proof.kind === 'bound' && proof.sessionId === id && proof.deliveryReady && !proof.retained
+      && proof.ownerPid === owner && (await processes()).has(owner)
+  } })
+}
 
 export async function linuxConversationView(cwd: string, request: Extract<WslRequest, { op: 'conversation-view' }>): Promise<ConversationView> {
   const { cli, id, launchId } = request.source

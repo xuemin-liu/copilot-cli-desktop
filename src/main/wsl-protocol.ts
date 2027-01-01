@@ -340,6 +340,7 @@ export type WslRequest =
   | { op: 'session-summary'; source: LinuxSwitchSource; project: string }
   | { op: 'session-model'; source: LinuxSwitchSource; project: string; action: HistoryAction; selection: WslHistoryModel; timeoutMs: number }
   | { op: 'conversation-view'; source: LinuxSwitchSource; project: string }
+  | { op: 'pending-edit'; id: string; launchId: string; project: string; since: number }
   | { op: 'antigravity-fork'; sourceId: string; launchId: string }
   | { op: 'session-folder' }
   | { op: 'session-export'; source: LinuxSwitchSource }
@@ -435,6 +436,7 @@ interface Responses {
   'session-summary': string | null
   'session-model': HistoryModelReply
   'conversation-view': import('./conversation-view.js').ConversationView
+  'pending-edit': import('./pending-edit.js').PendingEdit | null
   'antigravity-fork': string
   'session-export': SessionTransfer | null
   'transfer-ready': boolean

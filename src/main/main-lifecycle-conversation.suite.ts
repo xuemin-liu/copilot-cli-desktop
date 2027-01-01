@@ -1,5 +1,19 @@
 import assert from 'node:assert/strict'
+import {
+  appendFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises'
+import { join } from 'node:path'
 import type { ConversationView } from './conversation-view.js'
+import type { PendingEdit } from './pending-edit.js'
+import {
+  after,
+  before,
+  encode,
+  pendingEditFixture,
+  record,
+} from './fixtures/pending-edit.js'
 import { shardedTest as test } from './fixtures/sharded-test.js'
 import {
   fixture,
@@ -100,4 +114,114 @@ test('conversation view uses a passive WSL connection for the exact worktree and
   }
   assert.equal(opened, false)
   assert.deepEqual(h.spawns[0]!.written, [])
+}))
+
+const preview = 'desktop:read-pending-edit'
+
+test('the running host terminal rechecks its pinned lock, input and approval completion', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.defaultResumeMode = 'new'
+  h.createTestWindow()
+  const tab = (await h.createMain()).tabs[0]!
+  const get = () => h.request<PendingEdit | null>(preview, tab.id)
+  const spawn = h.spawns[0]!
+  spawn.pid = 7700
+  spawn.emitData('Do you want to proceed with this edit?')
+  assert.equal(await get(), null, 'screen text alone is insufficient')
+  const f = await pendingEditFixture(directory, directory, directory, tab.lastSessionId!)
+  const lock = join(f.directory, 'inuse.7701.lock')
+  await writeFile(lock, '')
+  h.configureBinding(tab.id, 7700, [7700, 7701])
+  await h.refreshRecords(tab.id)
+  const shown = await get()
+  assert.ok(shown?.revision)
+  assert.deepEqual(shown, { sessionId: f.id, requestId: f.requestId, root: directory, file: f.file, before, after, revision: shown.revision })
+  assert.deepEqual(spawn.written, [])
+  await rm(lock)
+  assert.equal(await get(), null)
+  await writeFile(lock, '')
+  assert.ok(await get())
+  await h.request('desktop:write-tab', tab.id, '\r')
+  assert.equal(await get(), null, 'the response precedes the journal flush')
+  await appendFile(f.log, encode([record('permission.completed', { requestId: f.requestId, result: { kind: 'approved' } })]))
+  assert.equal(await get(), null)
+  assert.deepEqual(spawn.written, ['\r'])
+}))
+
+test('pending edit IPC accepts only an owned live Copilot tab ID and never writes to the PTY', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.defaultResumeMode = 'new'
+  h.createTestWindow()
+  const tab = (await h.createMain()).tabs[0]!
+  await assert.rejects(async () => h.request(preview, { id: tab.id, path: '/other' }))
+  assert.equal(await h.request(preview, tab.id), null, 'no process proof in the inert session')
+  await h.request('desktop:pop-out-tab', tab.id)
+  await assert.rejects(async () => h.request(preview, tab.id))
+  assert.equal(await h.requestIn(tab.id, preview, tab.id), null)
+  assert.deepEqual(h.spawns[0]!.written, [])
+}))
+
+test('pending edits use only the running WSL worker and reject wrong, concurrent or late snapshots', async () => fixture(async h => {
+  const profile = configureWsl(h)
+  h.createTestWindow()
+  let connected = false, opened = false
+  let reply: unknown = null
+  let called = titleGate<void>()
+  const requests: { profile: string; request: WslRequest; root?: string }[] = []
+  h.stubWsl((profile, request, root) => {
+    if (request.op !== 'pending-edit') return
+    requests.push({ profile, request: request as WslRequest, ...(root ? { root } : {}) })
+    called.resolve()
+    return reply
+  }, path => path, () => connected, { opened: () => { opened = true } })
+  h.startableWsl(true)
+  const root = '/home/u/worktree'
+  const id = await h.createWslCopilot(profile.id, undefined, { name: 'worktree', branch: 'task', path: root })
+  h.spawns[0]!.pid = 4242
+  h.spawns[0]!.emitData('Do you want to proceed with this edit?')
+  const tab = (await h.request('desktop:get-state')).tabs[0]!
+  assert.equal(tab.status, 'approval-needed')
+  assert.equal(tab.processId, 4242)
+  const snapshot = { sessionId: tab.lastSessionId, requestId: FORK, revision: 'a'.repeat(64),
+    root, file: root + '/file', before: 'a', after: 'b' }
+  const get = () => h.request(preview, id)
+  reply = snapshot
+  assert.equal(await get(), null)
+  assert.equal(requests.length, 0)
+  connected = true
+  assert.deepEqual(await get(), snapshot)
+  assert.equal(requests[0]!.profile, profile.id)
+  assert.equal(requests[0]!.root, root)
+  const request = requests[0]!.request
+  assert.ok(request.op === 'pending-edit')
+  assert.equal(request.id, tab.lastSessionId)
+  assert.equal(request.project, profile.wsl!.root)
+  assert.ok(request.since > 0 && request.launchId)
+  for (const fields of [
+    { raw: 'internal' }, { root: '/other' }, { file: root + '/../file' }, { file: 'C:\\worktree\\file' },
+    { file: root + '-other/file' }, { after: 'x'.repeat(65537) }, { sessionId: FORK }, { revision: '' }, { requestId: '' },
+  ]) {
+    reply = { ...snapshot, ...fields }
+    assert.equal(await get(), null)
+  }
+  const other = await h.createWslCli(profile.id, 'codex')
+  const count = requests.length
+  assert.equal(await h.request(preview, other), null)
+  assert.equal(requests.length, count)
+  for (const change of ['disconnect', 'input', 'resume']) {
+    called = titleGate<void>()
+    const release = titleGate<unknown>()
+    reply = release.promise
+    const pending = get()
+    await called.promise
+    assert.equal(await get(), null)
+    if (change === 'disconnect') connected = false
+    else if (change === 'input') await h.request('desktop:write-tab', id, '\r')
+    else h.updateSessionId(id, FORK)
+    release.resolve(snapshot)
+    assert.equal(await pending, null, change)
+    connected = true
+  }
+  assert.equal(opened, false)
+  assert.deepEqual(h.spawns[0]!.written, ['\r'])
 }))

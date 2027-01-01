@@ -10,6 +10,7 @@ import { terminalPullActionSlot } from '../terminal-pr-preview-events.js'
 import { BundledSkillsMenu } from './BundledSkillsMenu.js'
 import { CodexTerminalControl } from './CodexTerminalControl.js'
 import { GitBranchIcon, KeepGoingIcon } from './Icons.js'
+import { editActionSlot } from './PendingEditPreview.js'
 import { SessionStatus } from './SessionStatus.js'
 import { SessionTitleButton } from './SessionTitleButton.js'
 import { AttachFiles } from './WslFiles.js'
@@ -78,6 +79,7 @@ export function SessionToolbar({
       {desktopControl}
     </span>
     <div className="session-prompt-actions">
+      <span className="edit-action-slot" id={editActionSlot(tab.id)} />
       {!poppedOut && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button conversation-toggle"
         aria-label={tab.conversationOnly ? 'Show Full Terminal' : 'Show Conversation Only'} aria-pressed={!!tab.conversationOnly}
         aria-describedby={tab.conversationOnly ? conversationNoticeSlot(tab.id) : undefined}

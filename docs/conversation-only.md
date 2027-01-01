@@ -15,6 +15,10 @@ turn. The reader needs a recognizable input area with enough space above it. Scr
 opening a picker, or a change in CLI layout or language can leave the terminal visible. A question that is
 itself a confirmed final answer appears in the reader. Type the reply in the same CLI input.
 
+For a pending Copilot CLI file edit, [Preview proposed edit](pending-edit-preview.md) opens above the
+native terminal. Review the request there and respond in the CLI. Closing the preview preserves your
+Conversation Only preference. Questions and approvals still use the terminal.
+
 ## What each CLI can show
 
 These rules apply to both local and WSL sessions. A missing completion signal leaves the answer unconfirmed,

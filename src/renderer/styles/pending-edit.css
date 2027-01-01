@@ -1,0 +1,54 @@
+.session-pane-header .edit-toggle[aria-expanded="true"] { background: #20395c; color: #b3d6ff; }
+.edit-action-slot { display: flex; }
+.edit-action-slot:empty { display: none; }
+
+.pending-edit {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 42%;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 14px 12px;
+  background: #111927;
+  border-bottom: 1px solid #3e5271;
+  color: #e1e7f0;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.pending-edit:focus-visible { outline: 2px solid #81b4ff; outline-offset: -2px; }
+.pending-edit header {
+  position: sticky;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 0;
+  background: #111927;
+}
+.pending-edit header span, .pending-edit p, .pending-edit dt { color: #b8c8dd; }
+.pending-edit header button { margin-left: auto; }
+.pending-edit p { margin: 0; }
+.pending-edit dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 14px; margin: 10px 0; }
+.pending-edit dd, .pending-edit code, .pending-edit pre {
+  margin: 0;
+  white-space: pre-wrap;
+  font: 12px/1.6 Consolas, Menlo, monospace;
+  tab-size: 4;
+}
+.edit-changes { margin: 0 0 8px; padding: 0; list-style: none; }
+.edit-changes li {
+  display: grid;
+  grid-template-columns: 7.5em minmax(0, 1fr) auto;
+  gap: 8px;
+  padding: 3px 8px;
+  border-inline-start: 3px solid;
+}
+.edit-removed { color: #ffc4c6; background: #361f2d; }
+.edit-added { color: #95ecc3; background: #12342e; }
+.edit-changes code { color: #f1f5fb; }
+.edit-changes small { align-self: end; color: #c1cbd8; }
+.pending-edit summary { cursor: pointer; color: #accfff; }
+.pending-edit h4 { margin: 8px 0 4px; }
+.pending-edit pre { padding: 8px; background: #0b1020; unicode-bidi: plaintext; }

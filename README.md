@@ -47,7 +47,9 @@ handle, only input/output/resize events.
   default), a one-time prompt waits in Needs you and a repeat skips missed times. Adjust quotas and timing under
   **Settings → Advanced schedule limits**. See [keep going](docs/keep-going.md) and [scheduled prompts](docs/scheduled-prompts.md).
 - **Needs you** collects approvals, crashed sessions, and paused review meetings across open projects. Open an item
-  to reach its session; seeing it does not dismiss the underlying approval or question.
+  to reach its session. For a pending Copilot CLI file edit, select
+  **[Preview proposed edit](docs/pending-edit-preview.md)** in the session toolbar to inspect verified changes.
+  Opening or closing the preview leaves the decision to you in the native terminal.
 - **Export and import your setup** from Settings → Migration: move CLI settings,
   instructions, skills, Desktop profiles, and optional project files and usage in
   one ZIP, with conflict previews, workspace mapping, and recovery backups.
@@ -1170,8 +1172,9 @@ See `src/main/resume-args.ts`.
 
 ## Heuristics — read before relying on them
 
-The interactive TUI exposes a terminal stream rather than structured lifecycle
-events, so approval detection remains a best-effort regex heuristic:
+Desktop uses terminal output for approval badges and notifications. A separate
+[read-only preview](docs/pending-edit-preview.md) requires a verified pending request
+in Copilot CLI's own session records.
 
 - **Approval-prompt detection** (`src/main/approval-heuristic.ts`,
   `detectApprovalPrompt`) badges a tab "needs approval" and raises a
