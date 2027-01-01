@@ -2,8 +2,8 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { claudeProviderInUse, claudeVersionAtLeast } from './agent-cli-settings.js'
-import { claudeConfigRoot, type AgentCliResolution } from './agent-cli.js'
+import { antigravityListsSubcommand, claudeProviderInUse, claudeVersionAtLeast } from './agent-cli-settings.js'
+import { antigravityDataRoot, claudeConfigRoot, type AgentCliResolution } from './agent-cli.js'
 import { readJsonLines } from './cli-model-catalog.js'
 import { parseAntigravityUsage, parseClaudeUsage, parseClaudeUsageText } from './cli-quota-parse.js'
 import { emptyCliQuotaSnapshot, type CliQuotaSnapshot } from './cli-quota-types.js'
@@ -65,10 +65,19 @@ export async function exchangeClaudeUsage(send: (message: object) => void, recei
   return Array.isArray(capabilities) && capabilities.includes(CLAUDE_USAGE_CAPABILITY) ? ask('get_usage') : null
 }
 
-/** Only an entry in the list of subcommands counts. Every help text says "Usage" somewhere. */
 export function antigravityListsUsage(help: string): boolean {
-  const list = /^Available subcommands:[^\S\n]*\r?\n((?:[^\S\n]+\S.*(?:\r?\n|$))+)/m.exec(help)?.[1]
-  return list !== undefined && /^\s+usage\s{2,}\S/m.test(list)
+  return antigravityListsSubcommand(help, 'usage')
+}
+
+/** Antigravity CLI's `usage` command is unavailable when configured to send requests via a Gemini API key. */
+async function antigravityUsesApiKey(env: NodeJS.ProcessEnv): Promise<boolean> {
+  try {
+    const raw = (await readFile(join(antigravityDataRoot(env), 'settings.json'), 'utf8')).replace(/^\uFEFF/, '')
+    const settings = JSON.parse(raw) as { modelProvider?: unknown } | null
+    return settings?.modelProvider === 'gemini'
+  } catch {
+    return false
+  }
 }
 
 /** Claude Code runs without the person's settings here, so what they say about the account has to be read. */
@@ -116,11 +125,20 @@ function statusOutput(output: string): Record<string, unknown> | null {
   try { return JSON.parse(output.slice(output.indexOf('{'), output.lastIndexOf('}') + 1)) as Record<string, unknown> } catch { return null }
 }
 
-async function readAntigravity(run: RunCheck, now: () => string): Promise<CliQuotaSnapshot> {
-  if (!antigravityListsUsage(await run(['--help'], true)) || !/(?:^|\s)--json(?![\w-])/m.test(await run(['usage', '--help'], true)))
+async function readAntigravity(env: NodeJS.ProcessEnv, run: RunCheck, now: () => string): Promise<CliQuotaSnapshot> {
+  if (await antigravityUsesApiKey(env)) return unavailable('antigravity', 'unsupported', now())
+  const help = await run(['--help'], true)
+  if (!antigravityListsUsage(help) || !/(?:^|\s)--json(?![\w-])/m.test(await run(['usage', '--help'], true)))
     return unavailable('antigravity', 'unsupported', now())
   const answer = jsonLine(await run(['usage', '--json']))
   if (!answer) {
+    if (antigravityListsSubcommand(help, 'login')) {
+      const loginStatus = await run(['login', '--status'], true).catch(() => '')
+      if (!/^\s*signed in\b/im.test(loginStatus) && /\b(?:not (?:signed|logged) in|not authenticated|sign in)\b/i.test(loginStatus)) {
+        return unavailable('antigravity', 'signed-out', now())
+      }
+      throw new Error('Antigravity CLI did not report its limits')
+    }
     if (/\bsign in\b/i.test(await run(['usage', '--json'], true))) return unavailable('antigravity', 'signed-out', now())
     throw new Error('Antigravity CLI did not report its limits')
   }
@@ -130,7 +148,7 @@ async function readAntigravity(run: RunCheck, now: () => string): Promise<CliQuo
 /** Throws when the CLI gave no answer. A snapshot without windows means that it answered and has no limits to compare. */
 export function readCliLimits(cli: CheckedCli, version: string | null, env: NodeJS.ProcessEnv, run: RunCheck,
   now: () => string = () => new Date().toISOString(), askUsage?: AskClaudeUsage): Promise<CliQuotaSnapshot> {
-  return cli === 'claude' ? readClaude(version, env, run, now, askUsage) : readAntigravity(run, now)
+  return cli === 'claude' ? readClaude(version, env, run, now, askUsage) : readAntigravity(env, run, now)
 }
 
 /** `signal` bounds the whole check. */

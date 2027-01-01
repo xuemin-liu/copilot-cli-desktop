@@ -186,6 +186,7 @@ export class CliQuotaService {
   private readonly lastAutoRefreshAt = new Map<SessionCli, number>()
   private readonly lastManualRefreshAt = new Map<SessionCli, number>()
   private readonly seenTelemetryTabs = new Set<string>()
+  private readonly tabBuckets = new Map<string, { id: string | null; at: number; context: string }>()
   private readonly noTelemetryTabs = new Map<string, StatusLineCli>()
   private readonly tabSkipDiagnostics = new Map<string, { cli: StatusLineCli; message: string }>()
   private pollTimer: NodeJS.Timeout | null = null
@@ -262,11 +263,18 @@ export class CliQuotaService {
         : null
       snapshots[cli] = this.decorateSnapshotForRead(this.snapshots[cli], nowMs, cliTabs)
     }
+    const activeBucketByTab: Record<string, string> = {}
+    for (const [tabId, bucket] of this.tabBuckets) {
+      if (bucket.id && bucket.context === this.contextHashes.antigravity && !tabDiagnostics[tabId]) {
+        activeBucketByTab[tabId] = bucket.id
+      }
+    }
     return {
       enabled: this.enabled,
       refreshing: { ...this.refreshing },
       snapshots,
       tabDiagnostics,
+      activeBucketByTab,
     }
   }
 
@@ -403,6 +411,7 @@ export class CliQuotaService {
       this.lastManualRefreshAt.clear()
       this.askedAt.clear()
       this.noTelemetryTabs.clear()
+      this.tabBuckets.clear()
       for (const cli of SESSION_CLIS) this.refreshing[cli] = false
       this.emitState()
       return
@@ -472,6 +481,7 @@ export class CliQuotaService {
     if (tabId) {
       this.bridge.retireTabTokens(tabId)
       this.seenTelemetryTabs.delete(tabId)
+      this.tabBuckets.delete(tabId)
       this.noTelemetryTabs.delete(tabId)
       this.tabSkipDiagnostics.delete(tabId)
     }
@@ -614,7 +624,20 @@ export class CliQuotaService {
     const parsed = event.cli === 'claude'
       ? parseClaudeStatusLineQuota(event.payload, event.observedAt)
       : parseAntigravityStatusLineQuota(event.payload, event.observedAt)
+    // A delayed reading can still be the newest model selection for its own tab.
+    let bucketChanged = false
+    if (event.cli === 'antigravity') {
+      const previous = this.tabBuckets.get(event.tabId)
+      const at = Date.parse(event.observedAt)
+      if (previous && previous.context === event.contextKey && at < previous.at) return
+      const id = parsed?.activeBucketId ?? null
+      this.tabBuckets.set(event.tabId, { id, at, context: event.contextKey })
+      bucketChanged = id !== (previous?.id ?? null)
+      // Never persist one session's model selection in the account-wide snapshot.
+      if (parsed) delete parsed.activeBucketId
+    }
     if (!parsed) {
+      if (bucketChanged) this.emitState()
       // Only treat an empty status-line payload as missing telemetry when the CLI reported explicit API response
       // evidence (`apiResponded: true`). Startup/resume/permission-mode callbacks omit response metadata and stay
       // in `awaiting-session` without prematurely reporting `no-telemetry`.
@@ -628,13 +651,15 @@ export class CliQuotaService {
     const current = this.snapshots[event.cli]
     const sameContext = !this.contextHashes[event.cli] || this.contextHashes[event.cli] === event.contextKey
     if (sameContext && current.updatedAt && !current.provisional && Date.parse(event.observedAt) < Date.parse(current.updatedAt)) {
+      if (bucketChanged) this.emitState()
       return
     }
     this.contextHashes[event.cli] = event.contextKey
     this.snapshotVersions[event.cli]++
     this.statusLineInstallVersions[event.cli]++
-    // A status line does not name the plan. What a check of the same account said about it still holds.
-    this.snapshots[event.cli] = parsed.planLabel === null && sameContext ? { ...parsed, planLabel: current.planLabel } : parsed
+    // Claude's status line omits the plan returned by its usage check. Antigravity reports its own plan tier.
+    this.snapshots[event.cli] = event.cli === 'claude' && parsed.planLabel === null && sameContext
+      ? { ...parsed, planLabel: current.planLabel } : parsed
     this.scheduleExpiryTimer()
     this.emitState()
     this.queuePersist()
@@ -861,6 +886,7 @@ export class CliQuotaService {
       if (version !== this.snapshotVersions[cli]) return
       // Without limits to report, what a session's status line said before still stands, but not that it was signed out.
       if (!snapshot.windows.length && snapshot.staleReason !== 'signed-out' && this.snapshots[cli].staleReason !== 'signed-out') return
+      if (cli === 'antigravity' && snapshot.staleReason === 'signed-out') this.tabBuckets.clear()
       this.contextHashes[cli] = this.computeContextHashForOtherCli(cli, env)
       this.snapshotVersions[cli]++
       this.snapshots[cli] = snapshot

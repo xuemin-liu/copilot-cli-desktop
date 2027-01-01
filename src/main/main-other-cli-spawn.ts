@@ -20,6 +20,7 @@ import {
   sessionCliLabel,
 } from './session-cli.js'
 import {
+  antigravitySingleConversationArgs,
   conversationProcessArgs,
   helpListsFlag,
   type IncompatibleField,
@@ -237,6 +238,13 @@ export async function startOtherCliTab(
           configArgs = withStatusLineArgs(configArgs, quotaSpawn)
         }
       }
+    }
+    if (!side && cli === 'antigravity') {
+      configArgs = [...configArgs, ...antigravitySingleConversationArgs(
+        await otherCliHelp(resolution),
+        configArgs,
+        !!continuation || !!options.scheduledSpawn,
+      )]
     }
     if (!side) sessionTools = await prepareSessionTools(id, profile.id, {
       cli, ...(otherCliConfig ? { otherCliConfig } : {}),

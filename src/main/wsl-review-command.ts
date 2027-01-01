@@ -112,7 +112,7 @@ export function reviewArgs(entry: ReviewerEntry, postsOnly = false, execHelp = '
   if (cli === 'claude') return ['--print', '--tools', '', '--restricted', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
     '--settings', '{"disableAllHooks":true}', '--no-session-persistence', '--disable-slash-commands', '--output-format', 'json', ...selection]
   const settings = { toolPermission: 'strict', agentMode: '', permissions: {
-    deny: ['command(*)', 'read_file(*)', 'write_file(*)', 'execute_url(*)', 'read_url(*)', 'mcp(*)'],
+    deny: ['command(*)', 'read_file(*)', 'write_file(*)', 'execute_url(*)', 'read_url(*)', 'download_url(*)', 'mcp(*)'],
   } }
   return ['--no-server', '--settings', JSON.stringify(settings), '--disable-slash-commands',
     '--input-format', 'stream-json', '--output-format', 'stream-json', '--print-timeout', '600s', ...selection]

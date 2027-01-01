@@ -1472,6 +1472,7 @@ test('Antigravity supports substantive slash tasks, ignores control commands, an
     { conversationId: id, display: '/model', timestamp: 11 },
     { conversationId: id, display: '/model gemini-4-neon-high', timestamp: 12 },
     { conversationId: id, display: '/model Gemini Neon (High)', timestamp: 13 },
+    { conversationId: id, display: '/model Gemini Argon (High)', timestamp: 13 },
     { conversationId: id, display: '/add-dir /tmp/extra', timestamp: 14 },
     { conversationId: id, display: '/open notes.md', timestamp: 15 },
     { conversationId: id, display: '/credentials list', timestamp: 16 },
@@ -1479,6 +1480,12 @@ test('Antigravity supports substantive slash tasks, ignores control commands, an
     { conversationId: id, display: '/plugin install demo', timestamp: 18 },
     { conversationId: id, display: '/plugins list', timestamp: 19 },
     { conversationId: id, display: '/skills list', timestamp: 20 },
+    { conversationId: id, display: '/diff src/main.ts', timestamp: 21 },
+    { conversationId: id, display: '/fork project-a', timestamp: 22 },
+    { conversationId: id, display: '/rewind 2', timestamp: 23 },
+    { conversationId: id, display: '/btw what port is this?', timestamp: 24 },
+    { conversationId: id, display: '/statusline off', timestamp: 25 },
+    { conversationId: id, display: '/thinking on', timestamp: 26 },
   ))
   assert.equal(await generateCloseSummary('antigravity', id, launch, signal), null)
 

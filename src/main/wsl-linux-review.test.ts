@@ -240,6 +240,10 @@ test('Linux reviewer arguments are independent of workspace permission presets',
     assert.ok(args.includes('test'))
     assert.doesNotMatch(args.join(' '), /allow-all|bypass|danger-full/)
     assert.ok(args.includes({ codex: 'read-only', copilot: '--available-tools=view,glob,grep', claude: '--restricted', antigravity: '--no-server' }[cli]))
+    if (cli === 'antigravity') {
+      const settings = JSON.parse(args[args.indexOf('--settings') + 1]!) as { permissions?: { deny?: string[] } }
+      assert.ok(settings.permissions?.deny?.includes('download_url(*)'))
+    }
   }
 })
 

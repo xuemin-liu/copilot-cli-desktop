@@ -59,6 +59,8 @@ export interface CliQuotaSnapshot {
   updatedAt: string | null
   staleReason: CliQuotaStaleReason | null
   error: string | null
+  /** Optional quota window ID currently governing the active model (e.g. Antigravity `model.quota_bucket`). */
+  activeBucketId?: string | null
   windows: CliQuotaWindow[]
 }
 
@@ -82,6 +84,8 @@ export interface CliQuotasState {
   snapshots: Record<SessionCli, CliQuotaSnapshot>
   /** Per-tab status-line bridge diagnostics (setup skip reason, retired token restart prompt, or no-telemetry). */
   tabDiagnostics?: Record<string, CliQuotaTabDiagnostic>
+  /** A model selection belongs to one live session, even when its quota amounts are shared. */
+  activeBucketByTab?: Record<string, string>
 }
 
 export function applyTabQuotaDiagnostic(

@@ -154,6 +154,7 @@ export class PtySession extends EventEmitter {
   private screen?: TerminalActivity
   get screenActivity() { return this.screen?.activity ?? null }
   get reportedActivity() { return this.screen?.reportedActivity ?? null }
+  get idleScreenVisible() { return this.screen?.idleScreenVisible === true }
   get codexVoiceFrame() { return this.screen?.codexVoiceFrame ?? null }
   get currentScreenRows(): string[] | null { return (this.screen ?? this.composerScreen)?.currentRows() ?? null }
   get screenDiagnostic() {

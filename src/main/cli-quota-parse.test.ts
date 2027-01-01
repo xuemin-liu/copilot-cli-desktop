@@ -161,6 +161,25 @@ test('parseAntigravityStatusLineQuota handles remaining_fraction, epoch-0 reset_
   assert.equal(creditsOnly?.usedPercent, null)
   assert.equal(evaluateCliQuotaSeverity(snap, NOW_MS).severity, 'critical')
   assert.equal(evaluateCliQuotaSeverity(snap, NOW_MS).window?.id, 'gemini-weekly')
+
+  const withMeta = parseAntigravityStatusLineQuota({
+    plan_tier: 'Pro',
+    model: { id: 'gemini-4-neon-high', quota_bucket: 'gemini-weekly' },
+    quota: {
+      'gemini-5h': { remaining_fraction: 0.82, reset_time: FUTURE_ISO },
+      'gemini-weekly': { remaining_fraction: 0.16, reset_time: '2026-12-03T07:01:55Z' },
+    },
+  }, NOW_ISO)
+  assert.equal(withMeta?.planLabel, 'Pro')
+  assert.equal(withMeta?.activeBucketId, 'gemini-weekly')
+
+  const unknownBucket = parseAntigravityStatusLineQuota({
+    plan_tier: 'Ultra',
+    model: { quota_bucket: 'nonexistent-bucket' },
+    quota: { 'gemini-5h': { remaining_fraction: 0.9 } },
+  }, NOW_ISO)
+  assert.equal(unknownBucket?.planLabel, 'Ultra')
+  assert.equal(unknownBucket?.activeBucketId, undefined)
 })
 
 test('severity thresholds (80/95) and expired-window reset decay work accurately', () => {

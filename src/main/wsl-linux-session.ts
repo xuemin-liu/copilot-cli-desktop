@@ -8,7 +8,7 @@ import { discoverCopilotCapabilities } from './copilot-command.js'
 import { agentCliHelp, claudeProjectTrusted, antigravityConversationInFolder, antigravityDataRoot, AntigravitySessionDiscovery,
   buildAgentCliArgs, claudeSessionCwd, codexSessionCwd, codexSessionsRoot, CodexSessionDiscovery, resolveAgentCli,
   storedOtherCliConfig } from './agent-cli.js'
-import { buildOtherCliLaunchArgs, conversationProcessArgs, helpListsFlag, incompatibleOtherCliFields, withoutUnusableSelection } from './agent-cli-settings.js'
+import { antigravitySingleConversationArgs, buildOtherCliLaunchArgs, conversationProcessArgs, helpListsFlag, incompatibleOtherCliFields, withoutUnusableSelection } from './agent-cli-settings.js'
 import { findPosixExecutable } from './posix-executables.js'
 import { buildPermissionArgs, permissionCompatibilityWarning } from './permission-presets.js'
 import { checkedSessionLaunchArgs } from './session-launch.js'
@@ -288,7 +288,10 @@ export async function linuxSession(cwd: string, session: WslSession): Promise<Li
     assertAntigravityForkVersion(version)
     await checkAntigravityForkStore(id, cwd, process.env)
   }
-  const args = [...prefixArgs, ...conversationProcessArgs(cli, help),
+  const singleViewArgs = cli === 'antigravity'
+    ? antigravitySingleConversationArgs(help, [], (stored && sessionId !== null) || !!session.automatic)
+    : []
+  const args = [...prefixArgs, ...conversationProcessArgs(cli, help), ...singleViewArgs,
     ...buildOtherCliLaunchArgs(cli, launchConfig), ...buildAgentCliArgs(cli, {
     id: sessionId, stored, inlineCodex: !!help && helpListsFlag(help, '--no-alt-screen'),
   })]

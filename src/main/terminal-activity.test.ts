@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import headless from '@xterm/headless'
-import { classifyScreen, TerminalActivity, type Composer } from './terminal-activity.js'
+import { classifyScreen, parseOsc7501Activity, TerminalActivity, type Composer } from './terminal-activity.js'
 import { pasteLanded } from './session-task.js'
 import type { ScreenActivity } from './types.js'
 
@@ -1970,4 +1970,94 @@ test('a Claude permission menu under a wrapped rule still needs approval', async
     + '\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. Yes, and always allow access to\r\n      D:\\work\\repo from this\r\n      project\r\n   3. No\r\n'
     + ' tab to amend · ctrl+x r to report unwanted prompt · esc to cancel')
   await expectState(screen, 'approval-needed')
+})
+
+test('a WSL paste cannot use the previous idle Codex frame during a working repaint', async t => {
+  const screen = await shownIn(t, 'codex', boxFrame(['›'], '? for shortcuts'))
+  await expectState(screen, 'idle')
+  assert.equal(screen.idleScreenVisible, true)
+  screen.output(redraw + '• Working (3s • esc to interrupt)')
+  assert.equal(screen.idleScreenVisible, false)
+  for (let i = 0; i < 100 && !screen.currentRows(); i++) await delay(1)
+  assert.ok(screen.currentRows())
+  assert.equal(screen.idleScreenVisible, false)
+})
+
+test('Antigravity closes the composer and ignores approval Enter before the next activity sample', async t => {
+  const frame = boxFrame(['> '], 'auto · Gemini Neon · high')
+  for (const state of ['working', 'blocked:kind=permission', 'blocked:kind=question']) {
+    const osc = '\x1b]7501;state=' + state + '\x07'
+    const screen = await shownIn(t, 'antigravity', frame)
+    await expectState(screen, 'idle')
+    assert.deepEqual(screen.composer, { state: 'empty' })
+    screen.output(osc)
+    for (let i = 0; i < 100 && !screen.currentRows(); i++) await delay(1)
+    assert.ok(screen.currentRows())
+    assert.equal(screen.activity, 'idle', 'badge has not refreshed')
+    assert.equal(screen.idleScreenVisible, false)
+    assert.equal(screen.composer, null)
+    screen.input('\r')
+    assert.notEqual(screen.diagnostic, 'submitted')
+    await expectState(screen, state === 'working' ? 'working' : 'approval-needed')
+    screen.output('\x1b]7501;state=done\x07')
+    await expectState(screen, 'idle')
+    assert.deepEqual(screen.composer, { state: 'empty' })
+  }
+
+  const first = await shownIn(t, 'antigravity', frame + '\x1b]7501;state=blocked:kind=question\x07')
+  assert.equal(first.activity, null)
+  first.input('\r')
+  assert.notEqual(first.diagnostic, 'submitted')
+})
+
+test('Antigravity 1.6.x footers, models, usageIndicators, file-edit approvals, and OSC 7501 status work', async t => {
+  for (const footer of [
+    'accept-edits · Gemini Neon · xhigh',
+    'Gemini Neon · minimal',
+    'Gemini Neon · none',
+    'Gemini Neon · xhigh',
+    'Gemini Helium · max ▇ 82%(3h)',
+    'Gemini Helium · medium resets 3h',
+    'Claude Opus 5.5 · high',
+    'Orchestrator (Neon)',
+    'Orchestrator (Carbon) ▇ 96%(5h)',
+  ]) {
+    assert.equal(classifyScreen('antigravity', box('> draft', footer)), 'idle', footer)
+  }
+  assert.equal(classifyScreen('antigravity', [
+    'Accept this file edit?',
+    '> 1. Yes, accept this change',
+    '  2. No, reject this change',
+  ]), 'approval-needed')
+
+  assert.equal(parseOsc7501Activity('state=working:app=agy'), 'working')
+  assert.equal(parseOsc7501Activity('state=blocked:kind=permission:app=agy'), 'approval-needed')
+  assert.equal(parseOsc7501Activity('state=blocked:kind=question'), 'approval-needed')
+  assert.equal(parseOsc7501Activity('state=blocked:kind=auth'), 'clear')
+  assert.equal(parseOsc7501Activity('state=idle'), 'clear')
+  assert.equal(parseOsc7501Activity('state=done:msg=RG9uZQ=='), 'clear')
+  assert.equal(parseOsc7501Activity('state=error'), 'clear')
+  assert.equal(parseOsc7501Activity('state=clear'), 'clear')
+  assert.equal(parseOsc7501Activity('?'), undefined)
+  assert.equal(parseOsc7501Activity('state=unknown'), undefined)
+  assert.equal(parseOsc7501Activity('state=working:msg=' + 'a'.repeat(4097)), undefined)
+
+  const screen = new TerminalActivity('antigravity', { cols: 80, rows: 24 }, () => {})
+  t.after(() => screen.dispose())
+  const idleFrame = redraw + [rule, '> ', rule, 'auto · Gemini Neon · high'].join('\r\n')
+  screen.output(idleFrame)
+  await expectState(screen, 'idle')
+
+  // OSC 7501 upgrades to working and approval-needed even while the composer remains on screen.
+  screen.output('\x1b]7501;state=working:app=agy\x1b\\')
+  await expectState(screen, 'working')
+  screen.output('\x1b]7501;state=blocked:kind=permission:app=agy\x07')
+  await expectState(screen, 'approval-needed')
+  screen.output('\x1b]7501;state=done\x1b\\')
+  await expectState(screen, 'idle')
+
+  // OSC 7501 must never override an active workspace trust screen.
+  screen.output(redraw + ['Do you trust the contents of this project?', '> Yes, I trust this folder', 'No, exit'].join('\r\n')
+    + '\x1b]7501;state=working\x1b\\')
+  await expectState(screen, null)
 })

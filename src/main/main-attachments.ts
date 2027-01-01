@@ -111,7 +111,7 @@ export function linuxPromptAvailable(tabId: string, session: PtySession): boolea
     transition: inputTransitionPending(tabId) || shuttingDown(),
     heldInput: heldInput.has(tabId),
     desktopTurn: automaticTurns.has(tabId) || desktopSendTurns.has(tabId) || meetingJournalTurns.has(tabId) || hasActiveReservedTurn(tabId),
-    screenIdle: session.screenActivity === 'idle',
+    screenIdle: session.idleScreenVisible,
     copilot: tab.cli ? null : {
       bound: !!tab.lastSessionId, idlePrompt: !!session.idleCopilotPrompt, dialogOpen: sessionDialogMayBeOpen(tabId),
       trustClear: quoteTrust.get(session)?.blocked() === false, approvalOutsidePrompt: session.copilotApprovalOutsidePrompt,

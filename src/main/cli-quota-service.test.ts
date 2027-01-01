@@ -588,6 +588,51 @@ test('successful Antigravity launch marks installed/awaiting-session, and off/on
   })
 })
 
+test('Antigravity tabs share quota amounts but track their own active models', async () => {
+  await withTempDir(async dir => {
+    let report!: (event: import('./cli-statusline-bridge.js').StatusLineTelemetryEvent) => void
+    const svc = new CliQuotaService({
+      userDataDir: dir, initialEnabled: true, skipStartupDeferredRefresh: true,
+      getCopilotResolution: () => null,
+      getCopilotEnv: async () => ({ env: {}, providerType: 'github', offline: false }),
+      getOtherCliResolution: async () => null,
+      hasOpenRegularTab: () => false, onChange: () => {}, readCodexRolloutSeed: async () => null,
+      createBridge: onTelemetry => {
+        report = onTelemetry
+        return new CliStatuslineBridge(dir, onTelemetry)
+      },
+    })
+    await svc.start()
+    try {
+      const now = Date.now()
+      const send = (tabId: string, bucket: string, offset: number, plan?: string) => report({
+        tabId, spawnId: tabId, cli: 'antigravity', contextKey: 'ctx', generation: svc.bridge.currentGeneration(),
+        observedAt: new Date(now + offset).toISOString(),
+        payload: { plan_tier: plan, model: { quota_bucket: bucket }, quota: {
+          'gemini-5h': { remaining_fraction: 0.7 }, '3p-5h': { remaining_fraction: 0.3 },
+        } },
+      })
+      send('a', 'gemini-5h', 0, 'Pro')
+      assert.equal(svc.snapshot().snapshots.antigravity.planLabel, 'Pro')
+      send('b', '3p-5h', 2)
+      assert.equal(svc.snapshot().snapshots.antigravity.planLabel, null)
+      assert.deepEqual(svc.snapshot().activeBucketByTab, { a: 'gemini-5h', b: '3p-5h' })
+      assert.equal(svc.snapshot().snapshots.antigravity.activeBucketId, undefined)
+      send('a', '3p-5h', 1)
+      send('a', 'gemini-5h', 0)
+      assert.deepEqual(svc.snapshot().activeBucketByTab, { a: '3p-5h', b: '3p-5h' })
+      send('b', 'unknown', 3)
+      svc.noteRegularTabExited('antigravity', 'a')
+      assert.deepEqual(svc.snapshot().activeBucketByTab, {})
+      send('b', '3p-5h', 4)
+      await svc.setEnabled(false)
+      assert.deepEqual(svc.snapshot().activeBucketByTab, {})
+    } finally {
+      await svc.stop()
+    }
+  })
+})
+
 test('off/on shows restart-required for tabs after a no-telemetry turn and alongside retained windows after reported quota', async () => {
   await withTempDir(async (dir) => {
     const agyHome = join(dir, 'gemini', 'antigravity-cli')

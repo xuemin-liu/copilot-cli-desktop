@@ -480,15 +480,17 @@ export function parseAntigravityStatusLineQuota(payload: unknown, nowIso: string
     })
   }
   if (windows.length === 0) return null
+  const activeBucketId = cleanLabel(record(root.model).quota_bucket, 64)
   return {
     cli: 'antigravity',
     installed: true,
-    planLabel: cleanLabel(root.planLabel, 48),
+    planLabel: cleanLabel(root.plan_tier ?? root.planLabel, 48),
     source: 'statusline',
     provisional: false,
     updatedAt: nowIso,
     staleReason: null,
     error: null,
+    ...(activeBucketId && windows.some((window) => window.id === activeBucketId) ? { activeBucketId } : {}),
     windows,
   }
 }

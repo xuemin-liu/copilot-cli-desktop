@@ -70,7 +70,7 @@ export async function forkAntigravitySession(
   let sent = false
   let id: string
   try {
-    id = await exchange(resolution, ['acp', '--stdio', '--include-default-customizations=false'], cwd, env, async (send, receive) => {
+    id = await exchange(resolution, ['acp', '--include-default-customizations=false'], cwd, env, async (send, receive) => {
       async function request(id: number, method: string, params: object) {
         stop.throwIfAborted()
         send({ jsonrpc: '2.0', id, method, params })
