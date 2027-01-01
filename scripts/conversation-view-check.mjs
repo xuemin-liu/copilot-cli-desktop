@@ -159,6 +159,105 @@ if (!process.versions.electron) {
         assert.deepEqual(await ui('writes'), ['x'])
         console.log('PASS ' + cli)
       }
+      // Real CLI rules span the grid and the cursor stays in the draft. On
+      // shrink xterm wraps those rules or loses the footer before the PTY replies.
+      const output = data => ui('output(' + JSON.stringify(data) + ')')
+      const resize = async (width, height) => {
+        const before = await ui('JSON.stringify(sizes.at(-1))')
+        window.setSize(width, height)
+        await until('JSON.stringify(sizes.at(-1)) !== ' + JSON.stringify(before))
+      }
+      const redraw = async () => {
+        const [cols, rows] = await ui('sizes.at(-1)')
+        const border = '─'.repeat(cols)
+        await output('\x1b[2J\x1b[' + (rows - 4) + ';1H' + [border, '❯ draft', '  second line', border,
+          '◉ Working ctrl+c interrupt   ui-check-model'].join('\r\n') + '\x1b[' + (rows - 3) + ';8H')
+        await until("document.querySelector('.xterm-rows').textContent.includes('draft')")
+      }
+      await ui('change({cli: "copilot"})')
+      await output('history\r\n'.repeat(100))
+      await redraw()
+      await toggle()
+      await until(shown + " && originalTerminal.classList.contains('terminal-has-scrollback')")
+      const watchReader = () => ui(`
+        window.reader = document.querySelector('.conversation-reader')
+        window.removals = 0
+        window.covered = false
+        function checkDraft() {
+          for (const row of document.querySelector('.xterm-rows').children) {
+            if (row.textContent.includes('draft') && reader.getBoundingClientRect().bottom > row.getBoundingClientRect().top + 1) covered = true
+          }
+          window.watch = requestAnimationFrame(checkDraft)
+        }
+        checkDraft()
+        window.observer = new MutationObserver(records => {
+          for (const record of records) if ([...record.removedNodes].includes(reader)) removals++
+        })
+        observer.observe(reader.parentElement, { childList: true })
+      `)
+      const stopWatching = () => ui('observer.disconnect(); cancelAnimationFrame(watch)')
+      const checkReader = async () => {
+        await delay(35)
+        assert.equal(await ui('removals'), 0, 'reader unmounted during resize')
+        assert.ok(await ui('reader === ' + shown + " && !document.querySelector('.conversation-notice').textContent"))
+        assert.equal(await ui('covered'), false, 'reader covered the draft')
+      }
+      await watchReader()
+      for (const [width, height] of [[600, 780], [600, 570], [1080, 820]]) {
+        await resize(width, height)
+        await checkReader()
+        await output('\x1b[2J\x1b[H')
+        await checkReader()
+        await redraw()
+        await checkReader()
+      }
+      await stopWatching()
+      await ui("originalTerminal.querySelector('textarea').focus()")
+      web.sendInputEvent({ type: 'keyDown', keyCode: 'PageUp', modifiers: ['shift'] })
+      web.sendInputEvent({ type: 'keyUp', keyCode: 'PageUp', modifiers: ['shift'] })
+      await until('!' + shown)
+      await output('\x1b[3J\x1b[?1049h')
+      await redraw()
+      await until(shown)
+      await watchReader()
+      await resize(980, 620)
+      await checkReader()
+      await redraw()
+      await checkReader()
+      await stopWatching()
+      await paint(['Permission required', '1. Yes', '2. No', ...layouts.copilot])
+      await delay(80)
+      assert.ok(await ui('!' + shown), 'permission prompt hidden by resize grace')
+      await output('\x1b[?1049l')
+      await ui('change({cli: "codex"})')
+      await paint(layouts.codex)
+      await until(shown)
+      await watchReader()
+      await resize(1100, 750)
+      await checkReader()
+      await output('\x1b[2J\x1b[3J\x1b[HError: old failure\r\n1. Yes, that is possible')
+      await checkReader()
+      await paint(layouts.codex)
+      await checkReader()
+      await stopWatching()
+      await resize(1024, 780)
+      await output('\x1b[2J\x1b[H')
+      await delay(80)
+      assert.ok(await ui('!!' + shown))
+      await until('!' + shown)
+      await paint(layouts.codex)
+      await until(shown)
+      await resize(1024, 210)
+      await delay(80)
+      assert.ok(await ui('!' + shown), 'too little space for the reader')
+      await resize(1024, 780)
+      await paint(layouts.codex)
+      await until(shown)
+      assert.ok(await ui("originalTerminal === document.querySelector('.xterm')"))
+      assert.deepEqual(await ui('writes'), ['x'])
+      await toggle()
+      await until('!' + shown)
+      console.log('PASS resize')
       const unsafe = '![label](https://example.com/image.png) <img src=x> [file](file:///local) [bad](https://user@example.com/) [script](javascript:alert(1))'
       await ui('historyView = ' + history({ ...turn, answer: unsafe }) + '; change({cli: "copilot"})')
       await paint(layouts.copilot)
