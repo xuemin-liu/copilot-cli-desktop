@@ -321,7 +321,8 @@ if (!process.versions.electron) {
         return /There is no open meeting/.test(probe.text)
       }, 60_000)
       const reply = Array.from({ length: 22 }, (_, index) => `Stub chat answer, paragraph ${index + 1}.\n`).join('\n')
-      await writeFile(behaviorFile, JSON.stringify({ mode: 'review', reply }))
+      // Leave time to type a follow-up while the background sessions are starting.
+      await writeFile(behaviorFile, JSON.stringify({ mode: 'review', reply, holdMs: 1500 }))
       await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(project.id)}, 'Chat host', { cli: 'antigravity' })`)
       const chatHost = await until('the chat host to start', async () => (await getState()).tabs.find(tab => tab.title === 'Chat host' && tab.status === 'running'))
       const chatTab = '[role="tab"][data-tab-id="session-chat"]'
@@ -390,11 +391,17 @@ if (!process.versions.electron) {
           Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(box, ${JSON.stringify(text)})
           box.dispatchEvent(new Event('input', { bubbles: true }))
         })()`)
-      const sendChat = async (evaluate, text) => {
+      const box = `document.querySelector('${composer}')`
+      const send = `document.querySelector('.session-chat-composer button[type="submit"]')`
+      const enter = (win, modifiers = []) => {
+        win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return', modifiers })
+        win.webContents.sendInputEvent({ type: 'char', keyCode: '\r', modifiers })
+        win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return', modifiers })
+      }
+      const prepareChat = async (evaluate, text) => {
+        await evaluate(`${box}.focus()`)
         await writeDraft(evaluate, text)
-        const send = `document.querySelector('.session-chat-composer button[type="submit"]')`
         await until('the chat Send button to become enabled', () => evaluate(`!${send}.disabled`))
-        await evaluate(`${send}.click()`)
       }
       main.setContentSize(1350, 760)
       await openChat(ui)
@@ -472,7 +479,27 @@ if (!process.versions.electron) {
       await closeShortcut(ui)
       await until('closing Chat after Hide and Show to leave the browser docked', browserVisible)
       await openChat(ui)
-      await sendChat(ui, 'What should we discuss?')
+      assert.match(await ui(`document.getElementById(${box}.getAttribute('aria-describedby')).textContent`), /Enter .* to send .*Shift\+Enter or Alt\+Enter/)
+      await prepareChat(ui, 'first second')
+      await ui(`${box}.setSelectionRange(5, 6)`)
+      enter(main, ['alt'])
+      await until('Alt+Enter to replace the selection', () => ui(`${box}.value === 'first\\nsecond'`))
+      main.webContents.undo()
+      await until('undo to restore the selection text', () => ui(`${box}.value === 'first second'`))
+      for (const options of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }, { ctrlKey: true, altKey: true }]) {
+        await press(ui, composer, 'Enter', options)
+      }
+      assert.equal(await ui(`${box}.value`), 'first second')
+      assert.equal((await getState()).sessionChats.length, 0)
+      await prepareChat(ui, 'What should we discuss?')
+      enter(main)
+      enter(main)
+      await until('Enter to send and clear the first draft', () => ui(`!!document.querySelector('.session-chat-status') && ${box}.value === ''`))
+      await writeDraft(ui, 'next')
+      assert.ok(await ui(`${send}.disabled`))
+      enter(main)
+      enter(main, ['shift'])
+      await until('only Shift+Enter to insert a newline while waiting for replies', () => ui(`${box}.value === 'next\\n'`))
       await press(ui, chatTab, 'Home')
       await until('the browser to show while the chat runs', browserVisible)
       const chat = await until('both background answers and their discussion', async () => {
@@ -485,6 +512,7 @@ if (!process.versions.electron) {
         const tabs = state.tabs.map(({ id, title, status }) => ({ id, title, status }))
         throw new Error(`${error.message}. Chat state: ${JSON.stringify(state.sessionChats)}. Active tab: ${state.activeTabId}. Tabs: ${JSON.stringify(tabs)}. Seats: ${JSON.stringify(seats)}`)
       })
+      assert.deepEqual(chat.messages.filter(message => message.kind === 'question').map(message => message.text), ['What should we discuss?'])
       assert.equal(chat.messages.filter(message => message.kind === 'answer').length, 2)
       assert.equal(chat.messages.filter(message => message.kind === 'discussion').length, 2)
       assert.equal(new Set(chat.messages.filter(message => message.kind === 'answer').map(message => message.author)).size, 2)
@@ -680,9 +708,14 @@ if (!process.versions.electron) {
       detached.webContents.setZoomFactor(1)
       detached.setContentSize(1000, 760)
       await until('the original terminal to reappear beside the Chat tab', () => detachedUi(`window.chatTerminal === document.querySelector('.session-window .xterm') && Boolean(window.chatTerminal?.getClientRects().length)`))
-      await sendChat(detachedUi, 'A follow-up from the detached window.')
+      await prepareChat(detachedUi, 'A follow-up from the detached window.')
+      enter(detached, [process.platform === 'darwin' ? 'meta' : 'control'])
       await until('the detached follow-up and replies', () => detachedUi(`window.copilotDesktop.getState().then(state =>
         state.sessionChats[0]?.stage === 'ready' && state.sessionChats[0]?.round === 2)`), 30_000)
+      await prepareChat(detachedUi, 'One more question by button.')
+      await detachedUi(`${send}.click()`)
+      await until('the Send button to submit another round', () => detachedUi(`window.copilotDesktop.getState().then(state =>
+        state.sessionChats[0]?.stage === 'ready' && state.sessionChats[0]?.round === 3)`), 30_000)
       await detachedUi(`document.querySelector('[aria-label="Close Chat tab"]').click()`)
       const { meetingHub } = await import('../dist/src/main/main.js')
       const stopChat = meetingHub.stopChat
