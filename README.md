@@ -362,7 +362,7 @@ See [Google's Antigravity installation guide](https://antigravity.google/docs/ge
 - The desktop cannot see model variables set only in Claude Code's own settings; choose the default model there.
   Ultracode turned on with `/effort` stays on after a restart. Before Claude Code 2.1.284 it does so only at `xhigh` effort.
 - Claude Code's approval modes are **Manual**, **Accept edits**, **Plan**, **Auto**, **Don't ask** and **Allow all**, as far as the
-  installed version offers them. A restart keeps the mode that the conversation last used.
+  installed version offers them. A restart uses the mode saved with the tab.
 - Codex CLI versions that support inline mode use it in new and restarted workspace tabs. The terminal's right-edge
   scrollbar appears when the conversation has scrollback.
 - The Git panel, the debug browser pane, renaming, pop-out windows and unloading work as for any tab.
