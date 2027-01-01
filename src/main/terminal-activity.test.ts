@@ -1974,6 +1974,8 @@ test('a Claude permission menu under a wrapped rule still needs approval', async
 test('Antigravity 1.6.x footers, models, usageIndicators, file-edit approvals, and OSC 7501 status work', async t => {
   for (const footer of [
     'accept-edits · Gemini Neon · xhigh',
+    'Gemini Neon · minimal',
+    'Gemini Neon · none',
     'Gemini Neon · xhigh',
     'Gemini Helium · max ▇ 82%(3h)',
     'Gemini Helium · medium resets 3h',

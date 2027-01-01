@@ -181,8 +181,8 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
       return shortcuts.test(footer) || /^(?:auto|accept[- ]edits|plan) · .+/i.test(footer)
         // A narrow pane drops the mode, and a draft drops the shortcuts hint.
         // Antigravity supports Gemini, Claude, and Orchestrator models, effort levels
-        // none/low/medium/high/xhigh/max, and optional trailing usageIndicators (v1.5.28+).
-        || /^(?:(?:gemini|claude) [\w. -]+ · (?:none|low|medium|high|xhigh|max)|orchestrator \([\w. -]+\))(?: (?:[▁-█] )?\d+%(?:\([^)]+\))?| resets \S+)?$/i.test(footer) ? 'idle' : null
+        // including the older minimal effort, and optional trailing usageIndicators (v1.5.28+).
+        || /^(?:(?:gemini|claude) [\w. -]+ · (?:minimal|none|low|medium|high|xhigh|max)|orchestrator \([\w. -]+\))(?: (?:[▁-█] )?\d+%(?:\([^)]+\))?| resets \S+)?$/i.test(footer) ? 'idle' : null
     case 'copilot': {
       // Beside the Git panel Copilot drops `open sidebar`, clips hints (with `…` in 1.0.129+),
       // omits hints in Plan/Autopilot drafts, drops approval at <=42 cols, and cycles ○/◎/◉/● while working.

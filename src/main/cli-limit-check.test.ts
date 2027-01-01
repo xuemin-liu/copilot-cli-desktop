@@ -13,7 +13,7 @@ async function home(t: TestContext, settings?: object): Promise<NodeJS.ProcessEn
   const dir = await mkdtemp(join(tmpdir(), 'limit-check-test-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
   if (settings) await writeFile(join(dir, 'settings.json'), JSON.stringify(settings))
-  return { CLAUDE_CONFIG_DIR: dir }
+  return { CLAUDE_CONFIG_DIR: dir, ANTIGRAVITY_GEMINI_DIR: dir }
 }
 
 test('only a Claude Code version known to answer /usage by itself is asked', () => {
@@ -128,15 +128,16 @@ test('Antigravity skips usage checks for Gemini API key mode and prefers agy log
   assert.deepEqual(calls, ['--help', 'usage --help', 'usage --json', 'login --status'])
 })
 
-test('a check reads help from stderr, keeps errors out of the answer, stops on time and leaves no folder', async () => {
+test('a check reads help from stderr, keeps errors out of the answer, stops on time and leaves no folder', async t => {
+  const env = { ...process.env, ...await home(t) }
   const left = async () => (await readdir(tmpdir())).filter(name => name.startsWith('copilot-desktop-limits-'))
   const before = await left()
   const program = (code: string) => ({ command: process.execPath, prefixArgs: ['-e', code, '--'], pathAdditions: [], version: '1.6.5' })
   const agy = `const a = process.argv.slice(1).join(' ')
     if (a.endsWith('--help')) console.error(${JSON.stringify(HELP + '  --json  Shorthand')})
     else { console.error('{"command":"noise"}'); console.log(JSON.stringify({ command: { name: 'usage', data: { groups: [{ buckets: [{ id: '3p-5h', remaining_fraction: 0.25 }] }] } } })) }`
-  const snapshot = await checkCliLimits('antigravity', program(agy), process.env, AbortSignal.timeout(30_000))
+  const snapshot = await checkCliLimits('antigravity', program(agy), env, AbortSignal.timeout(30_000))
   assert.deepEqual(snapshot.windows.map(w => [w.id, w.remainingPercent]), [['3p-5h', 25]])
-  await assert.rejects(checkCliLimits('antigravity', program('setInterval(() => {}, 1000)'), process.env, AbortSignal.timeout(500)), /too long/)
+  await assert.rejects(checkCliLimits('antigravity', program('setInterval(() => {}, 1000)'), env, AbortSignal.timeout(500)), /too long/)
   assert.deepEqual((await left()).filter(name => !before.includes(name)), [])
 })
