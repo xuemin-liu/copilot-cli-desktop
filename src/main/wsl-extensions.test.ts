@@ -26,8 +26,8 @@ async function fixture(t: TestContext) {
     'test -z "$GH_TOKEN" || exit 90',
     'case "$1" in',
     '  --version) echo 1.2.3 ;;',
-    '  --help) echo "copilot plugins" ;;',
-    '  plugins) test "$PWD" = "$HOME" || exit 91',
+    '  --help) printf "  plugin       Manage plugins\\n  --plugin-dir <directory>\\n" ;;',
+    '  plugin) test "$PWD" = "$HOME" || exit 91',
     '    if test "$2" = list; then echo "[]"; exit; fi',
     '    if test "$3" = broken; then echo "install failed" >&2; exit 1; fi',
     '    if test "$3" = unlisted; then echo "Warning: no plugin named unlisted" >&2; exit; fi',
@@ -142,7 +142,7 @@ test('Linux plugin commands use only the selected workspace, scrub credentials a
   assert.equal(await a.plugin({ action: 'disable', value: 'unlisted' }), 'Warning: no plugin named unlisted')
   assert.equal(await a.plugin({ action: 'install', value: 'owner/repo' }), '')
   for (const action of ['enable', 'disable', 'remove'] as const) await a.plugin({ action, value: 'demo' })
-  assert.equal(await readFile(a.base + '.log', 'utf8'), 'plugins install owner/repo\nplugins enable demo\nplugins disable demo\nplugins remove demo\n')
+  assert.equal(await readFile(a.base + '.log', 'utf8'), 'plugin install owner/repo\nplugin enable demo\nplugin disable demo\nplugin uninstall demo\n')
   assert.deepEqual(await readdir(b.home), ['copilot'])
   await mkdir(a.base)
   await symlink(b.home, join(a.base, 'plugins'))

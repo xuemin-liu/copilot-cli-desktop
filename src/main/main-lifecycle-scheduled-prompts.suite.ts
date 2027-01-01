@@ -57,7 +57,7 @@ test('keep-going controls and handlers use the same session eligibility while sc
 
   h.enableTasks(tab, false)
   const blocked = await availability()
-  assert.match(blocked.start!, /CLI version is unknown.*1\.0\.105/)
+  assert.match(blocked.start!, /CLI version is unknown.*1\.0\.129/)
   assert.equal(blocked.schedule, blocked.start)
   await assert.rejects(async () => h.request('desktop:keep-going-set', tab, true), { message: blocked.start! })
   await assert.rejects(async () => h.request('desktop:schedule-create', tab, schedule), { message: blocked.schedule! })

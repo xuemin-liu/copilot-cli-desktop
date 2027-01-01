@@ -30,6 +30,11 @@ export function buildCopilotCommandArgs(
   return [...resolution.prefixArgs, ...args]
 }
 
+/** Read-only commands that stay on the cancellable background probe path. */
+export function isCopilotReadCommand(args: readonly string[]): boolean {
+  return args[0] === '--help' || ((args[0] === 'plugin' || args[0] === 'plugins') && args[1] === 'list')
+}
+
 export async function runCopilotCommand(
   resolution: CopilotResolution,
   args: readonly string[],
@@ -43,8 +48,7 @@ export async function runCopilotCommand(
   if (resolution.version === null) throw new Error('Copilot CLI is not installed')
   const env = withCopilotPathAdditions(options.env ?? process.env, resolution.pathAdditions)
   // Updates and plugin mutations must not be queued or aborted with background reads on quit.
-  const read = args[0] === '--help' || (args[0] === 'plugins' && args[1] === 'list')
-  const execute = read ? runProbe : execFileAsync
+  const execute = isCopilotReadCommand(args) ? runProbe : execFileAsync
   const result = await execute(
     resolution.command,
     buildCopilotCommandArgs(resolution, args),
@@ -93,7 +97,7 @@ export function parseCopilotCapabilities(helpText: string): CopilotCapabilities 
     toolAllowlist: hasOption('--available-tools'),
     launchProfiles: hasOption('--model') && hasOption('--mode') && copilotEffortOption(supportedOptions) !== undefined,
     remoteSessions: hasOption('--remote') && hasOption('--connect'),
-    plugins: /\bcopilot plugins?\b|--plugin-dir|\/plugins/.test(helpText),
+    plugins: /^\s+plugin\s+Manage plugins\b/m.test(helpText) || /--plugin-dir|\/plugins/.test(helpText),
     acp: hasOption('--acp'),
     changeDirectory: /^\s*-C <directory>/m.test(helpText),
     supportedOptions,

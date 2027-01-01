@@ -40,7 +40,7 @@ for (const linuxHost of [false, true]) test('direct WSL meeting invitation from 
   const spawn = h.spawns.at(-1)!
   const { WslPromptRelay } = await import('./wsl-desktop-send.js')
   const control = h.simulateLinuxPrompt(tab, async () => ({
-    idle: true, offset: 512, userMessages: 1, identity: 'a'.repeat(64), version: '1.0.105', mode: 'manual',
+    idle: true, offset: 512, userMessages: 1, identity: 'a'.repeat(64), version: '1.0.129', mode: 'manual',
     end: null, tool: false, done: false, takeover: false, recorded: false,
   }), false, WslPromptRelay)
   const state = () => h.request('desktop:get-state')
@@ -120,7 +120,7 @@ test('direct WSL meeting invitation survives navigation in the shell approval me
   let submitted = false
   h.simulateLinuxPrompt(tab, async () => ({
     idle: !submitted, offset: submitted ? 500 : 100, userMessages: submitted ? 2 : 1, identity: 'a'.repeat(64),
-    version: '1.0.105', mode: 'manual', tool: submitted, done: false, recorded: submitted, end: null, takeover: false,
+    version: '1.0.129', mode: 'manual', tool: submitted, done: false, recorded: submitted, end: null, takeover: false,
   }), true)
   const frame = (text = '') => spawn.emitData('\x1b[?2004h\x1b[2J\x1b[H────────\r\n❯ ' + text + '\r\n────────\r\nInteractive · Manual Approval · / commands')
   const current = async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === tab)!
@@ -157,7 +157,7 @@ for (const reason of ['read-only', 'delivery', 'review', 'switch', 'focus before
   const endpoint = h.connectWslMeeting(tab, policy)
   const spawn = h.spawns.at(-1)!
   h.simulateLinuxPrompt(tab, async () => ({
-    idle: true, offset: 20, userMessages: 1, identity: 'b'.repeat(64), version: '1.0.105', mode: 'manual',
+    idle: true, offset: 20, userMessages: 1, identity: 'b'.repeat(64), version: '1.0.129', mode: 'manual',
     end: null, tool: false, done: false, takeover: false, recorded: false,
   }))
   h.desktopSendTick()
@@ -202,7 +202,7 @@ for (const reason of ['takeover', 'unanswered', 'switch before Enter'] as const)
     if (switchAtProbe) h.updateSessionId(tab, SOURCE)
     return {
       idle: true, offset: after ? 500 : 100, userMessages: after ? 2 : 1, identity: 'a'.repeat(64),
-      version: '1.0.105', mode: 'manual', tool: false, done: false, recorded: after,
+      version: '1.0.129', mode: 'manual', tool: false, done: false, recorded: after,
       end: after && reason === 'unanswered' ? 'final' : null, takeover: after && reason === 'takeover',
     }
   })

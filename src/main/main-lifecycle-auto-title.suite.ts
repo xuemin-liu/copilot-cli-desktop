@@ -298,7 +298,7 @@ for (const cli of ['copilot', 'claude', 'codex', 'antigravity'] as const) {
       const request = raw as import('./wsl-protocol.js').WslRequest
       if (request.op === 'launch') {
         const args = cli === 'copilot' ? ['--session-id=' + SOURCE] : cli === 'claude' ? ['--session-id', SOURCE] : []
-        return { program: '/bin/' + cli, args, sessionId: args.length ? SOURCE : null, version: '1.0.105', warning: null }
+        return { program: '/bin/' + cli, args, sessionId: args.length ? SOURCE : null, version: '1.0.129', warning: null }
       }
       if (request.op === 'session-model') requests.push(request)
       if (request.op === 'session-name') return { value: null, stamp: 10, ageMs: 10, idle: null }

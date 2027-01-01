@@ -36,16 +36,16 @@ export function buildResourceMutationArgs(
   name: string,
 ): string[] {
   const normalizedName = normalizedValue(name, 'Resource name', 300)
-  const kindFlag = kind === 'plugin' ? [] : [`--${kind}`]
-  return ['plugins', action, normalizedName, ...kindFlag]
+  const verb = kind === 'plugin' && action === 'remove' ? 'uninstall' : action
+  return [kind, verb, normalizedName]
 }
 
 export function buildPluginInstallArgs(source: string): string[] {
-  return ['plugins', 'install', normalizedValue(source, 'Plugin source')]
+  return ['plugin', 'install', normalizedValue(source, 'Plugin source')]
 }
 
 export function buildSkillInstallArgs(source: string, project: boolean): string[] {
-  return ['plugins', 'install', '--skill', ...(project ? ['--project'] : []), normalizedValue(source, 'Skill source')]
+  return ['skill', 'add', ...(project ? ['--project'] : []), normalizedValue(source, 'Skill source')]
 }
 
 export function buildRemoteMcpAddArgs(name: string, url: string, transport: 'http' | 'sse'): string[] {

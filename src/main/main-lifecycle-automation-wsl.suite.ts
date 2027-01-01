@@ -271,7 +271,7 @@ test('a WSL schedule session action activates the matching tab and never uses ho
   const {project,answers,start}=await linuxReviews(h,directory,'read-only')
   answers['code-pin']=()=>({identity:'a'.repeat(64),head:start})
   const other=await h.createWslCopilot(project.id)
-  answers.launch=()=>({program:'/usr/bin/copilot',args:['--linux'],version:'1.0.105',warning:null,sessionId:SOURCE})
+  answers.launch=()=>({program:'/usr/bin/copilot',args:['--linux'],version:'1.0.129',warning:null,sessionId:SOURCE})
   await h.scheduleBeforeRestore(project.id,'copilot')
   const state=await h.request('desktop:activate-tab',other)
   const tab=state.tabs.find(t=>t.workspaceProfileId===project.id && t.id!==other)!
@@ -294,7 +294,7 @@ test('a WSL schedule session action activates the matching tab and never uses ho
 test('a WSL schedule keeps its launch receipt when saving the task fails',async()=>fixture(async(h,directory)=>{
   const {project,answers,start}=await linuxReviews(h,directory)
   answers['code-pin']=()=>({identity:'a'.repeat(64),head:start})
-  answers.launch=()=>({program:'/usr/bin/copilot',args:['--linux'],version:'1.0.105',warning:null,sessionId:SOURCE})
+  answers.launch=()=>({program:'/usr/bin/copilot',args:['--linux'],version:'1.0.129',warning:null,sessionId:SOURCE})
   h.failNextTaskSave()
   const result=await h.runOnceSchedule(project.id)
   assert.equal(h.spawns.length,1)
@@ -363,7 +363,7 @@ test('a WSL schedule holds the active tool paths while preparing its session', a
   answers.launch = async () => {
     const saved = await h.request('desktop:wsl-save-tool-paths', project.wsl!, paths)
     assert.deepEqual(saved, { active: [], saved: paths })
-    return { program: '/usr/bin/copilot', args: ['--linux'], version: '1.0.105', warning: null, sessionId: SOURCE }
+    return { program: '/usr/bin/copilot', args: ['--linux'], version: '1.0.129', warning: null, sessionId: SOURCE }
   }
   await h.scheduleBeforeRestore(project.id, 'copilot')
   assert.equal(h.spawns.length, 1)
@@ -584,7 +584,7 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
     answers['workflow-checkout'] = () => true
     answers['rule-preflight'] = () => ({repository:'owner/repo',start:head})
     answers['rule-worktree'] = ({root}) => ({repository:'owner/repo',head,branch:String(root).split('/').at(-1),guide})
-    answers.launch = () => ({program:'/usr/bin/copilot',args:['--linux'],version:'1.0.105',warning:null,sessionId:randomSessionId(),
+    answers.launch = () => ({program:'/usr/bin/copilot',args:['--linux'],version:'1.0.129',warning:null,sessionId:randomSessionId(),
       workflows:{tools:'/home/u/.copilot-desktop-workflows/'+'d'.repeat(64),installed:['deliver-pr']}})
   } else {
     const git = await findGitForTests()

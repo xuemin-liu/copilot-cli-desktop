@@ -145,7 +145,7 @@ export async function refreshCopilotResources(environment?: NodeJS.ProcessEnv): 
   const previousOutput = copilotResources.output
   setCopilotResources({ status: 'loading', output: copilotResources.output, message: 'Loading Copilot resources…' })
   try {
-    const result = await runCopilotCommand(resolvedCopilot(), ['plugins', 'list', '--json'], {
+    const result = await runCopilotCommand(resolvedCopilot(), ['plugin', 'list', '--json'], {
       cwd: activeWorkspaceProfile(desktopConfig)?.path ?? undefined,
       env: environment ?? resourceCopilotEnvironment(),
     })

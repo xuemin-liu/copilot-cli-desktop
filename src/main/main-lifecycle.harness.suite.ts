@@ -1344,7 +1344,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             };
           },
           async reviewRules(investigation=false) {
-            if (investigation) state.resolution.version='1.0.105'
+            if (investigation) state.resolution.version='1.0.129'
             app.isReady = () => true; refreshCopilotResolutionIfChanged = async () => {};
             workflows(); deliveryJournal ?? setDeliveryJournal(new WorkflowDeliveries(join(app.getPath('userData'), 'workflow-deliveries.sqlite')));
             getModelCatalog = async () => [{ id: 'model', label: 'Model', efforts: ['high'] }];
@@ -1408,7 +1408,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           endInvestigation: id => endAutomatic(id, true),
           prepareLinuxTab(tabId) {
             const session=managedTabs.get(tabId).session,tab=tabsState.tabs.find(t=>t.id===tabId)
-            tab.cliVersion='1.0.105'
+            tab.cliVersion='1.0.129'
             wslLaunchIds.set(session,randomUUID())
             return {session,tab}
           },
@@ -1840,7 +1840,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           setUnresolvedCopilot() { state.resolution = { ...state.resolution, version: null }; },
           enableTasks: (tabId,supported=true) => {
             app.isReady = () => true;
-            tabsState.tabs.find(t => t.id === tabId).cliVersion = typeof supported === 'string' ? supported : supported ? '1.0.105' : null;
+            tabsState.tabs.find(t => t.id === tabId).cliVersion = typeof supported === 'string' ? supported : supported ? '1.0.129' : null;
             workflows();deliveryJournal ?? setDeliveryJournal(new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite')));
           },
           workflowNotice: operationNotice,
@@ -1944,12 +1944,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             meetingGitRunner = async () => redirected;
           },
           launchInvestigation: (projectId,head,authorized) => {
-            app.isReady=()=>true;state.resolution.version='1.0.105';refreshCopilotResolutionIfChanged=async()=>{};workflows();deliveryJournal ?? setDeliveryJournal(new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite')));
+            app.isReady=()=>true;state.resolution.version='1.0.129';refreshCopilotResolutionIfChanged=async()=>{};workflows();deliveryJournal ?? setDeliveryJournal(new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite')));
             const rule={id:randomUUID(),revision:randomUUID(),projectId,repository:'owner/repo',scopeKey:automationScope(projectId)};
             return launchAutomationTask(rule,{key:'github/owner/repo/issue/1',version:'a'.repeat(64),actorId:7,at:Date.now(),title:'Investigate issue',body:'Investigate token=fixture-secret',head,branch:'main'},authorized);
           },
           launchRuleEvent: (rule,eventKey,version,title,head,authorized) => {
-            app.isReady=()=>true;state.resolution.version='1.0.105';refreshCopilotResolutionIfChanged=async()=>{};workflows();deliveryJournal ?? setDeliveryJournal(new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite')));
+            app.isReady=()=>true;state.resolution.version='1.0.129';refreshCopilotResolutionIfChanged=async()=>{};workflows();deliveryJournal ?? setDeliveryJournal(new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite')));
             return launchAutomationTask({...rule,scopeKey:rule.scopeKey??automationScope(rule.projectId)},{key:eventKey,version,actorId:7,at:Date.now(),title,body:'Investigate concurrent run',head,branch:'main'},authorized);
           },
           interruptAutomaticTurn: (tabId) => {
@@ -1961,7 +1961,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           setProjectOriginOverride: (origin) => setTestProjectOrigin(origin),
           startPrReviewForTest: (url, profileId) => {
             app.isReady = () => true;
-            state.resolution.version = '1.0.105';
+            state.resolution.version = '1.0.129';
             refreshCopilotResolutionIfChanged = async () => {};
             workflows();
             deliveryJournal ?? setDeliveryJournal(new WorkflowDeliveries(join(app.getPath('userData'), 'workflow-deliveries.sqlite')));
@@ -2044,7 +2044,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               composer: { get: () => control.screen === 'draft' ? { state: 'text', cursorAtEnd: true,
                 text: displayed()?.replace(/\\s+/g, '') ?? '' } : null }
             });
-            setTabsState({ ...tabsState, tabs: tabsState.tabs.map(t => t.id === tabId ? { ...t, cliVersion: toolsOnlyVersion ?? '1.0.105', wslSkills: ['review-pr'] } : t) });
+            setTabsState({ ...tabsState, tabs: tabsState.tabs.map(t => t.id === tabId ? { ...t, cliVersion: toolsOnlyVersion ?? '1.0.129', wslSkills: ['review-pr'] } : t) });
             syncTabState();
             sessionLastOutputAt.delete(tabId);
             return control;

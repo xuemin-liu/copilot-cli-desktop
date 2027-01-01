@@ -32,6 +32,8 @@ import {
   waitFor,
 } from './main-lifecycle.helpers.suite.js'
 
+const NON_WORKFLOW_VERSION = '1.0.128'
+
 test('Git task delivery refuses a session that is no longer current', async()=>fixture(async(harness,directory)=>{
   const {profile}=configure(harness,directory);harness.createTestWindow();
   const first=(await harness.createMain()).activeTabId!;
@@ -525,7 +527,7 @@ for (const where of ['host', 'wsl'] as const) {
           assert.deepEqual(request, { op: 'git-question-readiness' })
           calls++
           return calls === 1 ? null : { ...linux, idle: calls > 2 }
-        }, true, relay, '1.0.129')
+        }, true, relay, NON_WORKFLOW_VERSION)
         const transcript = cause === 'slash completion' ? '' : oldProgress
         const slash = cause !== 'transcript'
         if (slash) await slashTurn(h, id, spawn)
@@ -746,9 +748,9 @@ for (const where of ['host', 'wsl'] as const) {
         checks++
         assert.equal(options.fresh, true)
         assert.equal(options.manualDigest, digest)
-        return { identity: '1'.repeat(64), offset: 12, userMessages: 1, version: '1.0.129', mode: null,
+        return { identity: '1'.repeat(64), offset: 12, userMessages: 1, version: NON_WORKFLOW_VERSION, mode: null,
           idle, end: null, tool: false, done: false, takeover: false, recorded: false, ...(match && { manualMatch: true as const }) }
-      }, true, (await import('./wsl-desktop-send.js')).WslPromptRelay, '1.0.129')
+      }, true, (await import('./wsl-desktop-send.js')).WslPromptRelay, NON_WORKFLOW_VERSION)
       const outcome = question({ ...line, question: 'Why does it say Do you want to proceed?' })
       await typed()
       digest = createHash('sha256').update(spawn.written[0]!.slice(6, -6).trim()).digest('hex')

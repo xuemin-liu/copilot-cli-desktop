@@ -33,7 +33,7 @@ test('a WSL task opens an existing tab and offers Linux recovery after close',as
   const store=new WorkflowStore(join(dir,'tasks.sqlite'))
   t.after(async()=>{store.close();await rm(dir,{recursive:true,force:true})})
   const task=store.submitted(randomUUID(),'project','Linux schedule',{origin:'automation',repositoryPath:'wsl:project'})
-  const tab={id:'open-tab',lastSessionId:task.sessionId,workspaceProfileId:task.projectId,wslDistro:'Ubuntu',cliVersion:'1.0.105'} as import('./types.js').DesktopSessionTab
+  const tab={id:'open-tab',lastSessionId:task.sessionId,workspaceProfileId:task.projectId,wslDistro:'Ubuntu',cliVersion:'1.0.129'} as import('./types.js').DesktopSessionTab
   const open=renderToStaticMarkup(<WorkflowTasks tasks={store.list()} tabs={[tab]} />)
   assert.match(open,/Open session/)
   assert.match(open,/permission before pushing or posting replies/)
@@ -113,11 +113,11 @@ test('Tasks distinguish manual controls, excluded sessions and observed reportin
     const task=store.manual('existing-session','project','Existing work',false)
     const active = renderToStaticMarkup(<WorkflowTasks tasks={store.list()} tabs={[tab]} />)
     assert.match(active, /<summary>Tasks · 1<\/summary>/)
-    for (const cliVersion of ['1.0.82', '1.0.129', '2.0.1-beta']) {
+    for (const cliVersion of ['1.0.82', '1.0.128', '1.0.129', '2.0.1-beta']) {
       const markup = renderToStaticMarkup(<WorkflowTasks tasks={store.list()} tabs={[{...tab, cliVersion}]} />)
       assert.doesNotMatch(markup, /Resume with task support|reports off|Structured reports|Check tracking/)
     }
-    const linux={...tab,wslDistro:'Ubuntu',cliVersion:'1.0.105'}
+    const linux={...tab,wslDistro:'Ubuntu',cliVersion:'1.0.129'}
     assert.match(renderToStaticMarkup(<WorkflowTasks tasks={[]} tabs={[linux]} />),/Track this conversation/)
     assert.match(renderToStaticMarkup(<WorkflowTasks tasks={store.list()} tabs={[linux]} />),/Structured reports are unavailable/)
     for (const excluded of [{tempReviewer:{} as never}, {wslDistro:'Ubuntu'}]) {

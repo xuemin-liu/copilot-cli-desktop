@@ -27,7 +27,7 @@ if (!process.versions.electron) {
     const workspace = join(directory, 'workspace'); await mkdir(workspace)
     await writeFile(join(workspace, 'a.txt'), 'version notice fixture\n')
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
-    const { WORKFLOW_CLI_VERSION } = await import('../dist/src/main/workflow-capabilities.js')
+    const { WORKFLOW_CLI_VERSION, isWorkflowCliVersion } = await import('../dist/src/main/workflow-capabilities.js')
     const profile = createWorkspaceProfile(workspace)
     profile.tabs = [{ title: profile.name, lastSessionId: null }]
     await writeDesktopConfig(join(directory, 'userdata', 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id,
@@ -52,7 +52,7 @@ if (!process.versions.electron) {
     assert.match(await ui('document.querySelector(".workflow-tasks summary").textContent'), /^Tasks · \d+$/)
     const note = await ui('document.querySelector(".workflow-automations [role=note]")?.textContent ?? null')
     await writeFile(join(out, 'panel.png'), (await win.webContents.capturePage()).toPNG())
-    if (installed === WORKFLOW_CLI_VERSION) {
+    if (isWorkflowCliVersion(installed)) {
       assert.equal(note, null)
     } else {
       assert.ok(note?.includes('require CLI ' + WORKFLOW_CLI_VERSION))

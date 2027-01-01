@@ -252,7 +252,7 @@ export async function linuxReviews(h: Harness, directory: string, preset: 'defau
     'rule-worktree': ({ root }) => ({ repository: 'owner/repo', head: start, branch: nameOf(root), guide }),
     launch: ({ session }) => {
       const { cli } = session as { cli: string }
-      return { program: '/usr/bin/' + cli, args: ['--linux'], version: '1.0.105', warning: null, sessionId: null,
+      return { program: '/usr/bin/' + cli, args: ['--linux'], version: '1.0.129', warning: null, sessionId: null,
         workflows: { tools: '/home/u/.copilot-desktop-workflows/' + 'd'.repeat(64), installed: ['review-pr'] } }
     },
   }

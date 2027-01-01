@@ -59,6 +59,9 @@ try {
   const evidence = desktopSend.split(/\r?\n/).find(line => line.startsWith('Desktop send evidence: '))
   if (!evidence) throw new Error('The desktop send check did not report version evidence.')
   result.desktopSendEvidence = JSON.parse(evidence.slice('Desktop send evidence: '.length))
+  if (result.desktopSendEvidence.recordedVersion !== resolution.version || result.desktopSendEvidence.versionMatchesLaunchProbe !== true) {
+    throw new Error(`The live desktop send check ran Copilot CLI ${String(result.desktopSendEvidence.recordedVersion)}, not ${String(resolution.version)}. Run against a CLI that executes ${String(resolution.version)} with auto-update disabled.`)
+  }
   result.completedAt = new Date().toISOString()
   await save()
   console.log(`Evidence written to ${resolve(directory, 'result.json')}`)
