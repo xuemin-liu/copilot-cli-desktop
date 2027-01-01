@@ -318,6 +318,7 @@ export function syncTabState(): void {
     const unsent = unsentInputs.get(tab.id)
     const view = unsent ? { ...tab, unsentInput: unsent.revision } : { ...tab }
     if (session?.displayReady) view.displayReady = true
+    if (session?.reportedActivity) view.reportedActivity = session.reportedActivity
     if (session?.screenActivity) return { ...view, screenActivity: session.screenActivity }
     return view
   })

@@ -95,6 +95,19 @@ test('guard runs once at dispatch, startup abort detaches and console close pres
   assert.deepEqual(received, ['last', 'first', '37'])
 })
 
+test('the request for a console that passes queries reaches the helper, and its answer reaches the session', async () => {
+  for (const passesQueries of [true, undefined]) {
+    const host = new Host()
+    const started = spawnWindowsPty('shell', [], { cwd: '.', env: {}, cols: 90, rows: 34, passQueries: true }, undefined, () => host,
+      () => ({ release() {}, members: () => [], terminate: () => true }))
+    host.say({ ready: true })
+    assert.deepEqual(host.requests, [{ start: { file: 'shell', args: [], cwd: '.', env: {}, cols: 90, rows: 34, passQueries: true } }])
+    host.say({ pid: 100, ...(passesQueries ? { passesQueries } : {}) })
+    assert.equal((await started).passesQueries, passesQueries)
+    host.emit('exit', 0)
+  }
+})
+
 test('cancelled reviewer startup releases on confirmed Windows close even when early output delays onExit', async () => {
   const { host, started } = launch()
   let released = 0
@@ -372,7 +385,7 @@ test('refused GUI launches and shell loss fail immediately, even alongside a rea
   assert.equal(state.time, 0)
 })
 
-for (const mode of ['normal', 'crash'] as const) test('real Windows Electron PTY ownership: ' + mode,
+for (const mode of ['normal', 'crash', 'reports'] as const) test('real Windows Electron PTY ownership: ' + mode,
   { skip: process.platform !== 'win32', timeout: 180_000 + ELECTRON_INSTALL_WAIT_MS }, async t => {
     const root = await mkdtemp(join(tmpdir(), 'desktop-pty-'))
     const report = join(root, 'report')
@@ -398,6 +411,7 @@ for (const mode of ['normal', 'crash'] as const) test('real Windows Electron PTY
       assert.ok(!alive(helper) && !alive(pid))
     } else {
       assert.equal(await gone, 0)
+      if (mode === 'reports') return
       const { writeFile } = await import('node:fs/promises')
       await writeFile(join(root, 'check'), '')
       for (const name of ['tree', 'console']) {

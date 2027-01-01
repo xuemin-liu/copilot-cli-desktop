@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { OTHER_CLI_CACHE_MS } from './agent-cli-cache.js'
 import {
-  claudeFamilyOverride, claudeProviderInUse, NO_CLAUDE_SELECTION, otherCliReasoningEfforts, resumeOtherCliConfig,
+  claudeFamilyOverride, claudeProviderInUse, claudeSeparatesUltracode, NO_CLAUDE_SELECTION, otherCliReasoningEfforts, resumeOtherCliConfig,
   type ClaudeSessionSelection, type PerCliConfig,
 } from './agent-cli-settings.js'
 import { codexRolloutMeta, isCodexUserThread } from './codex-rollout.js'
@@ -484,10 +484,14 @@ export function claudeSelectionIn(
   const selection: ClaudeSessionSelection = { ...NO_CLAUDE_SELECTION }
   const levels = otherCliReasoningEfforts('claude')
   const known = (level: string): string => levels.includes(level) ? level : 'inherit'
-  // Choosing an effort also decides ultracode, which turns record as `xhigh`.
-  const choose = (level: string): void => {
+  /** Whether the version that recorded the effort has a separate Ultracode switch. */
+  let separate: boolean | null = null
+  // Choosing an effort also decided ultracode until that became a switch of its own.
+  const choose = (level: string, version: unknown): void => {
+    separate = claudeSeparatesUltracode(version)
     selection.effort = level === 'ultracode' ? 'xhigh' : known(level)
-    selection.ultracode = level === 'ultracode' ? 'on' : 'off'
+    if (level === 'ultracode') selection.ultracode = 'on'
+    else if (!separate) selection.ultracode = 'off'
   }
   let typedModel = ''
   /** Whether the session's model is known: it was chosen, or an ordinary turn used it. */
@@ -533,7 +537,10 @@ export function claudeSelectionIn(
           modelKnown = true
         }
       }
-      if (typeof record.effort === 'string' && !ultrathink && !record.attributionSkill) selection.effort = known(record.effort)
+      if (typeof record.effort === 'string' && !ultrathink && !record.attributionSkill) {
+        selection.effort = known(record.effort)
+        separate = typeof record.version === 'string' ? claudeSeparatesUltracode(record.version) : null
+      }
       continue
     }
     if (startsClaudeTurn(record)) { started = true; ultrathink = false; skillModel = undefined }
@@ -545,7 +552,7 @@ export function claudeSelectionIn(
     const effort = /^(?:Set effort level to|Effort level set to) ([\w-]+)/.exec(output)?.[1]
     const ultracode = /^Ultracode (on|off)\b(?:.*\bEffort stays (\w+))?/.exec(output)
     const model = /^Set model to (?:`([^`]+)`|(.+?)(?= and saved | for this session | with |$))(.*)/m.exec(output)
-    if (effort) choose(effort)
+    if (effort) choose(effort, record.version)
     else if (ultracode) {
       selection.ultracode = ultracode[1] as 'on' | 'off'
       if (ultracode[2]) selection.effort = known(ultracode[2])
@@ -557,22 +564,25 @@ export function claudeSelectionIn(
       modelKnown = true
       typedModel = ''
       const picked = /\bwith `?([\w-]+)`? effort\b/.exec(model[3]!)?.[1]
-      if (picked) choose(picked)
+      if (picked) choose(picked, record.version)
     }
   }
   // A provider's deployment IDs need not be the model names that a transcript has.
   if (claudeProviderInUse(env)) selection.askedModel = null
-  // Turns record ultracode as `xhigh`, so at that level only something else says which of the two it is.
-  const effortKnown = selection.effort !== null && (selection.effort !== 'xhigh' || selection.ultracode !== null)
+  // There, a turn at another level had it off.
+  if (separate === false && selection.ultracode === null && levels.includes(selection.effort ?? '') && selection.effort !== 'xhigh') selection.ultracode = 'off'
+  // A turn records only its level. Ultracode can be on at `xhigh`, and at any level where it is a switch of its own.
+  const effortKnown = selection.effort !== null && ((selection.effort !== 'xhigh' && separate === false) || selection.ultracode !== null)
   return { selection, settled: started && modelKnown && effortKnown }
 }
 
-/** The settings to resume a stored conversation with: the tab's saved ones, with the model and effort it last used. */
+/** The settings to resume a stored conversation with: the tab's saved ones, with the model and effort it last used. `version`
+ * is the installed Claude Code's. */
 export async function storedOtherCliConfig(
-  cli: OtherCli, config: PerCliConfig | undefined, sessionId: string, env: NodeJS.ProcessEnv = process.env,
+  cli: OtherCli, config: PerCliConfig | undefined, sessionId: string, env: NodeJS.ProcessEnv = process.env, version: string | null = null,
 ): Promise<PerCliConfig> {
   if (cli !== 'claude') return resumeOtherCliConfig(cli, config)
-  return resumeOtherCliConfig(cli, config, await claudeSessionSelection(sessionId, env), env)
+  return resumeOtherCliConfig(cli, config, await claudeSessionSelection(sessionId, env), env, claudeSeparatesUltracode(version))
 }
 
 /**

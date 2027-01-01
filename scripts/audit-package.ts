@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { extractFile, listPackage } from '@electron/asar'
 import { FuseState, FuseV1Options, getCurrentFuseWire } from '@electron/fuses'
+import { bundledConsoleAvailable } from '../src/main/bundled-console.js'
 import { checkMacPty, macBundles } from './mac-pty-audit.js'
 
 function defaultRoots(): string[] {
@@ -58,6 +59,10 @@ if (nativeAddons.length === 0) {
 }
 if (!nativeAddons.some((path) => /node-pty/i.test(path))) {
   throw new Error('The packaged native addons do not include node-pty')
+}
+// Without these two, Claude Code tabs quietly go back to the console built into Windows and report no status.
+if (process.platform === 'win32' && !bundledConsoleAvailable(join(unpackedAsarRoot, 'node_modules', 'node-pty'))) {
+  throw new Error('The packaged node-pty does not include its console for Windows')
 }
 // Desktop control's workers load koffi, whose addon for this platform comes from its @koromix package.
 const koffiAddon = `koffi-${process.platform}-${process.arch}`

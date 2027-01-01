@@ -31,6 +31,7 @@ import { TerminalPullPreview, updatePullList, type PullPreviewView } from './Ter
 import type { TerminalPullPage } from '../../main/terminal-pr-preview-types.js'
 import { TERMINAL_PULL_PREVIEW_MODAL, terminalPullActionSlot } from '../terminal-pr-preview-events.js'
 import { LinkClickGate } from '../terminal-link-click.js'
+import { onTerminalData } from '../terminal-data.js'
 import { ClipboardWriteGate, decodeOsc52ClipboardWrite, stripOsc52Commands } from '../osc52-clipboard.js'
 import {
   ClipboardRedrawRecovery,
@@ -569,11 +570,11 @@ export function TerminalPane({ tabId, conversation, active, focused = active, se
     container.addEventListener('mouseup', handleMouseUp, true)
     container.addEventListener('contextmenu', handleContextMenu, true)
 
-    const sendInput = (data: string): void => {
+    const sendInput = (data: string, cursorReport: boolean): void => {
       if (!data || data === '\u001b[200~\u001b[201~') return
       const confirmVoice = session.current.retryCodexVoice ? voice.input(data) : undefined
       const context = data === '\r' ? requestGitCursorContext(tabId) : undefined
-      void window.copilotDesktop.writeTab(tabId, data, context?.text).then(
+      void window.copilotDesktop.writeTab(tabId, data, context?.text, cursorReport).then(
         result => {
           confirmVoice?.(result.voiceArmed === true)
           context?.complete?.(result.gitCursorContextAttached)
@@ -594,13 +595,13 @@ export function TerminalPane({ tabId, conversation, active, focused = active, se
     }
     container.addEventListener('blur', noteFocus, true)
     container.addEventListener('focus', noteFocus, true)
-    terminal.onData((produced) => {
+    const terminalData = onTerminalData(terminal, (produced, cursorReport) => {
       if (produced === '\u001b[I' || produced === '\u001b[O') {
         const suppress = editTransition || previewFocusTransition.current
         editTransition = false
         if (suppress) return
       }
-      for (const data of linkClick.filter(produced)) sendInput(data)
+      for (const data of linkClick.filter(produced)) sendInput(data, cursorReport)
     })
 
     // Subscribe before fetching the backlog so startup output cannot fall in
@@ -670,6 +671,7 @@ export function TerminalPane({ tabId, conversation, active, focused = active, se
       osc8Disposable.dispose()
       osc8Filter.reset()
       cursorHomeDisposable.dispose()
+      terminalData.dispose()
       eraseLineDisposable.dispose()
       copyStatusElement.remove()
       scrollAnchor.dispose()

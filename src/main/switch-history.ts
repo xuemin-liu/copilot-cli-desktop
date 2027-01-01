@@ -4,6 +4,7 @@ import { lstat, readFile, readdir, realpath } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { repoConfigFiles } from './git-discovery.js'
 import { spawn } from 'node:child_process'
+import { runProbe } from './background-exec.js'
 import { createInterface } from 'node:readline'
 import { antigravityConversationInFolder, antigravityDataRoot, claudeConfigRoot } from './agent-cli.js'
 import { isForkSessionId } from './copilot-rpc.js'
@@ -58,7 +59,34 @@ export async function linuxLaunchPid(marker: string): Promise<number> {
   return matches[0]!
 }
 
-export async function checkSourceOwner(source: SwitchSource, program: Pick<SwitchProgram, 'cwd' | 'env'>): Promise<void> {
+type OwnerProgram = Pick<SwitchProgram, 'cwd' | 'env'> & Partial<Pick<SwitchProgram, 'command' | 'prefixArgs'>>
+type RunningClaude = { pid: number; sessionId: string; cwd: string }
+
+function runningClaude(value: unknown): RunningClaude | null {
+  const { pid, sessionId, cwd } = value && typeof value === 'object' ? value as Record<string, unknown> : {}
+  return typeof pid === 'number' && typeof sessionId === 'string' && typeof cwd === 'string' ? { pid, sessionId, cwd } : null
+}
+
+/** What Claude Code keeps about a running session in a file of its own; null when it is not there, or not as it was. */
+async function claudeProcessFile(pid: number, env: NodeJS.ProcessEnv): Promise<RunningClaude | null> {
+  const file = join(claudeConfigRoot(env), 'sessions', String(pid) + '.json')
+  const info = await lstat(file).catch(() => null)
+  if (!info?.isFile() || info.size > 65536) return null
+  return runningClaude(nativeRecord(await readFile(file, 'utf8')))
+}
+
+/** The supported way to ask for the same. It starts the CLI, so it is used only when the file has no answer. */
+async function listedClaude(pid: number, { command, prefixArgs = [], cwd, env }: OwnerProgram): Promise<RunningClaude | null> {
+  if (!command) return null
+  try {
+    const { stdout } = await runProbe(command, [...prefixArgs, 'agents', '--json'], { cwd, env, windowsHide: true, timeout: 15_000, maxBuffer: 1024 * 1024 })
+    const sessions: unknown = JSON.parse(stdout)
+    const found = Array.isArray(sessions) ? sessions.map(runningClaude).filter(session => session?.pid === pid) : []
+    return found.length === 1 ? found[0]! : null
+  } catch { return null }
+}
+
+export async function checkSourceOwner(source: SwitchSource, program: OwnerProgram): Promise<void> {
   const { cli, id, pid } = source
   if (!isForkSessionId(id)) throw new Error(unavailable)
   if (pid === null) return
@@ -68,12 +96,8 @@ export async function checkSourceOwner(source: SwitchSource, program: Pick<Switc
     const state = await new SessionBindingReader(copilotSessionRoot(env), pid).read(id, undefined, true)
     if (state.kind === 'bound' && state.sessionId === id && state.deliveryReady) return
   } else if (cli === 'claude') {
-    const file = join(claudeConfigRoot(env), 'sessions', String(pid) + '.json')
-    const info = await lstat(file).catch(() => null)
-    if (info?.isFile() && info.size <= 65536) {
-      const record = nativeRecord(await readFile(file, 'utf8'))
-      if (record.pid === pid && record.sessionId === id && await matchesWorkspace(record.cwd, cwd)) return
-    }
+    const running = await claudeProcessFile(pid, env) ?? await listedClaude(pid, program)
+    if (running?.pid === pid && running.sessionId === id && await matchesWorkspace(running.cwd, cwd)) return
   } else if (await ownsDiscoveredCloseSummary(cli, id, pid, env)) return
   throw new Error(unavailable)
 }

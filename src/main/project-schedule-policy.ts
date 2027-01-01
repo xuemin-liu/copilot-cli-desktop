@@ -19,7 +19,10 @@ export function scheduledProfile(profile: WorkspaceProfile, cli: SessionCli): Wo
   if (cli === 'codex') {
     config.approval = 'on-request'
     if (config.sandbox === 'danger-full-access') config.sandbox = 'workspace-write'
-  } else if (config.approval !== 'plan') delete config.approval
+  } else if (config.approval !== 'plan' && !(cli === 'claude' && (config.approval === 'manual' || config.approval === 'dontAsk'))) {
+    // Claude Code's own default can be Auto, so these two stay: without them it would allow more than the person chose.
+    delete config.approval
+  }
   return { ...profile, otherCli: { [cli]: config } }
 }
 

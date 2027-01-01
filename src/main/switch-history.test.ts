@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { MAX_TRANSFER_CHARS, validateTransfer } from './session-transfer-format.js'
-import { switchContext, switchHistory } from './switch-history.js'
+import { checkSourceOwner, switchContext, switchHistory } from './switch-history.js'
 import { createContinuation, verifyContinuation } from './switch-destination.js'
 
 test('an unsuccessful Antigravity result still reserves the published conversation ID', async () => {
@@ -69,6 +69,29 @@ test('Copilot honors the current workspace and refuses a second independent conv
   await assert.rejects(read(), /verify/)
   await write(start(id), ...messages, start(randomUUID()), ...messages)
   await assert.rejects(read(), /verify/)
+})
+
+test('a running Claude Code session is confirmed by its own file, or else by the list that the CLI prints', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'switch-owner-'))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  const id = randomUUID(), pid = process.pid
+  const source = { cli: 'claude', id, pid } as const
+  const listed = (sessions: unknown) => ({ command: process.execPath,
+    prefixArgs: ['-e', `console.log(process.argv.slice(1).join(' ') === 'agents --json' ? ${JSON.stringify(JSON.stringify(sessions))} : '')`, '--'],
+    env: { ...process.env, CLAUDE_CONFIG_DIR: cwd }, cwd })
+  const own = { pid, sessionId: id, cwd, kind: 'interactive' }
+  await checkSourceOwner(source, listed([{ ...own, pid: pid + 1 }, own]))
+  for (const sessions of [[], null, [own, own], [{ ...own, sessionId: randomUUID() }], [{ ...own, cwd: tmpdir() }], [{ ...own, pid: String(pid) }]]) {
+    await assert.rejects(checkSourceOwner(source, listed(sessions)), /verify/, JSON.stringify(sessions))
+  }
+  // Without the command there is nobody to ask.
+  await assert.rejects(checkSourceOwner(source, { cwd, env: { CLAUDE_CONFIG_DIR: cwd } }), /verify/)
+  await mkdir(join(cwd, 'sessions'))
+  const file = join(cwd, 'sessions', pid + '.json')
+  await writeFile(file, JSON.stringify(own))
+  await checkSourceOwner(source, { cwd, env: { CLAUDE_CONFIG_DIR: cwd } })
+  await writeFile(file, JSON.stringify({ ...own, sessionId: randomUUID() }))
+  await assert.rejects(checkSourceOwner(source, listed([own])), /verify/, 'a file that names another session is an answer')
 })
 
 test('Claude continuation follows the active lineage and refuses missing parents or a different saved receipt', async t => {

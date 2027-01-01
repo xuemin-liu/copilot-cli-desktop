@@ -2,9 +2,10 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { antigravityListsSubcommand, claudeProviderInUse } from './agent-cli-settings.js'
+import { antigravityListsSubcommand, claudeProviderInUse, claudeVersionAtLeast } from './agent-cli-settings.js'
 import { antigravityDataRoot, claudeConfigRoot, type AgentCliResolution } from './agent-cli.js'
-import { parseAntigravityUsage, parseClaudeUsageText } from './cli-quota-parse.js'
+import { readJsonLines } from './cli-model-catalog.js'
+import { parseAntigravityUsage, parseClaudeUsage, parseClaudeUsageText } from './cli-quota-parse.js'
 import { emptyCliQuotaSnapshot, type CliQuotaSnapshot } from './cli-quota-types.js'
 import { withNativeCliUpdatePreference } from './cli-update-preferences.js'
 import { startPipedProcess, type PipedCommand } from './piped-process.js'
@@ -19,24 +20,20 @@ import { withCopilotPathAdditions } from './resolve-copilot.js'
 export type CheckedCli = 'claude' | 'antigravity'
 /** `stderr`: with what it writes there, where Antigravity puts its help and its errors. */
 export type RunCheck = (args: readonly string[], stderr?: boolean) => Promise<string>
+/** Claude Code's own record of the limits, or null when it does not offer one. */
+export type AskClaudeUsage = () => Promise<Record<string, unknown> | null>
 type Program = Pick<AgentCliResolution, 'command' | 'prefixArgs' | 'pathAdditions' | 'version'>
 
 const MAX_OUTPUT = 1024 * 1024
 /** Claude Code may be saving a renewed sign-in when it has answered. */
 const EXIT_GRACE_MS = 5_000
+/** Leaves time for the `/usage` command when the control requests get no answer. */
+const CONTROL_MS = 20_000
 
 /** The oldest version seen answering `/usage` by itself in print mode. */
 const CLAUDE_USAGE_VERSION = [2, 1, 356] as const
 
-export function claudeAnswersUsage(version: string | null): boolean {
-  const found = /^\D{0,20}(\d+)\.(\d+)\.(\d+)(?![\d.-])/.exec(version ?? '')
-  if (!found) return false
-  for (const [i, wanted] of CLAUDE_USAGE_VERSION.entries()) {
-    const part = Number(found[i + 1])
-    if (part !== wanted) return part > wanted
-  }
-  return true
-}
+export const claudeAnswersUsage = (version: string | null): boolean => claudeVersionAtLeast(version, CLAUDE_USAGE_VERSION)
 
 /**
  * - `--setting-sources ""`: a `usage` command of the person's own would replace the built-in one and go to the model.
@@ -44,6 +41,29 @@ export function claudeAnswersUsage(version: string | null): boolean {
  */
 export const CLAUDE_USAGE_ARGS: readonly string[] = ['-p', '/usage', '--output-format', 'json', '--no-session-persistence',
   '--strict-mcp-config', '--setting-sources', '', '--settings', '{"disableAllHooks":true}', '--model', 'desktop-limit-check']
+
+/** The same isolation, for its control requests. They are answered without a prompt. */
+export const CLAUDE_CONTROL_ARGS: readonly string[] = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
+  ...CLAUDE_USAGE_ARGS.slice(CLAUDE_USAGE_ARGS.indexOf('--no-session-persistence'))]
+/** What a Claude Code names among its capabilities when it answers `get_usage` without a session. The request is not documented. */
+const CLAUDE_USAGE_CAPABILITY = 'get_usage_detached_v1'
+
+const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' ? value as Record<string, unknown> : {}
+
+/** Asks only for what the CLI says it has, and sends nothing that could be taken as a prompt. */
+export async function exchangeClaudeUsage(send: (message: object) => void, receive: () => Promise<Record<string, unknown>>): Promise<Record<string, unknown> | null> {
+  const ask = async (subtype: string): Promise<Record<string, unknown> | null> => {
+    send({ type: 'control_request', request_id: subtype, request: { subtype } })
+    for (;;) {
+      const message = await receive()
+      const response = object(message.response)
+      if (message.type !== 'control_response' || response.request_id !== subtype) continue
+      return response.subtype === 'success' ? object(response.response) : null
+    }
+  }
+  const { capabilities } = await ask('initialize') ?? {}
+  return Array.isArray(capabilities) && capabilities.includes(CLAUDE_USAGE_CAPABILITY) ? ask('get_usage') : null
+}
 
 export function antigravityListsUsage(help: string): boolean {
   return antigravityListsSubcommand(help, 'usage')
@@ -84,8 +104,12 @@ const unavailable = (cli: CheckedCli, staleReason: 'unsupported' | 'signed-out',
   ...emptyCliQuotaSnapshot(cli, true), source: 'check', updatedAt: nowIso, staleReason,
 })
 
-async function readClaude(version: string | null, env: NodeJS.ProcessEnv, run: RunCheck, now: () => string): Promise<CliQuotaSnapshot> {
+async function readClaude(version: string | null, env: NodeJS.ProcessEnv, run: RunCheck, now: () => string, askUsage?: AskClaudeUsage): Promise<CliQuotaSnapshot> {
   if (!claudeAnswersUsage(version) || await claudeUsesOtherAccount(env)) return unavailable('claude', 'unsupported', now())
+  // Anything unexpected here leaves it to the text below.
+  const reported = await askUsage?.().catch(() => null)
+  const structured = reported ? parseClaudeUsage(reported, now()) : null
+  if (structured) return structured
   const answer = jsonLine(await run(CLAUDE_USAGE_ARGS))
   if (!answer) throw new Error('Claude Code did not report its limits')
   if (answer.local_command !== 'usage' || typeof answer.result !== 'string') return unavailable('claude', 'unsupported', now())
@@ -123,8 +147,8 @@ async function readAntigravity(env: NodeJS.ProcessEnv, run: RunCheck, now: () =>
 
 /** Throws when the CLI gave no answer. A snapshot without windows means that it answered and has no limits to compare. */
 export function readCliLimits(cli: CheckedCli, version: string | null, env: NodeJS.ProcessEnv, run: RunCheck,
-  now: () => string = () => new Date().toISOString()): Promise<CliQuotaSnapshot> {
-  return cli === 'claude' ? readClaude(version, env, run, now) : readAntigravity(env, run, now)
+  now: () => string = () => new Date().toISOString(), askUsage?: AskClaudeUsage): Promise<CliQuotaSnapshot> {
+  return cli === 'claude' ? readClaude(version, env, run, now, askUsage) : readAntigravity(env, run, now)
 }
 
 /** `signal` bounds the whole check. */
@@ -136,7 +160,8 @@ export async function checkCliLimits(cli: CheckedCli, program: Program, env: Nod
   try {
     return await readCliLimits(cli, program.version, env, (args, stderr) => printed({
       file: program.command, args: [...program.prefixArgs, ...args], cwd, env: quiet, ...(stderr ? { printsOnly: true } : { noInput: true }),
-    }, signal))
+    }, signal), undefined, () => readJsonLines(program, [...CLAUDE_CONTROL_ARGS], cwd, quiet, exchangeClaudeUsage,
+      AbortSignal.any([signal, AbortSignal.timeout(CONTROL_MS)]), EXIT_GRACE_MS))
   } finally {
     await rm(cwd, { recursive: true, force: true }).catch(() => {})
   }

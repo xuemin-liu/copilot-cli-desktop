@@ -605,15 +605,17 @@ test('Antigravity tabs share quota amounts but track their own active models', a
     await svc.start()
     try {
       const now = Date.now()
-      const send = (tabId: string, bucket: string, offset: number) => report({
+      const send = (tabId: string, bucket: string, offset: number, plan?: string) => report({
         tabId, spawnId: tabId, cli: 'antigravity', contextKey: 'ctx', generation: svc.bridge.currentGeneration(),
         observedAt: new Date(now + offset).toISOString(),
-        payload: { model: { quota_bucket: bucket }, quota: {
+        payload: { plan_tier: plan, model: { quota_bucket: bucket }, quota: {
           'gemini-5h': { remaining_fraction: 0.7 }, '3p-5h': { remaining_fraction: 0.3 },
         } },
       })
-      send('a', 'gemini-5h', 0)
+      send('a', 'gemini-5h', 0, 'Pro')
+      assert.equal(svc.snapshot().snapshots.antigravity.planLabel, 'Pro')
       send('b', '3p-5h', 2)
+      assert.equal(svc.snapshot().snapshots.antigravity.planLabel, null)
       assert.deepEqual(svc.snapshot().activeBucketByTab, { a: 'gemini-5h', b: '3p-5h' })
       assert.equal(svc.snapshot().snapshots.antigravity.activeBucketId, undefined)
       send('a', '3p-5h', 1)

@@ -273,7 +273,7 @@ export async function linuxSession(cwd: string, session: WslSession): Promise<Li
     }
     if (!await claudeProjectTrusted([project])) throw new Error('Open Claude Code and review Linux folder trust first.')
   }
-  const resumed = stored && id !== null ? await storedOtherCliConfig(cli, config, id) : null
+  const resumed = stored && id !== null ? await storedOtherCliConfig(cli, config, id, process.env, version) : null
   const wanted = resumed ?? config ?? {}
   const help = cli !== 'claude' || Object.keys(wanted).length > 0 ? await agentCliHelp(resolution) : null
   if (session.automatic && cli === 'antigravity' && !helpListsFlag(help ?? '', '--prompt-interactive'))

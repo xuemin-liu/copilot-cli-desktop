@@ -69,6 +69,7 @@ import type {
   PreparedStatusLineSpawn,
   StatusLineBridgeSkipReason,
 } from './cli-statusline-bridge.js'
+import { withStatusLineArgs } from './cli-statusline-bridge.js'
 import {
   persistProfileTabs,
   refreshMenus,
@@ -345,7 +346,7 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
       const savedConfig = sideCli ? otherCliModelSelection(tab.otherCliConfig) : tab.otherCliConfig
       const help = await otherCliHelp(resolution)
       const configFor = async (id: string | null, resumes: boolean): Promise<PerCliConfig | undefined> => (
-        id !== null && resumes ? withoutUnusableSelection(cli, await storedOtherCliConfig(cli, savedConfig, id), help) : savedConfig
+        id !== null && resumes ? withoutUnusableSelection(cli, await storedOtherCliConfig(cli, savedConfig, id, process.env, sideCli ? null : resolution.version), help) : savedConfig
       )
       const isStored = async (id: string | null): Promise<boolean> => id !== null && (
         cli === 'codex'
@@ -448,7 +449,7 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
           quotaSkipReason = prep.skipReason
           if (prep.prepared) {
             quotaSpawn = prep.prepared
-            configArgs = [...configArgs, ...quotaSpawn.args]
+            configArgs = withStatusLineArgs(configArgs, quotaSpawn)
           }
         }
       }

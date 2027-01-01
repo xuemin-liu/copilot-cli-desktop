@@ -657,7 +657,9 @@ export class CliQuotaService {
     this.contextHashes[event.cli] = event.contextKey
     this.snapshotVersions[event.cli]++
     this.statusLineInstallVersions[event.cli]++
-    this.snapshots[event.cli] = parsed
+    // Claude's status line omits the plan returned by its usage check. Antigravity reports its own plan tier.
+    this.snapshots[event.cli] = event.cli === 'claude' && parsed.planLabel === null && sameContext
+      ? { ...parsed, planLabel: current.planLabel } : parsed
     this.scheduleExpiryTimer()
     this.emitState()
     this.queuePersist()

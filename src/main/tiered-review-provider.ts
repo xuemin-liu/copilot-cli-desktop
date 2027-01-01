@@ -1,4 +1,4 @@
-import { buildOtherCliLaunchArgs } from './agent-cli-settings.js'
+import { buildOtherCliLaunchArgs, helpListsFlag } from './agent-cli-settings.js'
 import { codexReadOnlyReviewArgs } from './codex-review-args.js'
 import { spawn } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -7,7 +7,7 @@ import type { CliModelOption } from './cli-model-catalog.js'
 import { detachedGroup, killProcessTree, startProcessWatchdog } from './process-tree.js'
 import { withCopilotPathAdditions } from './resolve-copilot.js'
 import type { ReviewerEntry } from './reviewer-settings.js'
-import { ReviewSeatError, type ProviderUsage } from './tiered-review.js'
+import { ANSWER_SCHEMAS, ReviewSeatError, type ProviderUsage } from './tiered-review.js'
 import { TIERED_REVIEW_CLIS, invalidTieredModel } from './tiered-review-settings.js'
 
 interface Executable {
@@ -86,7 +86,9 @@ export function readTieredProviderResult(cli: TieredCli, stdout: string): { mess
     const input = metric(counts.input_tokens)
     const totalInput = input === undefined ? undefined : input + (metric(counts.cache_read_input_tokens) ?? 0) + (metric(counts.cache_creation_input_tokens) ?? 0)
     reported = usage(totalInput, counts.output_tokens, value.total_cost_usd)
-    message = value.result
+    // With a schema the checked answer is here, and `result` can be anything that was said around it.
+    const answer = value.structured_output
+    message = answer && typeof answer === 'object' ? JSON.stringify(answer) : value.result
   } else {
     const events = stdout.trim().split(/\r?\n/).map(parsed)
     const completion = events.findLast(event => event.type === 'turn.completed')
@@ -142,7 +144,9 @@ export function tieredProvider(options: {
         throw new ReviewSeatError('unavailable', 'This CLI version does not support the required read-only structured mode')
       }
       const input = `${instruction}\n\nMaterial:\n${JSON.stringify(packet)}`
-      const result = await runProviderCli(executable, launchOptions(cli, entry, help.out), cwd, env, signal, input)
+      const schema = cli === 'claude' && helpListsFlag(help.out, '--json-schema') ? ANSWER_SCHEMAS.get(instruction) : undefined
+      const args = [...launchOptions(cli, entry, help.out), ...(schema ? ['--json-schema', JSON.stringify(schema)] : [])]
+      const result = await runProviderCli(executable, args, cwd, env, signal, input)
       if (result.code !== 0) {
         const unavailable = /(?:not supported|unknown (?:option|feature|model)|unrecognized (?:argument|option)|not (?:logged|signed) in|model.*(?:not found|unavailable|does not exist))/i.test(result.out + result.err)
         throw new ReviewSeatError(unavailable ? 'unavailable' : 'failed',

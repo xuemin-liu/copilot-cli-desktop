@@ -197,10 +197,14 @@ export function registerSessionControlIpc(): void {
     return true
   })
 
-  ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCursorContext?: unknown) => {
+  ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCursorContext?: unknown, cursorReport?: unknown) => {
     assertTrustedIpcSender(event)
     if (typeof tabId !== 'string' || typeof data !== 'string') throw new Error('Invalid pty input')
     if (!ownsSessionTerminal(event, tabId)) return { gitCursorContextAttached: false }
+    // Drop the window's copy before held input can lose the distinction between a cursor report and modified F3.
+    if (cursorReport === true && managedTabs.get(tabId)?.session?.answeredByConsole(data, true)) {
+      return { gitCursorContextAttached: false }
+    }
     if (keepGoingLoops.has(tabId) || desktopSendTurns.has(tabId)) noteDesktopSendInput(tabId, data)
     const held = heldInput.get(tabId)
     if (held) {

@@ -6,9 +6,9 @@ import { hasConsoleClient, startWindowsProcessWatchdog, type ProcessWatchdogLeas
 
 type Exit = { exitCode: number; signal?: number | undefined }
 export type PtyRequest =
-  | { start: { file: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv; cols: number; rows: number } }
+  | { start: { file: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv; cols: number; rows: number; passQueries?: true } }
   | { input: string } | { cols: number; rows: number } | { read: number } | { stop: 'console' | 'tree' }
-export type PtyEvent = { ready: true } | { pid: number; consoleHost?: number | undefined } | { output: string } | { exit: Exit } | { failed: string }
+export type PtyEvent = { ready: true } | { pid: number; consoleHost?: number | undefined; passesQueries?: boolean } | { output: string } | { exit: Exit } | { failed: string }
 
 export interface PtyHost extends NodeJS.EventEmitter {
   readonly pid: number | undefined
@@ -33,7 +33,7 @@ export async function stopWindowsPtys(): Promise<void> {
 }
 
 /** The browser can end the job even while the helper is blocked in CreateProcess. */
-export function spawnWindowsPty(file: string, args: string[], { cwd, env, cols, rows, signal }: SpawnOptions,
+export function spawnWindowsPty(file: string, args: string[], { cwd, env, cols, rows, signal, passQueries }: SpawnOptions,
   initialArgs?: () => string[], create = fork, arm = startWindowsProcessWatchdog): Promise<PtyLike> {
   signal?.throwIfAborted()
   if (quitting) throw new Error('Desktop is shutting down')
@@ -110,11 +110,11 @@ export function spawnWindowsPty(file: string, args: string[], { cwd, env, cols, 
     for (const listener of exits) listener(exited)
     exits.clear()
   }
-  function handoff(pid: number): void {
+  function handoff(pid: number, passesQueries: boolean | undefined): void {
     signal?.removeEventListener('abort', abort)
     clearTimeout(timer)
     terminal = {
-      pid, closed,
+      pid, closed, passesQueries,
       onData(listener) {
         output.add(listener)
         for (const chunk of early.splice(0)) deliver(chunk)
@@ -140,12 +140,12 @@ export function spawnWindowsPty(file: string, args: string[], { cwd, env, cols, 
         if (!job.terminate || !job.members) throw new Error('Cannot protect the terminal with a Windows process job')
         signal?.throwIfAborted()
         const argv = initialArgs ? [...args, ...initialArgs()] : args
-        send({ start: { file, args: argv, cwd, env: { ...env }, cols, rows } })
+        send({ start: { file, args: argv, cwd, env: { ...env }, cols, rows, ...(passQueries ? { passQueries } : {}) } })
       } catch (error) { fail(error as Error) }
     } else if ('failed' in message) fail(new Error(message.failed))
     else if ('pid' in message) {
       consoleHost = message.consoleHost
-      handoff(message.pid)
+      handoff(message.pid, message.passesQueries)
     }
     else if ('output' in message) {
       // Withhold credit until a listener consumes it. This also bounds early output.

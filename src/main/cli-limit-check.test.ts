@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { antigravityListsSubcommand } from './agent-cli-settings.js'
-import { antigravityListsUsage, checkCliLimits, claudeAnswersUsage, CLAUDE_USAGE_ARGS, readCliLimits } from './cli-limit-check.js'
+import { antigravityListsUsage, checkCliLimits, claudeAnswersUsage, CLAUDE_CONTROL_ARGS, CLAUDE_USAGE_ARGS, exchangeClaudeUsage, readCliLimits } from './cli-limit-check.js'
 
 const NOW = '2026-12-29T18:00:00.000Z'
 const HELP = 'Usage of agy:\n  --model  Model\n\nAvailable subcommands:\n  models          List available models\n  usage           Show account quota usage\n'
@@ -39,6 +39,51 @@ test('Claude Code is asked with a command that can never become a paid prompt', 
   assert.equal(CLAUDE_USAGE_ARGS[CLAUDE_USAGE_ARGS.indexOf('--setting-sources') + 1], '')
   assert.equal(CLAUDE_USAGE_ARGS[CLAUDE_USAGE_ARGS.indexOf('--model') + 1], 'desktop-limit-check')
   assert.deepEqual(snapshot.windows.map(w => [w.id, w.remainingPercent]), [['five_hour', 94]])
+})
+
+const REPORTED = {
+  subscription_type: 'max', rate_limits_available: true,
+  rate_limits: { limits: [
+    { kind: 'session', percent: 6, resets_at: '2026-12-29T22:10:00+00:00' },
+    { kind: 'weekly_all', percent: 31.4, resets_at: '2027-01-03T07:00:00+00:00' },
+    { kind: 'weekly_scoped', percent: 104, resets_at: null, scope: { model: { display_name: 'Fable' } }, scope_key: 'fable' },
+    { kind: 'weekly_scoped', percent: 1 }, { kind: 'monthly', percent: 1 }, { kind: 'session', percent: 99 }, null,
+  ] },
+}
+
+test('the record of Claude Code itself gives the plan and the same limits as its text', async t => {
+  const snapshot = await readCliLimits('claude', '2.1.358', await home(t), async () => { throw new Error('must not run') }, () => NOW, async () => REPORTED)
+  assert.deepEqual([snapshot.planLabel, snapshot.source, snapshot.staleReason], ['Max', 'check', null])
+  assert.deepEqual(snapshot.windows.map(w => [w.id, w.label, w.usedPercent, w.resetsAt]), [
+    ['five_hour', '5h', 6, '2026-12-29T22:10:00.000Z'], ['seven_day', 'Weekly', 31.4, '2027-01-03T07:00:00.000Z'], ['seven_day_fable', 'Fable weekly', 100, null],
+  ])
+})
+
+test('without a usable record, Claude Code is asked for its text', async t => {
+  const text = async () => usage('Current session: 6% used · resets Dec 29, 4:10pm (America/Chicago)')
+  for (const ask of [async () => null, async () => ({}), async () => ({ rate_limits: { limits: [] } }), async () => { throw new Error('no answer') }]) {
+    const snapshot = await readCliLimits('claude', '2.1.358', await home(t), text, () => NOW, ask)
+    assert.deepEqual(snapshot.windows.map(w => w.usedPercent), [6])
+  }
+})
+
+test('the control requests carry no prompt, and usage is requested only where it is offered', async () => {
+  for (const flag of ['--no-session-persistence', '--strict-mcp-config', '--setting-sources', 'desktop-limit-check']) assert.ok(CLAUDE_CONTROL_ARGS.includes(flag), flag)
+  assert.ok(!CLAUDE_CONTROL_ARGS.includes('/usage'))
+  const exchange = async (capabilities: unknown, subtype = 'success') => {
+    const sent: { type?: string; request_id?: string; request?: { subtype: string } }[] = []
+    const replies: Record<string, unknown>[] = []
+    const result = await exchangeClaudeUsage(message => {
+      const request = message as typeof sent[number]
+      sent.push(request)
+      replies.push({ type: 'system' }, { type: 'control_response', response: { request_id: 'other' } }, { type: 'control_response', response: {
+        subtype, request_id: request.request_id, response: request.request!.subtype === 'initialize' ? { capabilities } : REPORTED } })
+    }, async () => replies.shift()!)
+    return { result, sent: sent.map(message => [message.type, message.request!.subtype]) }
+  }
+  assert.deepEqual(await exchange(['get_usage_detached_v1']), { result: REPORTED, sent: [['control_request', 'initialize'], ['control_request', 'get_usage']] })
+  for (const capabilities of [undefined, [], ['other']]) assert.deepEqual(await exchange(capabilities), { result: null, sent: [['control_request', 'initialize']] })
+  assert.equal((await exchange(['get_usage_detached_v1'], 'error')).result, null)
 })
 
 test('Claude Code is not run when another account or provider pays, or the version is too old', async t => {

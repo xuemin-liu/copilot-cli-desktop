@@ -47,6 +47,7 @@ import type {
   PreparedStatusLineSpawn,
   StatusLineBridgeSkipReason,
 } from './cli-statusline-bridge.js'
+import { withStatusLineArgs } from './cli-statusline-bridge.js'
 import {
   persistProfileTabs,
   refreshMenus,
@@ -234,7 +235,7 @@ export async function startOtherCliTab(
         quotaSkipReason = prep.skipReason
         if (prep.prepared) {
           quotaSpawn = prep.prepared
-          configArgs = [...configArgs, ...quotaSpawn.args]
+          configArgs = withStatusLineArgs(configArgs, quotaSpawn)
         }
       }
     }

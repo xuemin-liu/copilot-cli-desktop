@@ -485,6 +485,7 @@ export function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolut
     monitorSessionPermissions: false,
     detectApprovals: false,
     screenCli: cli,
+    reportsStatus: cli === 'claude',
     processLabel: sessionCliLabel(cli),
     ...(cli === 'codex' && knownId === null ? { sessionIdDiscovery: new CodexSessionDiscovery({
       root: codexSessionsRoot(env), cwd,

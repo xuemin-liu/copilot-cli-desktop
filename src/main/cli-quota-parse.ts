@@ -376,6 +376,41 @@ export function parseClaudeUsageText(text: string, nowIso: string): CliQuotaSnap
   }
 }
 
+const CLAUDE_PLANS: Record<string, string> = { free: 'Free', pro: 'Pro', max: 'Max', team: 'Team', enterprise: 'Enterprise' }
+
+/**
+ * The limits in Claude Code's answer to `get_usage`, with the IDs and labels that its `/usage` text gives. Null when none of
+ * them is there, so the caller can ask the other way.
+ */
+export function parseClaudeUsage(result: unknown, nowIso: string): CliQuotaSnapshot | null {
+  const root = record(result)
+  const { limits } = record(root.rate_limits)
+  if (!Array.isArray(limits)) return null
+  const windows: CliQuotaWindow[] = []
+  for (const value of limits) {
+    const limit = record(value)
+    const percent = finiteNumber(limit.percent)
+    const model = limit.kind === 'weekly_scoped' ? cleanLabel(record(record(limit.scope).model).display_name, 48) : null
+    const id = limit.kind === 'session' ? 'five_hour' : limit.kind === 'weekly_all' ? 'seven_day'
+      : model ? 'seven_day_' + model.toLowerCase().replace(/[^a-z0-9]+/g, '_') : null
+    if (percent === null || !id || windows.some((window) => window.id === id)) continue
+    const usedPercent = clampPercent(percent)
+    windows.push({
+      id,
+      label: limit.kind === 'session' ? '5h' : model ? `${model} weekly` : 'Weekly',
+      usedPercent,
+      remainingPercent: clampPercent(100 - usedPercent),
+      windowMinutes: limit.kind === 'session' ? 300 : 10080,
+      resetsAt: normalizeQuotaTimestamp(limit.resets_at),
+    })
+  }
+  const plan = cleanLabel(root.subscription_type, 48)
+  return windows.length === 0 ? null : {
+    cli: 'claude', installed: true, planLabel: plan && (CLAUDE_PLANS[plan.toLowerCase()] ?? plan), source: 'check', provisional: false,
+    updatedAt: nowIso, staleReason: null, error: null, windows,
+  }
+}
+
 /** The limits in `agy usage --json`. Its buckets have the names and fields the status line uses, one level deeper. */
 export function parseAntigravityUsage(result: unknown, nowIso: string): CliQuotaSnapshot | null {
   const command = record(record(result).command)

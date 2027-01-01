@@ -1,13 +1,15 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { chmod, mkdir, readdir, readFile, rm } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { writeFileAtomic } from './atomic-file.js'
 import { antigravityDataRoot, claudeConfigRoot, claudeProjectTrusted } from './agent-cli.js'
-import { antigravityListsSubcommand } from './agent-cli-settings.js'
+import { antigravityListsSubcommand, CLAUDE_ULTRACODE_ARGS } from './agent-cli-settings.js'
 import { findPosixExecutable } from './posix-executables.js'
-import { findWindowsExecutable } from './resolve-copilot.js'
+import { findWindowsExecutable, windowsSystemDirectory, windowsSystemExecutable } from './resolve-copilot.js'
 
 export type StatusLineCli = 'claude' | 'antigravity'
 
@@ -64,6 +66,8 @@ export interface StatusLineBridgeDeps {
   findGitBash?: (env: NodeJS.ProcessEnv) => string | null
   claudeTrusted?: (folders: readonly string[], env: NodeJS.ProcessEnv) => Promise<boolean>
   managedClaudeSettingsPath?: () => string
+  /** The JSON texts of the policies in the Windows registry. */
+  registryClaudePolicies?: () => Promise<readonly string[]>
   diagnostic?: (message: string) => void
 }
 
@@ -85,10 +89,32 @@ export function posixSingleQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
+/** Claude Code no longer reads the Windows file that was in ProgramData. */
 export function defaultManagedClaudeSettingsPath(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string {
-  if (platform === 'win32') return join(env.ProgramData || 'C:\\ProgramData', 'ClaudeCode', 'managed-settings.json')
+  if (platform === 'win32') return join(env.ProgramW6432 || env.ProgramFiles || 'C:\\Program Files', 'ClaudeCode', 'managed-settings.json')
   if (platform === 'darwin') return '/Library/Application Support/ClaudeCode/managed-settings.json'
   return '/etc/claude-code/managed-settings.json'
+}
+
+const runFile = promisify(execFile)
+const CLAUDE_POLICY_KEYS = ['HKLM\\SOFTWARE\\Policies\\ClaudeCode', 'HKCU\\SOFTWARE\\Policies\\ClaudeCode'] as const
+
+/** The `Settings` value in what `reg query` prints, or null. */
+export function registrySettingsValue(output: string): string | null {
+  // The query selects just this value. Its JSON may be spread over several lines.
+  return /^[ \t]+Settings[ \t]+REG_(?:EXPAND_)?SZ[ \t]+([\s\S]*)/im.exec(output)?.[1]?.trim() || null
+}
+
+/** A key that does not exist, or cannot be read, has no policy to report. */
+async function readRegistryClaudePolicies(): Promise<string[]> {
+  const values = await Promise.all(CLAUDE_POLICY_KEYS.map(async (key) => {
+    try {
+      const { stdout } = await runFile(windowsSystemExecutable('reg.exe'), ['query', key, '/v', 'Settings'],
+        { cwd: windowsSystemDirectory(), timeout: 3_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 })
+      return registrySettingsValue(stdout)
+    } catch { return null }
+  }))
+  return values.filter((value) => value !== null)
 }
 
 export function defaultFindGitBash(env: NodeJS.ProcessEnv = process.env, pathExists: (path: string) => boolean = existsSync): string | null {
@@ -119,6 +145,20 @@ async function readJsonFileOrNull(path: string): Promise<Record<string, unknown>
 
 export function hasSettingsFlag(args: readonly string[]): boolean {
   return args.some((arg) => arg === '--settings' || arg.startsWith('--settings='))
+}
+
+function ultracodeArgsAt(args: readonly string[]): number {
+  return args.findIndex((arg, at) => CLAUDE_ULTRACODE_ARGS.every((wanted, i) => args[at + i] === wanted))
+}
+
+function withoutUltracodeArgs(args: readonly string[]): string[] {
+  const at = ultracodeArgsAt(args)
+  return at < 0 ? [...args] : args.filter((_, i) => i < at || i >= at + CLAUDE_ULTRACODE_ARGS.length)
+}
+
+/** Claude Code takes one `--settings`. The bridge's file already has what Desktop's own one would have set. */
+export function withStatusLineArgs(args: readonly string[], prepared: Pick<PreparedStatusLineSpawn, 'args'>): string[] {
+  return [...withoutUltracodeArgs(args), ...prepared.args]
 }
 
 export function helpSupportsSettingsFlag(helpText: string | null): boolean {
@@ -363,6 +403,8 @@ export class CliStatuslineBridge {
   private readonly findGitBashFn: (env: NodeJS.ProcessEnv) => string | null
   private readonly claudeTrustedFn: (folders: readonly string[], env: NodeJS.ProcessEnv) => Promise<boolean>
   private readonly managedClaudeSettingsPathFn: () => string
+  private readonly registryClaudePoliciesFn: () => Promise<readonly string[]>
+  private registryCache: { at: number; policies: Promise<readonly string[]> } | null = null
   private readonly diagnostic: (message: string) => void
 
   private server: Server | null = null
@@ -391,6 +433,8 @@ export class CliStatuslineBridge {
     this.findGitBashFn = deps.findGitBash ?? ((env) => defaultFindGitBash(env))
     this.claudeTrustedFn = deps.claudeTrusted ?? ((folders, env) => claudeProjectTrusted(folders, env))
     this.managedClaudeSettingsPathFn = deps.managedClaudeSettingsPath ?? (() => defaultManagedClaudeSettingsPath(this.platform, this.baseEnv))
+    this.registryClaudePoliciesFn = deps.registryClaudePolicies
+      ?? (this.platform === 'win32' && process.platform === 'win32' ? readRegistryClaudePolicies : async () => [])
     this.diagnostic = deps.diagnostic ?? (() => {})
   }
 
@@ -567,6 +611,24 @@ export class CliStatuslineBridge {
     return found
   }
 
+  /**
+   * Every policy an administrator, or the person's registry, has for Claude Code on this computer. macOS profiles and the
+   * policy a server sends are not among them.
+   */
+  private async managedClaudePolicies(): Promise<Record<string, unknown>[]> {
+    const path = this.managedClaudeSettingsPathFn()
+    const parts = join(dirname(path), 'managed-settings.d')
+    const now = Date.now()
+    if (!this.registryCache || now - this.registryCache.at >= 60_000) {
+      this.registryCache = { at: now, policies: this.registryClaudePoliciesFn().catch(() => []) }
+    }
+    const [names, registry] = await Promise.all([readdir(parts).catch(() => []), this.registryCache.policies])
+    const files = await Promise.all([path, ...names.filter((name) => !name.startsWith('.') && name.endsWith('.json')).map((name) => join(parts, name))]
+      .map(readJsonFileOrNull))
+    const stored = registry.map((text) => { try { return record(JSON.parse(text)) } catch { return null } })
+    return [...files, ...stored].filter((policy) => policy !== null)
+  }
+
   private async inspectClaudeEffectiveSettings(cwd: string, env: NodeJS.ProcessEnv, trustFolders?: readonly string[]): Promise<{
     skipReason: StatusLineBridgeSkipReason | null
     chainedCommand: string | null
@@ -575,12 +637,11 @@ export class CliStatuslineBridge {
     const trusted = await this.claudeTrustedFn(candidates, env).catch(() => false)
     if (!trusted) return { skipReason: 'untrusted-workspace', chainedCommand: null }
 
-    const managed = await readJsonFileOrNull(this.managedClaudeSettingsPathFn())
-    if (managed) {
-      if (managed.allowManagedHooksOnly === true || managed.disableAllHooks === true || managed.statusLine !== undefined) {
-        return { skipReason: 'policy-blocked', chainedCommand: null }
-      }
-    }
+    // Claude Code ranks these sources and can leave one out. Any of them counts here: a bridge skipped for nothing only
+    // leaves the limits to the usage check.
+    if ((await this.managedClaudePolicies()).some((managed) => (
+      managed.allowManagedHooksOnly === true || managed.disableAllHooks === true || managed.statusLine !== undefined
+    ))) return { skipReason: 'policy-blocked', chainedCommand: null }
 
     // Precedence order (highest to lowest): local -> project -> user
     const layers = await Promise.all([
@@ -651,7 +712,7 @@ export class CliStatuslineBridge {
     const isAborted = (): boolean => !this.enabled || this.closed || this.generation !== startGen
     if (isAborted()) return { prepared: null, skipReason: 'disabled' }
     if (!helpSupportsSettingsFlag(options.helpText)) return { prepared: null, skipReason: 'unsupported-flag' }
-    if (hasSettingsFlag(options.existingArgs)) return { prepared: null, skipReason: 'existing-settings' }
+    if (hasSettingsFlag(withoutUltracodeArgs(options.existingArgs))) return { prepared: null, skipReason: 'existing-settings' }
     await this.start()
     if (isAborted()) return { prepared: null, skipReason: 'disabled' }
     if (this.port === null) return { prepared: null, skipReason: 'loopback-unavailable' }
@@ -745,7 +806,7 @@ export class CliStatuslineBridge {
     }
 
     const statusLineSettings = options.cli === 'claude'
-      ? { statusLine: { type: 'command', command: statusLineCommand } }
+      ? { statusLine: { type: 'command', command: statusLineCommand }, ...(ultracodeArgsAt(options.existingArgs) >= 0 ? { ultracode: true } : {}) }
       : {
         ...(antigravityListsSubcommand(options.helpText, 'agentview') ? { agentViewOnStart: false } : {}),
         statusLine: { type: 'command', command: statusLineCommand, enabled: true, padding, stack_with_default: stackWithDefault },

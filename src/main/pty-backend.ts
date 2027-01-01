@@ -5,6 +5,8 @@
  */
 export interface PtyLike {
   readonly pid: number | undefined
+  /** The console asks the terminal itself, and waits for the answers. Whoever reads the output has to give them. */
+  readonly passesQueries?: boolean | undefined
   onData(listener: (data: string) => void): void
   onExit(listener: (event: { exitCode: number; signal?: number | undefined }) => void): void
   write(data: string): void
@@ -29,6 +31,8 @@ export interface SpawnOptions {
   /** The full commit a new `--worktree` starts from. Without it, that is the project's own `HEAD`. */
   worktreeStart?: string | undefined
   signal?: AbortSignal | undefined
+  /** Use a console that lets the program ask the terminal questions, where there is a choice. */
+  passQueries?: boolean | undefined
   cwd: string
   env: NodeJS.ProcessEnv
   cols: number

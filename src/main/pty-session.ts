@@ -12,6 +12,7 @@ import type { PtyLike, SpawnPtyFn } from './pty-backend.js'
 import type { SessionLifecycleStatus } from './types.js'
 import type { SessionCli } from './session-cli.js'
 import { TerminalActivity } from './terminal-activity.js'
+import { isConsoleAnswer } from './program-status.js'
 import type { SessionActivity } from './session-activity.js'
 import type { ActivityDetail } from './activity-label.js'
 import { startupTrustPromptOnScreen, visibleTerminalText } from './bundled-skills.js'
@@ -61,6 +62,8 @@ export interface PtySessionOptions {
   watchMeetingTrust?: boolean
   /** Opt in only interactive other-CLI and remote Copilot tabs. */
   screenCli?: SessionCli
+  /** The program can report its own status, for display. */
+  reportsStatus?: boolean
   /** Another CLI's own way to find the id of the session it started; used instead of the Copilot store watch. */
   sessionIdDiscovery?: SessionIdDiscovery
   /** Local providers can still identify a conversation after its process has exited. */
@@ -150,6 +153,10 @@ export class PtySession extends EventEmitter {
 
   private screen?: TerminalActivity
   get screenActivity() { return this.screen?.activity ?? null }
+  get reportedActivity() { return this.screen?.reportedActivity ?? null }
+  answeredByConsole(data: string, fromParser = false): boolean {
+    return this.screen?.answersConsole === true && isConsoleAnswer(data, fromParser)
+  }
   get idleScreenVisible() { return this.screen?.idleScreenVisible === true }
   get codexVoiceFrame() { return this.screen?.codexVoiceFrame ?? null }
   get currentScreenRows(): string[] | null { return (this.screen ?? this.composerScreen)?.currentRows() ?? null }
@@ -720,6 +727,7 @@ export class PtySession extends EventEmitter {
         ...(this.options.ruleCheckout ? { ruleCheckout: this.options.ruleCheckout } : {}),
         worktreeTimeoutMinutes: this.options.worktreeTimeoutMinutes,
         ...(this.options.worktreeStart ? { worktreeStart: this.options.worktreeStart } : {}),
+        ...(this.options.reportsStatus ? { passQueries: true } : {}),
       })
       if (this.stopping || this.startupAbort.signal.aborted) {
         if (pty.stopTree) await pty.stopTree()
@@ -748,7 +756,11 @@ export class PtySession extends EventEmitter {
     this.pty = pty
     const spawnSize = { cols: spawnCols, rows: spawnRows }
     if (this.options.screenCli && !this.options.monitorSessionPermissions) {
-      this.screen = new TerminalActivity(this.options.screenCli, spawnSize, () => this.emit('screen-activity'))
+      this.screen = new TerminalActivity(this.options.screenCli, spawnSize, () => this.emit('screen-activity'), () => this.emit('reported-activity'))
+      // The console built into Windows would pass the answer on as typed keys.
+      if (this.options.reportsStatus && (pty.passesQueries || process.platform !== 'win32')) {
+        this.screen.answerWith(reply => this.pty?.write(reply), pty.passesQueries === true)
+      }
     } else if (this.options.monitorSessionPermissions) {
       this.composerScreen = new TerminalActivity('copilot', spawnSize, () => {})
     }
@@ -877,6 +889,7 @@ export class PtySession extends EventEmitter {
   private writeInput(data: string, source?: InputSource | 'meeting-trust'): void {
     const desktopCommand = source === 'add-dir' || source === 'rename' || source === 'wsl-rename'
     if (!this.pty || !data || data === '\u001b[200~\u001b[201~') return
+    if (this.answeredByConsole(data)) return
     this.deliveryRevision++
     if (!isTerminalReply(data)) {
       this.stopWatchingMeetingTrust()
