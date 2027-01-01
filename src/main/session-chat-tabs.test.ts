@@ -6,6 +6,27 @@ import {
 } from '../renderer/session-chat-tabs.js'
 import { swapSelectionRevision } from './tool-tabs.js'
 
+test('an image stays in its own draft through edits and cannot be cleared by a stale send', () => {
+  const file = new File(['fixture'], 'image.png', { type: 'image/png' })
+  const chat = { id: 'Q001' }
+  let drafts = chatDraftReducer({}, { type: 'image', owner: 'A', chat, image: file })
+  const submitted = drafts.A!.message!
+  assert.deepEqual(submitted, { text: '', image: file })
+  drafts = chatDraftReducer(drafts, { type: 'submit', owner: 'A', submitted, startId: null })
+  const finish = { type: 'settle', owner: 'A', submitted, success: true } as const
+  assert.deepEqual(chatDraftReducer(drafts, finish), {})
+  assert.equal(chatDraftReducer(drafts, { ...finish, success: false }).A?.message?.image, file)
+  drafts = chatDraftReducer(drafts, { type: 'edit', owner: 'B', chat, text: 'other' })
+  drafts = chatDraftReducer(drafts, { type: 'edit', owner: 'A', chat, text: 'question' })
+  drafts = chatDraftReducer(drafts, finish)
+  assert.equal(drafts.B?.message?.image, undefined)
+  assert.equal(drafts.A?.message?.image, file)
+  assert.equal(draftForChat(drafts.A, { id: 'Q002' }), undefined)
+  const removed = chatDraftReducer(drafts, { type: 'image', owner: 'A', chat, image: null })
+  assert.deepEqual(removed.A?.message, { text: 'question' })
+  assert.equal(chatDraftReducer(drafts, { type: 'discard', owner: 'A' }).A, undefined)
+})
+
 test('opening, hiding and closing a Chat tab change only that session', () => {
   let tabs: ChatTabs = openChatTab(openChatTab({}, 'A', 1), 'B', 2)
   tabs = setChatTabVisible(tabs, 'A', false)
@@ -210,5 +231,9 @@ test('only the requested start carries new edits from no chat or a closed chat, 
     }
     drafts = chatDraftReducer(drafts, { type: 'edit', owner, text: 'typed before both', chat: previous })
     assert.equal(chatDraftReducer(chatDraftReducer(drafts, broadcast), finish)[owner]?.message?.text, 'typed before both')
+    const cleared = chatDraftReducer(chatDraftReducer(drafts, finish), { type: 'clear', owner })
+    assert.equal(cleared[owner]?.message, null)
+    const edited = chatDraftReducer(cleared, { type: 'edit', owner, text: 'after clearing', chat: previous })
+    assert.equal(chatDraftReducer(edited, broadcast)[owner]?.message?.text, 'after clearing')
   }
 })

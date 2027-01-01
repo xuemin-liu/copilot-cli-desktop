@@ -235,7 +235,7 @@ export function App(): JSX.Element {
       ?? visible(SESSION_TERMINAL_INPUT) ?? visible('.session-chat-toggle')
     target?.focus()
   }, [currentChatTab])
-  const sendChatDraft = async (): Promise<void> => {
+  const sendChatDraft = async (form: HTMLFormElement): Promise<void> => {
     const submitted = draft?.message
     if (!draftOwner || chatOwner?.chatOwnerGeneration === undefined || !submitted || draft.pending) return
     const text = submitted.text.trim()
@@ -247,7 +247,10 @@ export function App(): JSX.Element {
     updateDraft({ type: 'submit', owner: draftOwner, submitted, startId: action.type === 'start' ? action.startId : null })
     let success = false
     try {
-      await window.copilotDesktop.sessionChatAction(chatOwner.id, action)
+      const attachment = submitted.image ? { image: new Uint8Array(await submitted.image.arrayBuffer()) } : {}
+      // Reading a pasted file can outlive the composer. Do not start a new chat from an unmounted form.
+      if (!form.isConnected) return
+      await window.copilotDesktop.sessionChatAction(chatOwner.id, { ...action, ...attachment })
       success = true
     } finally {
       updateDraft({ type: 'settle', owner: draftOwner, submitted, success })
@@ -262,7 +265,10 @@ export function App(): JSX.Element {
   ) : null
   const chatPanel = currentChatTab && chatOwner ? (
     <SessionChatPanel draft={draft?.message?.text ?? ''} busy={Boolean(draft?.pending)} canEdit={draftOwner !== null}
+      image={draft?.message?.image} wsl={!!chatOwner.wslDistro}
+      setImage={image => { if (draftOwner) updateDraft({ type: 'image', owner: draftOwner, chat, image }) }}
       setDraft={text => { if (draftOwner) updateDraft({ type: 'edit', owner: draftOwner, chat, text }) }}
+      onClear={() => { if (draftOwner) updateDraft({ type: 'clear', owner: draftOwner }) }}
       onSend={sendChatDraft} key={draftOwner ?? chatOwner.id} tabId={chatOwner.id} title={chatOwner.title} chat={chat}
       group={state.tempReviewerGroups?.find(group => group.sessionChat && group.meetingId === chat?.id)}
       canStart={canStartChat(chatOwner)} active={chatVisible} focusRequest={chatFocus?.owner === draftOwner ? chatFocus.count : 0} />

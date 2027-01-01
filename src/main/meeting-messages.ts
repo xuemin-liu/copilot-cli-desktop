@@ -112,6 +112,7 @@ export interface PostMessage {
   joinedLate: boolean
   coWork?: boolean
   chat?: boolean
+  chatImage?: string | undefined
   /** The recipient's own workspace folder, when known in a co-work meeting. */
   workspace?: string | null
   /** The reviewer's role, when the person gave one. */
@@ -147,6 +148,7 @@ export function postMessage(message: PostMessage): string {
       `${MEETING_MARKER_PREFIX}${message.id} · round ${message.round} · from the desktop]`,
       'Answer the person’s question directly and state any important assumptions.',
       CHAT_SCOPE,
+      ...(message.chatImage ? [`Open the attached PNG with an image viewer tool. If you cannot view it, say so. File: ${message.chatImage}`] : []),
       ...(message.round > 1 ? [`Earlier chat messages: ${paths.transcript}`] : []),
       `The person's message is below (also in ${paths.post}).`,
     ]

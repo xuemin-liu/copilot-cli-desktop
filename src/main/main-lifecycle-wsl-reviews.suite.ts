@@ -51,6 +51,9 @@ for (const cli of ['copilot', 'codex', 'claude', 'antigravity'] as const) test('
     type: 'start', text: 'First question', wslTarget, startId: 'first-send', ownerGeneration,
   })
   await assert.rejects(start('stale'), /changed/)
+  await assert.rejects(h.request('desktop:session-chat-action', tab, {
+    type: 'start', text: '', wslTarget: availability.target, image: new Uint8Array(1),
+  }), /unavailable in WSL Chat/)
   await start(availability.target)
   const first = await waitFor(chat, result => result?.stage === 'ready', 'first Linux answer')
   assert.ok(first)
@@ -69,6 +72,9 @@ for (const cli of ['copilot', 'codex', 'claude', 'antigravity'] as const) test('
   assert.equal(canOpenSessionChat(false, { ...first, stage: 'closed' }), false)
   assert.equal(canOpenSessionChat(false, { ...first, stage: 'closed' }, true), true, 'an existing draft remains reachable')
   revision = 'e'.repeat(40)
+  await assert.rejects(h.request('desktop:session-chat-action', tab, {
+    type: 'send', text: 'Image', round: 1, chatId: first.id, image: new Uint8Array(1),
+  }), /unavailable in WSL Chat/)
   await h.request('desktop:session-chat-action', tab, { type: 'send', text: 'Second question', round: 1, chatId: first.id })
   await waitFor(chat, result => result?.stage === 'ready' && result.round === 2, 'follow-up Linux answer')
   const request = calls.filter(c => c.op === 'reviewer-turn').at(-1)

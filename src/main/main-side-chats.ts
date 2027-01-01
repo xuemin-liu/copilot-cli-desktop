@@ -331,7 +331,7 @@ export function startWslChat(tab: DesktopSessionTab, target: unknown, text: stri
   const root = tab.wslWorktree?.path
   const project = root ?? profile.wsl!.root
   const settings = reviewSettings(profile)
-  const id = meetingHub.startChat({ tabId: tab.id, title: tab.title, folder: project }, text, startId)
+  const id = meetingHub.startChat({ tabId: tab.id, title: tab.title, folder: project }, text, undefined, startId)
   // The roster belongs to the open chat. Later settings edits affect only the next chat.
   const current = () => meetingHub.isOpen(id) && wslMeetings.get(session)?.available === true
     && tabsState.tabs.some(t => t.id === tab.id && managedTabs.get(t.id)?.session === session

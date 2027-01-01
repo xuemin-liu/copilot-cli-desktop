@@ -571,11 +571,15 @@ Run `pnpm project-tools:check` for the native lifecycle and real-app layout chec
 
 **Session Chat.** Use the speech bubble in the session header to open Chat. Click **Send** or press Enter or Ctrl+Enter (Cmd+Enter on macOS) to send. Use Shift+Enter or Alt+Enter for a new line.
 
-Closing the Chat tab keeps your unsent draft, even before your first message. Reopen it in the same session to keep editing without sending anything. Use **Clear draft** to discard it.
+Closing the Chat tab keeps your unsent draft, including any pasted image, even before your first message. Reopen it in the same session to keep editing without sending anything. Use **Clear draft** to discard it.
 
 When a chat is running, **Keep running** closes the tab and keeps the conversation and draft. **Cancel** leaves the tab open. **Stop chat and close** discards the draft once the background sessions stop successfully. **Stop chat** within the panel keeps the draft and leaves the tab open.
 
 Drafts live only in memory in the current window. Hiding the panel or switching sessions or workspaces keeps them. Moving a session to another window, reloading or closing its window, or ending, unloading, restarting or replacing the owning CLI session clears its draft. This includes restarting the CLI with the same saved conversation. A different chat never inherits an earlier chat’s draft.
+
+In a local Chat, paste a screenshot into **Message** with Ctrl+V (Cmd+V on macOS). You can add a question, send the image alone or choose **Remove**. Chat accepts one PNG per message, up to 8 MiB, 8192 pixels per side and 16 megapixels. If the clipboard also contains plain text, Chat pastes the text. WSL Chat accepts text only.
+
+Sending shares the PNG with the chat’s background sessions. Each CLI needs an image viewing tool and access to the file to interpret it. Desktop keeps the image with the transcript and removes meeting folders at startup after a week without changes.
 
 Once Chat is ready for another question, its background sessions stop after 30 minutes without a new message. Sending a follow-up starts a fresh 30 minutes once the replies and discussion finish. Reading, typing or reopening a draft does not reset the timer. After an idle timeout, reopen Chat in the same session to read the answers or open the transcript. The draft stays editable. Sending it starts a new chat.
 

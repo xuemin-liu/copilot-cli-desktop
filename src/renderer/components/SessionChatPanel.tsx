@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState, type FormEvent, type JSX, type ReactNode } from 'react'
-import { MAX_SESSION_CHAT_POST_CHARS, SESSION_CHAT_IDLE_MINUTES, type SessionChatAction, type SessionChatView } from '../../main/session-chat-types.js'
+import { CHAT_IMAGE_LIMIT, MAX_CHAT_IMAGE_BYTES, MAX_SESSION_CHAT_POST_CHARS, SESSION_CHAT_IDLE_MINUTES, WSL_CHAT_IMAGE_ERROR, type SessionChatAction, type SessionChatView } from '../../main/session-chat-types.js'
 import type { TempReviewerGroupView } from '../../main/types.js'
 import { confirmKey, handleComposerKeyDown } from '../composer-shortcuts.js'
 import { errorMessage } from '../errors.js'
@@ -84,7 +84,11 @@ const STAGE_LABEL: Record<SessionChatView['stage'], string> = {
   closed: 'Chat closed.',
 }
 
-export function SessionChatPanel({ draft, setDraft, onSend, busy, canEdit, tabId, title, chat, group, canStart, active, focusRequest }: {
+export function SessionChatPanel({ draft, setDraft, image, setImage, wsl, onClear, onSend, busy, canEdit, tabId, title, chat, group, canStart, active, focusRequest }: {
+  image: File | undefined
+  setImage: (image: File | null) => void
+  wsl: boolean
+  onClear: () => void
   tabId: string
   title: string
   chat: SessionChatView | undefined
@@ -93,7 +97,7 @@ export function SessionChatPanel({ draft, setDraft, onSend, busy, canEdit, tabId
   active: boolean
   draft: string
   setDraft: (text: string) => void
-  onSend: () => Promise<void>
+  onSend: (form: HTMLFormElement) => Promise<void>
   busy: boolean
   canEdit: boolean
   focusRequest: number
@@ -109,7 +113,7 @@ export function SessionChatPanel({ draft, setDraft, onSend, busy, canEdit, tabId
   const [error, setError] = useState<string | null>(null)
   const open = chat !== undefined && chat.stage !== 'closed'
   const canSend = open ? chat.stage === 'ready' : canStart
-  const sendDisabled = !canEdit || !canSend || !draft.trim() || busy || stopping
+  const sendDisabled = !canEdit || !canSend || (!draft.trim() && !image) || busy || stopping
   const lastMessageId = chat?.messages.at(-1)?.id
 
   const scrollToLatest = useCallback(() => {
@@ -145,7 +149,7 @@ export function SessionChatPanel({ draft, setDraft, onSend, busy, canEdit, tabId
     setError(null)
     followLatest.current = true
     try {
-      await onSend()
+      await onSend(event.currentTarget)
     } catch (cause) {
       setError(errorMessage(cause))
     } finally {
@@ -209,19 +213,41 @@ export function SessionChatPanel({ draft, setDraft, onSend, busy, canEdit, tabId
       <form className="session-chat-composer" onSubmit={event => { void submit(event) }}>
         <div className="session-chat-draft">
           <label htmlFor="session-chat-message">Message</label>
-          {draft && <button type="button" disabled={busy || stopping} onClick={() => {
-            setDraft('')
+          {(draft || image) && <button type="button" disabled={busy || stopping} onClick={() => {
+            onClear()
+            setError(null)
             composer.current?.focus()
           }}>Clear draft</button>}
         </div>
         <textarea id="session-chat-message" ref={composer} rows={3} value={draft} disabled={!canEdit} maxLength={MAX_SESSION_CHAT_POST_CHARS}
           aria-describedby="session-chat-shortcuts" title={shortcuts}
+          onPaste={event => {
+            const data = event.clipboardData
+            if (data.getData('text/plain')) return
+            const files = Array.from(data.files).filter(file => file.type.startsWith('image/'))
+            const file = files[0]
+            if (!file) return
+            event.preventDefault()
+            if (wsl) return setError(WSL_CHAT_IMAGE_ERROR)
+            if (image) return setError('Remove the attached image before pasting another.')
+            if (files.length !== 1 || file.type !== 'image/png' || !file.size || file.size > MAX_CHAT_IMAGE_BYTES) return setError(CHAT_IMAGE_LIMIT)
+            setError(null)
+            setImage(file)
+          }}
           onChange={event => setDraft(event.target.value)}
           onKeyDown={event => handleComposerKeyDown(event, {
             onEdit: setDraft,
             onEnter: () => event.currentTarget.form?.requestSubmit(),
           })} />
         <span id="session-chat-shortcuts">{shortcuts}</span>
+        {image && <div className="session-chat-image">
+          <span role="status">Pasted image · PNG · {Math.ceil(image.size / 1024)} KiB</span>
+          <button type="button" disabled={busy} aria-label="Remove pasted image" onClick={() => {
+            setImage(null)
+            setError(null)
+            composer.current?.focus()
+          }}>Remove</button>
+        </div>}
         <div className="input-dialog-actions">
           {chat && <button type="button" onClick={() => {
             setError(null)

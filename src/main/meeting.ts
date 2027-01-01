@@ -264,7 +264,10 @@ interface Meeting {
   skipping: Set<string>
 }
 
+type SaveChatImage = (folder: string) => string
+
 interface ChatState {
+  imagePath?: string | undefined
   idleClosed?: boolean
   startId?: string
   ownerTabId: string
@@ -432,25 +435,23 @@ export class MeetingHub {
     }
   }
 
-  startChat(owner: MeetingParty & { tabId: string }, text: string, startId?: string): string {
-    const post = this.chatPost(text)
+  startChat(owner: MeetingParty & { tabId: string }, text: string, saveImage?: SaveChatImage, startId?: string): string {
+    const post = this.chatPost(text, !!saveImage)
     const host = { ...owner, tabId: `chat:${owner.tabId}` }
     if (this.meetingOf(host.tabId)) throw new MeetingError('A chat is already open for this session.')
-    this.forgetIdleChat(owner.tabId)
-    for (const meeting of this.meetings.values()) {
-      if (meeting.chat?.ownerTabId === owner.tabId && meeting.stage === 'closed') this.meetings.delete(meeting.id)
-    }
     const chat: ChatState = { ownerTabId: owner.tabId, messages: [], nextMessageId: 1, historyChars: 0, closeReason: null }
     if (startId) chat.startId = startId
-    return this.startMeeting(host, { topic: 'Session chat', post, changes: null }, null, chat).id
+    return this.startMeeting(host, { topic: 'Session chat', post, changes: null }, null, chat, saveImage).id
   }
 
-  sendChat(ownerTabId: string, id: string, round: number, text: string): void {
+  sendChat(ownerTabId: string, id: string, round: number, text: string, saveImage?: SaveChatImage): void {
     const meeting = this.ownedChat(ownerTabId, id)
     if (meeting.stage !== 'host' || meeting.round !== round || meeting.participants.size === 0) {
       throw new MeetingError('Wait for the current chat question to finish and for a session to be available.')
     }
-    this.nextRound(meeting, 'round', this.chatPost(text), null)
+    const post = this.chatPost(text, !!saveImage)
+    meeting.chat!.imagePath = saveImage?.(meeting.folder)
+    this.nextRound(meeting, 'round', post, null)
   }
 
   stopChat(ownerTabId: string, id: string): void {
@@ -487,10 +488,10 @@ export class MeetingHub {
     return meeting
   }
 
-  private chatPost(text: string): string {
+  private chatPost(text: string, image: boolean): string {
     const post = text.trim()
-    if (!post || post.length > MAX_SESSION_CHAT_POST_CHARS) throw new MeetingError(`Enter a chat message of 1 to ${MAX_SESSION_CHAT_POST_CHARS} characters.`)
-    return post
+    if ((!post && !image) || post.length > MAX_SESSION_CHAT_POST_CHARS) throw new MeetingError(`Enter a chat message of 1 to ${MAX_SESSION_CHAT_POST_CHARS} characters.`)
+    return image ? [post, '[Pasted image]'].filter(Boolean).join('\n') : post
   }
 
   private addChatMessage(chat: ChatState, kind: SessionChatMessage['kind'], author: string, text: string): void {
@@ -572,7 +573,7 @@ export class MeetingHub {
     return this.startMeeting(host, request, usage, null)
   }
 
-  private startMeeting(host: MeetingParty & { tabId: string }, request: StartMeeting, usage: MeetingUsage | null, chat: ChatState | null): MeetingView {
+  private startMeeting(host: MeetingParty & { tabId: string }, request: StartMeeting, usage: MeetingUsage | null, chat: ChatState | null, saveImage?: SaveChatImage): MeetingView {
     const post = this.validateStart(host.tabId, request.post)
     const id = this.newId((candidate) => this.meetings.has(candidate) || this.idleChats.has(candidate) || this.effects.folderExists?.(candidate) === true)
     const meeting: Meeting = {
@@ -613,6 +614,13 @@ export class MeetingHub {
       voters: null,
       gone: [],
       skipping: new Set(),
+    }
+    if (chat) {
+      chat.imagePath = saveImage?.(meeting.folder)
+      this.forgetIdleChat(chat.ownerTabId)
+      for (const previous of this.meetings.values()) {
+        if (previous.chat?.ownerTabId === chat.ownerTabId && previous.stage === 'closed') this.meetings.delete(previous.id)
+      }
     }
     this.meetings.set(id, meeting)
     this.writePost(meeting, 'Opening post', request.changes)
@@ -1377,7 +1385,7 @@ export class MeetingHub {
     const deferral = this.deferralActive(meeting)
     const text = meeting.vote
       ? voteMessage({ id: meeting.id, round: meeting.round, host, summary: meeting.post, folder: meeting.folder, joinedLate, role, deferral, coWork: meeting.coWork })
-      : postMessage({ id: meeting.id, round: meeting.round, topic: meeting.topic, host, post: meeting.post, folder: meeting.folder, hasChanges: meeting.hasChanges, previousReplies: meeting.round > 1, joinedLate, role, deferral, coWork: meeting.coWork, chat: Boolean(meeting.chat), workspace: participant?.folder ?? null })
+      : postMessage({ id: meeting.id, round: meeting.round, topic: meeting.topic, host, post: meeting.post, folder: meeting.folder, hasChanges: meeting.hasChanges, previousReplies: meeting.round > 1, joinedLate, role, deferral, coWork: meeting.coWork, chat: Boolean(meeting.chat), chatImage: meeting.chat?.imagePath, workspace: participant?.folder ?? null })
     this.send(meeting, tabId, meeting.vote ? 'vote' : 'post', text, meeting.round, undefined, false, false, deferral)
   }
 
@@ -1656,10 +1664,11 @@ export class MeetingHub {
   private writePost(meeting: Meeting, heading: string, changes: string | null): void {
     const paths = roundPaths(meeting.folder, meeting.round)
     meeting.hasChanges = changes !== null && changes.trim().length > 0
-    this.effects.write(meeting.id, paths.post, meeting.post)
+    const body = meeting.chat?.imagePath ? meeting.post + '\n' + meeting.chat.imagePath : meeting.post
+    this.effects.write(meeting.id, paths.post, body)
     if (meeting.chat) this.addChatMessage(meeting.chat, 'question', 'You', meeting.post)
     if (meeting.hasChanges) this.effects.write(meeting.id, paths.changes, sharedChanges(changes!))
-    this.appendTranscript(meeting, heading, meeting.post + (meeting.hasChanges ? `\n\n(Changes: ${paths.changes})` : ''))
+    this.appendTranscript(meeting, heading, body + (meeting.hasChanges ? `\n\n(Changes: ${paths.changes})` : ''))
   }
 
   private appendTranscript(meeting: Meeting, heading: string, body: string): void {

@@ -41,7 +41,7 @@ export function ownsChatTab(id: string, windowSessionId: string | undefined, pop
   return windowSessionId ? id === windowSessionId : !multipleDocuments && !poppedOut?.includes(id)
 }
 
-interface DraftMessage { text: string }
+interface DraftMessage { text: string; image?: File }
 interface ChatDraft {
   chatKey: string | null
   message: DraftMessage | null
@@ -68,8 +68,10 @@ export function draftForChat(entry: ChatDraft | undefined, chat: ChatIdentity): 
 
 type DraftAction =
   | { type: 'edit'; owner: string; chat: ChatIdentity; text: string }
+  | { type: 'image'; owner: string; chat: ChatIdentity; image: File | null }
   | { type: 'submit'; owner: string; submitted: DraftMessage; startId: string | null }
   | { type: 'settle'; owner: string; submitted: DraftMessage; success: boolean }
+  | { type: 'clear'; owner: string }
   | { type: 'discard'; owner: string }
   | { type: 'sync'; live: ReadonlySet<string>; owner: string | null; chat: ChatIdentity }
 
@@ -95,9 +97,13 @@ export function chatDraftReducer(drafts: ChatDrafts, action: DraftAction): ChatD
   const { owner } = action
   const entry = drafts[owner]
   switch (action.type) {
-    case 'edit': {
-      const current = draftForChat(entry, action.chat) ?? { chatKey: chatKey(action.chat), pending: null, startId: null }
-      return storeDraft(drafts, owner, { ...current, message: action.text ? { text: action.text } : null })
+    case 'edit':
+    case 'image': {
+      const current = draftForChat(entry, action.chat) ?? { chatKey: chatKey(action.chat), message: null, pending: null, startId: null }
+      const text = action.type === 'edit' ? action.text : current.message?.text ?? ''
+      const image = action.type === 'image' ? action.image : current.message?.image
+      const message = image ? { text, image } : text ? { text } : null
+      return storeDraft(drafts, owner, { ...current, message })
     }
     case 'submit':
       if (entry?.message !== action.submitted || entry.pending) return drafts
@@ -108,6 +114,9 @@ export function chatDraftReducer(drafts: ChatDrafts, action: DraftAction): ChatD
         ...entry, pending: null, startId: action.success ? entry.startId : null,
         message: action.success && entry.message === action.submitted ? null : entry.message,
       })
+    case 'clear':
+      // A successful start can still be waiting for its first chat view.
+      return entry ? storeDraft(drafts, owner, { ...entry, message: null }) : drafts
     case 'discard':
       return storeDraft(drafts, owner, undefined)
   }

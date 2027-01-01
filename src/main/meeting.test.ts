@@ -146,6 +146,32 @@ test('session chat holds its question, admits managed seats, discusses once and 
   assert.ok(h.cancelled.some(cancelled => cancelled.meetingId === id && cancelled.tabId === reviewerB.tabId))
 })
 
+test('chat images belong to the accepted round only and a failed save leaves the chat unchanged', () => {
+  const h = harness()
+  const fail = () => { throw new Error('Disk full') }
+  assert.throws(() => h.hub.startChat(host, '', fail), /Disk full/)
+  assert.deepEqual(h.hub.chatViews(), [])
+  const save = (folder: string) => join(folder, 'images', 'shot.png')
+  const id = h.hub.startChat(host, '', save)
+  const path = save(at(id))
+  h.hub.join(reviewerB, id, { chatSeat: true })
+  h.hub.release(id)
+  assert.ok(h.last(reviewerB.tabId).text.includes(path))
+  assert.equal(h.hub.chatViews()[0]?.messages[0]?.text, '[Pasted image]')
+  h.hub.turnCompleted(reviewerB.tabId, h.last(reviewerB.tabId), 'OK')
+  assert.throws(() => h.hub.sendChat('wrong', id, 1, '', fail), /no longer open/)
+  assert.throws(() => h.hub.sendChat(host.tabId, id, 0, '', fail), /Wait/)
+  assert.throws(() => h.hub.sendChat(host.tabId, id, 1, '', fail), /Disk full/)
+  assert.equal(h.hub.chatViews()[0]?.round, 1)
+  h.hub.sendChat(host.tabId, id, 1, 'x'.repeat(16_000), save)
+  assert.ok(h.last(reviewerB.tabId).text.includes(path))
+  assert.ok(h.files.get(at(id, 'round-2', 'post.md'))?.includes(path))
+  h.hub.turnCompleted(reviewerB.tabId, h.last(reviewerB.tabId), 'OK')
+  h.hub.sendChat(host.tabId, id, 2, 'Text only')
+  assert.equal(h.last(reviewerB.tabId).text.includes(path), false)
+  assert.equal(h.files.get(at(id, 'round-3', 'post.md')), 'Text only')
+})
+
 const idlePeriod = 30 * 60_000
 
 test('only ready time counts toward idle close, and an accepted follow-up gets its own deadline', () => {
