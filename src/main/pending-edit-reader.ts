@@ -23,8 +23,8 @@ interface Source {
 const MAX_LOG = 8 * 1024 * 1024
 const utf8 = new TextDecoder('utf-8', { fatal: true })
 
-function original(event: Record<string, unknown>) {
-  return !('agentId' in event || 'occurredAt' in event)
+function original(event: Record<string, unknown>, allowAgent = false) {
+  return (allowAgent || !('agentId' in event)) && !('occurredAt' in event)
     && (event.checkpoint === undefined || event.checkpoint === false)
     && (event.ephemeral === undefined || event.ephemeral === false)
 }
@@ -55,7 +55,7 @@ function proposal(log: string, { id, root, since }: Source, now: number) {
   const lines = log.slice(0, -1).split('\n', 20001)
   if (lines.length < 3 || lines.length > 20000) return null
   const requests = new Set<string>()
-  const open = new Set<string>()
+  const open = new Map<string, string | undefined>()
   const records = new Set<string>()
   let epoch = 0
   let turn: string | null = null
@@ -73,6 +73,12 @@ function proposal(log: string, { id, root, since }: Source, now: number) {
         || (type === 'session.start' && (index !== 0 || data.sessionId !== id || data.producer !== 'copilot-agent'))) return null
       epoch = timeOf(type === 'session.start' ? data.startTime : data.resumeTime)
       if (!(epoch > 0 && epoch <= now)) return null
+      if (type === 'session.resume') {
+        // A stopped process can leave its last prompt unanswered. Only a
+        // continuing resume carries it forward. Keep all IDs for replay checks.
+        if (data.continuePendingWork !== undefined && typeof data.continuePendingWork !== 'boolean') return null
+        if (!data.continuePendingWork) open.clear()
+      }
       turn = null
     }
     if (type === 'assistant.turn_start' && original(event)) {
@@ -82,12 +88,14 @@ function proposal(log: string, { id, root, since }: Source, now: number) {
     if (['abort', 'session.error', 'assistant.turn_end', 'session.shutdown', 'user.message'].includes(type)) turn = null
     if (type === 'program.permission_requested') return null
     if (type === 'permission.completed') {
-      if (!original(event) || !open.delete(data.requestId)) return null
+      // A child can retire only its own request, never the root's or a sibling's.
+      if (!original(event, true) || open.get(data.requestId) !== event.agentId || !open.delete(data.requestId)) return null
     }
     if (type === 'permission.requested') {
-      if (!isForkSessionId(data.requestId) || requests.has(data.requestId)) return null
+      if (!isForkSessionId(data.requestId) || requests.has(data.requestId)
+        || (event.agentId !== undefined && (typeof event.agentId !== 'string' || !event.agentId))) return null
       requests.add(data.requestId)
-      open.add(data.requestId)
+      open.set(data.requestId, event.agentId)
       if (index !== lines.length - 1) continue
       const time = timeOf(event.timestamp)
       if (open.size !== 1 || !original(event) || !(time > since && time <= now && time >= epoch)

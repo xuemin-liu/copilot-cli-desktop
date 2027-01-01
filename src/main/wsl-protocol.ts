@@ -340,7 +340,7 @@ export type WslRequest =
   | { op: 'session-summary'; source: LinuxSwitchSource; project: string }
   | { op: 'session-model'; source: LinuxSwitchSource; project: string; action: HistoryAction; selection: WslHistoryModel; timeoutMs: number }
   | { op: 'conversation-view'; source: LinuxSwitchSource; project: string }
-  | { op: 'pending-edit'; id: string; launchId: string; project: string; since: number }
+  | { op: 'pending-edit'; id: string; launchId: string; project: string; maxAgeMs: number }
   | { op: 'antigravity-fork'; sourceId: string; launchId: string }
   | { op: 'session-folder' }
   | { op: 'session-export'; source: LinuxSwitchSource }

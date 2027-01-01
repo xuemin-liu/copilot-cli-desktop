@@ -39,12 +39,16 @@ permission settings or install hooks to obtain a preview.
   process, native session, workspace and worktree. It requires a unique live Copilot lock and a
   matching session folder and journal. In WSL the already connected worker verifies the Linux
   launch marker, process, lock and working directory in that distribution. The host never opens
-  the Linux paths. A disconnected worker cannot start a distribution for this read.
+  the Linux paths. Linux uses its own clock and the elapsed time since launch or terminal input
+  on the host. A disconnected worker cannot start a distribution for this read.
 - The last complete journal record must be the only outstanding request. It must be a manual,
   interactive root write with inactive assisted approval, linked to the immediately preceding
   `edit` tool in the current turn. The native permission and prompt must agree. A single literal
   replacement must give exactly the recorded after text. The screen, notification, Git state,
   an unpaired tool call or a partial diff cannot supply a proposal.
+- A resumed session discards abandoned requests unless Copilot explicitly continues pending
+  work. Previously used IDs stay ineligible. A completed subagent request no longer blocks the
+  next root edit, but the preview never shows a subagent's own request.
 - Both snapshots must name the same regular file inside the verified root. Desktop checks the
   file's identity, size, timestamps and original bytes. A changed preimage, links, traversal,
   delegated or competing requests, additional files, creation, deletion, moves, shell operations,
@@ -77,6 +81,8 @@ this write request. Both absolute and project-relative tool arguments were teste
 reader matched the request ID, path, original bytes and full proposal before any write. Escape
 produced a matching cancelled completion. Stopping the process while waiting also invalidated the
 preview, including when the Linux journal still ended in the pending request.
+On both systems, resuming the interrupted conversation with `--resume=<uuid>` and requesting
+the edit again showed only the new request. The original file remained unchanged.
 
 No live write was approved. Approved and denied completions, the interval between native input and
 journal flush, concurrent worktrees, changed files, malformed requests and stale replies are covered

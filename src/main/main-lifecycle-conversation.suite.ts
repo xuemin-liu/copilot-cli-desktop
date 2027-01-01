@@ -196,7 +196,8 @@ test('pending edits use only the running WSL worker and reject wrong, concurrent
   assert.ok(request.op === 'pending-edit')
   assert.equal(request.id, tab.lastSessionId)
   assert.equal(request.project, profile.wsl!.root)
-  assert.ok(request.since > 0 && request.launchId)
+  assert.ok(Number.isSafeInteger(request.maxAgeMs) && request.maxAgeMs >= 0 && request.maxAgeMs < 60_000 && request.launchId)
+  assert.ok(!('since' in request), 'never compare a Windows timestamp with a Linux record')
   for (const fields of [
     { raw: 'internal' }, { root: '/other' }, { file: root + '/../file' }, { file: 'C:\\worktree\\file' },
     { file: root + '-other/file' }, { after: 'x'.repeat(65537) }, { sessionId: FORK }, { revision: '' }, { requestId: '' },

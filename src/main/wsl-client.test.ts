@@ -235,7 +235,7 @@ test('passive telemetry and name polling never starts a worker and timed out rea
   await assert.rejects(client.call({ op: 'quota', cli: 'codex' }))
   const name = { op: 'session-name', id: 'session', launchId: 'launch', project: '/repo', checkIdle: false } as const
   await assert.rejects(client.call(name))
-  const edit = { op: 'pending-edit', id: 'session', launchId: 'launch', project: '/repo', since: Date.now() } as const
+  const edit = { op: 'pending-edit', id: 'session', launchId: 'launch', project: '/repo', maxAgeMs: 1000 } as const
   await assert.rejects(client.call(edit))
   const versionCheck = { op: 'cli-version', cli: 'codex' } as const
   await assert.rejects(client.call(versionCheck))

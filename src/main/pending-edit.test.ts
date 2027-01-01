@@ -64,6 +64,41 @@ test('never infer approval from terminal prose, history, shell, auto, hooks, rep
   ]) assert.equal(await f.replace([start, turn, tool, { ...pending, data: { ...data, ...fields } }]), null)
 })
 
+test('resuming retires abandoned permissions but preserves continuing work and rejects reused IDs', async t => {
+  const f = await fixture(await temporary(t))
+  const abandoned = { ...record('permission.requested', { ...f.data, requestId: randomUUID() }), timestamp: f.start.timestamp }
+  const shutdown = record('session.shutdown', {})
+  const resume = (extra: object = {}) => record('session.resume', {
+    context: { cwd: f.root }, resumeTime: f.turn.timestamp, ...extra,
+  })
+  const read = (...history: object[]) => f.replace([f.start, abandoned, ...history, f.turn, f.tool, f.pending])
+  assert.equal(await read(shutdown), null)
+  assert.equal((await read(shutdown, resume()))?.requestId, f.requestId)
+  assert.equal((await read(resume({ continuePendingWork: false })))?.requestId, f.requestId)
+  assert.equal(await read(resume({ continuePendingWork: true })), null)
+  assert.equal(await read(shutdown, resume({ continuePendingWork: true })), null)
+  assert.equal(await read(resume({ continuePendingWork: 'false' })), null)
+  assert.equal(await read(resume({ context: { cwd: '/other' } })), null)
+  assert.equal(await read({ ...resume(), checkpoint: true }), null)
+  const replay = record('permission.requested', f.data)
+  assert.equal(await f.replace([f.start, replay, shutdown, resume(), f.turn, f.tool, f.pending]), null)
+})
+
+test('a matched subagent completion permits a later root edit without promoting a delegated request', async t => {
+  const f = await fixture(await temporary(t))
+  const requestId = randomUUID()
+  const child = { ...record('permission.requested', { ...f.data, requestId }), agentId: 'child' }
+  const complete = record('permission.completed', { requestId, result: { kind: 'approved' } })
+  const read = (...history: object[]) => f.replace([f.start, f.turn, ...history, f.tool, f.pending])
+  assert.equal((await read(child, { ...complete, agentId: 'child' }))?.requestId, f.requestId)
+  assert.equal(await read(child), null)
+  assert.equal(await read(child, complete), null)
+  assert.equal(await read(child, { ...complete, agentId: 'sibling' }), null)
+  assert.equal(await read(child, { ...complete, agentId: 'child', checkpoint: true }), null)
+  assert.equal(await read(record('permission.requested', child.data), { ...complete, agentId: 'child' }), null)
+  assert.equal(await f.replace([f.start, f.turn, f.tool, { ...f.pending, agentId: 'child' }]), null)
+})
+
 test('no complete-looking preview for extra files, operations, conflicting evidence or unsupported text', async t => {
   const f = await fixture(await temporary(t))
   const { start, turn, tool, change, pending, data, write } = f
@@ -194,7 +229,7 @@ test('Linux reads require the marked launch, its cwd and a unique live in-use lo
     'console.log("ready"); process.stdin.resume()'], { cwd: f.root })
   t.after(() => { child.kill() })
   await once(child.stdout, 'data')
-  const request = { op: 'pending-edit', id: f.id, launchId, project: f.root, since: f.source.since } as const
+  const request = { op: 'pending-edit', id: f.id, launchId, project: f.root, maxAgeMs: 10_000 } as const
   const get = () => linuxPendingEdit(f.root, request)
   assert.equal(await get(), null)
   await rm(join(f.directory, 'inuse.7701.lock'))
@@ -202,6 +237,22 @@ test('Linux reads require the marked launch, its cwd and a unique live in-use lo
   const edit = await get()
   assert.equal(edit?.requestId, f.requestId)
   assert.ok(validPendingEdit(edit, f.id, f.root))
+  const host = Date.now()
+  for (const skew of [-5000, 5000]) {
+    const guest = host + skew
+    const timestamp = new Date(guest - 500).toISOString()
+    const clock = t.mock.method(Date, 'now', () => guest)
+    try {
+      const rows = f.events.map(event => ({ ...event, timestamp, data: event === f.start
+        ? { ...event.data, startTime: timestamp } : event.data }))
+      await writeFile(f.log, encode(rows))
+      const read = (maxAgeMs: number) => linuxPendingEdit(f.root, { ...request, maxAgeMs })
+      assert.equal((await read(1000))?.requestId, f.requestId, 'the request followed host input')
+      assert.equal(await read(100), null, 'the user already answered, before the CLI flushed completion')
+      assert.equal(await read(0), null)
+    } finally { clock.mock.restore() }
+  }
+  await writeFile(f.log, encode(f.events))
   assert.equal(await linuxPendingEdit(dir, { ...request, project: dir }), null)
   await assert.rejects(linuxPendingEdit(f.root, { ...request, launchId: randomUUID() }))
   child.kill()

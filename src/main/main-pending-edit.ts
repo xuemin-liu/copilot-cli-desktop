@@ -38,7 +38,7 @@ export async function pendingEditForTab(event: IpcMainInvokeEvent, tabId: string
   const pid = session.processId
   if (!isForkSessionId(id) || !pid) return null
   const location = workspaceIdentity(profile)
-  const since = session.pendingEditSince
+  const boundary = session.pendingEditBoundary
   const launchId = wslLaunchIds.get(session)
   const { sender } = event
   let cancelled = false
@@ -55,7 +55,7 @@ export async function pendingEditForTab(event: IpcMainInvokeEvent, tabId: string
       && live.launchWorktree === tab.launchWorktree && live.sessionCwd === tab.sessionCwd
       && live.wslWorktree?.path === tab.wslWorktree?.path && live.wslDistro === tab.wslDistro
       && managedTabs.get(tabId)?.session === session && session.acceptsInput && session.lastSessionId === id
-      && session.processId === pid && wslLaunchIds.get(session) === launchId && session.pendingEditSince === since
+      && session.processId === pid && wslLaunchIds.get(session) === launchId && session.pendingEditBoundary === boundary
       && !ambiguousCloseSummarySessions.has(session) && unverifiedSwitchSources.get(tabId) !== id
   }
   if (!current()) return null
@@ -69,7 +69,8 @@ export async function pendingEditForTab(event: IpcMainInvokeEvent, tabId: string
       const client = connected()
       if (!client?.started || client.target.guid !== profile.wsl.guid
         || client.target.name !== profile.wsl.name || client.target.root !== root) return null
-      const edit = await client.call({ op: 'pending-edit', id, launchId, project: profile.wsl.root, since })
+      const maxAgeMs = Math.floor(performance.now() - boundary.tick)
+      const edit = await client.call({ op: 'pending-edit', id, launchId, project: profile.wsl.root, maxAgeMs })
       return current() && client.started && connected() === client && validPendingEdit(edit, id, root) ? edit : null
     }
     const launch = session.closeSummaryLaunch
@@ -78,7 +79,7 @@ export async function pendingEditForTab(event: IpcMainInvokeEvent, tabId: string
     if (!root || (launch.cwd !== profile.path && launch.cwd !== root) || session.sessionCwd !== root
       || (tab.worktree && tab.worktree.path !== root)) return null
     const edit = await readPendingEdit({
-      id, root, project: profile.path, since, store: copilotSessionRoot({ ...process.env, ...launch.env }),
+      id, root, project: profile.path, since: boundary.since, store: copilotSessionRoot({ ...process.env, ...launch.env }),
       owns: async owner => !!current() && session.sessionCwd === root && await session.ownsPendingEdit(id, owner),
     })
     return current() && session.sessionCwd === root ? edit : null

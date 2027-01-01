@@ -22,8 +22,11 @@ const readers = new Map<string, { reader: ConversationReader; expires: NodeJS.Ti
 
 /** Only the marked Linux launch (or its direct native child for npm) can own
  * the lock. No host paths, process-list commands or new worker launches. */
-export async function linuxPendingEdit(root: string, { id, launchId, project, since }: Extract<WslRequest, { op: 'pending-edit' }>) {
-  if (!isForkSessionId(id) || !isForkSessionId(launchId)) return null
+export async function linuxPendingEdit(root: string, { id, launchId, project, maxAgeMs }: Extract<WslRequest, { op: 'pending-edit' }>) {
+  if (!isForkSessionId(id) || !isForkSessionId(launchId) || !Number.isSafeInteger(maxAgeMs) || maxAgeMs <= 0) return null
+  // Apply the host's elapsed interval to Linux time. Transit can only make
+  // this cutoff more conservative, even if the clocks are far apart.
+  const since = Date.now() - maxAgeMs
   const pid = await linuxLaunchPid(launchId)
   const store = copilotSessionRoot(process.env)
   const processes = async () => {
