@@ -353,7 +353,7 @@ export class TerminalActivity {
         return false
       })
       // xterm answers while it parses, so these keep their place among the answers above.
-      this.term.onData(data => { if (this.answersConsole && isConsoleAnswer(data)) this.answer?.(data) })
+      this.term.onData(data => { if (this.answersConsole && isConsoleAnswer(data, true)) this.answer?.(data) })
     }
     if (!validSize(size)) this.resize(size)
   }

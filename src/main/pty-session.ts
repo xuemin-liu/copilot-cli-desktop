@@ -154,6 +154,9 @@ export class PtySession extends EventEmitter {
   private screen?: TerminalActivity
   get screenActivity() { return this.screen?.activity ?? null }
   get reportedActivity() { return this.screen?.reportedActivity ?? null }
+  answeredByConsole(data: string, fromParser = false): boolean {
+    return this.screen?.answersConsole === true && isConsoleAnswer(data, fromParser)
+  }
   get idleScreenVisible() { return this.screen?.idleScreenVisible === true }
   get codexVoiceFrame() { return this.screen?.codexVoiceFrame ?? null }
   get currentScreenRows(): string[] | null { return (this.screen ?? this.composerScreen)?.currentRows() ?? null }
@@ -886,7 +889,7 @@ export class PtySession extends EventEmitter {
   private writeInput(data: string, source?: InputSource | 'meeting-trust'): void {
     const desktopCommand = source === 'add-dir' || source === 'rename' || source === 'wsl-rename'
     if (!this.pty || !data || data === '\u001b[200~\u001b[201~') return
-    if (this.screen?.answersConsole && isConsoleAnswer(data)) return
+    if (this.answeredByConsole(data)) return
     this.deliveryRevision++
     if (!isTerminalReply(data)) {
       this.stopWatchingMeetingTrust()

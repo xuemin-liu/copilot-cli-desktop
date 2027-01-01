@@ -484,11 +484,14 @@ export function claudeSelectionIn(
   const selection: ClaudeSessionSelection = { ...NO_CLAUDE_SELECTION }
   const levels = otherCliReasoningEfforts('claude')
   const known = (level: string): string => levels.includes(level) ? level : 'inherit'
+  /** Whether the version that recorded the effort has a separate Ultracode switch. */
+  let separate: boolean | null = null
   // Choosing an effort also decided ultracode until that became a switch of its own.
   const choose = (level: string, version: unknown): void => {
+    separate = claudeSeparatesUltracode(version)
     selection.effort = level === 'ultracode' ? 'xhigh' : known(level)
     if (level === 'ultracode') selection.ultracode = 'on'
-    else if (!claudeSeparatesUltracode(version)) selection.ultracode = 'off'
+    else if (!separate) selection.ultracode = 'off'
   }
   let typedModel = ''
   /** Whether the session's model is known: it was chosen, or an ordinary turn used it. */
@@ -497,8 +500,6 @@ export function claudeSelectionIn(
   let ultrathink = false
   let skillModel: unknown
   let started = whole
-  /** Whether the last turn came from a version where ultracode is a switch of its own; null when it does not say. */
-  let separate: boolean | null = null
   for (const line of transcript.split('\n')) {
     if (!line.includes('"type":"assistant"') && !line.includes('<local-command-stdout>') && !line.includes('<command-name>/model')
       && !line.includes('"ultrathink_effort"') && !line.includes('"ultra_effort_') && !line.includes('"command_permissions"') && !line.includes('"type":"model"')
@@ -522,7 +523,6 @@ export function claudeSelectionIn(
       continue
     }
     if (record.type === 'assistant') {
-      separate = typeof record.version === 'string' ? claudeSeparatesUltracode(record.version) : null
       const model = (record.message as { model?: unknown } | null | undefined)?.model
       if (!started || model === '<synthetic>') continue
       if (typeof model === 'string') {
@@ -537,7 +537,10 @@ export function claudeSelectionIn(
           modelKnown = true
         }
       }
-      if (typeof record.effort === 'string' && !ultrathink && !record.attributionSkill) selection.effort = known(record.effort)
+      if (typeof record.effort === 'string' && !ultrathink && !record.attributionSkill) {
+        selection.effort = known(record.effort)
+        separate = typeof record.version === 'string' ? claudeSeparatesUltracode(record.version) : null
+      }
       continue
     }
     if (startsClaudeTurn(record)) { started = true; ultrathink = false; skillModel = undefined }
@@ -569,7 +572,7 @@ export function claudeSelectionIn(
   // There, a turn at another level had it off.
   if (separate === false && selection.ultracode === null && levels.includes(selection.effort ?? '') && selection.effort !== 'xhigh') selection.ultracode = 'off'
   // A turn records only its level. Ultracode can be on at `xhigh`, and at any level where it is a switch of its own.
-  const effortKnown = selection.effort !== null && ((selection.effort !== 'xhigh' && !separate) || selection.ultracode !== null)
+  const effortKnown = selection.effort !== null && ((selection.effort !== 'xhigh' && separate === false) || selection.ultracode !== null)
   return { selection, settled: started && modelKnown && effortKnown }
 }
 

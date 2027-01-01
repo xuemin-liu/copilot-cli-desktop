@@ -26,7 +26,7 @@ export interface SessionControlBridge {
   unloadTab(tabId: string): Promise<DesktopState>
   forkAntigravityTab(tabId: string, sourceId: string, title: string): Promise<DesktopState>
   forkSideChat(tabId: string, sourceSessionId: string, title: string): Promise<DesktopState>
-  writeTab(tabId: string, data: string, gitCursorContext?: string): Promise<{ gitCursorContextAttached: boolean; voiceArmed?: boolean }>
+  writeTab(tabId: string, data: string, gitCursorContext?: string, cursorReport?: boolean): Promise<{ gitCursorContextAttached: boolean; voiceArmed?: boolean }>
   retryCodexVoice(tabId: string, processId: number, sequence: number): Promise<boolean>
 }
 
@@ -43,6 +43,6 @@ export const sessionControlBridge = ({ ipcRenderer, listen }: DesktopBridgeParts
   unloadTab: (tabId) => ipcRenderer.invoke('desktop:unload-tab', tabId),
   forkAntigravityTab: (tabId, sourceId, title) => ipcRenderer.invoke('desktop:fork-antigravity-tab', tabId, sourceId, title),
   forkSideChat: (tabId, sourceSessionId, title) => ipcRenderer.invoke('desktop:fork-side-chat', tabId, sourceSessionId, title),
-  writeTab: (tabId, data, gitCursorContext) => ipcRenderer.invoke('desktop:write-tab', tabId, data, gitCursorContext),
+  writeTab: (tabId, data, gitCursorContext, cursorReport) => ipcRenderer.invoke('desktop:write-tab', tabId, data, gitCursorContext, cursorReport),
   retryCodexVoice: (tabId, processId, sequence) => ipcRenderer.invoke('desktop:retry-codex-voice', tabId, processId, sequence),
 })

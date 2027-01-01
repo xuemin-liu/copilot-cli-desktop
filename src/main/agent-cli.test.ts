@@ -606,6 +606,16 @@ test('claudeSessionSelection reads the last effort and the commands that changed
     assert.deepEqual(await read(turn('xhigh'), off, ...long, prompt, turn('xhigh')), { ...nothing, effort: 'xhigh', ultracode: 'off' })
 
     assert.equal((await read(prompt, ultraOn, turn('high', now), ...long, prompt, turn('high', now))).ultracode, 'on', 'more is read for it')
+    for (const tail of [
+      [turn('low', now), turn('high', { message: { model: '<synthetic>' } })],
+      [turn('low')],
+      [...sonnet, ran('effort', LOW, now)],
+    ]) {
+      await read(prompt, ultraOn, ...long, prompt, ...tail)
+      const resumed = await storedOtherCliConfig('claude', {}, ID, env, '2.1.358')
+      assert.equal(resumed.reasoningEffort, 'low')
+      assert.equal(resumed.ultracode, 'on', 'a partial transcript cannot rule out an earlier Ultracode switch')
+    }
 
     // What the launch gets.
     const launch = (model: string, more: object = {}) => storedOtherCliConfig('claude', { approval: 'plan', model, reasoningEffort: 'high' }, ID, { ...env, ...more })

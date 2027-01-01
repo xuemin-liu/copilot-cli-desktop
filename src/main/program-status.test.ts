@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
+import headless from '@xterm/headless'
+import { onTerminalData } from '../renderer/terminal-data.js'
 import { bundledConsoleAvailable } from './bundled-console.js'
 import { isConsoleAnswer, parseProgramStatus, shownScreenActivity } from './program-status.js'
 import { PtySession } from './pty-session.js'
@@ -80,6 +82,28 @@ test('a console that passes queries on gets each answer once, in order, and no w
   pty.written.length = 0
   for (const data of ['\x1b[?1;2c', '\x1b[3;5R', '\x1b[1;2R', '\x1b[I', 'hello']) session.write(data)
   assert.deepEqual(pty.written, ['\x1b[1;2R', '\x1b[I', 'hello'])
+})
+
+test('first-row cursor replies arrive once in order and identical modified F3 keys still reach the program', async t => {
+  const { pty, session } = await claude(true)
+  t.after(() => session.stop())
+  const terminal = new headless.Terminal({ allowProposedApi: true })
+  t.after(() => terminal.dispose())
+  const input = onTerminalData(terminal, (data, cursorReport) => {
+    if (cursorReport && session.answeredByConsole(data, true)) return
+    session.write(data)
+  })
+  t.after(() => input.dispose())
+  const replies = Array.from({ length: 7 }, (_, i) => '\x1b[1;' + (i + 2) + 'R')
+  const queries = replies.map(reply => reply.slice(0, -1) + 'H\x1b[6n').join('') + '\x1b[c'
+  pty.say(queries)
+  await settle()
+  const expected = [...replies, '\x1b[?1;2c']
+  assert.deepEqual(pty.written, expected, 'a hidden tab answers every position')
+  await new Promise<void>(resolve => terminal.write(queries, resolve))
+  assert.deepEqual(pty.written, expected, 'the window does not duplicate the answers')
+  for (const key of replies) terminal.input(key, true)
+  assert.deepEqual(pty.written, [...expected, ...replies])
 })
 
 test('a report reaches the session for display and changes nothing that decides about input', async t => {

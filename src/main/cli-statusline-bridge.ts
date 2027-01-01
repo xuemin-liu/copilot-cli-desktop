@@ -101,7 +101,8 @@ const CLAUDE_POLICY_KEYS = ['HKLM\\SOFTWARE\\Policies\\ClaudeCode', 'HKCU\\SOFTW
 
 /** The `Settings` value in what `reg query` prints, or null. */
 export function registrySettingsValue(output: string): string | null {
-  return /^[ \t]+Settings[ \t]+REG_(?:EXPAND_)?SZ[ \t]+(\S[^\r\n]*)/im.exec(output)?.[1]?.trim() ?? null
+  // The query selects just this value. Its JSON may be spread over several lines.
+  return /^[ \t]+Settings[ \t]+REG_(?:EXPAND_)?SZ[ \t]+([\s\S]*)/im.exec(output)?.[1]?.trim() || null
 }
 
 /** A key that does not exist, or cannot be read, has no policy to report. */

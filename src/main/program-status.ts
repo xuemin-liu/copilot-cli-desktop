@@ -29,6 +29,8 @@ export function shownScreenActivity(tab: { reportedActivity?: ScreenActivity; sc
 }
 
 // The answers that a console passing a program's queries on waits for: what the terminal is, that it works, and where its cursor
-// is. xterm.js sends Shift+F3 and the like in the form of a cursor position in the first row, so those are left alone.
-const CONSOLE_ANSWER = /^(?:\x1b\[(?:[?>][\d;]*c|0n|(?!1;[2-8]R)\??\d+;\d+R))+$/
-export function isConsoleAnswer(data: string): boolean { return CONSOLE_ANSWER.test(data) }
+// is. Modified F3 keys have the same bytes as some first-row positions, so only accept those from the parser.
+const CONSOLE_ANSWER = /^(?:\x1b\[(?:[?>][\d;]*c|0n|\??\d+;\d+R))+$/
+export function isConsoleAnswer(data: string, fromParser = false): boolean {
+  return CONSOLE_ANSWER.test(data) && (fromParser || !/\x1b\[1;[2-8]R/.test(data))
+}

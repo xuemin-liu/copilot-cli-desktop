@@ -202,6 +202,12 @@ test('the bridge finds Claude Code policy in the file, its drop-in folder and th
     }
     assert.equal(await ask(), null)
     assert.equal(await ask(['{"allowManagedHooksOnly":true}']), 'policy-blocked')
+    for (const type of ['REG_SZ', 'REG_EXPAND_SZ']) {
+      const policy = '{\r\n  "allowManagedHooksOnly": true\r\n}'
+      const value = registrySettingsValue('    Settings    ' + type + '    ' + policy + '\r\n\r\n')
+      assert.equal(value, policy)
+      assert.equal(await ask([value]), 'policy-blocked')
+    }
     assert.equal(await ask(['not json', '{"model":"opus"}']), null, 'a policy about something else')
     await writeFile(join(parts, '10-hooks.json'), '{"disableAllHooks":true}')
     assert.equal(await ask(), 'policy-blocked')
