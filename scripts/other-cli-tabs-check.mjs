@@ -169,7 +169,7 @@ if (!process.versions.electron) {
     await until(`[...document.querySelectorAll('select[name="cli"] option')].some(option => /^Claude Code \\d/.test(option.innerText))`, 'the installed CLIs are listed with versions', 60_000)
     const offered = await ui(`({ value: document.querySelector('select[name="cli"]').value, options: [...document.querySelectorAll('select[name="cli"] option')].map(option => option.innerText.trim()) })`)
     assert.equal(offered.value, 'copilot')
-    assert.deepEqual(offered.options, ['Copilot CLI', `Claude Code ${installed.claude.version}`, `Codex CLI ${installed.codex.version}`, `Antigravity CLI ${installed.antigravity.version}`])
+    assert.deepEqual(offered.options, ['Auto (most limit left)', 'Copilot CLI', `Claude Code ${installed.claude.version}`, `Codex CLI ${installed.codex.version}`, `Antigravity CLI ${installed.antigravity.version}`])
 
     // Claude Code: the project folder is selected and a new worktree is available.
     await chooseCli('claude')

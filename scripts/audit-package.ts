@@ -59,6 +59,11 @@ if (nativeAddons.length === 0) {
 if (!nativeAddons.some((path) => /node-pty/i.test(path))) {
   throw new Error('The packaged native addons do not include node-pty')
 }
+// Without these two, Claude Code tabs quietly go back to the console built into Windows and report no status.
+const windowsConsole = ['conpty.dll', 'OpenConsole.exe'].map((file) => `node-pty/prebuilds/win32-${process.arch}/conpty/${file}`)
+if (process.platform === 'win32' && windowsConsole.some((file) => findFiles(unpackedAsarRoot, (path) => path.replaceAll('\\', '/').endsWith(file)).length !== 1)) {
+  throw new Error('The packaged node-pty does not include its console for Windows')
+}
 // Desktop control's workers load koffi, whose addon for this platform comes from its @koromix package.
 const koffiAddon = `koffi-${process.platform}-${process.arch}`
 if (!nativeAddons.some((path) => path.replaceAll('\\', '/').includes(`@koromix/${koffiAddon}/`))) {

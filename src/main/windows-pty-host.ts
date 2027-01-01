@@ -1,4 +1,5 @@
 import { spawn, type IPty } from 'node-pty'
+import { bundledConsoleAvailable } from './bundled-console.js'
 import { killWindowsProcessTree } from './process-tree.js'
 import { pinWindowsProcess, windowsProcessInventory } from './windows-process-watchdog.js'
 import type { PtyEvent, PtyRequest } from './windows-pty.js'
@@ -13,6 +14,15 @@ let exited = false
 let outstanding = 0
 let paused = false
 
+/** A launch that throws has started no program, so a second attempt cannot start it twice. */
+function open({ file, args, passQueries, ...options }: Extract<PtyRequest, { start: unknown }>['start']): { pty: IPty; passesQueries: boolean } {
+  const launch = (useConptyDll: boolean) => spawn(file, args, { ...options, name: 'xterm-256color', ...(useConptyDll ? { useConptyDll } : {}) })
+  if (passQueries && bundledConsoleAvailable()) {
+    try { return { pty: launch(true), passesQueries: true } } catch { /* The program's own failure is reported below. */ }
+  }
+  return { pty: launch(false), passesQueries: false }
+}
+
 async function stop(pty: IPty, tree: boolean): Promise<void> {
   if (tree && release && await killWindowsProcessTree(pty.pid)) return
   if (!exited) pty.kill()
@@ -21,9 +31,9 @@ async function stop(pty: IPty, tree: boolean): Promise<void> {
 port.on('message', ({ data }: { data: PtyRequest }) => {
   if ('start' in data) {
     if (terminal) return
-    const { file, args, ...options } = data.start
     try {
-      const pty = terminal = spawn(file, args, { ...options, name: 'xterm-256color' })
+      const { pty, passesQueries } = open(data.start)
+      terminal = pty
       release = pinWindowsProcess(pty.pid)
       pty.onData(text => {
         outstanding += text.length
@@ -48,7 +58,7 @@ port.on('message', ({ data }: { data: PtyRequest }) => {
       // Keep the host's PID reserved until this helper exits.
       const unpin = consoleHost && pinWindowsProcess(consoleHost)
       if (unpin) process.once('exit', unpin)
-      post({ pid: pty.pid, consoleHost: unpin ? consoleHost : undefined })
+      post({ pid: pty.pid, consoleHost: unpin ? consoleHost : undefined, ...(passesQueries ? { passesQueries } : {}) })
     } catch (error) {
       post({ failed: error instanceof Error ? error.message : String(error) })
     }

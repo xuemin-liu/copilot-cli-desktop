@@ -41,7 +41,9 @@ export async function spawnNodePty(file: string, args: string[], options: SpawnO
   args = prepared.args
   options = prepared.options
   options.signal?.throwIfAborted()
-  if (!pty) return spawnWindowsPty(file, args, { ...options, env: embeddedTerminalEnvironment(options.env) }, initialArgs)
+  // A way out should the console that comes with the app misbehave on some computer.
+  const passQueries = options.passQueries && process.env.COPILOT_DESKTOP_BUILT_IN_CONPTY !== '1'
+  if (!pty) return spawnWindowsPty(file, args, { ...options, passQueries, env: embeddedTerminalEnvironment(options.env) }, initialArgs)
   const child = pty.spawn(file, initialArgs ? [...args, ...initialArgs()] : args, {
     cwd: options.cwd,
     env: embeddedTerminalEnvironment(options.env) as { [key: string]: string },

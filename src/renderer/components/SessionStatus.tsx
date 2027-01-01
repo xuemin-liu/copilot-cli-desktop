@@ -1,4 +1,5 @@
 import type { DesktopSessionTab } from '../../main/types.js'
+import { shownScreenActivity } from '../../main/program-status.js'
 import type { DesktopSessionRow } from '../../main/desktop-session-catalog.js'
 
 const labels = {
@@ -8,10 +9,10 @@ const labels = {
 
 const statusLabels = Object.values(labels).join('\n')
 
-type StatusSource = Pick<DesktopSessionTab, 'activity' | 'screenActivity' | 'displayReady' | 'activityDetail'> & { status: DesktopSessionRow['status'] }
+type StatusSource = Pick<DesktopSessionTab, 'activity' | 'screenActivity' | 'reportedActivity' | 'displayReady' | 'activityDetail'> & { status: DesktopSessionRow['status'] }
 
 export function sessionStatus(tab: StatusSource) {
-  const kind = tab.status === 'running' ? tab.activity ?? (tab.displayReady ? 'idle' : tab.screenActivity ?? 'running') : tab.status
+  const kind = tab.status === 'running' ? tab.activity ?? (tab.displayReady ? 'idle' : shownScreenActivity(tab) ?? 'running') : tab.status
   return { kind, label: labels[kind], detail: kind === 'working' ? tab.activityDetail : null }
 }
 

@@ -4,6 +4,7 @@ import { UnicodeGraphemesAddon } from './copilot-unicode.js'
 import type { SessionCli } from './session-cli.js'
 import type { ScreenActivity } from './types.js'
 import { isPassiveTerminalInput } from './session-task.js'
+import { PROGRAM_STATUS_ANSWER, PROGRAM_STATUS_OSC, isConsoleAnswer, parseProgramStatus } from './program-status.js'
 import {
   classifyScreen, claudePrompt, claudeTurn, clippedInterrupt, composerBox, divider, hasCodexInterrupt,
   hasCodexModelOrContext, interrupt, menu, shortcuts, startsClaudeRow, titledRule,
@@ -204,8 +205,11 @@ export class TerminalActivity {
   /** Copilot hides its cursor while the terminal is not focused, as after a click in the Git panel, and leaves it anywhere. */
   private cursorHidden = false
   private value: ScreenActivity | null = null
+  private report: ScreenActivity | null = null
+  private answer: ((reply: string) => void) | undefined
+  private answersAll = false
 
-  constructor(private readonly cli: SessionCli, size: Size, private readonly changed: () => void) {
+  constructor(private readonly cli: SessionCli, size: Size, private readonly changed: () => void, private readonly reported: () => void = () => {}) {
     this.ptySize = size
     this.alternateCapacity = size.rows
     this.term = new headless.Terminal({ ...(validSize(size) ? size : { cols: 80, rows: 24 }),
@@ -292,10 +296,41 @@ export class TerminalActivity {
         return false
       })
     }
+    if (cli === 'claude') {
+      this.term.parser.registerOscHandler(PROGRAM_STATUS_OSC, data => {
+        if (data === '?') this.answer?.(PROGRAM_STATUS_ANSWER)
+        else this.setReport(parseProgramStatus(data))
+        return true
+      })
+      this.term.parser.registerEscHandler({ final: 'c' }, () => {
+        this.setReport(null)
+        return false
+      })
+      // xterm answers while it parses, so these keep their place among the answers above.
+      this.term.onData(data => { if (this.answersConsole && isConsoleAnswer(data)) this.answer?.(data) })
+    }
     if (!validSize(size)) this.resize(size)
   }
 
   get activity(): ScreenActivity | null { return this.value }
+
+  /** What the program says about itself. For display only, unlike `activity`. */
+  get reportedActivity(): ScreenActivity | null { return this.report }
+
+  private setReport(value: ScreenActivity | null | undefined): void {
+    if (value === undefined || value === this.report) return
+    this.report = value
+    this.reported()
+  }
+
+  /** Answer the program's question about status reports, and with `all` also what the console asks or passes on. */
+  answerWith(answer: (reply: string) => void, all: boolean): void {
+    this.answer = answer
+    this.answersAll = all
+  }
+
+  /** The window must not answer the same again. At a size that this copy does not follow, only the window knows the cursor. */
+  get answersConsole(): boolean { return this.answersAll && !this.disposed && !this.unsupported }
 
   /** The debounced activity can still describe a menu that just disappeared. */
   get copilotApprovalVisible(): boolean {
@@ -992,6 +1027,7 @@ export class TerminalActivity {
     clearTimeout(this.timer)
     this.queue.length = 0
     this.term.dispose()
+    this.setReport(null)
     this.publish(null)
   }
 }

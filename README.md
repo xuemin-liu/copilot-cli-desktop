@@ -360,7 +360,9 @@ See [Google's Antigravity installation guide](https://antigravity.google/docs/ge
   tab's saved model if it finds no choice in the recent part of the conversation. Claude Code does not record a `/model`
   choice made while it is answering, so a restart keeps that one only after your next prompt.
 - The desktop cannot see model variables set only in Claude Code's own settings; choose the default model there.
-  Ultracode turned on with `/effort` stays on after a restart only at `xhigh` effort.
+  Ultracode turned on with `/effort` stays on after a restart. Before Claude Code 2.1.284 it does so only at `xhigh` effort.
+- Claude Code's approval modes are **Manual**, **Accept edits**, **Plan**, **Auto**, **Don't ask** and **Allow all**, as far as the
+  installed version offers them. A restart keeps the mode that the conversation last used.
 - Codex CLI versions that support inline mode use it in new and restarted workspace tabs. The terminal's right-edge
   scrollbar appears when the conversation has scrollback.
 - The Git panel, the debug browser pane, renaming, pop-out windows and unloading work as for any tab.
@@ -1154,9 +1156,16 @@ Recognized progress controls, ready prompts and permission menus can show
 **Working**, **Idle** or **Needs approval**. These hints can miss short turns
 or unfamiliar layouts. After submission an unchanged prompt can stay **Unknown**
 until Desktop sees a turn in progress. Silence never proves completion.
-Screen hints only affect labels and dots. They do not send input, trigger
-automation, raise notifications or add Needs You items. Existing process
+Screen hints do not send input, trigger automation or approve anything. A
+permission menu also adds a **Needs approval** item to Needs You. Existing process
 states, including remote Copilot's approval detection, take precedence.
+
+Claude Code 2.1.295 and newer reports its status itself
+([OSC 7501](https://github.com/greenfield-inc/Pane/blob/main/docs/PROGRAM_STATUS.md)). In local tabs Desktop shows that instead of
+the hint. Reports are only shown, never evidence for sending, typing or approving. Claude Code sends none with
+`CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1`, and the screen hint then applies as before, as it does in WSL. On Windows these
+tabs run in the console that comes with the app, because the one built into Windows keeps Claude Code from reporting. Start
+Desktop with `COPILOT_DESKTOP_BUILT_IN_CONPTY=1` to go back to the built-in one.
 
 While a local Copilot session is working, its sidebar row shows what it is doing and for how long:
 **Thinking** during a model call, or the tools running right now (**Running command**,

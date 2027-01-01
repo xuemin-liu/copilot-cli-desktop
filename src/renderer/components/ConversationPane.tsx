@@ -2,6 +2,7 @@ import { Fragment, memo, useEffect, useLayoutEffect, useRef, useState, type RefO
 import { createPortal } from 'react-dom'
 import type { Terminal } from '@xterm/xterm'
 import type { ConversationTurn, ConversationView } from '../../main/conversation-view.js'
+import { shownScreenActivity } from '../../main/program-status.js'
 import { sessionCliLabel, type SessionCli } from '../../main/session-cli.js'
 import type { DesktopSessionTab } from '../../main/types.js'
 import { conversationNoticeSlot, conversationScreen, resizeComposer, resizeHold, type ResizeHold } from '../conversation-screen.js'
@@ -197,7 +198,7 @@ function Messages({ turns, working, terminal }: { turns: ConversationTurn[]; wor
 
 function explanation(tab: DesktopSessionTab, view: ConversationView | undefined, layout: Layout | null) {
   if (tab.remote || tab.sideChat) return 'Conversation Only needs a local or WSL main session.'
-  if (tab.status === 'approval-needed' || tab.screenActivity === 'approval-needed') return 'Respond in Full Terminal.'
+  if (tab.status === 'approval-needed' || shownScreenActivity(tab) === 'approval-needed') return 'Respond in Full Terminal.'
   if (tab.status !== 'running') return 'Conversation Only needs a running session.'
   if (!view) return 'Reading conversation…'
   if (view.kind === 'unverified') return 'Cannot verify this session’s history. Showing Full Terminal.'
@@ -219,7 +220,7 @@ export function ConversationPane({ tab, terminal }: { tab: DesktopSessionTab; te
   if (reason || !layout || view?.kind !== 'ready') {
     return notice && createPortal(<span role="status" title={reason}>{reason}</span>, notice)
   }
-  const working = layout.working || tab.activity === 'working' || tab.screenActivity === 'working'
+  const working = layout.working || tab.activity === 'working' || shownScreenActivity(tab) === 'working'
   return <section ref={reader} className="conversation-reader" style={{ height: layout.height }} aria-label="Conversation Only">
     <header><strong>Conversation Only</strong>
       <span role="status">{working && 'Working…'}</span>

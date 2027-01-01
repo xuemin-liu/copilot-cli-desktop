@@ -5,6 +5,8 @@ import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { spawnNodePty } from '../node-pty-backend.js'
+import { PtySession } from '../pty-session.js'
+import type { PtyLike } from '../pty-backend.js'
 import { stopBackgroundExec } from '../background-exec.js'
 import { killWindowsProcessTree, taskkill } from '../process-tree.js'
 import { windowsSystemExecutable } from '../resolve-copilot.js'
@@ -53,7 +55,74 @@ async function shell(mode: ShellCase) {
   return { ...started, helper }
 }
 
+/** The console that comes with node-pty, as a Claude Code tab uses it: who answers, and how it ends. */
+async function checkReports(): Promise<void> {
+  const start = async (file: string, args: string[]) => {
+    let pty: PtyLike | undefined
+    const session = new PtySession({ file, args, cwd: root, cols: 112, rows: 30, sessionId: null, screenCli: 'claude', reportsStatus: true,
+      monitorSessionPermissions: false, detectApprovals: false,
+      spawnPty: async (...given) => pty = await spawnNodePty(...given) })
+    let output = ''
+    session.on('log', (text: string) => { output += text })
+    const exit = new Promise<number>(resolve => session.once('exit', (event: { exitCode: number }) => resolve(event.exitCode)))
+    await session.start()
+    assert.equal(pty!.passesQueries, true)
+    // Only once it has answered: a program is not attached to its console from the first moment.
+    const children = () => observeConsole(process.pid, pty!.pid!, windowsProcessInventory, hasConsoleClient)
+    return { session, pty: pty!, exit, output: () => output, children }
+  }
+  // Asks as Claude Code does, and then reports only if the first answer is about status reports.
+  writeFileSync(join(root, 'program.cjs'), `
+    process.stdin.setRawMode(true)
+    let got = ''
+    process.stdin.on('data', data => {
+      got += data
+      if (got.endsWith('q')) { console.log('last-' + 'marker'); process.exit(37) }
+      if (/\\x1b\\[\\?[\\d;]+c$/.test(got)) {
+        console.log('got-' + JSON.stringify(got).replaceAll('\\\\', '/'))
+        process.stdout.write('\\x1b]7501;state=working:app=claude-code\\x1b\\\\')
+        got = ''
+      }
+    })
+    process.stdout.on('resize', () => console.log('size-' + process.stdout.columns))
+    process.stdout.write('\\x1b]7501;?\\x1b\\\\\\x1b[c')
+  `)
+  const started = performance.now()
+  const program = await start(node, ['program.cjs'])
+  await until(() => program.session.reportedActivity === 'working', () => 'no report after ' + JSON.stringify(program.output()))
+  // Unanswered, the console waits three seconds before it shows anything.
+  assert.ok(performance.now() - started < 3_000, 'the console waited for an answer')
+  assert.match(program.output(), /got-"\/u001b\]7501;\?\/u001b\/\/\/u001b\[\?1;2c"/)
+  const children = program.children()
+  program.session.resize(90, 24)
+  await until(() => program.output().includes('size-90'), 'the program was not told about the new size')
+  program.session.write('q')
+  assert.equal(await program.exit, 37)
+  assert.match(program.output(), /last-marker/)
+  assert.equal(program.session.reportedActivity, null)
+  await until(children.gone, children.failure)
+
+  await assert.rejects(spawnNodePty(join(root, 'missing.exe'), [], { ...options, passQueries: true }))
+  for (const way of ['stop', 'kill', 'lost'] as const) {
+    const shell = await start(cmd, ['/d', '/q'])
+    shell.session.write('echo typed-^after-start\r')
+    await until(() => shell.output().includes('typed-after-start'), 'the shell did not answer')
+    const children = shell.children()
+    const helper = [...windowsProcessInventory()].find(([, children]) => children.some(child => child.pid === shell.pty.pid))![0]
+    if (way === 'stop') await shell.session.stop()
+    else if (way === 'kill') shell.pty.kill()
+    else process.kill(helper)
+    await shell.exit
+    await until(children.gone, children.failure)
+  }
+  await until(() => !hasWindowsPtys(), 'a helper stayed behind')
+  await stopBackgroundExec()
+  report({ ok: true })
+  app.exit(0)
+}
+
 async function check(): Promise<void> {
+  if (process.argv[3] === 'reports') return checkReports()
   if (process.argv[3] === 'crash') {
     const { helper, pty } = await shell('crash')
     report({ helper, pid: pty.pid })

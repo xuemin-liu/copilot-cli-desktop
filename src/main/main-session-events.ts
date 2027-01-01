@@ -251,6 +251,9 @@ export function wireSessionEvents(id: string, session: PtySession, options: { aw
     }
     scheduleActivityBroadcast()
   })
+  session.on('reported-activity', () => {
+    if (managedTabs.get(id)?.session === session) scheduleActivityBroadcast()
+  })
   session.on('display-ready', () => {
     if (managedTabs.get(id)?.session === session) scheduleActivityBroadcast()
   })
