@@ -13,7 +13,7 @@ export interface ChatTabState {
   /** Whether the dock shows while Chat is the selected tab. */
   visible: boolean
   /** Renderer only. A completed send can clear its own draft, never a newer edit. */
-  draft?: { text: string }
+  draft?: { text: string; image?: File }
 }
 export type ChatTabs = Readonly<Record<string, ChatTabState>>
 /** What the Chat selection needs from the owner's project tools; null where there is no tools panel to compete with. */
@@ -29,7 +29,15 @@ export function openChatTab(tabs: ChatTabs, ownerId: string, selectedAfter: numb
 export function editChatDraft(tabs: ChatTabs, ownerId: string, text: string, submitted?: ChatTabState['draft']): ChatTabs {
   const current = tabs[ownerId]
   if (!current || (submitted && submitted !== current.draft)) return tabs
-  return { ...tabs, [ownerId]: { ...current, draft: { text } } }
+  const draft = submitted ? { text } : { ...current.draft, text }
+  return { ...tabs, [ownerId]: { ...current, draft } }
+}
+
+export function editChatImage(tabs: ChatTabs, ownerId: string, image: File | null): ChatTabs {
+  const current = tabs[ownerId]
+  if (!current) return tabs
+  const draft = { text: current.draft?.text ?? '', ...(image ? { image } : {}) }
+  return { ...tabs, [ownerId]: { ...current, draft } }
 }
 
 export function closeChatTab(tabs: ChatTabs, ownerId: string): ChatTabs {

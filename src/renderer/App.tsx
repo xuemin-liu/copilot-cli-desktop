@@ -45,7 +45,7 @@ import { WslPicker } from './components/WslPicker.js'
 import { useWorkspaceClone } from './components/WorkspaceClone.js'
 import { workspaceIdentity, workspaceLabel, type WslDistribution } from '../main/wsl-location.js'
 import { isNewTabKey, isReopenKey, tabShortcutOwner } from './tab-shortcuts.js'
-import { bindChatTabSelection, canOpenSessionChat, editChatDraft, chatTabSelected, closeChatTab, dockToggleSendsTools, openChatTab, pruneChatTabs, replayPendingDockShow, setChatTabVisible, type ChatTabs, type ChatToolsInfo } from './session-chat-tabs.js'
+import { bindChatTabSelection, canOpenSessionChat, editChatDraft, editChatImage, chatTabSelected, closeChatTab, dockToggleSendsTools, openChatTab, pruneChatTabs, replayPendingDockShow, setChatTabVisible, type ChatTabs, type ChatToolsInfo } from './session-chat-tabs.js'
 import { buildSessionClosePromptContext, type SessionCloseOptions, type SessionCloseSource } from './session-close-confirm.js'
 import type { CloseSummaryPreview } from '../main/session-close-summary.js'
 
@@ -233,6 +233,8 @@ export function App(): JSX.Element {
   ) : null
   const chatPanel = currentChatTab && chatOwner ? (
     <SessionChatPanel draft={currentChatTab.draft?.text ?? ''}
+      image={currentChatTab.draft?.image} wsl={!!chatOwner.wslDistro}
+      setImage={image => setChatTabs(tabs => editChatImage(tabs, chatOwner.id, image))}
       setDraft={text => setChatTabs(tabs => editChatDraft(tabs, chatOwner.id, text))}
       onSent={() => setChatTabs(tabs => editChatDraft(tabs, chatOwner.id, '', currentChatTab.draft))}
       key={chatOwner.id} tabId={chatOwner.id} title={chatOwner.title} chat={chat}
@@ -286,7 +288,7 @@ export function App(): JSX.Element {
     if (chatClose && !closingChat) setChatClose(null)
   }, [chatClose, closingChat])
   const chatCloseDialog = closingChat && (
-    <CloseChatDialog chat={chat} hasDraft={Boolean(currentChatTab.draft?.text)}
+    <CloseChatDialog chat={chat} hasDraft={Boolean(currentChatTab.draft?.text || currentChatTab.draft?.image)}
       onCancel={() => setChatClose(null)} onClose={() => finishChatClose(chatClose.ownerId)} />
   )
   const previousDockOpen = useRef(dockOpen)

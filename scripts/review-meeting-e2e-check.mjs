@@ -491,7 +491,27 @@ if (!process.versions.electron) {
       }
       assert.equal(await ui(`${box}.value`), 'first second')
       assert.equal((await getState()).sessionChats.length, 0)
+      const pasteImage = (evaluate, mixed = false) => evaluate(`(async () => {
+        const canvas = document.createElement('canvas')
+        canvas.width = 12
+        canvas.height = 8
+        const data = new DataTransfer()
+        if (${mixed}) data.setData('text/plain', 'caption')
+        const png = await new Promise(resolve => canvas.toBlob(resolve))
+        data.items.add(new File([png], 'screenshot.png', { type: 'image/png' }))
+        return ${box}.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }))
+      })()`)
+      const remove = `document.querySelector('[aria-label="Remove pasted image"]')`
+      await writeDraft(ui, '')
+      assert.equal(await pasteImage(ui, true), true, 'mixed clipboard keeps native text paste')
+      assert.equal(await pasteImage(ui), false)
+      await until('an image-only draft to enable Send', () => ui(`!!${remove} && !${send}.disabled`))
+      assert.equal((await getState()).sessionChats.length, 0, 'paste does not start a chat')
+      await ui(`${remove}.click()`)
+      await until('Remove to clear the image', () => ui(`!${remove} && ${send}.disabled`))
       await prepareChat(ui, 'What should we discuss?')
+      await pasteImage(ui)
+      await until('pasting to preserve the question', () => ui(`!!${remove} && ${box}.value === 'What should we discuss?'`))
       enter(main)
       enter(main)
       await until('Enter to send and clear the first draft', () => ui(`!!document.querySelector('.session-chat-status') && ${box}.value === ''`))
@@ -512,7 +532,16 @@ if (!process.versions.electron) {
         const tabs = state.tabs.map(({ id, title, status }) => ({ id, title, status }))
         throw new Error(`${error.message}. Chat state: ${JSON.stringify(state.sessionChats)}. Active tab: ${state.activeTabId}. Tabs: ${JSON.stringify(tabs)}. Seats: ${JSON.stringify(seats)}`)
       })
-      assert.deepEqual(chat.messages.filter(message => message.kind === 'question').map(message => message.text), ['What should we discuss?'])
+      assert.deepEqual(chat.messages.filter(message => message.kind === 'question').map(message => message.text), ['What should we discuss?\n[Pasted image]'])
+      const folder = join(userData, 'meetings', chat.id)
+      const verifyImage = async round => {
+        const path = (await readFile(join(folder, 'round-' + round, 'post.md'), 'utf8')).trim().split('\n').at(-1)
+        assert.ok(path.startsWith(join(folder, 'images')))
+        const png = await readFile(path)
+        assert.equal(png.readUInt32BE(16), 12)
+        assert.equal(png.readUInt32BE(20), 8)
+      }
+      await verifyImage(1)
       assert.equal(chat.messages.filter(message => message.kind === 'answer').length, 2)
       assert.equal(chat.messages.filter(message => message.kind === 'discussion').length, 2)
       assert.equal(new Set(chat.messages.filter(message => message.kind === 'answer').map(message => message.author)).size, 2)
@@ -712,10 +741,13 @@ if (!process.versions.electron) {
       enter(detached, [process.platform === 'darwin' ? 'meta' : 'control'])
       await until('the detached follow-up and replies', () => detachedUi(`window.copilotDesktop.getState().then(state =>
         state.sessionChats[0]?.stage === 'ready' && state.sessionChats[0]?.round === 2)`), 30_000)
-      await prepareChat(detachedUi, 'One more question by button.')
+      await pasteImage(detachedUi)
+      await until('a detached image-only follow-up', () => detachedUi(`!!${remove} && !${send}.disabled && !${box}.value`))
       await detachedUi(`${send}.click()`)
       await until('the Send button to submit another round', () => detachedUi(`window.copilotDesktop.getState().then(state =>
         state.sessionChats[0]?.stage === 'ready' && state.sessionChats[0]?.round === 3)`), 30_000)
+      await verifyImage(3)
+      assert.equal((await readdir(join(folder, 'images'))).length, 2)
       await detachedUi(`document.querySelector('[aria-label="Close Chat tab"]').click()`)
       const { meetingHub } = await import('../dist/src/main/main.js')
       const stopChat = meetingHub.stopChat

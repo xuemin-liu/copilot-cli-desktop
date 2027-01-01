@@ -571,6 +571,10 @@ Run `pnpm project-tools:check` for the native lifecycle and real-app layout chec
 
 **Session Chat.** Use the speech bubble in the session header to open Chat. Press Enter or Ctrl+Enter (Cmd+Enter on macOS) to send, and Shift+Enter or Alt+Enter for a new line. When you close a Chat tab with an open conversation, choose **Stop chat and close** to end its background sessions, **Keep running** to reopen the same conversation later, or **Cancel** to leave the tab open. Closing the tab discards any unsent message. Hiding the panel or switching sessions keeps your draft.
 
+In a local Chat, paste a screenshot into **Message** with Ctrl+V (Cmd+V on macOS). You can add a question, send the image alone or choose **Remove**. Chat accepts one PNG per message, up to 8 MiB, 8192 pixels per side and 16 megapixels. If the clipboard also contains plain text, Chat pastes the text. WSL Chat accepts text only.
+
+Sending shares the PNG with the chat’s background sessions. Each CLI needs an image viewing tool and access to the file to interpret it. Desktop keeps the image with the transcript and removes meeting folders at startup after a week without changes.
+
 Once Chat is ready for another question, its background sessions stop after 30 minutes without a new message. Sending a follow-up starts a fresh 30 minutes once the replies and discussion finish. Reading or typing a draft does not reset the timer. After an idle timeout, reopen Chat in the same session to read the answers or open the transcript before starting another chat.
 
 For the browser pane, native Local Overrides, authenticated ticket reading and CLI console/network commands,
