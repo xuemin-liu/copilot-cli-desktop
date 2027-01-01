@@ -20,6 +20,7 @@ import {
 import {
   clipboard,
   ipcMain,
+  nativeImage,
   shell,
 } from 'electron'
 import {
@@ -33,7 +34,14 @@ import {
   MEETING_ID_PATTERN,
   MeetingError,
 } from './meeting.js'
-import { MAX_SESSION_CHAT_POST_CHARS } from './session-chat-types.js'
+import {
+  MAX_SESSION_CHAT_POST_CHARS,
+  WSL_CHAT_IMAGE_ERROR,
+} from './session-chat-types.js'
+import {
+  chatImagePng,
+  saveChatImage,
+} from './session-chat-image.js'
 import {
   guestHelperCommand,
   guestInvitation,
@@ -97,11 +105,19 @@ export function registerMeetingIpc(): void {
     }
     if (!request || typeof request !== 'object') throw new Error('Invalid chat action.')
     const action = request as Record<string, unknown>
+    const saveImage = action.image === undefined ? undefined : (folder: string) => {
+      const owner = tabsState.tabs.find(tab => tab.id === tabId)
+      if (!owner || owner.wslDistro) throw new Error(WSL_CHAT_IMAGE_ERROR)
+      return saveChatImage(folder, chatImagePng(action.image, nativeImage))
+    }
     if (action.type === 'start' || action.type === 'send') {
       if (typeof action.text !== 'string' || action.text.length > MAX_SESSION_CHAT_POST_CHARS) throw new Error('Invalid chat message.')
       if (action.type === 'start') {
         const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
-        if (tab?.wslDistro) return startWslChat(tab, action.wslTarget, action.text)
+        if (tab?.wslDistro) {
+          if (saveImage) throw new Error(WSL_CHAT_IMAGE_ERROR)
+          return startWslChat(tab, action.wslTarget, action.text)
+        }
         if (action.wslTarget !== undefined) throw new Error('The Linux session changed. Reopen Chat.')
         const host = resolveMeetingHostTab(tabId)
         if (shuttingDown() || !host.ok || !host.hostTab || !managedTabs.has(tabId) ||
@@ -110,7 +126,7 @@ export function registerMeetingIpc(): void {
         }
         const entries = meetingEntries(host.profile)
         if (typeof entries === 'string') throw new Error(entries)
-        const id = meetingHub.startChat(meetingParty(tabId), action.text)
+        const id = meetingHub.startChat(meetingParty(tabId), action.text, saveImage)
         void startMeetingReviewers({ meetingId: id, desktopTag: null, folder: null, hostTabId: tabId })
           .catch((error: unknown) => meetingHub.closeChat(id, error instanceof Error ? error.message : String(error)))
         return
@@ -120,7 +136,7 @@ export function registerMeetingIpc(): void {
     if (typeof chatId !== 'string' || !MEETING_ID_PATTERN.test(chatId)) throw new Error('Invalid chat.')
     if (action.type === 'send' && typeof action.text === 'string' && typeof action.round === 'number' && Number.isSafeInteger(action.round)) {
       if (meetingReviewers.forMeeting(chatId)?.wslReviewCurrent?.() === false) throw new Error('The Linux session changed. Start a new chat.')
-      meetingHub.sendChat(tabId, chatId, action.round, action.text)
+      meetingHub.sendChat(tabId, chatId, action.round, action.text, saveImage)
     } else if (action.type === 'stop') {
       meetingHub.stopChat(tabId, chatId)
     } else if (action.type === 'transcript' && meetingHub.chatViews(tabId).some(chat => chat.id === chatId)) {

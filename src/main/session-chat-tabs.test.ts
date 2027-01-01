@@ -1,7 +1,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { bindChatTabSelection, editChatDraft, chatTabSelected, closeChatTab, dockToggleSendsTools, replayPendingDockShow, openChatTab, pruneChatTabs, setChatTabVisible, type ChatTabs } from '../renderer/session-chat-tabs.js'
+import { bindChatTabSelection, editChatDraft, editChatImage, chatTabSelected, closeChatTab, dockToggleSendsTools, replayPendingDockShow, openChatTab, pruneChatTabs, setChatTabVisible, type ChatTabs } from '../renderer/session-chat-tabs.js'
 import { swapSelectionRevision } from './tool-tabs.js'
+
+test('an image stays in its own draft through edits and cannot be cleared by a stale send', () => {
+  const file = new File(['fixture'], 'image.png', { type: 'image/png' })
+  let tabs = editChatImage(openChatTab({}, 'A', 1), 'A', file)
+  const first = tabs.A?.draft
+  tabs = editChatDraft(openChatTab(tabs, 'B', 2), 'A', 'question')
+  assert.equal(tabs.B?.draft, undefined)
+  assert.equal(tabs.A?.draft?.image, file)
+  assert.equal(editChatDraft(tabs, 'A', '', first), tabs)
+  assert.deepEqual(editChatImage(tabs, 'A', null).A?.draft, { text: 'question' })
+  assert.deepEqual(editChatDraft(tabs, 'A', '', tabs.A?.draft).A?.draft, { text: '' })
+  assert.equal(closeChatTab(tabs, 'A').A, undefined)
+})
 
 test('opening, hiding and closing a Chat tab change only that session', () => {
   let tabs: ChatTabs = openChatTab(openChatTab({}, 'A', 1), 'B', 2)

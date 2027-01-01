@@ -1,9 +1,12 @@
 export const MAX_SESSION_CHAT_POST_CHARS = 16_000
+export const MAX_CHAT_IMAGE_BYTES = 8 * 1024 * 1024
+export const CHAT_IMAGE_LIMIT = 'Paste one PNG up to 8 MiB, 8192 pixels per side and 16 megapixels.'
+export const WSL_CHAT_IMAGE_ERROR = 'Image attachments are unavailable in WSL Chat. You can still send text.'
 export const SESSION_CHAT_IDLE_MINUTES = 30
 
 export type SessionChatAction =
-  | { type: 'start'; text: string; wslTarget?: string }
-  | { type: 'send'; chatId: string; round: number; text: string }
+  | { type: 'start'; text: string; image?: Uint8Array; wslTarget?: string }
+  | { type: 'send'; chatId: string; round: number; text: string; image?: Uint8Array }
   | { type: 'stop' | 'transcript'; chatId: string }
 
 export interface SessionChatMessage {
