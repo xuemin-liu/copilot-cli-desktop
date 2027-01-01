@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buildCopilotCommandArgs, discoverCopilotCapabilities, EMPTY_COPILOT_CAPABILITIES, parseCopilotCapabilities } from './copilot-command.js'
+import { buildCopilotCommandArgs, discoverCopilotCapabilities, EMPTY_COPILOT_CAPABILITIES, isCopilotReadCommand, parseCopilotCapabilities } from './copilot-command.js'
 import { buildSessionLaunchArgs, DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import type { CopilotResolution } from './types.js'
 
@@ -54,8 +54,17 @@ test('parseCopilotCapabilities does not mistake --model for --mode', () => {
 test('buildCopilotCommandArgs preserves the resolved executable prefix', () => {
   assert.deepEqual(buildCopilotCommandArgs(
     { prefixArgs: ['entry.js'] },
-    ['plugins', 'install', 'source'],
-  ), ['entry.js', 'plugins', 'install', 'source'])
+    ['plugin', 'install', 'source'],
+  ), ['entry.js', 'plugin', 'install', 'source'])
+})
+
+test('plugin list stays on the cancellable background read path', () => {
+  assert.equal(isCopilotReadCommand(['--help']), true)
+  assert.equal(isCopilotReadCommand(['plugin', 'list', '--json']), true)
+  assert.equal(isCopilotReadCommand(['plugins', 'list', '--json']), true)
+  assert.equal(isCopilotReadCommand(['plugin', 'install', 'owner/repo']), false)
+  assert.equal(isCopilotReadCommand(['plugin', 'uninstall', 'demo']), false)
+  assert.equal(isCopilotReadCommand(['mcp', 'list', '--json']), false)
 })
 
 test('capability discovery uses the top-level option reference to validate a configured model', async () => {

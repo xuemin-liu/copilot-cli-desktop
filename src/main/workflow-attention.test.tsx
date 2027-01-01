@@ -12,7 +12,7 @@ import { actOnHandoff, DeliveryQueue } from '../renderer/components/WorkflowDeli
 import type {WorkflowTask} from './workflow-types.js'
 
 const tab: DesktopSessionTab = { id: 'a', title: 'Task', workspaceProfileId: 'other', lastSessionId: null,
-  status: 'running', processId: 1, cliVersion: '1.0.105', sessionPermissionPreset: 'default', sessionPermissionMode: null,
+  status: 'running', processId: 1, cliVersion: '1.0.129', sessionPermissionPreset: 'default', sessionPermissionMode: null,
   permissionWarning: null, remote: false, lastActivityAt: 1 }
 test('Needs you includes a live screen approval once, even without a status event', () => {
   const prompt = { ...tab, issueDelivery: true, screenActivity: 'approval-needed' as const }

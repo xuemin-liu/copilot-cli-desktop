@@ -1350,7 +1350,7 @@ function CopilotResourcesSettings({
   return (
     <section>
       <h2>Copilot extensions</h2>
-      <p>Manage plugins, MCP servers, and skills discovered for the active workspace.</p>
+      <p>Manage plugins discovered for the active workspace, and install skills and MCP servers.</p>
       <div className="settings-actions">
         <button
           type="button"
@@ -1417,14 +1417,14 @@ function CopilotResourcesSettings({
             <input
               type="text"
               value={skillSource}
-              placeholder="file, URL, or directory"
+              placeholder="directory, SKILL.md file, or HTTPS SKILL.md URL"
               onChange={(event) => setSkillSource(event.target.value)}
             />
           </label>
           <div className="settings-field-action">
             <label className="settings-row">
               <input type="checkbox" checked={projectSkill} onChange={(event) => setProjectSkill(event.target.checked)} />
-              Project scope
+              Project scope (single-file and HTTPS URL skills only)
             </label>
             <button
               type="button"
@@ -1432,6 +1432,7 @@ function CopilotResourcesSettings({
               onClick={() => run(window.copilotDesktopSettings.installCopilotSkill(skillSource, projectSkill), 'Skill installed.')}
             >Install skill</button>
           </div>
+          <p className="settings-disclaimer">A directory is registered for personal use; Project scope applies to a local SKILL.md file or single HTTPS SKILL.md URL.</p>
         </div>
       </div>
 

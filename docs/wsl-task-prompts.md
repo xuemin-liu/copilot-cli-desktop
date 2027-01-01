@@ -42,7 +42,8 @@ prompt will consume the next key.
   log and an empty prompt on screen. The log alone cannot reveal a menu or draft. Before Enter it checks
   visible rows and clipping, the connection, a fresh idle reading at the same log offset, and absence of
   takeover or prior delivery. It then tracks a receipt. Inline Git questions can also require extra Linux
-  evidence. The installed Copilot 1.0.129 falls outside the 1.0.105 gate for the log-backed workflows.
+  evidence. At the time of this check, Copilot 1.0.129 fell outside the then-1.0.105 gate; the verified CLI is now
+  1.0.129, with live workflow checks required for that version.
 
 ## Merge conflicts
 

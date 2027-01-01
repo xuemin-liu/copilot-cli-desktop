@@ -30,10 +30,10 @@ test('only supported local shell-capable sessions receive task reporting instruc
     const cases = [
       {version:'1.0.129',sideChat:false,preset:'full-auto' as const,tempReviewer:true},
       {version:'1.0.82',sideChat:false,preset:'default' as const},
-      {version:'1.0.105',sideChat:true,preset:'read-only' as const},
-      {version:'1.0.105',sideChat:false,preset:'read-only' as const},
-      {version:'1.0.105',sideChat:false,preset:'default' as const,remote:true},
-      {version:'1.0.105',sideChat:false,preset:'default' as const},
+      {version:'1.0.129',sideChat:true,preset:'read-only' as const},
+      {version:'1.0.129',sideChat:false,preset:'read-only' as const},
+      {version:'1.0.129',sideChat:false,preset:'default' as const,remote:true},
+      {version:'1.0.129',sideChat:false,preset:'default' as const},
     ]
     for (const [index, capability] of cases.entries()) {
       const dir = join(root,String(index))

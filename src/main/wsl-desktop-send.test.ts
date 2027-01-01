@@ -13,7 +13,7 @@ import type { WslPromptStatus } from './wsl-protocol.js'
 
 const id = randomUUID()
 const line = (type: string, data: object = {}) => JSON.stringify({ type, data }) + '\n'
-const start = line('session.start', { sessionId: id, startTime: '2026-01-01T00:00:00Z', context: { cwd: '/project' }, copilotVersion: '1.0.105' })
+const start = line('session.start', { sessionId: id, startTime: '2026-01-01T00:00:00Z', context: { cwd: '/project' }, copilotVersion: '1.0.129' })
 const nonce = desktopNonceLine('scheduled', '0123456789ab')
 const prompt = (content: string) => line('user.message', { interactionId: 'abc', content })
 const finish = line('assistant.turn_start', { turnId: '1' }) + line('tool.execution_start', { toolCallId: 'x' })

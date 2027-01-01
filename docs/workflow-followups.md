@@ -2,7 +2,7 @@
 
 ## WSL projects
 
-Open the project and sign in to GitHub CLI in its distribution. Use a writable Copilot 1.0.105 conversation on the clean PR branch and track it in Tasks. Enrollment is tied to the distribution, checkout, session and account. Re-enroll after changing the process or account. Leave an empty prompt for automatic delivery.
+Open the project and sign in to GitHub CLI in its distribution. Use a writable Copilot 1.0.129 conversation on the clean PR branch and track it in Tasks. Enrollment is tied to the distribution, checkout, session and account. Re-enroll after changing the process or account. Leave an empty prompt for automatic delivery.
 
 **Recovering a follow-up after a WSL session relaunch.** Check the linked conversation and PR before acting on an uncertain handoff. Use **Send again** only if the work has not already run. Desktop checks the original enrollment again before accepting a retry.
 

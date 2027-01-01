@@ -126,7 +126,7 @@ export async function linuxPlugins(root: string, request: PluginRequest, environ
   if (caps.probeFailed) throw new Error('Could not check Linux Copilot capabilities. Check the CLI and retry.')
   if (!caps.plugins) throw new Error('Update Linux Copilot CLI to a version with plugin management.')
   if (request.op === 'plugins') {
-    const result = await runCopilotCommand(resolution, ['plugins', 'list', '--json'], options)
+    const result = await runCopilotCommand(resolution, ['plugin', 'list', '--json'], options)
     return { target: baseDir, output: (result.stdout || result.stderr).trim().slice(0, 500_000) }
   }
   const { action, value } = request.change

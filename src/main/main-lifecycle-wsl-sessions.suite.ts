@@ -57,7 +57,7 @@ test('WSL remote connect binds the workspace and ID, excludes local permissions,
     const args = ['--mouse=on', '--connect=' + id]
     if (mode === 'permission') args.push('--allow-all')
     if (mode === 'replace') profile.wsl = { ...profile.wsl!, guid: randomUUID() }
-    return { program: '/bin/copilot', args, sessionId: null, version: '1.0.105', warning: null }
+    return { program: '/bin/copilot', args, sessionId: null, version: '1.0.129', warning: null }
   }, path => path)
   h.startableWsl()
   await assert.rejects(connect('--resume'), /valid remote/)
