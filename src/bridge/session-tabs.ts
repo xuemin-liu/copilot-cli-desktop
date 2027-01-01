@@ -67,6 +67,7 @@ export interface SessionTabsBridge {
   activateTab(tabId: string): Promise<DesktopState>
   setConversationOnly(tabId: string, enabled: boolean): Promise<void>
   readConversation(tabId: string): Promise<import('../main/conversation-view.js').ConversationView>
+  readPendingEdit(tabId: string): Promise<import('../main/pending-edit.js').PendingEdit | null>
   documentPeek(tabId: string, action: 'show' | 'hide' | 'focus' | 'blur'): Promise<void>
   setFocusedPeekTab(tabId: string | null): Promise<void>
   onPeekReviewerRequest(listener: (payload: { tabId: string; peekKey: string }) => void): () => void
@@ -134,6 +135,7 @@ export const sessionTabsBridge = ({ ipcRenderer }: DesktopBridgeParts): SessionT
   activateTab: (tabId) => ipcRenderer.invoke('desktop:activate-tab', tabId),
   setConversationOnly: (tabId, enabled) => ipcRenderer.invoke('desktop:set-conversation-only', tabId, enabled),
   readConversation: tabId => ipcRenderer.invoke('desktop:read-conversation', tabId),
+  readPendingEdit: tabId => ipcRenderer.invoke('desktop:read-pending-edit', tabId),
   documentPeek: (tabId, action) => ipcRenderer.invoke('desktop:document-peek', tabId, action),
   setFocusedPeekTab: (tabId) => ipcRenderer.invoke('desktop:focused-peek-tab', tabId ?? null),
   onPeekReviewerRequest: (listener) => {

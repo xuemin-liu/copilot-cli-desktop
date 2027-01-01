@@ -26,6 +26,8 @@ if (!process.versions.electron) {
       let sequence = 0
       window.output = data => listeners.forEach(send => send({ tabId: 'one', data, sequence: ++sequence }))
       window.writes = []
+      window.editReads = []
+      window.proposal = null
       window.links = []
       window.sizes = []
       const api = {
@@ -35,6 +37,7 @@ if (!process.versions.electron) {
         resizeTab: async (_, cols, rows) => { sizes.push([cols, rows]) },
         openExternalUrl: async href => { links.push(href) },
         readConversation: async () => window.historyView,
+        readPendingEdit: async id => { editReads.push(id); return window.proposal },
         setConversationOnly: async (_, enabled) => change({ conversationOnly: enabled }),
       }
       window.copilotDesktop = new Proxy(api, { get: (target, key) => target[key]
@@ -287,6 +290,8 @@ if (!process.versions.electron) {
       await until("document.querySelector('.conversation-notice').textContent.includes('history format')")
       assert.ok(await ui('!' + shown))
       await shot('fallback')
+      await checkPendingEdit()
+      assert.deepEqual(resources, [])
       await writeFile(result, JSON.stringify({ passed: true }))
     } catch (error) {
       await shot('failure')
@@ -294,5 +299,111 @@ if (!process.versions.electron) {
       throw error
     } finally { window.destroy() }
     app.exit(0)
+
+    async function checkPendingEdit() {
+      const button = "document.querySelector('.edit-toggle')"
+      const panel = "document.querySelector('.pending-edit')"
+      const unavailable = panel + "?.textContent.includes('Preview unavailable')"
+      const changes = "document.querySelector('.edit-changes')"
+      const press = keyCode => {
+        web.sendInputEvent({ type: 'keyDown', keyCode })
+        if (keyCode === 'Enter') web.sendInputEvent({ type: 'char', keyCode: '\r' })
+        web.sendInputEvent({ type: 'keyUp', keyCode })
+      }
+      const open = async value => {
+        await ui('proposal = ' + JSON.stringify(value) + '; ' + button + '.click()')
+        await until(changes)
+      }
+      const close = async () => {
+        await ui(panel + ".querySelector('[aria-label=\"Close proposed edit\"]').click()")
+        await until('!' + panel)
+        assert.ok(await ui('document.activeElement === ' + button))
+      }
+      const edit = { sessionId: 'edit-session', requestId: 'aaaabbbb-0000-4000-8111-1234567890ab',
+        root: '/work/demo', file: '/work/demo/sample.txt', revision: 'a'.repeat(64),
+        before: 'orange\nlime\napple\n', after: 'orange\n<img src="https://example.com/edit">\napple\n' }
+      await ui("writes.length = 0; change({ cli: undefined, lastSessionId: 'edit-session', status: 'approval-needed' })")
+      await until(button)
+      await paint(['Permission required', '1. Yes', '2. No'])
+      assert.deepEqual(await ui('editReads'), [])
+      assert.equal(await ui(button + ".getAttribute('aria-label')"), 'Preview proposed edit')
+      await ui("output('\\x1b[?1004h')")
+      await delay(100)
+      // An offscreen window may not receive system focus events. Exercise xterm's
+      // actual blur handler with both the ordinary and preview destinations.
+      const blurTo = selector => ui("originalTerminal.querySelector('textarea').dispatchEvent(new FocusEvent('blur', {relatedTarget: document.querySelector('" + selector + "')}))")
+      await ui('writes.length = 0')
+      await blurTo('.conversation-toggle')
+      assert.deepEqual(await ui('writes'), ['\x1b[O'], 'ordinary focus changes still reach the PTY')
+      await ui("originalTerminal.querySelector('textarea').focus(); writes.length = 0")
+      await blurTo('.edit-toggle')
+      await open(edit)
+      await close()
+      assert.deepEqual(await ui('writes'), [], 'opening even from a focus-reporting terminal must send no input')
+      await ui("editReads.length = 0; proposal = null")
+      await ui(button + '.focus()')
+      press('Enter')
+      await until(unavailable)
+      assert.ok(await ui('document.activeElement === ' + panel))
+      assert.deepEqual(await ui('editReads'), ['one'], 'a prompt on screen alone supplies no proposal')
+      press('Escape')
+      await until('!' + panel)
+      assert.ok(await ui('document.activeElement === ' + button))
+      await open(edit)
+      assert.equal(await ui(button + ".getAttribute('aria-expanded')"), 'true')
+      const text = await ui(panel + '.innerText')
+      for (const label of ['Copilot CLI', edit.root, edit.file, edit.requestId, 'Removed 2', 'lime', 'Added 2', '<img src=']) {
+        assert.ok(text.includes(label), 'missing label ' + label)
+      }
+      assert.equal(await ui(panel + ".querySelectorAll('img, a, [src], [href], script, input').length"), 0)
+      assert.ok(await ui('!' + shown))
+      assert.ok(await ui("originalTerminal === document.querySelector('.xterm')"))
+      assert.ok(await ui(panel + ".getBoundingClientRect().bottom <= document.querySelector('.terminal-pane').getBoundingClientRect().top + 1"))
+      assert.ok(await ui("originalTerminal.getBoundingClientRect().height > 200"))
+      press('Tab')
+      await until("document.activeElement.getAttribute('aria-label') === 'Close proposed edit'")
+      press('Tab')
+      await until("document.activeElement.tagName === 'SUMMARY'")
+      press('Enter')
+      await until(panel + ".querySelector('details').open")
+      assert.deepEqual(await ui("[...document.querySelectorAll('.pending-edit pre')].map(e => e.textContent)"), [edit.before, edit.after])
+      await shot('proposed-edit')
+      press('Escape')
+      await until('!' + panel)
+      assert.ok(await ui('document.activeElement === ' + button))
+      for (const replacement of [null, { ...edit, requestId: 'replacement' }, { ...edit, revision: 'b'.repeat(64) },
+        { ...edit, sessionId: 'another' }, { ...edit, after: 'new proposal' }]) {
+        await open(edit)
+        await ui('proposal = ' + JSON.stringify(replacement))
+        await until(unavailable)
+        assert.ok(!await ui(changes))
+        assert.doesNotMatch(await ui(panel + '.innerText'), /sample\.txt|lime|new proposal/)
+        await close()
+      }
+      await open(edit)
+      await ui("originalTerminal.querySelector('textarea').dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowDown'}))")
+      await until(unavailable)
+      await close()
+      assert.deepEqual(await ui('writes'), [])
+      await ui("output('\\x1b[?1004l')")
+      await delay(100)
+      await ui("proposal = new Promise(done => window.finishPreview = done); " + button + '.click()')
+      await until(panel)
+      await ui("change({ processId: 43 })")
+      await until('!' + panel)
+      await ui('finishPreview(' + JSON.stringify(edit) + ')')
+      await delay(100)
+      assert.ok(!await ui(changes))
+      await open(edit)
+      await ui("change({ lastSessionId: 'switched' })")
+      await until('!' + panel)
+      for (const info of [{ cli: 'claude' }, { cli: 'codex' }, { cli: 'antigravity' }, { cli: null, remote: true },
+        { remote: false, sideChat: true }, { sideChat: false, reviewer: true }, { reviewer: false, status: 'completed' }]) {
+        await ui('change(' + JSON.stringify(info) + ')')
+        await until('!' + button)
+      }
+      assert.deepEqual(await ui('writes'), [])
+      console.log('PASS proposed edit keyboard, text, invalidation and PTY isolation')
+    }
   }
 }

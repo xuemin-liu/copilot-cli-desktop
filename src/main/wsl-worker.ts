@@ -35,7 +35,7 @@ import { inspectLinuxTools, linuxCliVersion, resolveLinuxGit, verifyLinuxToolDir
 import { wslToolDirectories, WslToolDirectoryError } from './wsl-tools.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
 import { linuxClis, LinuxDiscoveries, linuxRemoteSession, linuxSession, linuxSessionExport, linuxSessionModel, linuxSessionSummary, linuxSessionTitle, resolveCli } from './wsl-linux-session.js'
-import { linuxConversationView, linuxSessionName, linuxTransferReady } from './wsl-linux-conversation.js'
+import { linuxConversationView, linuxPendingEdit, linuxSessionName, linuxTransferReady } from './wsl-linux-conversation.js'
 import { linuxSideFork, linuxSideSession } from './wsl-linux-side-chat.js'
 import { LinuxAttachments } from './wsl-linux-attachments.js'
 import { createContinuation, verifyContinuation } from './switch-destination.js'
@@ -480,6 +480,11 @@ async function handle(request: WslRequest, id: number, checkout?: CheckoutContex
   switch (request.op) {
     case 'session-folder': return root
     case 'session-name': return linuxSessionName(root, request).catch(() => null)
+    case 'pending-edit': {
+      const edit = await linuxPendingEdit(root, request).catch(() => null)
+      await verifyRoot()
+      return edit
+    }
     case 'conversation-view': {
       const view = await linuxConversationView(root, request).catch(() => ({ kind: 'unverified' }))
       await verifyRoot()

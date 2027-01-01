@@ -56,7 +56,7 @@ const READ_OPS: ReadonlySet<WslRequest['op']> = new Set([
   'desktop-current', 'prompt-status', 'git-question-readiness', 'packs', 'plugins', 'browse', 'profile-check',
   'list', 'open', 'read', 'file-proof', 'file-worktree', 'file-asset', 'quote-source', 'reveal-size',
   'clis', 'limits', 'session-title', 'session-summary', 'session-folder', 'connect', 'session-export', 'transfer-ready', 'session-name', 'conversation-view',
-  'session-model', 'switch-read', 'fan-out-base', 'fan-out-inspect',
+  'session-model', 'pending-edit', 'switch-read', 'fan-out-base', 'fan-out-inspect',
   'worktrees', 'worktree-prepare', 'worktree-evidence', 'worktree-preview', 'session-worktrees',
   'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'workflow-pull-check',
   'rule-worktree', 'issue-checkout', 'workflow-read', 'workflow-observe', 'workflow-checkout',
@@ -70,7 +70,7 @@ const GIT_ENDINGS = new Set(['close', 'cancel', 'worktree-storage-cancel'])
 /** These reads must neither start a distribution nor extend an otherwise idle connection. */
 function passiveFileRead(request: WslRequest): boolean {
   return (request.op === 'session-title' && request.automaticProject !== undefined) || request.op === 'session-summary' || request.op === 'session-model'
-    || request.op === 'conversation-view' || request.op === 'file-worktree' || request.op === 'file-asset' || (request.op === 'read' && request.poll === true)
+    || request.op === 'conversation-view' || request.op === 'pending-edit' || request.op === 'file-worktree' || request.op === 'file-asset' || (request.op === 'read' && request.poll === true)
 }
 
 // Room for timed-out reads whose answers may still arrive. Past it, the channel is closed as before.
@@ -637,7 +637,7 @@ export class WslClient {
       : request.op === 'prompt-status' || request.op === 'desktop-current' || request.op === 'git-question-readiness' ? 3000
       : request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000
       : request.op === 'tier-run' || request.op === 'tier-prepare' || request.op === 'reviewer-turn' || request.op === 'reviewer-open' ? 660_000
-      : request.op === 'usage' || request.op === 'session-name' || request.op === 'conversation-view' ? 3000 : request.op === 'quota' ? 25_000
+      : request.op === 'usage' || request.op === 'session-name' || request.op === 'conversation-view' || request.op === 'pending-edit' ? 3000 : request.op === 'quota' ? 25_000
       // The close dialog gives up after the same 30 seconds.
       : request.op === 'session-summary' ? 30_000
       : request.op === 'session-model' ? request.timeoutMs + 1000

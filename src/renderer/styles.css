@@ -17,6 +17,7 @@
 @import './styles/settings.css';
 @import './styles/session-pane.css';
 @import './styles/conversation.css';
+@import './styles/pending-edit.css';
 @import './styles/settings-fields.css';
 @import './styles/settings-reviewers.css';
 @import './styles/settings-other-cli.css';

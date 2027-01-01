@@ -72,6 +72,7 @@ import {
 } from './main-state.js'
 import { assertTrustedIpcSender } from './main-paths.js'
 import { readConversationView } from './main-conversation.js'
+import { pendingEditForTab } from './main-pending-edit.js'
 import {
   assertSessionCommandSender,
   navigableSessionIds,
@@ -269,6 +270,11 @@ export function registerSessionTabIpc(): void {
     assertTrustedIpcSender(event)
     if (!isSessionTabId(tabId) || !ownsSessionTerminal(event, tabId)) throw new Error('Invalid conversation request')
     return readConversationView(event, tabId)
+  })
+  ipcMain.handle('desktop:read-pending-edit', (event, tabId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (!isSessionTabId(tabId) || !ownsSessionTerminal(event, tabId)) throw new Error('Invalid edit preview request')
+    return pendingEditForTab(event, tabId)
   })
   ipcMain.handle('desktop:activate-tab', (event, tabId: unknown) => {
     assertTrustedIpcSender(event)

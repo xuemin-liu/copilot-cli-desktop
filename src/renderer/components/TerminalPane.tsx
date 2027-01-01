@@ -584,9 +584,22 @@ export function TerminalPane({ tabId, conversation, active, focused = active, se
         },
       )
     }
+    // xterm synchronously emits focus reports from its textarea handlers.
+    // Capture the other end of the transition before those handlers run.
+    let editTransition = false
+    const noteFocus = (event: FocusEvent) => {
+      const other = event.relatedTarget
+      editTransition = terminal.modes.sendFocusMode && other instanceof Element
+        && !!pane?.contains(other) && !!other.closest('.edit-toggle, .pending-edit')
+    }
+    container.addEventListener('blur', noteFocus, true)
+    container.addEventListener('focus', noteFocus, true)
     terminal.onData((produced) => {
-      // Native dialog/terminal focus changes are synchronous. Other focus reports still reach the CLI.
-      if (previewFocusTransition.current && (produced === '\u001b[I' || produced === '\u001b[O')) return
+      if (produced === '\u001b[I' || produced === '\u001b[O') {
+        const suppress = editTransition || previewFocusTransition.current
+        editTransition = false
+        if (suppress) return
+      }
       for (const data of linkClick.filter(produced)) sendInput(data)
     })
 
@@ -623,6 +636,8 @@ export function TerminalPane({ tabId, conversation, active, focused = active, se
       voiceRetry.current = null
       cancelOnResize.dispose()
       container.removeEventListener('focusout', voice.cancel)
+      container.removeEventListener('blur', noteFocus, true)
+      container.removeEventListener('focus', noteFocus, true)
       window.removeEventListener('blur', voice.cancel)
       document.removeEventListener('visibilitychange', voice.cancel)
       linkRequestRef.current++

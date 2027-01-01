@@ -111,6 +111,7 @@ export class PtySession extends EventEmitter {
   private bindingRefresh: Promise<void> | null = null
   private bindingTimer: NodeJS.Timeout | null = null
   private bindingStartedAt = 0
+  private editBoundary = { since: 0, tick: 0 }
   private freshSessionVersionValue: string | null = null
   private deliveryRevision = 0
   private initialDeliverySessionId: string | null
@@ -139,6 +140,9 @@ export class PtySession extends EventEmitter {
       forceKillTimeoutMs: options.forceKillTimeoutMs ?? 3_000,
     }
     this.lastKnownSessionId = options.sessionId ?? null
+    this.on('session-record-reset', reason => {
+      if (reason !== 'monitor-attached') this.invalidatePendingEdit()
+    })
     // Only Desktop's explicit launch target can anchor first delivery; persisted ids or output hints alone cannot.
     this.initialDeliverySessionId = options.sessionId && options.args.some(arg => arg === `--resume=${options.sessionId}` || arg === `--session-id=${options.sessionId}`)
       ? options.sessionId : null
@@ -382,6 +386,24 @@ export class PtySession extends EventEmitter {
   }
 
   get bindingDiagnostic(): SessionBinding { return this.bindingState }
+  /** Do not reopen a journal entry after a response, even before the CLI flushes its completion. */
+  get pendingEditBoundary(): Readonly<{ since: number; tick: number }> { return this.editBoundary }
+
+  private invalidatePendingEdit(): void {
+    // The local journal uses wall time. Only elapsed time can cross into WSL.
+    // A fresh object also invalidates reads spanning two inputs in one clock tick.
+    this.editBoundary = { since: Date.now(), tick: performance.now() }
+  }
+
+  /** Recheck the already pinned native owner. Reading a preview must never start process discovery or route input. */
+  async ownsPendingEdit(id: string, pid: number): Promise<boolean> {
+    const owner = this.bindingState
+    if (!this.bindingReader || owner.kind !== 'bound' || owner.ownerPid !== pid || !owner.deliveryReady || owner.retained
+      || this.deliveryBindingId !== id || this.monitoredSession?.sessionId !== id || !this.acceptsInput) return false
+    const proof = await this.bindingReader.read(id, undefined, true)
+    return proof.kind === 'bound' && proof.sessionId === id && proof.ownerPid === owner.ownerPid
+      && proof.deliveryReady && !proof.retained && this.deliveryBindingId === id && this.acceptsInput
+  }
   /** Version reported by a root start record written during this PTY's lifetime. Resumes do not report it. */
   get freshSessionVersion(): string | null { return this.freshSessionVersionValue }
   get bindingOwnershipDiagnostic(): SessionBindingReader['diagnostic'] | null { return this.bindingReader?.diagnostic ?? null }
@@ -686,6 +708,7 @@ export class PtySession extends EventEmitter {
       if (beforeSpawn) await beforeSpawn(this.options.cwd)
       this.startupAbort.signal.throwIfAborted()
       this.bindingStartedAt = Date.now()
+      this.invalidatePendingEdit()
       this.pendingSpawn = new Promise(resolve => { settled = resolve })
       pty = await this.options.spawnPty(this.options.file, this.options.args, {
         cwd: this.options.cwd,
@@ -860,6 +883,7 @@ export class PtySession extends EventEmitter {
     }
     // What the terminal sends by itself, and a pointer that only moves or scrolls, answers nothing: the badge stays.
     if (data !== '\u001bv' && data !== '\u0016' && !isPassiveTerminalInput(data)) {
+      this.invalidatePendingEdit()
       if (/[\r\n]/.test(data)) {
         // An isolated Alt+Enter edits a draft. A known trust answer or empty Enter submits no prompt.
         const answer = source === 'empty-enter' || source === 'empty-enter-no-relay' || source === 'meeting-trust' || source === 'folder-trust'

@@ -235,6 +235,8 @@ test('passive telemetry and name polling never starts a worker and timed out rea
   await assert.rejects(client.call({ op: 'quota', cli: 'codex' }))
   const name = { op: 'session-name', id: 'session', launchId: 'launch', project: '/repo', checkIdle: false } as const
   await assert.rejects(client.call(name))
+  const edit = { op: 'pending-edit', id: 'session', launchId: 'launch', project: '/repo', maxAgeMs: 1000 } as const
+  await assert.rejects(client.call(edit))
   const versionCheck = { op: 'cli-version', cli: 'codex' } as const
   await assert.rejects(client.call(versionCheck))
   assert.equal(client.started, false)
@@ -247,11 +249,13 @@ test('passive telemetry and name polling never starts a worker and timed out rea
   const two = client.retainSession(() => {})
   const pending = client.call({ op: 'usage', cursor: null })
   const polling = client.call(name)
+  const preview = client.call(edit)
   const checking = client.call(versionCheck)
   await Promise.resolve()
   t.mock.timers.tick(3100)
   await assert.rejects(pending, WslReadTimeout)
   await assert.rejects(polling, WslReadTimeout)
+  await assert.rejects(preview, WslReadTimeout)
   one()
   t.mock.timers.tick(31_000)
   await assert.rejects(checking, WslReadTimeout)
