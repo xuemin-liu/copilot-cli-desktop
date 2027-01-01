@@ -166,8 +166,8 @@ export function App(): JSX.Element {
   const [chatTabs, setChatTabs] = useState<ChatTabs>({})
   const [chatDrafts, updateDraft] = useReducer(chatDraftReducer, {})
   const hasDrafts = Object.keys(chatDrafts).length > 0
-  // A request to focus the composer, for the session in front only: coming back to a session does not take focus.
-  const [chatFocus, setChatFocus] = useState<{ ownerId: string; count: number } | null>(null)
+  // Only the current composer may consume a click. A new conversation can reuse the same tab.
+  const [chatFocus, setChatFocus] = useState<{ owner: string; count: number } | null>(null)
   const chatOwner = state.windowSessionId
     ? state.tabs.find(tab => tab.id === state.windowSessionId)
     : visibleSessionTabs(state, null, state.activeProfileId).main
@@ -215,7 +215,9 @@ export function App(): JSX.Element {
     // Until this session's own tools arrive, Chat stays selected and takes the stamp they bring.
     const ownerId = chatOwnerId, selectedAfter = toolsMatchChatOwner ? toolSelection : null
     setChatTabs(current => openChatTab(current, ownerId, selectedAfter))
-    if (focusComposer) setChatFocus(current => ({ ownerId, count: (current?.ownerId === ownerId ? current.count : 0) + 1 }))
+    if (focusComposer && draftOwner) {
+      setChatFocus(current => ({ owner: draftOwner, count: (current?.owner === draftOwner ? current.count : 0) + 1 }))
+    }
   }
   const focusAfterChatClose = useRef(false)
   const [chatClose, setChatClose] = useState<{ ownerId: string; chatId: string; draftOwner: string | null } | null>(null)
@@ -263,13 +265,13 @@ export function App(): JSX.Element {
       setDraft={text => { if (draftOwner) updateDraft({ type: 'edit', owner: draftOwner, chat, text }) }}
       onSend={sendChatDraft} key={draftOwner ?? chatOwner.id} tabId={chatOwner.id} title={chatOwner.title} chat={chat}
       group={state.tempReviewerGroups?.find(group => group.sessionChat && group.meetingId === chat?.id)}
-      canStart={canStartChat(chatOwner)} active={chatVisible} focusRequest={chatFocus?.ownerId === chatOwnerId ? chatFocus.count : 0} />
+      canStart={canStartChat(chatOwner)} active={chatVisible} focusRequest={chatFocus?.owner === draftOwner ? chatFocus.count : 0} />
   ) : null
   useEffect(() => {
-    setChatFocus(current => current && current.ownerId !== chatOwnerId ? null : current)
+    setChatFocus(current => current && current.owner !== draftOwner ? null : current)
     focusAfterChatClose.current = false
     if (pendingDockShow.current !== chatOwnerId) pendingDockShow.current = null
-  }, [chatOwnerId])
+  }, [chatOwnerId, draftOwner])
   useEffect(() => {
     if (chatOwnerId && toolsMatchChatOwner) setChatTabs(current => bindChatTabSelection(current, chatOwnerId, toolSelection))
   }, [chatOwnerId, toolsMatchChatOwner, toolSelection])

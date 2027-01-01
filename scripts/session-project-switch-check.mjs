@@ -259,6 +259,34 @@ if (!process.versions.electron) {
     await waitForNavigation(false, false)
     results.closeFollowsSession = true
 
+    // The old speech-bubble click must not take focus back from the terminal when
+    // the CLI is replaced or reports a new conversation in this same tab.
+    const id = (await state()).activeTabId
+    const terminal = '.session-pane-focused .xterm-helper-textarea'
+    const focusTerminal = async () => {
+      await ui(`document.querySelector('${terminal}').focus()`)
+      assert.ok(await ui(`document.activeElement.matches('${terminal}')`))
+    }
+    const focusAfterReset = async () => {
+      await until(`${composer}?.value === '' && !${composer}.disabled`, 'new owner has an empty editable draft')
+      return ui(`document.activeElement.matches('${terminal}') ? 'terminal' : document.activeElement.id`)
+    }
+    await reopenChat('Unsent in project two')
+    await focusTerminal()
+    await ui(`window.copilotDesktop.restartTab(${JSON.stringify(id)})`)
+    const restart = await focusAfterReset()
+    await reopenChat('')
+    await main.webContents.insertText('Draft after restart')
+    await until(`${composer}.value === 'Draft after restart'`, 'replacement draft')
+    await focusTerminal()
+    const { managedTabs } = await import('../dist/src/main/main-state.js')
+    const { session } = managedTabs.get(id)
+    if (!(await state()).tabs.find(tab => tab.id === id).lastSessionId) session.emit('session-id', crypto.randomUUID())
+    session.emit('session-id', crypto.randomUUID())
+    const conversation = await focusAfterReset()
+    assert.deepEqual({ restart, conversation }, { restart: 'terminal', conversation: 'terminal' })
+    results.chatFocus = true
+
     await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))
     app.quit()
   }
