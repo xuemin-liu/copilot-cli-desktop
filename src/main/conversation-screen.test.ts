@@ -46,6 +46,8 @@ test('resize leaves room for a wrapped rule and draft even when the footer is go
   const rows = [...Array<string>(20).fill('output'), rule, '──', '❯ draft', '  next line']
   assert.equal(conversationScreen('copilot', rows), null)
   assert.equal(resizeComposer('copilot', rows, 23, 23)?.top, 21)
+  const wrapped = [...rows, ...Array<string>(28).fill('more draft')]
+  assert.equal(resizeComposer('copilot', wrapped, 51, 36)?.top, 21)
   assert.equal(resizeComposer('copilot', output, 0, 4)?.top, 4)
 })
 

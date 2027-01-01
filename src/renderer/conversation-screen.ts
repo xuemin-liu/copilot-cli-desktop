@@ -38,7 +38,10 @@ export function resizeComposer(cli: SessionCli, rows: string[], cursor: number, 
   // Ignore the home cursor and old prompt markers near the top of a reprint.
   const start = Math.max(Math.ceil(top / 2), top - 12)
   const prompt = lines.findLastIndex(line => prompts[cli].test(line))
-  if (prompt >= start) {
+  // A long draft can reflow much further up. Its border (possibly just
+  // the last few dashes of a wrapped rule) still identifies the input.
+  const border = rows[prompt - 1] ?? ''
+  if (prompt >= start || /^[─━]+$/.test(border.trim()) || (cli === 'claude' && titledRule.test(border))) {
     if (command.test(lines[prompt]!) || lines.slice(Math.max(0, prompt - 13)).some(needsInput)) return null
     top = Math.min(top, prompt - 1)
   }

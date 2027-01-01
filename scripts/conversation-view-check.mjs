@@ -167,18 +167,19 @@ if (!process.versions.electron) {
         window.setSize(width, height)
         await until('JSON.stringify(sizes.at(-1)) !== ' + JSON.stringify(before))
       }
-      const redraw = async () => {
+      const redraw = async ({ bottom, draft = ['❯ draft', '  second line'] } = {}) => {
         const [cols, rows] = await ui('sizes.at(-1)')
+        const end = bottom ?? rows
+        const top = end - draft.length - 2
         const border = '─'.repeat(cols)
-        await output('\x1b[2J\x1b[' + (rows - 4) + ';1H' + [border, '❯ draft', '  second line', border,
-          '◉ Working ctrl+c interrupt   ui-check-model'].join('\r\n') + '\x1b[' + (rows - 3) + ';8H')
-        await until("document.querySelector('.xterm-rows').textContent.includes('draft')")
+        await output('\x1b[2J\x1b[' + top + ';1H' + [border, ...draft, border,
+          '◉ Working ctrl+c interrupt   ui-check-model'].join('\r\n') + '\x1b[' + (end - 2) + ';8H')
+        await until("document.querySelector('.xterm-rows').children[" + top + "]?.textContent.includes('draft')")
       }
       await ui('change({cli: "copilot"})')
-      await output('history\r\n'.repeat(100))
-      await redraw()
+      await redraw({ bottom: 20 })
       await toggle()
-      await until(shown + " && originalTerminal.classList.contains('terminal-has-scrollback')")
+      await until(shown)
       const watchReader = () => ui(`
         window.reader = document.querySelector('.conversation-reader')
         window.removals = 0
@@ -202,6 +203,23 @@ if (!process.versions.electron) {
         assert.ok(await ui('reader === ' + shown + " && !document.querySelector('.conversation-notice').textContent"))
         assert.equal(await ui('covered'), false, 'reader covered the draft')
       }
+      // A short conversation has blank space below the input. Shrinking
+      // through that space must not shrink the reader out of existence.
+      await watchReader()
+      await resize(700, 600)
+      await checkReader()
+      await stopWatching()
+      await resize(1024, 780)
+      await output('history\r\n'.repeat(100))
+      await redraw({ draft: ['❯ draft', ...Array(14).fill('  ' + 'word '.repeat(20))] })
+      await until(shown + " && originalTerminal.classList.contains('terminal-has-scrollback')")
+      await watchReader()
+      await resize(700, 780)
+      await checkReader()
+      await stopWatching()
+      await resize(1024, 780)
+      await redraw()
+      await until(shown)
       await watchReader()
       for (const [width, height] of [[600, 780], [600, 570], [1080, 820]]) {
         await resize(width, height)

@@ -45,7 +45,9 @@ function useComposer(terminal: TerminalRef, cli: SessionCli, reader: RefObject<H
         let top: number
         if (controls) {
           top = controls.top
-          last = { top, reserve: term.rows - top, working: controls.activity === 'working' }
+          // Empty rows below the footer disappear first on a vertical shrink.
+          const reserve = rows.findLastIndex(row => row.trim()) + 1 - top
+          last = { top, reserve, working: controls.activity === 'working' }
           hold = null
         } else {
           if (!last || !reader.current || resizedAt === undefined) return null
