@@ -25,7 +25,11 @@ export function chatReviewerChoices(profile: WorkspaceProfile, global: readonly 
     ordinals.set(entry.cli, ordinal)
     const repeated = entries.some(other => other !== entry && other.cli === entry.cli)
     const name = sessionCliLabel(entry.cli) + (repeated ? ` ${ordinal}` : '')
-    const detail = [effectiveModel || 'Workspace default', effort && `${effort} effort`].filter(Boolean).join(', ')
+    // The launch-time model catalog can reject an inherited effort and use the model default instead.
+    const effortLabel = entry.reasoningEffort === 'default' ? 'model default effort'
+      : entry.reasoningEffort ? `${entry.reasoningEffort} effort`
+      : effort && effort !== 'default' ? 'workspace effort' : undefined
+    const detail = [effectiveModel || 'Workspace default', effortLabel].filter(Boolean).join(', ')
     return { key, label: `${name} (${detail})` }
   })
 }
