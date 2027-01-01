@@ -43,6 +43,25 @@ export interface AgentCliSettingsDescriptor {
 const MODEL_FIELD = 'model'
 const MAX_MODEL_LENGTH = 200
 const EFFORT_FIELD = 'reasoningEffort'
+/** Only in the config that a resume builds from a transcript. Saved settings never have it: `ultracode` is an effort there. */
+const ULTRACODE_FIELD = 'ultracode'
+/** Turns ultracode on at whichever level the session runs, which no flag does. */
+export const CLAUDE_ULTRACODE_ARGS: readonly string[] = ['--settings', '{"ultracode":true}']
+/** From here ultracode is a switch of its own. Before, turning it on forced `xhigh`, and choosing a level turned it off. */
+const SEPARATE_ULTRACODE_VERSION = [2, 1, 284] as const
+
+/** Whether a version that Claude Code printed or recorded is a release that is at least this one. */
+export function claudeVersionAtLeast(version: unknown, least: readonly [number, number, number]): boolean {
+  const found = /^\D{0,20}(\d+)\.(\d+)\.(\d+)(?![\d.-])/.exec(typeof version === 'string' ? version : '')
+  if (!found) return false
+  for (const [i, wanted] of least.entries()) {
+    const part = Number(found[i + 1])
+    if (part !== wanted) return part > wanted
+  }
+  return true
+}
+
+export const claudeSeparatesUltracode = (version: unknown): boolean => claudeVersionAtLeast(version, SEPARATE_ULTRACODE_VERSION)
 
 const effortLevels: Readonly<Record<OtherCli, readonly string[]>> = {
   claude: ['low', 'medium', 'high', 'xhigh', 'max', 'ultracode'],
@@ -65,7 +84,11 @@ export const AGENT_CLI_SETTINGS: Readonly<Record<OtherCli, AgentCliSettingsDescr
       levels: [
         // Plan is a startup mode the user can leave — it is not a read-only guarantee.
         { value: 'plan', label: 'Plan (start in plan mode)', args: ['--permission-mode', 'plan'] },
+        // Every version takes `default`. Newer ones list it as `manual`, which older ones refuse.
+        { value: 'manual', label: 'Manual (ask before edits and commands)', args: ['--permission-mode', 'default'] },
         { value: 'acceptEdits', label: 'Accept edits', args: ['--permission-mode', 'acceptEdits'] },
+        { value: 'auto', label: 'Auto (Claude checks each action)', args: ['--permission-mode', 'auto'] },
+        { value: 'dontAsk', label: 'Don\'t ask (deny what is not already allowed)', args: ['--permission-mode', 'dontAsk'] },
         { value: 'allow-all', label: 'Allow all (--dangerously-skip-permissions)', args: ['--dangerously-skip-permissions'] },
       ],
     }],
@@ -226,6 +249,7 @@ export interface IncompatibleField {
 
 function fieldFlags(cli: OtherCli, key: string, value: string): { label: string; flags: string[] } | { label: string; unknown: true } {
   const descriptor = AGENT_CLI_SETTINGS[cli]
+  if (key === ULTRACODE_FIELD && cli === 'claude' && value === 'on') return { label: 'Ultracode', flags: ['--settings'] }
   if (key === MODEL_FIELD) return { label: 'Model', flags: ['--model'] }
   if (key === EFFORT_FIELD) {
     const label = 'Reasoning effort'
@@ -244,6 +268,18 @@ function escapeRegExp(value: string): string {
 /** Whether the installed CLI's help text lists a flag as a whole option name, not as part of a longer one. */
 export function helpListsFlag(help: string, flag: string): boolean {
   return new RegExp(`(^|[^\\w-])${escapeRegExp(flag)}(?![\\w-])`, 'm').test(help)
+}
+
+/**
+ * The permission mode a Claude Code level asks for, when this installation's help lists its modes without it. Help that
+ * lists none says nothing. `default` is always taken, but newer help lists it only under its new name.
+ */
+function missingClaudeMode(cli: OtherCli, key: string, value: string, help: string): string | null {
+  if (cli !== 'claude') return null
+  const args = AGENT_CLI_SETTINGS.claude.selectors.find((selector) => selector.key === key)?.levels.find((level) => level.value === value)?.args
+  const mode = args?.[0] === '--permission-mode' ? args[1]! : 'default'
+  const listed = /--permission-mode <mode>[^()]*\(choices:([^)]*)\)/.exec(help)?.[1]
+  return mode === 'default' || listed === undefined || listed.includes(`"${mode}"`) ? null : mode
 }
 
 /** Keep the conversation store owned by the tab process tree, even when a shared daemon is running. */
@@ -268,6 +304,10 @@ export function incompatibleOtherCliFields(cli: OtherCli, config: PerCliConfig |
     if (help === null) { fields.push({ key, label: shown.label, value, reason: `could not confirm that this ${cli} installation supports it` }); continue }
     const missing = shown.flags.filter((flag) => !helpListsFlag(help, flag))
     if (missing.length > 0) fields.push({ key, label: shown.label, value, reason: `this ${cli} installation does not list ${missing.join(', ')}` })
+    else {
+      const mode = missingClaudeMode(cli, key, value, help)
+      if (mode) fields.push({ key, label: shown.label, value, reason: `this ${cli} installation does not list the permission mode ${mode}` })
+    }
   }
   return fields
 }
@@ -299,6 +339,7 @@ export function buildOtherCliLaunchArgs(cli: OtherCli, config: PerCliConfig | un
     if (cli === 'codex') args.push('--config', `model_reasoning_effort="${effort}"`)
     else args.push('--effort', effort)
   }
+  if (cli === 'claude' && config[ULTRACODE_FIELD] === 'on') args.push(...CLAUDE_ULTRACODE_ARGS)
   return args
 }
 
@@ -372,8 +413,9 @@ function claudeModelAsksFor(wanted: string, asked: string, env: Readonly<Record<
  *   `opusplan`. The model chosen in the session, or else the saved one, is therefore passed as long as the session's
  *   turns agree with it. When they do not, the session has moved to the model that they asked for, which is passed only
  *   when Claude Code would not resume on it.
- * - Claude Code does not restore effort, which therefore comes from its transcript. The transcript records ultracode as
- *   `xhigh`, so a saved `ultracode` stands until the session says it changed.
+ * - Claude Code does not restore effort, which therefore comes from its transcript. A turn records only its level, so a
+ *   saved `ultracode` stands until the session says it changed. Where ultracode is a switch of its own
+ *   (`separateUltracode`), it is kept at any level; before, a level other than `xhigh` meant that it was off.
  * - Antigravity keeps the saved model: whether it restores the conversation's own is not established.
  */
 export function resumeOtherCliConfig(
@@ -381,6 +423,7 @@ export function resumeOtherCliConfig(
   config: PerCliConfig | undefined,
   selection: Readonly<ClaudeSessionSelection> = NO_CLAUDE_SELECTION,
   env: Readonly<Record<string, string | undefined>> = {},
+  separateUltracode = false,
 ): PerCliConfig {
   if (cli === 'antigravity') return { ...config }
   const { [MODEL_FIELD]: model, [EFFORT_FIELD]: savedEffort, ...result } = config ?? {}
@@ -394,9 +437,11 @@ export function resumeOtherCliConfig(
   if (resumed) result[MODEL_FIELD] = resumed
   const { effort: recorded, ultracode } = selection
   const level = recorded ?? (savedEffort === 'ultracode' && ultracode !== null ? 'xhigh' : savedEffort)
-  const keepsUltracode = level === 'xhigh' && (ultracode === 'on' || (ultracode === null && savedEffort === 'ultracode'))
-  const effort = keepsUltracode ? 'ultracode' : level
+  const ultracodeOn = ultracode === 'on' || (ultracode === null && savedEffort === 'ultracode')
+  // The flag does both at once, and needs no settings.
+  const effort = ultracodeOn && level === 'xhigh' ? 'ultracode' : level
   if (effort && effort !== 'inherit') result[EFFORT_FIELD] = effort
+  if (separateUltracode && ultracodeOn && effort !== 'ultracode') result[ULTRACODE_FIELD] = 'on'
   return result
 }
 
@@ -409,7 +454,7 @@ export function withoutUnusableSelection(cli: OtherCli, config: PerCliConfig, he
   if (cli === 'antigravity') return config
   const result = { ...config }
   for (const { key } of incompatibleOtherCliFields(cli, config, help)) {
-    if (key === MODEL_FIELD || key === EFFORT_FIELD) delete result[key]
+    if (key === MODEL_FIELD || key === EFFORT_FIELD || key === ULTRACODE_FIELD) delete result[key]
   }
   return result
 }

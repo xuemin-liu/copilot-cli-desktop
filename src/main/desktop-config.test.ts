@@ -508,14 +508,14 @@ test('a non-Copilot tab keeps its snapshotted per-CLI config; an older tab stays
     { title: 'Claude', lastSessionId: 'a', cli: 'claude', otherCliConfig: { approval: 'acceptEdits', model: 'm', junk: 'x' } },
     { title: 'Codex (unmanaged)', lastSessionId: 'b', cli: 'codex' },
     { title: 'Codex bad snapshot', lastSessionId: 'c', cli: 'codex', otherCliConfig: { approval: 'bad value' } },
-    { title: 'Claude newer level', lastSessionId: 'd', cli: 'claude', otherCliConfig: { approval: 'dontAsk', model: 'm' } },
+    { title: 'Claude newer level', lastSessionId: 'd', cli: 'claude', otherCliConfig: { approval: 'futureMode', model: 'm' } },
   ] }] })
   assert.deepEqual(config.profiles[0]!.tabs, [
     { title: 'Claude', lastSessionId: 'a', cli: 'claude', otherCliConfig: { approval: 'acceptEdits', model: 'm' } },
     { title: 'Codex (unmanaged)', lastSessionId: 'b', cli: 'codex' },
     { title: 'Codex bad snapshot', lastSessionId: 'c', cli: 'codex' },
     // Kept so launch validation can name it, rather than restoring as inherit and starting under the CLI's defaults.
-    { title: 'Claude newer level', lastSessionId: 'd', cli: 'claude', otherCliConfig: { approval: 'dontAsk', model: 'm' } },
+    { title: 'Claude newer level', lastSessionId: 'd', cli: 'claude', otherCliConfig: { approval: 'futureMode', model: 'm' } },
   ])
 })
 

@@ -565,6 +565,18 @@ test('claudeSessionSelection reads the last effort and the commands that changed
     assert.equal((await read(prompt, ultraOn, turn('xhigh'))).ultracode, 'on')
     assert.equal((await read(prompt, ultraOn, turn('xhigh'), prompt, ultraOff, turn('xhigh'))).ultracode, 'off')
 
+    // From 2.1.284 it is a switch of its own: choosing a level leaves it as it was.
+    const now = { version: '2.1.284' }, before = { version: '2.1.283' }
+    const on284 = ran('effort', 'Ultracode on (this session only): x. Effort stays high.', now)
+    assert.deepEqual(await read(turn('high', now), on284, ran('effort', LOW, now)), { ...nothing, effort: 'low', ultracode: 'on' })
+    assert.equal((await read(turn('high', before), { ...on284, ...before }, ran('effort', LOW, before))).ultracode, 'off')
+    assert.equal((await read(turn('high', now), ran('effort', LOW, now))).ultracode, null, 'the level says nothing about it')
+    assert.equal((await read(turn('high', before))).ultracode, 'off', 'another level had it off')
+    assert.deepEqual(await storedOtherCliConfig('claude', { reasoningEffort: 'ultracode' }, ID, env, '2.1.358'), { reasoningEffort: 'high' })
+    await read(prompt, ultraOn, turn('high', now))
+    assert.deepEqual(await storedOtherCliConfig('claude', {}, ID, env, '2.1.358'), { reasoningEffort: 'high', ultracode: 'on' })
+    assert.deepEqual(await storedOtherCliConfig('claude', {}, ID, env, '2.1.283'), { reasoningEffort: 'high' })
+
     // A cancelled choice does not name the next one, and text typed as a prompt names none.
     assert.equal((await read(typed('sonnet'), typed(''), printed('Set model to `Haiku 5.5`' + saved))).model, 'claude-haiku-5-5')
     assert.equal((await read({ ...typed('sonnet'), promptSource: 'typed' }, printed('Set model to `Haiku 5.5`' + saved))).model, 'claude-haiku-5-5')
@@ -592,6 +604,8 @@ test('claudeSessionSelection reads the last effort and the commands that changed
     // A whole turn at `xhigh` does not say whether ultracode is on.
     const off = ran('effort', 'Ultracode off. Effort stays xhigh.')
     assert.deepEqual(await read(turn('xhigh'), off, ...long, prompt, turn('xhigh')), { ...nothing, effort: 'xhigh', ultracode: 'off' })
+
+    assert.equal((await read(prompt, ultraOn, turn('high', now), ...long, prompt, turn('high', now))).ultracode, 'on', 'more is read for it')
 
     // What the launch gets.
     const launch = (model: string, more: object = {}) => storedOtherCliConfig('claude', { approval: 'plan', model, reasoningEffort: 'high' }, ID, { ...env, ...more })

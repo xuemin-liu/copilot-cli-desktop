@@ -5,6 +5,7 @@ import {
   buildOtherCliLaunchArgs,
   claudeFamilyOverride,
   claudeModelNotRestored,
+  claudeSeparatesUltracode,
   describeOtherCliPermissions,
   helpListsFlag,
   incompatibleOtherCliFields,
@@ -122,12 +123,12 @@ test('every descriptor level maps to a non-empty flag list', () => {
 })
 
 test('a saved approval this build no longer knows survives restore and blocks launch instead of being dropped', () => {
-  // The reviewer's case: a saved Claude dontAsk approval next to a valid model.
-  const saved = normalizePerCliConfig('claude', { approval: 'dontAsk', model: 'claude-sonnet-5' })
-  assert.deepEqual(saved, { approval: 'dontAsk', model: 'claude-sonnet-5' })
-  assert.throws(() => buildOtherCliLaunchArgs('claude', saved), /does not support approval "dontAsk"/)
+  // The reviewer's case: a saved Claude futureMode approval next to a valid model.
+  const saved = normalizePerCliConfig('claude', { approval: 'futureMode', model: 'claude-sonnet-5' })
+  assert.deepEqual(saved, { approval: 'futureMode', model: 'claude-sonnet-5' })
+  assert.throws(() => buildOtherCliLaunchArgs('claude', saved), /does not support approval "futureMode"/)
   const blocked = incompatibleOtherCliFields('claude', saved, '--permission-mode <mode>\n--model <model>')
-  assert.deepEqual(blocked.map((field) => [field.key, field.value]), [['approval', 'dontAsk']])
+  assert.deepEqual(blocked.map((field) => [field.key, field.value]), [['approval', 'futureMode']])
 })
 
 test('incompatibleOtherCliFields checks each configured flag against the installed CLI help', () => {
@@ -172,9 +173,9 @@ test('validateOtherCliConfig treats an empty value as an intentional clear', () 
 })
 
 test('validateOtherCliConfig keeps an unsupported saved level only when it is unchanged', () => {
-  const previous = { claude: { approval: 'dontAsk' } }
-  assert.deepEqual(validateOtherCliConfig({ claude: { approval: 'dontAsk', model: 'm' } }, previous), { claude: { approval: 'dontAsk', model: 'm' } })
-  assert.throws(() => validateOtherCliConfig({ codex: { approval: 'dontAsk' } }, previous), /does not support approval/)
+  const previous = { claude: { approval: 'futureMode' } }
+  assert.deepEqual(validateOtherCliConfig({ claude: { approval: 'futureMode', model: 'm' } }, previous), { claude: { approval: 'futureMode', model: 'm' } })
+  assert.throws(() => validateOtherCliConfig({ codex: { approval: 'futureMode' } }, previous), /does not support approval/)
 })
 
 test('Codex persistent effort survives validation and launch', () => {
@@ -223,6 +224,42 @@ test('resuming a stored conversation keeps its permissions and what it last used
   assert.equal(resumed(null, 'off', 'ultracode').reasoningEffort, 'xhigh')
   assert.equal(resumed(null, 'on', 'ultracode').reasoningEffort, 'ultracode')
   assert.equal(resumed(null, 'on', 'xhigh').reasoningEffort, 'ultracode')
+})
+
+test('where ultracode is a switch of its own, a resume keeps it at every effort', () => {
+  const resumed = (effort: string | null, ultracode: 'on' | 'off' | null, reasoningEffort?: string) =>
+    resumeOtherCliConfig('claude', reasoningEffort ? { reasoningEffort } : {}, { ...NONE, effort, ultracode }, {}, true)
+  assert.deepEqual(resumed('high', 'on'), { reasoningEffort: 'high', ultracode: 'on' })
+  assert.deepEqual(resumed('high', null, 'ultracode'), { reasoningEffort: 'high', ultracode: 'on' }, 'started with it, then only the level changed')
+  assert.deepEqual(resumed('high', 'off', 'ultracode'), { reasoningEffort: 'high' })
+  assert.deepEqual(resumed('inherit', 'on'), { ultracode: 'on' }, 'the level stays with Claude Code')
+  assert.deepEqual(resumed('xhigh', 'on'), { reasoningEffort: 'ultracode' }, 'the flag says both')
+  assert.deepEqual(resumed('high', null), { reasoningEffort: 'high' })
+
+  const config = resumed('high', 'on')
+  assert.deepEqual(buildOtherCliLaunchArgs('claude', config), ['--effort', 'high', '--settings', '{"ultracode":true}'])
+  assert.deepEqual(incompatibleOtherCliFields('claude', config, '--effort --settings'), [])
+  assert.deepEqual(withoutUnusableSelection('claude', config, '--effort'), { reasoningEffort: 'high' }, 'never stops a resume')
+  assert.deepEqual(normalizePerCliConfig('claude', config), { reasoningEffort: 'high' }, 'never saved')
+  assert.throws(() => validateOtherCliConfig({ claude: config }, undefined), /has no setting/)
+})
+
+test('Claude Code versions are compared as releases', () => {
+  for (const version of ['2.1.284', '2.1.300', '2.2.0', '3.0.0', '2.1.358 (Claude Code)']) assert.equal(claudeSeparatesUltracode(version), true, version)
+  for (const version of [null, undefined, 2, '', 'unknown', '2.1.283', '2.0.999', '2.1.284-beta.1']) assert.equal(claudeSeparatesUltracode(version), false, String(version))
+})
+
+test('a Claude Code permission mode is used only where the help that lists the modes has it', () => {
+  const help = (modes: string) => `  --permission-mode <mode>   Permission mode to use for the\n      session (choices: ${modes})\n  --model <model>`
+  const now = help('"acceptEdits", "auto",\n      "bypassPermissions", "manual", "dontAsk", "plan"')
+  const old = help('"acceptEdits", "bypassPermissions", "default", "plan"')
+  const refused = (approval: string, text: string) => incompatibleOtherCliFields('claude', { approval }, text).map(field => field.reason)
+  for (const approval of ['plan', 'manual', 'acceptEdits', 'auto', 'dontAsk']) assert.deepEqual(refused(approval, now), [], approval)
+  for (const approval of ['plan', 'manual', 'acceptEdits']) assert.deepEqual(refused(approval, old), [], approval)
+  assert.match(refused('auto', old)[0]!, /permission mode auto/)
+  assert.match(refused('dontAsk', old)[0]!, /permission mode dontAsk/)
+  assert.deepEqual(refused('auto', '--permission-mode <mode>'), [], 'help without a list says nothing')
+  assert.deepEqual(['manual', 'auto', 'dontAsk'].map(approval => buildOtherCliLaunchArgs('claude', { approval })[1]), ['default', 'auto', 'dontAsk'])
 })
 
 test('a resumed Claude Code session gets its own model: the chosen one, else the saved one, unless its turns show another', () => {

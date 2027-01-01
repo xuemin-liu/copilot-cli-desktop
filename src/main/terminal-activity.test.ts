@@ -1879,6 +1879,7 @@ test('a clipped Claude interrupt hint is never idle, while a bare mode label is'
   assert.equal(classifyScreen('claude', [...box('❯', '  ⏸ manual mode on'), '  ~/repo · a status line that is cut o…']), 'idle')
   assert.equal(classifyScreen('claude', box('❯', '  ⏵⏵ bypass permissions on · 1 shell · ↓ to ma…')), 'idle')
   for (const footer of ['  ⏸ manual mode on', '  ⏸ manual mode on · PR #786', '  ⏸ plan mode on', '  ⏵⏵ auto mode on', '  ⏵⏵ accept edits on',
+    '  ⏵⏵ don\'t ask on', '  ⏵⏵ don’t ask on (shift+tab to cycle)',
     '  ⏵⏵ bypass permissions on', '  ⏵⏵ bypass permissions on · ← for agen…', '  ⏵⏵ bypass permissions on · 1 shell · ↓ to manage']) {
     assert.equal(classifyScreen('claude', box('❯', footer)), 'idle', footer)
   }

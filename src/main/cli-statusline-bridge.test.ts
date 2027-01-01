@@ -8,6 +8,9 @@ import {
   CliStatuslineBridge,
   QUOTA_BRIDGE_ENV_SENTINEL,
   defaultFindGitBash,
+  defaultManagedClaudeSettingsPath,
+  registrySettingsValue,
+  withStatusLineArgs,
   type StatusLineTelemetryEvent,
 } from './cli-statusline-bridge.js'
 
@@ -170,6 +173,64 @@ test('bridge chains user statusLine preserving >256 KiB raw stdin, stdout, exit 
     } finally {
       await bridge.stop()
     }
+  })
+})
+
+test('the bridge finds Claude Code policy in the file, its drop-in folder and the registry', async () => {
+  const windows = defaultManagedClaudeSettingsPath('win32', { ProgramW6432: 'D:\\Programs', ProgramData: 'C:\\ProgramData' })
+  assert.match(windows, /^D:.Programs.ClaudeCode.managed-settings\.json$/)
+  assert.equal(registrySettingsValue('\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\ClaudeCode\r\n    Settings    REG_SZ    {"a": "b c"}\r\n\r\n'), '{"a": "b c"}')
+  assert.equal(registrySettingsValue('    Settings    REG_DWORD    0x1\r\n'), null)
+  assert.equal(registrySettingsValue(''), null)
+  await withTempDir(async (dir) => {
+    const cwd = join(dir, 'repo'), policy = join(dir, 'policy'), parts = join(policy, 'managed-settings.d')
+    await mkdir(cwd, { recursive: true })
+    await mkdir(parts, { recursive: true })
+    const ask = async (registry: string[] = []) => {
+      const bridge = new CliStatuslineBridge(join(dir, 'data'), () => {}, {
+        findNode: async () => process.execPath, claudeTrusted: async () => true,
+        managedClaudeSettingsPath: () => join(policy, 'managed-settings.json'), registryClaudePolicies: async () => registry,
+      })
+      try {
+        const { prepared, skipReason } = await bridge.prepareSpawn({
+          tabId: 't', cli: 'claude', cwd, contextKey: 'c', env: { ...process.env, CLAUDE_CONFIG_DIR: dir }, helpText: '--settings', existingArgs: [],
+        })
+        await prepared?.cleanupFiles()
+        return skipReason
+      } finally { await bridge.stop() }
+    }
+    assert.equal(await ask(), null)
+    assert.equal(await ask(['{"allowManagedHooksOnly":true}']), 'policy-blocked')
+    assert.equal(await ask(['not json', '{"model":"opus"}']), null, 'a policy about something else')
+    await writeFile(join(parts, '10-hooks.json'), '{"disableAllHooks":true}')
+    assert.equal(await ask(), 'policy-blocked')
+  })
+})
+
+test('the bridge keeps ultracode in its own settings file, so Claude Code gets one --settings', async () => {
+  await withTempDir(async (dir) => {
+    const cwd = join(dir, 'repo')
+    await mkdir(cwd, { recursive: true })
+    const bridge = new CliStatuslineBridge(join(dir, 'data'), () => {}, {
+      findNode: async () => process.execPath, claudeTrusted: async () => true,
+      managedClaudeSettingsPath: () => join(dir, 'no-managed.json'), registryClaudePolicies: async () => [],
+    })
+    try {
+      const ask = (existingArgs: string[]) => bridge.prepareSpawn({
+        tabId: 't', cli: 'claude', cwd, contextKey: 'c', env: { ...process.env, CLAUDE_CONFIG_DIR: dir }, helpText: '--settings', existingArgs,
+      })
+      const args = ['--effort', 'high', '--settings', '{"ultracode":true}', '--model', 'opus']
+      const { prepared } = await ask(args)
+      assert.ok(prepared)
+      const launch = withStatusLineArgs(args, prepared)
+      assert.deepEqual(launch, ['--effort', 'high', '--model', 'opus', '--settings', prepared.args[1]])
+      const written = JSON.parse(await readFile(prepared.args[1]!, 'utf8'))
+      assert.equal(written.ultracode, true)
+      assert.equal(written.statusLine.type, 'command')
+      const plain = (await ask(['--effort', 'high'])).prepared
+      assert.equal('ultracode' in JSON.parse(await readFile(plain!.args[1]!, 'utf8')), false)
+      assert.equal((await ask([...args, '--settings', 'mine.json'])).skipReason, 'existing-settings')
+    } finally { await bridge.stop() }
   })
 })
 

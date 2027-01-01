@@ -43,6 +43,12 @@ test('scheduled sessions clamp elevated permissions and preserve restrictive set
     profile.otherCli[cli] = { approval: 'plan' }
     assert.equal(scheduledProfile(profile, cli).otherCli?.[cli]?.approval, 'plan')
   }
+  for (const approval of ['manual', 'dontAsk']) {
+    profile.otherCli.claude = { approval }
+    assert.equal(scheduledProfile(profile, 'claude').otherCli?.claude?.approval, approval, 'its own default can allow more')
+  }
+  profile.otherCli.claude = { approval: 'auto' }
+  assert.deepEqual(scheduledProfile(profile, 'claude').otherCli?.claude, {})
   profile.permissionPreset = 'read-only'
   profile.otherCli.codex = { sandbox: 'read-only' }
   assert.equal(scheduledProfile(profile, 'copilot').permissionPreset, 'read-only')

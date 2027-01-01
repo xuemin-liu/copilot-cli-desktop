@@ -20,7 +20,7 @@ const claudeQueueHint = /^  (?:⎿  Queued · )?ctrl\+x ctrl\+s to send now *$/
 export const startsClaudeRow = (row: string) => claudeMarker(row) || claudeQueueHint.test(row)
 const claudeElapsed = /… \((?:.* · )?\d+[hms]\b/
 /** The mode that starts Claude's footer. A narrow pane or a background shell leaves no other sign of an idle prompt. */
-const claudeMode = /^(?:⏵⏵|⏸) (?:manual mode|accept edits|plan mode|auto mode|bypass permissions) on(?: |$)/i
+const claudeMode = /^(?:⏵⏵|⏸) (?:manual mode|accept edits|plan mode|auto mode|don['’]t ask|bypass permissions) on(?: |$)/i
 export const interrupt = /\b(?:esc|ctrl\+c) (?:to )?(?:interrupt|stop)\b/i
 export const menu = /\b(?:enter (?:to )?(?:select|confirm)|esc (?:to )?(?:cancel|back|close)|navigate · enter)\b/i
 export const shortcuts = /\? for shortcuts/i
