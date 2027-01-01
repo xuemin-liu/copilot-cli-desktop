@@ -1961,7 +1961,7 @@ If a change needs a manual check before publication, follow the
 [release hold and recovery procedure](docs/release-recovery.md) **before merging**.
 
 For automatic daily releases, set both GitHub Actions repository variables
-`RELEASE_ON_MAIN=true` and `RELEASE_AUTO_PUBLISH=true`. Every day at 15:17 UTC, CI tests the newest `main` commit
+`RELEASE_ON_MAIN=true` and `RELEASE_AUTO_PUBLISH=true`. Every day at 12:17 UTC, CI tests the newest `main` commit
 on all three platforms. The `release-main` job then cuts the next patch tag from that tested commit and starts the
 Windows release workflow on the tag. Commits merged during the tests wait for the next release. Nothing is tagged
 when `main` has not changed since the last tag, or when a newer tag already contains the tested commit.

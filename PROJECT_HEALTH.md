@@ -118,7 +118,7 @@ depends on live package installs.
 
 ## Daily checks
 
-[app-checks.yml](.github/workflows/app-checks.yml) runs every day at 09:23 UTC, about six hours
+[app-checks.yml](.github/workflows/app-checks.yml) runs every day at 09:23 UTC, about three hours
 before the daily release, and on demand from the Actions page. It uses no account, no secret and
 no paid call. A push that changes the workflow or its runner also starts it.
 
