@@ -199,6 +199,11 @@ if [ "$1" = session-tools ]; then
   fi
   shift 2
 fi
+if [ "$1" = antigravity-osc ]; then
+  export AGY_CLI_OSC7501="\${AGY_CLI_OSC7501-on}"
+  export AGY_CLI_OSC7501_MESSAGES="\${AGY_CLI_OSC7501_MESSAGES-brief}"
+  shift
+fi
 if [ "$1" = worker ]; then
   program=$(command -v node) || { ${shellSignal('node-missing')}; exit 1; }
   ${shellSignal('node-found')}
@@ -224,6 +229,7 @@ exec "$program" "$@"
 `
 
 interface WslLaunchOptions {
+  antigravityOsc?: boolean
   meetingDir?: string | undefined
   tools?: string | undefined
   sessionDir?: string | undefined
@@ -249,6 +255,6 @@ export function wslLaunch(target: WslLocation, program: string, args: readonly s
       ...wslToolDirectories(directories).flatMap(directory => [program === 'worker' ? 'worker-dir' : 'tool-dir', directory]),
       ...(launchId ? ['launch-id', launchId] : []),
       ...(tools ? ['workflows', tools] : []), ...(meetingDir ? ['meeting', meetingDir] : []),
-      ...(sessionDir ? ['session-tools', sessionDir] : []), program, ...args],
+      ...(sessionDir ? ['session-tools', sessionDir] : []), ...(options.antigravityOsc ? ['antigravity-osc'] : []), program, ...args],
   }
 }

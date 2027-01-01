@@ -29,6 +29,18 @@ async function fixture(t: TestContext) {
   return { home, local, nvm, tool }
 }
 
+test('only Antigravity WSL sessions default OSC status reporting and respect Linux overrides', linux, async t => {
+  const { home, local, tool } = await fixture(t)
+  await tool(local, 'agy', 'echo "${AGY_CLI_OSC7501-unset}:${AGY_CLI_OSC7501_MESSAGES-unset}"')
+  const run = (antigravityOsc: boolean, env = {}) => {
+    const launch = wslLaunch(distro, join(local, 'agy'), [], { antigravityOsc })
+    return execFileSync('/bin/sh', launch.args.slice(6), { env: { HOME: home, ...env }, encoding: 'utf8' }).trim()
+  }
+  assert.equal(run(false), 'unset:unset')
+  assert.equal(run(true), 'on:brief')
+  assert.equal(run(true, { AGY_CLI_OSC7501: 'off', AGY_CLI_OSC7501_MESSAGES: '' }), 'off:')
+})
+
 test('non-login worker, session and helper launches honor literal version-manager paths and reject missing entries', linux, async t => {
   const { home, local, nvm, tool } = await fixture(t)
   for (const file of ['.profile', '.bashrc', '.bash_profile']) await writeFile(join(home, file), 'echo PROFILE; exit 42\n')

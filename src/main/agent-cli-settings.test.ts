@@ -297,7 +297,9 @@ test('a model or effort the CLI cannot take is left out of a resume; permissions
 })
 
 test('Antigravity single-conversation guard prevents agentViewOnStart on bare interactive launches', () => {
-  const help = 'Usage of agy:\n  --settings  Session settings\n  --no-server  Embedded server\n'
+  const legacy = 'Usage of agy:\n  --settings  Session settings\n  --no-server  Embedded server\n\nAvailable subcommands:\n  acp  Start ACP\n'
+  assert.deepEqual(antigravitySingleConversationArgs(legacy, [], false), [])
+  const help = legacy + '  agentview  Open Agent View\n'
   assert.deepEqual(antigravitySingleConversationArgs(help, [], false), ['--settings', '{"agentViewOnStart":false}'])
   assert.deepEqual(antigravitySingleConversationArgs(help, ['--no-server'], false), ['--settings', '{"agentViewOnStart":false}'])
   assert.deepEqual(antigravitySingleConversationArgs(help, ['--settings', 'bridge.json'], false), [])

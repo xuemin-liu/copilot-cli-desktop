@@ -150,6 +150,7 @@ test('bridge chains user statusLine preserving >256 KiB raw stdin, stdout, exit 
       const settingsJson = JSON.parse(await readFile(prepared.args[1]!, 'utf8')) as { statusLine: { padding: number; stack_with_default: boolean } }
       assert.equal(settingsJson.statusLine.padding, 1)
       assert.equal(settingsJson.statusLine.stack_with_default, false)
+      assert.equal('agentViewOnStart' in settingsJson, false, 'pre-1.6 builds reject unknown settings')
 
       const bridgeJs = join(userData, 'cli-quota-bridge', 'bridge.cjs')
       const bridgeConfigPath = prepared.args[1]!.replace(/-settings\.json$/, '-bridge.json')
@@ -579,7 +580,7 @@ test('bridge distinguishes startup payloads from post-API payloads without rate_
         cwd,
         contextKey: 'ctx-agy-state',
         env: { ...process.env, ANTIGRAVITY_GEMINI_DIR: join(dir, 'gemini') },
-        helpText: '--settings',
+        helpText: '--settings\n\nAvailable subcommands:\n  agentview  Open Agent View\n',
         existingArgs: [],
       })
       assert.ok(agyPrepared)

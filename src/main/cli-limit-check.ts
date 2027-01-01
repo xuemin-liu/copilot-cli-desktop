@@ -2,7 +2,7 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { claudeProviderInUse } from './agent-cli-settings.js'
+import { antigravityListsSubcommand, claudeProviderInUse } from './agent-cli-settings.js'
 import { antigravityDataRoot, claudeConfigRoot, type AgentCliResolution } from './agent-cli.js'
 import { parseAntigravityUsage, parseClaudeUsageText } from './cli-quota-parse.js'
 import { emptyCliQuotaSnapshot, type CliQuotaSnapshot } from './cli-quota-types.js'
@@ -44,12 +44,6 @@ export function claudeAnswersUsage(version: string | null): boolean {
  */
 export const CLAUDE_USAGE_ARGS: readonly string[] = ['-p', '/usage', '--output-format', 'json', '--no-session-persistence',
   '--strict-mcp-config', '--setting-sources', '', '--settings', '{"disableAllHooks":true}', '--model', 'desktop-limit-check']
-
-/** Only an entry in the list of subcommands counts. Every help text says "Usage" somewhere. */
-export function antigravityListsSubcommand(help: string, name: string): boolean {
-  const list = /^Available subcommands:[^\S\n]*\r?\n((?:[^\S\n]+\S.*(?:\r?\n|$))+)/m.exec(help)?.[1]
-  return list !== undefined && new RegExp(`^\\s+${name}\\s{2,}\\S`, 'm').test(list)
-}
 
 export function antigravityListsUsage(help: string): boolean {
   return antigravityListsSubcommand(help, 'usage')

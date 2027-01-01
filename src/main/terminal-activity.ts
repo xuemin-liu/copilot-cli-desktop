@@ -343,6 +343,12 @@ export class TerminalActivity {
 
   get activity(): ScreenActivity | null { return this.value }
 
+  /** A paste must not rely on an idle badge from before the latest terminal write. */
+  get idleScreenVisible(): boolean {
+    return this.value === 'idle' && this.complete && this.oscActivity === null
+      && classifyScreen(this.cli, this.logicalTail()) === 'idle'
+  }
+
   /** The debounced activity can still describe a menu that just disappeared. */
   get copilotApprovalVisible(): boolean {
     return this.cli === 'copilot' && this.complete && classifyScreen('copilot', this.logicalTail()) === 'approval-needed'
@@ -479,7 +485,8 @@ export class TerminalActivity {
 
   private readComposer(wslPaste: boolean): Composer | null {
     if (this.submitted && !(this.localCommand && this.drawnSinceEnter)) return null
-    if (this.value === 'working' || this.value === 'approval-needed') return null
+    // OSC can close the composer before the debounced badge catches up.
+    if (this.oscActivity !== null || this.value === 'working' || this.value === 'approval-needed') return null
     const rows = this.currentRows()
     if (!rows) return null
     const bottom = rows.findLastIndex(row => divider.test(row.trim()))
@@ -618,11 +625,12 @@ export class TerminalActivity {
       } else {
         // The old prompt can be echoed or repainted after Enter. Wait for
         // actual turn controls before trusting that same idle layout again.
-        const idle = this.value === 'idle' || (this.value === null && (!this.submitted || this.typed?.trim() !== '')
+        const activity = this.oscActivity ?? this.value
+        const idle = activity === 'idle' || (activity === null && (!this.submitted || this.typed?.trim() !== '')
           && this.complete && classifyScreen(this.cli, this.logicalTail()) === 'idle')
         // Even when the first idle frame has not arrived, a relay must confirm an empty Enter.
         const trackedEnter = wait !== 'turn' && data === '\r' && this.cli === 'copilot'
-        if (idle || trackedEnter || this.submitted === 'redraw' || this.idleBeforeResize || (this.value === null && this.draft) || this.awaitingRedraw) {
+        if (idle || trackedEnter || this.submitted === 'redraw' || this.idleBeforeResize || (activity === null && this.draft) || this.awaitingRedraw) {
           const command = local || startsNoTurn(this.typed)
           // An earlier Enter still waiting for its turn is not explained by this command.
           this.localCommand = command && (!this.submitted || this.localCommand)

@@ -384,16 +384,16 @@ test('SessionQuotaDetails highlights Antigravity activeBucketId only on live sna
     updatedAt: new Date().toISOString(),
     staleReason: null,
     error: null,
-    activeBucketId: 'gemini-weekly',
     windows: [
       { id: 'gemini-5h', label: 'Gemini 5h', usedPercent: 18, remainingPercent: 82, resetsAt: future },
       { id: 'gemini-weekly', label: 'Gemini weekly', usedPercent: 84, remainingPercent: 16, resetsAt: future },
     ],
   }
-  const liveHtml = renderToStaticMarkup(<SessionQuotaDetails snapshot={base} />)
+  const liveHtml = renderToStaticMarkup(<SessionQuotaDetails snapshot={base} activeBucketId="gemini-weekly" />)
   assert.match(liveHtml, /session-quota-plan">Pro</)
   assert.match(liveHtml, /Gemini weekly<span class="session-quota-active"[^>]*>active<\/span>/)
   assert.doesNotMatch(liveHtml, /Gemini 5h<span class="session-quota-active"/)
-  const cachedHtml = renderToStaticMarkup(<SessionQuotaDetails snapshot={{ ...base, provisional: true }} />)
+  assert.doesNotMatch(renderToStaticMarkup(<SessionQuotaDetails snapshot={base} />), /session-quota-active/)
+  const cachedHtml = renderToStaticMarkup(<SessionQuotaDetails snapshot={{ ...base, provisional: true }} activeBucketId="gemini-weekly" />)
   assert.doesNotMatch(cachedHtml, /session-quota-active/)
 })

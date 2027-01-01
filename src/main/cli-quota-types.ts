@@ -84,6 +84,8 @@ export interface CliQuotasState {
   snapshots: Record<SessionCli, CliQuotaSnapshot>
   /** Per-tab status-line bridge diagnostics (setup skip reason, retired token restart prompt, or no-telemetry). */
   tabDiagnostics?: Record<string, CliQuotaTabDiagnostic>
+  /** A model selection belongs to one live session, even when its quota amounts are shared. */
+  activeBucketByTab?: Record<string, string>
 }
 
 export function applyTabQuotaDiagnostic(

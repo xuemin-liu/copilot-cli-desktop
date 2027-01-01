@@ -10,6 +10,7 @@ import { sessionCliLabel } from '../../main/session-cli.js'
 
 export interface SessionQuotaDetailsProps {
   snapshot: CliQuotaSnapshot
+  activeBucketId?: string | undefined
   refreshing?: boolean
   nowMs?: number
   compact?: boolean
@@ -48,6 +49,7 @@ function emptyStatusMessage(snapshot: CliQuotaSnapshot): string {
 
 export function SessionQuotaDetails({
   snapshot,
+  activeBucketId,
   refreshing = false,
   nowMs = Date.now(),
   compact = false,
@@ -128,7 +130,7 @@ export function SessionQuotaDetails({
                 ? 0
                 : Math.min(100, Math.max(0, window.usedPercent))
 
-              const activeBucket = !snapshot.provisional && snapshot.activeBucketId === window.id
+              const activeBucket = !linux && !snapshot.provisional && activeBucketId === window.id
               return (
                 <div key={window.id} className={`session-quota-row session-quota-row-${severity}`}>
                   <div className="session-quota-row-top">

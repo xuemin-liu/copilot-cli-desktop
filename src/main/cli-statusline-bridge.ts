@@ -5,6 +5,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { join } from 'node:path'
 import { writeFileAtomic } from './atomic-file.js'
 import { antigravityDataRoot, claudeConfigRoot, claudeProjectTrusted } from './agent-cli.js'
+import { antigravityListsSubcommand } from './agent-cli-settings.js'
 import { findPosixExecutable } from './posix-executables.js'
 import { findWindowsExecutable } from './resolve-copilot.js'
 
@@ -746,7 +747,7 @@ export class CliStatuslineBridge {
     const statusLineSettings = options.cli === 'claude'
       ? { statusLine: { type: 'command', command: statusLineCommand } }
       : {
-        agentViewOnStart: false,
+        ...(antigravityListsSubcommand(options.helpText, 'agentview') ? { agentViewOnStart: false } : {}),
         statusLine: { type: 'command', command: statusLineCommand, enabled: true, padding, stack_with_default: stackWithDefault },
       }
     await writeFileAtomic(settingsPath, JSON.stringify(statusLineSettings))

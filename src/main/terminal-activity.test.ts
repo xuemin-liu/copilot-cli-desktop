@@ -1971,6 +1971,44 @@ test('a Claude permission menu under a wrapped rule still needs approval', async
   await expectState(screen, 'approval-needed')
 })
 
+test('a WSL paste cannot use the previous idle Codex frame during a working repaint', async t => {
+  const screen = await shownIn(t, 'codex', boxFrame(['›'], '? for shortcuts'))
+  await expectState(screen, 'idle')
+  assert.equal(screen.idleScreenVisible, true)
+  screen.output(redraw + '• Working (3s • esc to interrupt)')
+  assert.equal(screen.idleScreenVisible, false)
+  for (let i = 0; i < 100 && !screen.currentRows(); i++) await delay(1)
+  assert.ok(screen.currentRows())
+  assert.equal(screen.idleScreenVisible, false)
+})
+
+test('Antigravity closes the composer and ignores approval Enter before the next activity sample', async t => {
+  const frame = boxFrame(['> '], 'auto · Gemini Neon · high')
+  for (const state of ['working', 'blocked:kind=permission', 'blocked:kind=question']) {
+    const osc = '\x1b]7501;state=' + state + '\x07'
+    const screen = await shownIn(t, 'antigravity', frame)
+    await expectState(screen, 'idle')
+    assert.deepEqual(screen.composer, { state: 'empty' })
+    screen.output(osc)
+    for (let i = 0; i < 100 && !screen.currentRows(); i++) await delay(1)
+    assert.ok(screen.currentRows())
+    assert.equal(screen.activity, 'idle', 'badge has not refreshed')
+    assert.equal(screen.idleScreenVisible, false)
+    assert.equal(screen.composer, null)
+    screen.input('\r')
+    assert.notEqual(screen.diagnostic, 'submitted')
+    await expectState(screen, state === 'working' ? 'working' : 'approval-needed')
+    screen.output('\x1b]7501;state=done\x07')
+    await expectState(screen, 'idle')
+    assert.deepEqual(screen.composer, { state: 'empty' })
+  }
+
+  const first = await shownIn(t, 'antigravity', frame + '\x1b]7501;state=blocked:kind=question\x07')
+  assert.equal(first.activity, null)
+  first.input('\r')
+  assert.notEqual(first.diagnostic, 'submitted')
+})
+
 test('Antigravity 1.6.x footers, models, usageIndicators, file-edit approvals, and OSC 7501 status work', async t => {
   for (const footer of [
     'accept-edits · Gemini Neon · xhigh',

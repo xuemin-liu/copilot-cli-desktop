@@ -585,6 +585,7 @@ export function Sidebar({
       <div className="sidebar-session-quota-region">
         <SessionQuotaDetails
           snapshot={tabQuotaSnapshot}
+          activeBucketId={cliQuotas?.activeBucketByTab?.[tab.id]}
           refreshing={linux?.refreshing ?? cliQuotas?.refreshing[tabCli] === true}
           nowMs={now}
           compact
