@@ -1,10 +1,12 @@
 import { useCallback, useLayoutEffect, useRef, useState, type FormEvent, type JSX, type ReactNode } from 'react'
 import { MAX_SESSION_CHAT_POST_CHARS, SESSION_CHAT_IDLE_MINUTES, type SessionChatAction, type SessionChatView } from '../../main/session-chat-types.js'
 import type { TempReviewerGroupView } from '../../main/types.js'
+import { confirmKey, handleComposerKeyDown } from '../composer-shortcuts.js'
 import { errorMessage } from '../errors.js'
 import { GIT_PANEL_DEFAULT_WIDTH, ProjectDock, type ProjectDockProps } from './ProjectDock.js'
 
 export const SESSION_CHAT_TOOL_ID = 'session-chat'
+const shortcuts = `Enter or ${confirmKey} to send · Shift+Enter or Alt+Enter for a new line`
 
 export function CloseChatDialog({ chat, hasDraft, onCancel, onClose }: {
   chat: SessionChatView; hasDraft: boolean; onCancel(): void; onClose(): void
@@ -106,6 +108,7 @@ export function SessionChatPanel({ draft, setDraft, onSent, tabId, title, chat, 
   const [error, setError] = useState<string | null>(null)
   const open = chat !== undefined && chat.stage !== 'closed'
   const canSend = open ? chat.stage === 'ready' : canStart
+  const sendDisabled = !canSend || !draft.trim() || busy || stopping
   const lastMessageId = chat?.messages.at(-1)?.id
 
   const scrollToLatest = useCallback(() => {
@@ -137,7 +140,7 @@ export function SessionChatPanel({ draft, setDraft, onSent, tabId, title, chat, 
   const submit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault()
     const text = draft.trim()
-    if (!text || !canSend || sending.current || stopping) return
+    if (sendDisabled || sending.current) return
     sending.current = true
     setBusy(true)
     setError(null)
@@ -210,14 +213,20 @@ export function SessionChatPanel({ draft, setDraft, onSent, tabId, title, chat, 
       <form className="session-chat-composer" onSubmit={event => { void submit(event) }}>
         <label htmlFor="session-chat-message">Message</label>
         <textarea id="session-chat-message" ref={composer} rows={3} value={draft} maxLength={MAX_SESSION_CHAT_POST_CHARS}
-          onChange={event => setDraft(event.target.value)} />
+          aria-describedby="session-chat-shortcuts" title={shortcuts}
+          onChange={event => setDraft(event.target.value)}
+          onKeyDown={event => handleComposerKeyDown(event, {
+            onEdit: setDraft,
+            onEnter: () => event.currentTarget.form?.requestSubmit(),
+          })} />
+        <span id="session-chat-shortcuts">{shortcuts}</span>
         <div className="input-dialog-actions">
           {chat && <button type="button" onClick={() => {
             setError(null)
             void act({ type: 'transcript', chatId: chat.id }).catch(cause => setError(errorMessage(cause)))
           }}>Open transcript</button>}
           {open && <button type="button" className="session-chat-stop" disabled={stopping} onClick={() => { void stop(chat.id) }}>Stop chat</button>}
-          <button type="submit" className="primary-button" disabled={!canSend || !draft.trim() || busy || stopping}>Send</button>
+          <button type="submit" className="primary-button" disabled={sendDisabled}>Send</button>
         </div>
       </form>
     </section>
