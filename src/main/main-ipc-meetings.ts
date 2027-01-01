@@ -42,6 +42,7 @@ import {
   chatImagePng,
   saveChatImage,
 } from './session-chat-image.js'
+import { chatReviewerOverride } from './session-chat-reviewers.js'
 import {
   guestHelperCommand,
   guestInvitation,
@@ -91,6 +92,7 @@ import {
 } from './main.js'
 import {
   deliveryJournal,
+  desktopConfig,
   guestEndpointWrite,
   tabsState,
 } from './main-variables.js'
@@ -105,6 +107,9 @@ export function registerMeetingIpc(): void {
     }
     if (!request || typeof request !== 'object') throw new Error('Invalid chat action.')
     const action = request as Record<string, unknown>
+    if ('reviewerKey' in action && (action.type !== 'start' || typeof action.reviewerKey !== 'string')) {
+      throw new Error('Invalid chat reviewer.')
+    }
     const saveImage = action.image === undefined ? undefined : (folder: string) => {
       const owner = tabsState.tabs.find(tab => tab.id === tabId)
       if (!owner || owner.wslDistro) throw new Error(WSL_CHAT_IMAGE_ERROR)
@@ -116,7 +121,7 @@ export function registerMeetingIpc(): void {
         const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
         if (tab?.wslDistro) {
           if (saveImage) throw new Error(WSL_CHAT_IMAGE_ERROR)
-          return startWslChat(tab, action.wslTarget, action.text)
+          return startWslChat(tab, action.wslTarget, action.text, action.reviewerKey)
         }
         if (action.wslTarget !== undefined) throw new Error('The Linux session changed. Reopen Chat.')
         const host = resolveMeetingHostTab(tabId)
@@ -126,8 +131,9 @@ export function registerMeetingIpc(): void {
         }
         const entries = meetingEntries(host.profile)
         if (typeof entries === 'string') throw new Error(entries)
+        const reviewerOverrides = chatReviewerOverride(host.profile, desktopConfig.reviewerEntries, action.reviewerKey)
         const id = meetingHub.startChat(meetingParty(tabId), action.text, saveImage)
-        void startMeetingReviewers({ meetingId: id, desktopTag: null, folder: null, hostTabId: tabId })
+        void startMeetingReviewers({ meetingId: id, desktopTag: null, folder: null, hostTabId: tabId, reviewerOverrides })
           .catch((error: unknown) => meetingHub.closeChat(id, error instanceof Error ? error.message : String(error)))
         return
       }

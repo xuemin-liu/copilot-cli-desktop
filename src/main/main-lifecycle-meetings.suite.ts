@@ -33,6 +33,42 @@ import {
   waitFor,
 } from './main-lifecycle.helpers.suite.js'
 
+test('local Session Chat refreshes choices and refuses stale or blocked picks before starting', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  profile.defaultResumeMode = 'new'
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  const host = await h.createMain()
+  const id = host.activeTabId!
+  const start = (options: object) => h.request('desktop:session-chat-action', id, { type: 'start', text: 'Question', ...options })
+  const save = (model: string) => h.requestSettings('desktop-settings:update-preferences', {
+    reviewerEntries: [{ id: 'first', cli: 'claude' }, { id: 'second', cli: 'codex', model }],
+  })
+  await save('initial')
+  const old = (await h.request('desktop:get-state')).sessionChatReviewers![1]!
+  const before = h.windowFor().messages.length
+  await save('updated')
+  const update = h.windowFor().messages.slice(before).findLast(m => m.channel === 'desktop:state-changed')
+  const selected = (update?.payload as typeof host)?.sessionChatReviewers?.[1]
+  assert.ok(selected && selected.label.includes('updated'))
+  for (const reviewerKey of [old.key, '', null, undefined, 1, { cli: 'codex' }]) {
+    await assert.rejects(start({ reviewerKey }), /reviewer/i)
+  }
+  await h.requestSettings('desktop-settings:update-preferences', { disabledClis: ['claude'] })
+  await assert.rejects(start({ reviewerKey: selected.key }), /disabled/)
+  assert.deepEqual((await h.request('desktop:get-state')).sessionChats, [])
+  await h.requestSettings('desktop-settings:update-preferences', { disabledClis: [] })
+  for (const options of [{ reviewerKey: selected.key }, {}]) {
+    await start(options)
+    const chat = (await h.request('desktop:get-state')).sessionChats![0]!
+    const seats = await waitFor(async () => (await h.request('desktop:get-state')).tempReviewerGroups
+      ?.find(group => group.meetingId === chat.id)?.seats, Boolean, 'local Chat seats')
+    assert.equal(seats?.length, 'reviewerKey' in options ? 1 : 2)
+    assert.match(seats!.at(-1)!.label, /updated/)
+    await h.request('desktop:session-chat-action', id, { type: 'stop', chatId: chat.id })
+  }
+}))
+
 test('meeting start reads pending explicit requests after resume and repeated requests in the same tab', async () => fixture(async (harness, directory) => {
   const { profile, capabilities } = configure(harness, directory)
   const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'

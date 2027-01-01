@@ -10,6 +10,7 @@
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
 import { reviewerDocumentId } from './meeting-windows.js'
+import { chatReviewerChoices } from './session-chat-reviewers.js'
 import { sessionAttachments } from './wsl-attachments.js'
 import {
   BrowserWindow,
@@ -372,7 +373,11 @@ export function mainChatOwnerTabId(): string | undefined {
 
 export function sessionWindowChatState(ownerTabId: string | undefined, { tabs, reviewerGroups }: ReturnType<typeof sessionWindowData>) {
   const { otherChatGroups, shown } = windowReviewerGroups(reviewerGroups, ownerTabId, stripRetention, (id) => meetingHub.has(id))
+  const owner = tabs.find(tab => tab.id === ownerTabId)
+  const profile = owner && !owner.remote && !owner.sideChat && !owner.reviewer && !owner.tempReviewer
+    ? desktopConfig.profiles.find(p => p.id === owner.workspaceProfileId && !p.general) : undefined
   return {
+    sessionChatReviewers: profile ? chatReviewerChoices(profile, desktopConfig.reviewerEntries) : [],
     tabs: tabs.filter(tab => !tab.tempReviewer || !otherChatGroups.has(tab.tempReviewer.groupId)),
     tempReviewerGroups: shown,
     windowPeek: windowPeek(ownerTabId),
