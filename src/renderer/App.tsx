@@ -45,7 +45,11 @@ import { WslPicker } from './components/WslPicker.js'
 import { useWorkspaceClone } from './components/WorkspaceClone.js'
 import { workspaceIdentity, workspaceLabel, type WslDistribution } from '../main/wsl-location.js'
 import { isNewTabKey, isReopenKey, tabShortcutOwner } from './tab-shortcuts.js'
-import { bindChatTabSelection, canOpenSessionChat, editChatDraft, editChatImage, chatTabSelected, closeChatTab, dockToggleSendsTools, openChatTab, pruneChatTabs, replayPendingDockShow, resetAnsweredChatReviewer, selectChatReviewer, setChatTabVisible, type ChatTabs, type ChatToolsInfo } from './session-chat-tabs.js'
+import {
+  bindChatTabSelection, canOpenSessionChat, chatDraftOwner, chatDraftReducer, chatTabSelected, closeChatTab,
+  dockToggleSendsTools, draftForChat, openChatTab, ownsChatTab, pruneChatTabs, replayPendingDockShow,
+  setChatTabVisible, type ChatTabs, type ChatToolsInfo,
+} from './session-chat-tabs.js'
 import { buildSessionClosePromptContext, type SessionCloseOptions, type SessionCloseSource } from './session-close-confirm.js'
 import type { CloseSummaryPreview } from '../main/session-close-summary.js'
 
@@ -160,12 +164,18 @@ export function App(): JSX.Element {
   const toolSelection = toolsProject?.selectionRevision ?? 0
   // Each main session keeps its own Chat tab while another session is in front.
   const [chatTabs, setChatTabs] = useState<ChatTabs>({})
-  // A request to focus the composer, for the session in front only: coming back to a session does not take focus.
-  const [chatFocus, setChatFocus] = useState<{ ownerId: string; count: number } | null>(null)
+  const [chatDrafts, updateDraft] = useReducer(chatDraftReducer, {})
+  const hasDrafts = Object.keys(chatDrafts).length > 0
+  // Only the current composer may consume a click. A new conversation can reuse the same tab.
+  const [chatFocus, setChatFocus] = useState<{ owner: string; count: number } | null>(null)
   const chatOwner = state.windowSessionId
     ? state.tabs.find(tab => tab.id === state.windowSessionId)
     : visibleSessionTabs(state, null, state.activeProfileId).main
-  const chatOwnerId = chatOwner && (state.windowSessionId || !separateIds?.includes(chatOwner.id)) ? chatOwner.id : null
+  const chatOwnerId = chatOwner && ownsChatTab(chatOwner.id, state.windowSessionId, state.poppedOutTabIds, state.multipleDocuments)
+    ? chatOwner.id : null
+  const chat = state.sessionChats?.find(view => view.ownerTabId === chatOwnerId)
+  const draftOwner = chatOwnerId && chatOwner ? chatDraftOwner(chatOwner) : null
+  const draft = draftOwner ? draftForChat(chatDrafts[draftOwner], chat) : undefined
   const currentChatTab = chatOwnerId ? chatTabs[chatOwnerId] ?? null : null
   const hasDockedTools = projectPanel?.tabs.some(tab => !tab.detached)
   // Main sends a session switch's tools before its state: another session's tools say nothing about this session's Chat.
@@ -205,15 +215,18 @@ export function App(): JSX.Element {
     // Until this session's own tools arrive, Chat stays selected and takes the stamp they bring.
     const ownerId = chatOwnerId, selectedAfter = toolsMatchChatOwner ? toolSelection : null
     setChatTabs(current => openChatTab(current, ownerId, selectedAfter))
-    if (focusComposer) setChatFocus(current => ({ ownerId, count: (current?.ownerId === ownerId ? current.count : 0) + 1 }))
+    if (focusComposer && draftOwner) {
+      setChatFocus(current => ({ owner: draftOwner, count: (current?.owner === draftOwner ? current.count : 0) + 1 }))
+    }
   }
   const focusAfterChatClose = useRef(false)
-  const [chatClose, setChatClose] = useState<{ ownerId: string; chatId: string } | null>(null)
+  const [chatClose, setChatClose] = useState<{ ownerId: string; chatId: string; draftOwner: string | null } | null>(null)
   const finishChatClose = useCallback((ownerId: string): void => {
     setChatClose(null)
     focusAfterChatClose.current = true
+    if (draftOwner) updateDraft({ type: 'close', owner: draftOwner })
     setChatTabs(current => closeChatTab(current, ownerId))
-  }, [])
+  }, [draftOwner])
   useLayoutEffect(() => {
     if (currentChatTab || !focusAfterChatClose.current) return
     focusAfterChatClose.current = false
@@ -223,11 +236,28 @@ export function App(): JSX.Element {
       ?? visible(SESSION_TERMINAL_INPUT) ?? visible('.session-chat-toggle')
     target?.focus()
   }, [currentChatTab])
-  const chat = state.sessionChats?.find(view => view.ownerTabId === chatOwner?.id)
-  useLayoutEffect(() => {
-    if (chat && currentChatTab?.reviewer) setChatTabs(tabs => resetAnsweredChatReviewer(tabs, chat))
-  }, [chat, currentChatTab?.reviewer])
-  const chatControl = chatOwnerId && chatOwner && canOpenSessionChat(canStartChat(chatOwner), chat) ? (
+  const sendChatDraft = async (form: HTMLFormElement): Promise<void> => {
+    const submitted = draft?.message
+    if (!draftOwner || chatOwner?.chatOwnerGeneration === undefined || !submitted || draft.pending) return
+    const text = submitted.text.trim()
+    const wslTarget = chatOwner.wslChat && 'target' in chatOwner.wslChat ? chatOwner.wslChat.target : undefined
+    const action = chat && chat.stage !== 'closed'
+      ? { type: 'send' as const, chatId: chat.id, round: chat.round, text }
+      : { type: 'start' as const, startId: crypto.randomUUID(), ownerGeneration: chatOwner.chatOwnerGeneration,
+        text, ...(draft.reviewer ? { reviewerKey: draft.reviewer.key } : {}), ...(wslTarget ? { wslTarget } : {}) }
+    updateDraft({ type: 'submit', owner: draftOwner, submitted, startId: action.type === 'start' ? action.startId : null })
+    let success = false
+    try {
+      const attachment = submitted.image ? { image: new Uint8Array(await submitted.image.arrayBuffer()) } : {}
+      // Reading a pasted file can outlive the composer. Do not start a new chat from an unmounted form.
+      if (!form.isConnected) return
+      await window.copilotDesktop.sessionChatAction(chatOwner.id, { ...action, ...attachment })
+      success = true
+    } finally {
+      updateDraft({ type: 'settle', owner: draftOwner, submitted, success })
+    }
+  }
+  const chatControl = chatOwnerId && chatOwner && canOpenSessionChat(canStartChat(chatOwner), chat, Boolean(draft?.message)) ? (
     <button type="button" aria-expanded={chatVisible} aria-label="Open session chat"
       className="icon-button session-chat-toggle" title="Open session chat"
       aria-controls={currentChatTab ? `tool-content-${SESSION_CHAT_TOOL_ID}` : undefined} onClick={() => showChat(true)}>
@@ -235,32 +265,33 @@ export function App(): JSX.Element {
     </button>
   ) : null
   const chatPanel = currentChatTab && chatOwner ? (
-    <SessionChatPanel draft={currentChatTab.draft?.text ?? ''}
-      reviewers={state.sessionChatReviewers ?? []} reviewerKey={currentChatTab.reviewer?.key ?? ''}
-      selectReviewer={key => setChatTabs(tabs => selectChatReviewer(tabs, chatOwner.id, key, chat?.id))}
-      image={currentChatTab.draft?.image} wsl={!!chatOwner.wslDistro}
-      setImage={image => setChatTabs(tabs => editChatImage(tabs, chatOwner.id, image))}
-      setDraft={text => setChatTabs(tabs => editChatDraft(tabs, chatOwner.id, text))}
-      onSent={() => setChatTabs(tabs => editChatDraft(tabs, chatOwner.id, '', currentChatTab.draft))}
-      key={chatOwner.id} tabId={chatOwner.id} title={chatOwner.title} chat={chat}
-      wslTarget={chatOwner.wslChat && 'target' in chatOwner.wslChat ? chatOwner.wslChat.target : undefined}
+    <SessionChatPanel draft={draft?.message?.text ?? ''} busy={Boolean(draft?.pending)} canEdit={draftOwner !== null}
+      reviewers={state.sessionChatReviewers ?? []} reviewerKey={draft?.reviewer?.key ?? ''}
+      selectReviewer={key => { if (draftOwner) updateDraft({ type: 'reviewer', owner: draftOwner, chat, key }) }}
+      image={draft?.message?.image} wsl={!!chatOwner.wslDistro}
+      setImage={image => { if (draftOwner) updateDraft({ type: 'image', owner: draftOwner, chat, image }) }}
+      setDraft={text => { if (draftOwner) updateDraft({ type: 'edit', owner: draftOwner, chat, text }) }}
+      onClear={() => { if (draftOwner) updateDraft({ type: 'clear', owner: draftOwner }) }}
+      onSend={sendChatDraft} key={draftOwner ?? chatOwner.id} tabId={chatOwner.id} title={chatOwner.title} chat={chat}
       group={state.tempReviewerGroups?.find(group => group.sessionChat && group.meetingId === chat?.id)}
-      canStart={canStartChat(chatOwner)} active={chatVisible} focusRequest={chatFocus?.ownerId === chatOwnerId ? chatFocus.count : 0} />
+      canStart={canStartChat(chatOwner)} active={chatVisible} focusRequest={chatFocus?.owner === draftOwner ? chatFocus.count : 0} />
   ) : null
   useEffect(() => {
-    setChatFocus(current => current && current.ownerId !== chatOwnerId ? null : current)
+    setChatFocus(current => current && current.owner !== draftOwner ? null : current)
     focusAfterChatClose.current = false
     if (pendingDockShow.current !== chatOwnerId) pendingDockShow.current = null
-  }, [chatOwnerId])
+  }, [chatOwnerId, draftOwner])
   useEffect(() => {
     if (chatOwnerId && toolsMatchChatOwner) setChatTabs(current => bindChatTabSelection(current, chatOwnerId, toolSelection))
   }, [chatOwnerId, toolsMatchChatOwner, toolSelection])
   // A closed session's Chat tab goes; so does a popped-out one's here, as its own window keeps its own Chat tab.
-  useEffect(() => {
-    const live = new Set(state.tabs.filter(tab => state.windowSessionId || !separateIds?.includes(tab.id)).map(tab => tab.id))
+  useLayoutEffect(() => {
+    const owned = snapshot.tabs.filter(tab => ownsChatTab(tab.id, snapshot.windowSessionId, snapshot.poppedOutTabIds, snapshot.multipleDocuments))
+    const live = new Set(owned.map(tab => tab.id))
     setChatTabs(current => pruneChatTabs(current, live))
+    if (hasDrafts) updateDraft({ type: 'sync', live: new Set(owned.map(chatDraftOwner).filter(key => key !== null)), owner: draftOwner, chat })
     for (const id of Object.keys(lastChatTools.current)) if (!live.has(id)) delete lastChatTools.current[id]
-  }, [state.tabs, state.poppedOutTabIds, state.windowSessionId])
+  }, [snapshot.tabs, snapshot.poppedOutTabIds, snapshot.windowSessionId, snapshot.multipleDocuments, hasDrafts, draftOwner, chat])
   const [packSource, setPackSource] = useState<DesktopSessionTab | null>(null)
   const packTab = packSource && state.tabs.find(tab => tab.id === packSource.id && tab.cli === packSource.cli
     && tab.workspaceProfileId === packSource.workspaceProfileId && tab.wslDistro === packSource.wslDistro
@@ -286,15 +317,20 @@ export function App(): JSX.Element {
     if (!chatOwnerId || !currentChatTab || shortcutsBlocked()) return
     if (!chat || chat.stage === 'closed') return finishChatClose(chatOwnerId)
     anyModalOpenRef.current = true
-    setChatClose({ ownerId: chatOwnerId, chatId: chat.id })
-  }, [chatOwnerId, currentChatTab, chat, shortcutsBlocked, finishChatClose])
+    setChatClose({ ownerId: chatOwnerId, chatId: chat.id, draftOwner })
+  }, [chatOwnerId, currentChatTab, chat, draftOwner, shortcutsBlocked, finishChatClose])
   const closingChat = chatClose && currentChatTab && chatClose.ownerId === chatOwnerId && chatClose.chatId === chat?.id
+    && chatClose.draftOwner === draftOwner
   useLayoutEffect(() => {
     if (chatClose && !closingChat) setChatClose(null)
   }, [chatClose, closingChat])
   const chatCloseDialog = closingChat && (
-    <CloseChatDialog chat={chat} hasDraft={Boolean(currentChatTab.draft?.text || currentChatTab.draft?.image)}
-      onCancel={() => setChatClose(null)} onClose={() => finishChatClose(chatClose.ownerId)} />
+    <CloseChatDialog chat={chat} hasDraft={Boolean(draft?.message)}
+      onCancel={() => setChatClose(null)} onKeepRunning={() => finishChatClose(chatClose.ownerId)}
+      onStopAndClose={() => {
+        if (draftOwner) updateDraft({ type: 'discard', owner: draftOwner })
+        finishChatClose(chatClose.ownerId)
+      }} />
   )
   const previousDockOpen = useRef(dockOpen)
   useLayoutEffect(() => {

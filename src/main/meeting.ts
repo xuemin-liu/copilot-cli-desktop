@@ -269,6 +269,7 @@ type SaveChatImage = (folder: string) => string
 interface ChatState {
   imagePath?: string | undefined
   idleClosed?: boolean
+  startId?: string
   ownerTabId: string
   messages: SessionChatMessage[]
   nextMessageId: number
@@ -418,6 +419,7 @@ export class MeetingHub {
     else if (meeting.stage === 'host' && meeting.participants.size > 0) stage = 'ready'
     return {
       id: meeting.id,
+      ...(chat.startId ? { startId: chat.startId } : {}),
       ownerTabId: chat.ownerTabId,
       round: meeting.round,
       stage,
@@ -433,11 +435,12 @@ export class MeetingHub {
     }
   }
 
-  startChat(owner: MeetingParty & { tabId: string }, text: string, saveImage?: SaveChatImage): string {
+  startChat(owner: MeetingParty & { tabId: string }, text: string, saveImage?: SaveChatImage, startId?: string): string {
     const post = this.chatPost(text, !!saveImage)
     const host = { ...owner, tabId: `chat:${owner.tabId}` }
     if (this.meetingOf(host.tabId)) throw new MeetingError('A chat is already open for this session.')
     const chat: ChatState = { ownerTabId: owner.tabId, messages: [], nextMessageId: 1, historyChars: 0, closeReason: null }
+    if (startId) chat.startId = startId
     return this.startMeeting(host, { topic: 'Session chat', post, changes: null }, null, chat, saveImage).id
   }
 

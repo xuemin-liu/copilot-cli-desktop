@@ -69,6 +69,7 @@ import {
   shuttingDown,
 } from './main-state.js'
 import { assertTrustedIpcSender } from './main-paths.js'
+import { chatOwnerGeneration } from './main-session-windows.js'
 import {
   canControlSessionChat,
   startWslChat,
@@ -118,10 +119,13 @@ export function registerMeetingIpc(): void {
     if (action.type === 'start' || action.type === 'send') {
       if (typeof action.text !== 'string' || action.text.length > MAX_SESSION_CHAT_POST_CHARS) throw new Error('Invalid chat message.')
       if (action.type === 'start') {
+        const { startId, ownerGeneration } = action
+        if (startId !== undefined && (typeof startId !== 'string' || !isValidSessionId(startId))) throw new Error('Invalid chat start.')
+        if (ownerGeneration !== undefined && ownerGeneration !== chatOwnerGeneration(tabId)) throw new Error('The session changed. Reopen Chat.')
         const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
         if (tab?.wslDistro) {
           if (saveImage) throw new Error(WSL_CHAT_IMAGE_ERROR)
-          return startWslChat(tab, action.wslTarget, action.text, action.reviewerKey)
+          return startWslChat(tab, action.wslTarget, action.text, action.reviewerKey, startId)
         }
         if (action.wslTarget !== undefined) throw new Error('The Linux session changed. Reopen Chat.')
         const host = resolveMeetingHostTab(tabId)
@@ -132,7 +136,7 @@ export function registerMeetingIpc(): void {
         const entries = meetingEntries(host.profile)
         if (typeof entries === 'string') throw new Error(entries)
         const reviewerOverrides = chatReviewerOverride(host.profile, desktopConfig.reviewerEntries, action.reviewerKey)
-        const id = meetingHub.startChat(meetingParty(tabId), action.text, saveImage)
+        const id = meetingHub.startChat(meetingParty(tabId), action.text, saveImage, startId)
         void startMeetingReviewers({ meetingId: id, desktopTag: null, folder: null, hostTabId: tabId, reviewerOverrides })
           .catch((error: unknown) => meetingHub.closeChat(id, error instanceof Error ? error.message : String(error)))
         return

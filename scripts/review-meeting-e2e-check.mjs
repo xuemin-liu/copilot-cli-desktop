@@ -94,7 +94,7 @@ if (!process.versions.electron) {
     await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }).catch(() => {})
   }
 } else {
-  const { app, BrowserWindow, dialog, Menu } = await import('electron')
+  const { app, BrowserWindow, dialog, ipcMain, Menu } = await import('electron')
   const directory = process.env.E2E_DIR
   const out = process.env.E2E_ARTIFACTS
   const dumpDir = process.env.E2E_STUB_DUMP_DIR
@@ -160,7 +160,19 @@ if (!process.versions.electron) {
       meetingRoundTimeoutMinutes: 1, closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false,
     })
 
+    // Let the real chat and reviewers start, but hold the IPC reply across a tab remount.
+    const chatActions = []
+    const startReply = Promise.withResolvers()
+    const handle = ipcMain.handle.bind(ipcMain)
+    if (chatPhase) ipcMain.handle = (channel, listener) => handle(channel, channel !== 'desktop:session-chat-action' ? listener
+      : async (event, id, action) => {
+        chatActions.push(action.type)
+        const result = await listener(event, id, action)
+        if (action.type === 'start') await startReply.promise
+        return result
+      })
     const tagged = await (await import('./reviewer-test-host.mjs')).loadReviewerTestHost()
+    if (chatPhase) ipcMain.handle = handle
     await app.whenReady()
     let main
     for (let attempt = 0; attempt < 150 && !main; attempt++) {
@@ -297,10 +309,23 @@ if (!process.versions.electron) {
 
       // Private Chat uses the same strip and terminal, but even its session metadata stays with its owner.
       const chatAction = action => sibling.evaluate(`window.copilotDesktop.sessionChatAction(${JSON.stringify(siblingId)}, ${JSON.stringify(action)})`)
+      const openDraft = async (window, expected) => {
+        await window.evaluate(`document.querySelector('.session-chat-toggle').click()`)
+        await until('the document’s Chat draft', () => window.evaluate(
+          `document.activeElement?.matches('#session-chat-message') && document.activeElement.value === ${JSON.stringify(expected)}`))
+      }
+      await openDraft(sibling, '')
+      await sibling.win.webContents.insertText('Private draft')
+      await sibling.evaluate(`document.querySelector('[aria-label="Close Chat tab"]').click()`)
+      await until('the document’s Chat tab to close', () => sibling.evaluate(`!document.querySelector('#session-chat-message')`))
+      await openDraft(reopened, '')
+      await openDraft(sibling, 'Private draft')
+      assert.deepEqual(await sibling.evaluate('window.copilotDesktop.getState().then(state => state.sessionChats)'), [])
       await chatAction({ type: 'start', text: 'What should we discuss?' })
       const chat = await until('private Chat in the other document', () => sibling.evaluate(
         `window.copilotDesktop.getState().then(state => state.sessionChats.find(chat => chat.stage === 'ready'))`), 45_000)
       assert.equal(consents.length, 0)
+      assert.equal(await sibling.evaluate(`document.querySelector('#session-chat-message').value`), '', 'a different start cannot inherit the draft')
       for (const other of [ui, reopened.evaluate]) {
         const state = await other('window.copilotDesktop.getState()')
         assert.equal(state.sessionChats.length, 0)
@@ -351,7 +376,7 @@ if (!process.versions.electron) {
           terminalVisible: Boolean(document.querySelector('.project-dock-main').getClientRects().length),
           historyScroll: history.scrollTop, historyEnd: history.scrollHeight - history.clientHeight,
           panelScroll: panel.scrollTop,
-          buttons: [...panel.querySelectorAll('.input-dialog-actions button')].map(box),
+          buttons: [...panel.querySelectorAll('.session-chat-composer button')].map(box),
         }
       })()`)
       const press = (evaluate, selector, key, modifiers = {}) => evaluate(`(() => {
@@ -396,6 +421,12 @@ if (!process.versions.electron) {
           box.dispatchEvent(new Event('input', { bubbles: true }))
         })()`)
       const box = `document.querySelector('${composer}')`
+      const readDraft = evaluate => evaluate(`${box}.value`)
+      const clearDraft = async evaluate => {
+        await evaluate(`document.querySelector('.session-chat-draft button').click()`)
+        await until('Clear draft to empty and focus the composer', () => evaluate(
+          `document.activeElement?.matches('${composer}') && !document.activeElement.value && !document.querySelector('.session-chat-draft button')`))
+      }
       const send = `document.querySelector('.session-chat-composer button[type="submit"]')`
       const enter = (win, modifiers = []) => {
         win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return', modifiers })
@@ -483,9 +514,20 @@ if (!process.versions.electron) {
       await until('the dock to hide with Chat selected', toolsHidden)
       await showTools()
       await until('the dock to reopen with Chat selected', () => ui(`Boolean(document.querySelector(${JSON.stringify(visibleChat)})?.getClientRects().length)`))
+      const firstDraft = '  Before sending\n\nkeep these spaces  \n'
+      await writeDraft(ui, firstDraft)
       await closeShortcut(ui)
       await until('closing Chat after Hide and Show to leave the browser docked', browserVisible)
       await openChat(ui)
+      assert.equal(await readDraft(ui), firstDraft)
+      assert.deepEqual(chatActions, [], 'saving and reopening a draft sends no chat action')
+      assert.equal((await getState()).tempReviewerGroups.some(group => group.sessionChat), false)
+      await writeDraft(ui, '   ')
+      await clearDraft(ui)
+      await closeShortcut(ui)
+      await until('cleared Chat to close', browserVisible)
+      await openChat(ui)
+      assert.equal(await readDraft(ui), '')
       assert.match(await ui(`document.getElementById(${box}.getAttribute('aria-describedby')).textContent`), /Enter .* to send .*Shift\+Enter or Alt\+Enter/)
       await prepareChat(ui, 'first second')
       await ui(`${box}.setSelectionRange(5, 6)`)
@@ -514,19 +556,53 @@ if (!process.versions.electron) {
       assert.equal(await pasteImage(ui), false)
       await until('an image-only draft to enable Send', () => ui(`!!${remove} && !${send}.disabled`))
       assert.equal((await getState()).sessionChats.length, 0, 'paste does not start a chat')
+      await closeShortcut(ui)
+      await until('the image-only draft to close', browserVisible)
+      await openChat(ui)
+      assert.ok(await ui(`!!${remove} && !${send}.disabled && !${box}.value`))
+      await writeDraft(ui, 'Keep just the caption')
       await ui(`${remove}.click()`)
-      await until('Remove to clear the image', () => ui(`!${remove} && ${send}.disabled`))
+      await until('Remove to keep the caption', () => ui(`!${remove} && ${box}.value === 'Keep just the caption'`))
+      await pasteImage(ui)
+      // Close before Electron receives a message. The original file read cannot
+      // submit from the reopened tab, and the newer form must stay busy until it settles.
+      await ui(`(() => {
+        const read = File.prototype.arrayBuffer
+        File.prototype.arrayBuffer = async function () {
+          File.prototype.arrayBuffer = read
+          await new Promise(resolve => { window.resumeChatImageRead = resolve })
+          return read.call(this)
+        }
+        ${send}.click()
+      })()`)
+      await until('the image read to pause', () => ui(`!!window.resumeChatImageRead && ${send}.disabled`))
+      await closeShortcut(ui)
+      await until('the composer to close during an image read', browserVisible)
+      await openChat(ui)
+      assert.ok(await ui(`!!${remove} && ${send}.disabled && ${box}.value === 'Keep just the caption'`))
+      await ui('window.resumeChatImageRead()')
+      await until('the canceled image send to settle', () => ui(`!!${remove} && !${send}.disabled`))
+      assert.deepEqual(chatActions, [], 'restoring the image never submitted it')
+      await clearDraft(ui)
+      assert.ok(await ui(`!${remove} && ${send}.disabled`), 'Clear draft discards both text and image')
       await prepareChat(ui, 'What should we discuss?')
       await pasteImage(ui)
       await until('pasting to preserve the question', () => ui(`!!${remove} && ${box}.value === 'What should we discuss?'`))
       enter(main)
       enter(main)
-      await until('Enter to send and clear the first draft', () => ui(`!!document.querySelector('.session-chat-status') && ${box}.value === ''`))
+      await until('start broadcast before the IPC reply', () => ui(`!!document.querySelector('.session-chat-status')`))
       await writeDraft(ui, 'next')
       assert.ok(await ui(`${send}.disabled`))
       enter(main)
       enter(main, ['shift'])
       await until('only Shift+Enter to insert a newline while waiting for replies', () => ui(`${box}.value === 'next\\n'`))
+      const followUp = '  A newer edit\nwhile the first Send is pending  '
+      await writeDraft(ui, followUp)
+      await closeShortcut(ui)
+      await chooseClose(ui, 'Keep running')
+      await until('Chat to close during Send', browserVisible)
+      await openChat(ui)
+      assert.equal(await readDraft(ui), followUp)
       await press(ui, chatTab, 'Home')
       await until('the browser to show while the chat runs', browserVisible)
       const chat = await until('both background answers and their discussion', async () => {
@@ -558,6 +634,16 @@ if (!process.versions.electron) {
       assert.ok(browserVisible(), 'the native browser stays visible while replies arrive')
       await press(ui, browserTab, 'End')
       await until('the chat replies to render', () => ui(`Boolean(document.querySelector(${JSON.stringify(visibleChat)})) && document.querySelectorAll('.session-chat-message-answer').length === 2`))
+      assert.equal(await ui(`document.querySelector('.session-chat-composer button[type=submit]').disabled`), true)
+      assert.equal(await ui(`document.querySelector('.session-chat-draft button').disabled`), true)
+      startReply.resolve()
+      await until('the pending Send to finish', () => ui(`!document.querySelector('.session-chat-composer button[type=submit]').disabled`))
+      assert.equal(await readDraft(ui), followUp, 'late start completion keeps the newer edit')
+      assert.ok(await ui(`!!${remove}`), 'the newer edit keeps its image')
+      await ui(`${remove}.click()`)
+      assert.equal(await readDraft(ui), followUp)
+      assert.deepEqual(chatActions, ['start'])
+      assert.equal((await getState()).tempReviewerGroups.filter(group => group.sessionChat).length, 1)
       await writeDraft(ui, 'Keep this draft while I check the browser.')
       await press(ui, chatTab, 'Home')
       await until('the browser to show again', browserVisible)
@@ -593,11 +679,14 @@ if (!process.versions.electron) {
       closeSize(shorterComposer.history.height - tallerComposer.history.height, 30, 'conversation got the space back')
       closeSize(shorterComposer.panel.height, tallerComposer.panel.height, 'dock height after shrinking message box')
       assert.equal(shorterComposer.historyScroll, 0, 'resizing preserves the reader’s place')
+      await writeDraft(ui, followUp)
       await closeShortcut(ui)
       await chooseClose(ui, 'Keep running')
       await until('closing Chat to restore the Browser tab and focus', async () => browserVisible() && await ui(`!document.querySelector(${JSON.stringify(chatTab)}) && document.activeElement?.matches(${JSON.stringify(browserTab)})`))
       assert.equal((await getState()).sessionChats[0].stage, 'ready', 'closing the Chat tab keeps the chat open')
       await openChat(ui)
+      assert.equal(await readDraft(ui), followUp)
+      assert.deepEqual(chatActions, ['start'])
       await press(ui, chatTab, 'Home')
       await until('the browser to show before closing it', browserVisible)
       await hideTools()
@@ -635,14 +724,18 @@ if (!process.versions.electron) {
       await until('the host Chat tab to leave the strip when switching sessions', () => ui(`!document.querySelector(${JSON.stringify(chatTab)})`))
       await openChat(ui)
       assert.equal(await ui(`document.querySelectorAll('.session-chat-message-answer').length`), 0, 'another session gets its own chat')
+      assert.equal(await readDraft(ui), '')
+      await writeDraft(ui, 'Other session')
       await ui(`${picker}.selectedIndex = 2; ${picker}.dispatchEvent(new Event('change', { bubbles: true }))`)
       await selectFolder()
       await openChat(ui)
       await returnToChat(chatHost)
+      assert.equal(await readDraft(ui), followUp)
       assert.equal(await ui(`document.querySelectorAll('.session-chat-message-answer').length`), 2, 'the host shows its own conversation again')
       await selectFolder()
       await openChat(ui)
       await returnToChat(other)
+      assert.equal(await readDraft(ui), 'Other session')
       assert.equal(await ui(`document.querySelectorAll('.session-chat-message-answer').length`), 0)
       assert.equal(await ui(`${picker}.selectedIndex`), 2)
       const { desktopConfig } = await import('../dist/src/main/main-variables.js')
@@ -650,8 +743,11 @@ if (!process.versions.electron) {
       const savedReviewers = desktopConfig.reviewerEntries
       try {
         await writeDraft(ui, 'Only for reviewer two')
+        await closeShortcut(ui)
+        await until('the solo draft to close', () => ui(`!${box}`))
         desktopConfig.reviewerEntries = savedReviewers.slice(0, 1)
         broadcastState()
+        await openChat(ui)
         await until('a stale choice to require reselection', () => ui(`${picker}.selectedOptions[0].disabled && ${send}.disabled`))
         await press(ui, composer, 'Enter')
         assert.equal((await getState()).sessionChats.length, 0)
@@ -674,8 +770,12 @@ if (!process.versions.electron) {
       assert.equal(await detachedUi(`window.copilotDesktop.getState().then(state => state.tempReviewerGroups.some(group => group.meetingId === ${JSON.stringify(chat.id)}))`), true)
       assert.match(await ui(`window.copilotDesktop.sessionChatAction(${JSON.stringify(chatHost.id)}, { type: 'stop', chatId: ${JSON.stringify(chat.id)} })
         .then(() => 'stopped', error => String(error))`), /Select the host session/)
+      assert.deepEqual(chatActions, ['start', 'stop'], 'only the original start and the rejected cross-window stop')
       detached.setContentSize(1000, 760)
       await openChat(detachedUi)
+      assert.equal(await readDraft(detachedUi), '', 'a pop-out does not inherit the previous window’s draft')
+      const detachedDraft = '  Detached\nfollow-up  '
+      await writeDraft(detachedUi, detachedDraft)
       assert.ok(await detachedUi(`!!document.querySelector('.session-window .session-chat-toggle[aria-expanded="true"][title] svg[aria-hidden="true"]')`))
       await detachedUi(`window.chatTerminal = document.querySelector('.session-window .xterm')`)
       await closeShortcut(detachedUi)
@@ -683,6 +783,7 @@ if (!process.versions.electron) {
       await until('the detached Chat tab to close and restore terminal focus', () => detachedUi(`!document.querySelector(${JSON.stringify(chatTab)}) && document.activeElement?.matches('.xterm-helper-textarea')`))
       assert.equal(detached.isDestroyed(), false, 'closing Chat keeps the detached session window')
       await openChat(detachedUi)
+      assert.equal(await readDraft(detachedUi), detachedDraft)
       const closeDetachedViaMenu = async (target) => {
         if (BrowserWindow.getFocusedWindow() !== detached) detached.focus()
         await until('the detached session window to have native focus', () => BrowserWindow.getFocusedWindow() === detached)
@@ -700,6 +801,8 @@ if (!process.versions.electron) {
       })
       assert.equal(detached.isDestroyed(), false, 'the menu accelerator keeps the detached window when Chat has focus')
       await openChat(detachedUi)
+      assert.equal(await readDraft(detachedUi), detachedDraft)
+      assert.deepEqual(chatActions, ['start', 'stop'], 'Keep running and reopening never submit a message')
       const detachedInitial = await chatLayout(detachedUi)
       await widenDock(detachedUi)
       const detachedLarger = await until('the detached splitter to widen the Chat dock', async () => {
@@ -715,6 +818,7 @@ if (!process.versions.electron) {
         return layout.viewport.height < 380 && layout.viewport.width < 520 && !layout.terminalVisible ? layout : null
       })
       checkPanelBounds(detachedSmall)
+      assert.equal(detachedSmall.buttons.length, 4, 'includes Clear draft')
       assert.ok(detachedSmall.message.height < detachedTall.message.height, 'window shrink constrains the message box')
       assert.ok(detachedSmall.buttons.every(button => roomFor(detachedSmall.panel, button)), 'minimum detached window keeps chat controls visible')
       detached.webContents.setZoomFactor(1.5)
@@ -723,6 +827,9 @@ if (!process.versions.electron) {
         return layout.viewport.width < detachedSmall.viewport.width ? layout : null
       })
       checkPanelBounds(zoomed)
+      await detachedUi(`document.querySelector('.session-chat-draft button').scrollIntoView({ block: 'nearest' })`)
+      const zoomedClear = await chatLayout(detachedUi)
+      assert.ok(roomFor(zoomedClear.panel, zoomedClear.buttons[0]), 'Clear draft stays reachable under zoom')
       await detachedUi(`document.querySelector('.session-chat-composer button[type="submit"]').scrollIntoView({ block: 'nearest' })`)
       const zoomedControls = await chatLayout(detachedUi)
       assert.ok(roomFor(zoomedControls.panel, zoomedControls.buttons.at(-1)), 'the Send button remains reachable under zoom')
@@ -765,6 +872,7 @@ if (!process.versions.electron) {
       enter(detached, [process.platform === 'darwin' ? 'meta' : 'control'])
       await until('the detached follow-up and replies', () => detachedUi(`window.copilotDesktop.getState().then(state =>
         state.sessionChats[0]?.stage === 'ready' && state.sessionChats[0]?.round === 2)`), 30_000)
+      assert.equal(await readDraft(detachedUi), '', 'the submitted draft was cleared')
       await pasteImage(detachedUi)
       await until('a detached image-only follow-up', () => detachedUi(`!!${remove} && !${send}.disabled && !${box}.value`))
       await detachedUi(`${send}.click()`)
@@ -772,6 +880,8 @@ if (!process.versions.electron) {
         state.sessionChats[0]?.stage === 'ready' && state.sessionChats[0]?.round === 3)`), 30_000)
       await verifyImage(3)
       assert.equal((await readdir(join(folder, 'images'))).length, 2)
+      assert.ok(await detachedUi(`!${remove} && !${box}.value`), 'the button cleared the submitted image')
+      await writeDraft(detachedUi, detachedDraft)
       await detachedUi(`document.querySelector('[aria-label="Close Chat tab"]').click()`)
       const { meetingHub } = await import('../dist/src/main/main.js')
       const stopChat = meetingHub.stopChat
@@ -780,14 +890,21 @@ if (!process.versions.electron) {
         await chooseClose(detachedUi, 'Stop chat and close')
         await until('stop failure to leave the prompt and conversation available', () => detachedUi(
           `document.querySelector('${closePrompt} [role="alert"]')?.textContent.includes('Stop failed for test') && !!document.querySelector('${chatTab}')`))
+        assert.equal(await readDraft(detachedUi), detachedDraft)
       } finally { meetingHub.stopChat = stopChat }
       await chooseClose(detachedUi, 'Stop chat and close')
       await until('the Chat tab to close after a successful stop', () => detachedUi(`!document.querySelector('${chatTab}')`))
+      await openChat(detachedUi)
+      assert.equal(await readDraft(detachedUi), '', 'Stop chat and close explicitly discards the draft')
+      await closeShortcut(detachedUi)
+      await until('stopped Chat to close without another prompt', () => detachedUi(`!document.querySelector('${chatTab}')`))
       await until('the chat seats and checkouts to close', async () => {
         const state = await detachedUi('window.copilotDesktop.getState()')
         return !state.tabs.some(tab => tab.tempReviewer?.meetingId === chat.id) && worktrees() === 1 && await leftovers() === 0
       }, 60_000)
-      assert.match(await readFile(join(userData, 'meetings', chat.id, 'transcript.md'), 'utf8'), /A follow-up from the detached window/)
+      const transcript = await readFile(join(userData, 'meetings', chat.id, 'transcript.md'), 'utf8')
+      assert.match(transcript, /A follow-up from the detached window/)
+      assert.doesNotMatch(transcript, /Before sending|A newer edit|Detached\nfollow-up/)
       await assert.rejects(stat(join(userData, 'meetings', chat.id, 'meeting.json')), { code: 'ENOENT' })
       await openChat(detachedUi)
       await detachedUi(`${picker}.selectedIndex = 2; ${picker}.dispatchEvent(new Event('change', { bubbles: true }))`)
@@ -807,6 +924,11 @@ if (!process.versions.electron) {
           await detachedUi(`${box}.focus()`)
           await pasteImage(detachedUi)
           await until('a solo image-only question', () => detachedUi(`!!${remove} && !${send}.disabled && !${box}.value`))
+          await closeShortcut(detachedUi)
+          await until('the detached solo draft to close', () => detachedUi(`!${box}`))
+          await openChat(detachedUi)
+          assert.ok(await detachedUi(`!!${remove} && ${picker}.selectedIndex === 2 && !${send}.disabled`),
+            'the image-only draft still addresses just the chosen reviewer')
           await detachedUi(`${send}.click()`)
         } else {
           await prepareChat(detachedUi, 'Solo follow-up')
@@ -830,6 +952,26 @@ if (!process.versions.electron) {
       await until('a new chat to default to everyone', () => detachedUi(`${picker}?.selectedOptions[0].text === 'All reviewers'`))
       await detachedUi(`document.querySelector('[aria-label="Close Chat tab"]').click()`)
       await until('solo chat cleanup', async () => worktrees() === 1 && await leftovers() === 0, 60_000)
+      // A chat can end while its close prompt is waiting for a choice. The timer itself
+      // is covered with the meeting hub's fake clock. Exercise its close path here.
+      await openChat(detachedUi)
+      await prepareChat(detachedUi, 'Start again after Stop')
+      enter(detached)
+      const restarted = await until('a fresh chat after Stop', () => detachedUi(`window.copilotDesktop.getState().then(state =>
+        state.sessionChats.find(view => view.id !== ${JSON.stringify(chat.id)} && view.stage === 'ready'))`), 45_000)
+      assert.equal(await readDraft(detachedUi), '', 'Enter cleared the submitted draft on a fresh start')
+      await writeDraft(detachedUi, detachedDraft)
+      await closeShortcut(detachedUi)
+      await until('close prompt before the chat ends', () => detachedUi(`!!document.querySelector('${closePrompt}')`))
+      meetingHub.closeChat(restarted.id, 'Chat closed after 30 minutes without a new message.')
+      await until('the ended chat to dismiss the prompt without discarding', () => detachedUi(`!document.querySelector('${closePrompt}')`))
+      assert.equal(await readDraft(detachedUi), detachedDraft)
+      await closeShortcut(detachedUi)
+      await until('closed conversation to leave the dock', () => detachedUi(`!document.querySelector('${chatTab}')`))
+      await openChat(detachedUi)
+      assert.equal(await readDraft(detachedUi), detachedDraft)
+      await until('the ended chat to release the reviewers despite the draft', async () => worktrees() === 1 && await leftovers() === 0, 60_000)
+      await clearDraft(detachedUi)
       await closeDetachedViaMenu('.session-window .xterm-helper-textarea')
       await until('the menu accelerator on the terminal to return the running session', async () => {
         const state = await getState()

@@ -5,7 +5,7 @@ export const WSL_CHAT_IMAGE_ERROR = 'Image attachments are unavailable in WSL Ch
 export const SESSION_CHAT_IDLE_MINUTES = 30
 
 export type SessionChatAction =
-  | { type: 'start'; text: string; image?: Uint8Array; wslTarget?: string; reviewerKey?: string }
+  | { type: 'start'; text: string; image?: Uint8Array; wslTarget?: string; reviewerKey?: string; ownerGeneration: number; startId: string }
   | { type: 'send'; chatId: string; round: number; text: string; image?: Uint8Array }
   | { type: 'stop' | 'transcript'; chatId: string }
 
@@ -23,6 +23,8 @@ export interface SessionChatMessage {
 
 export interface SessionChatView {
   id: string
+  /** Correlates the first broadcast with the composer's pending start, even before IPC returns. */
+  startId?: string
   ownerTabId: string
   round: number
   stage: 'starting' | 'answering' | 'discussing' | 'ready' | 'waiting' | 'closed'

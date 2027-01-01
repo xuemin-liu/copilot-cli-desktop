@@ -1,8 +1,9 @@
 import type { SessionChatView } from '../main/session-chat-types.js'
+import type { DesktopSessionTab } from '../main/types.js'
 
-/** Keep running chats reachable even when the current roster cannot start a new chat. */
-export function canOpenSessionChat(canStart: boolean, chat?: SessionChatView): boolean {
-  return canStart || (chat !== undefined && chat.stage !== 'closed')
+/** A temporary loss of Chat availability must not strand an existing conversation or draft. */
+export function canOpenSessionChat(canStart: boolean, chat?: SessionChatView, hasDraft = false): boolean {
+  return canStart || hasDraft || (chat !== undefined && chat.stage !== 'closed')
 }
 
 /** The right-hand Chat tab of each main session, kept while another session is in front. */
@@ -12,10 +13,6 @@ export interface ChatTabState {
   selectedAfter: number | null
   /** Whether the dock shows while Chat is the selected tab. */
   visible: boolean
-  /** Renderer only. A completed send can clear its own draft, never a newer edit. */
-  draft?: { text: string; image?: File }
-  /** A pick made while the previous conversation (if any) was closed. */
-  reviewer?: { key: string; previousChatId: string | undefined }
 }
 export type ChatTabs = Readonly<Record<string, ChatTabState>>
 /** What the Chat selection needs from the owner's project tools; null where there is no tools panel to compete with. */
@@ -28,38 +25,122 @@ export function openChatTab(tabs: ChatTabs, ownerId: string, selectedAfter: numb
   return { ...tabs, [ownerId]: { ...current, selectedAfter, visible: true } }
 }
 
-export function editChatDraft(tabs: ChatTabs, ownerId: string, text: string, submitted?: ChatTabState['draft']): ChatTabs {
-  const current = tabs[ownerId]
-  if (!current || (submitted && submitted !== current.draft)) return tabs
-  const draft = submitted ? { text } : { ...current.draft, text }
-  return { ...tabs, [ownerId]: { ...current, draft } }
-}
-
-export function editChatImage(tabs: ChatTabs, ownerId: string, image: File | null): ChatTabs {
-  const current = tabs[ownerId]
-  if (!current) return tabs
-  const draft = { text: current.draft?.text ?? '', ...(image ? { image } : {}) }
-  return { ...tabs, [ownerId]: { ...current, draft } }
-}
-
-export function selectChatReviewer(tabs: ChatTabs, ownerId: string, key: string, previousChatId?: string): ChatTabs {
-  const current = tabs[ownerId]
-  if (!current) return tabs
-  const { reviewer: _previous, ...tab } = current
-  return { ...tabs, [ownerId]: key ? { ...tab, reviewer: { key, previousChatId } } : tab }
-}
-
-// A start can fail asynchronously after IPC succeeds. Keep the pick for retries until an answer arrives.
-export function resetAnsweredChatReviewer(tabs: ChatTabs, chat: SessionChatView): ChatTabs {
-  const pick = tabs[chat.ownerTabId]?.reviewer
-  if (!pick || pick.previousChatId === chat.id || !chat.messages.some(message => message.kind === 'answer')) return tabs
-  return selectChatReviewer(tabs, chat.ownerTabId, '')
-}
-
 export function closeChatTab(tabs: ChatTabs, ownerId: string): ChatTabs {
   if (!Object.hasOwn(tabs, ownerId)) return tabs
   const { [ownerId]: _closed, ...rest } = tabs
   return rest
+}
+
+/** Drafts live in the owning renderer, independently of the tool tab and its selection. */
+export function chatDraftOwner(tab: Pick<DesktopSessionTab, 'id' | 'workspaceProfileId' | 'chatOwnerGeneration'>): string | null {
+  return tab.chatOwnerGeneration === undefined ? null : JSON.stringify([tab.workspaceProfileId, tab.id, tab.chatOwnerGeneration])
+}
+
+export function ownsChatTab(id: string, windowSessionId: string | undefined, poppedOut: readonly string[] | undefined,
+  multipleDocuments: boolean | undefined): boolean {
+  return windowSessionId ? id === windowSessionId : !multipleDocuments && !poppedOut?.includes(id)
+}
+
+interface DraftMessage { text: string; image?: File }
+interface ChatDraft {
+  chatKey: string | null
+  message: DraftMessage | null
+  /** A choice made while an earlier transcript is visible belongs to the next chat. */
+  reviewer: { key: string; previousChatKey: string | null } | null
+  /** Identity, not text equality, protects edits during a send, including retyping the same text. */
+  pending: DraftMessage | null
+  /** Only our own start may carry an intervening edit into a new chat. */
+  startId: string | null
+}
+export type ChatDrafts = Readonly<Record<string, ChatDraft>>
+type ChatIdentity = (Pick<SessionChatView, 'id' | 'startId'> & Partial<Pick<SessionChatView, 'messages'>>) | undefined
+
+// A short meeting ID can be reused. Match its original start as well when available.
+function chatKey(chat: ChatIdentity): string | null {
+  return chat ? JSON.stringify([chat.id, chat.startId]) : null
+}
+
+/** Check before painting, even if the old record has not yet been pruned. A stopped
+ * transcript can expire without a new chat appearing or the live owner changing. */
+export function draftForChat(entry: ChatDraft | undefined, chat: ChatIdentity): ChatDraft | undefined {
+  if (!entry || !chat || entry.chatKey === chatKey(chat)) return entry
+  if (!entry.startId || entry.startId !== chat.startId) return undefined
+  return { ...entry, chatKey: chatKey(chat), startId: null }
+}
+
+type DraftAction =
+  | { type: 'edit'; owner: string; chat: ChatIdentity; text: string }
+  | { type: 'image'; owner: string; chat: ChatIdentity; image: File | null }
+  | { type: 'reviewer'; owner: string; chat: ChatIdentity; key: string }
+  | { type: 'close'; owner: string }
+  | { type: 'submit'; owner: string; submitted: DraftMessage; startId: string | null }
+  | { type: 'settle'; owner: string; submitted: DraftMessage; success: boolean }
+  | { type: 'clear'; owner: string }
+  | { type: 'discard'; owner: string }
+  | { type: 'sync'; live: ReadonlySet<string>; owner: string | null; chat: ChatIdentity }
+
+function storeDraft(drafts: ChatDrafts, owner: string, entry: ChatDraft | undefined): ChatDrafts {
+  if (entry && (entry.message || entry.reviewer || entry.pending || entry.startId)) {
+    return drafts[owner] === entry ? drafts : { ...drafts, [owner]: entry }
+  }
+  if (!drafts[owner]) return drafts
+  const { [owner]: _removed, ...rest } = drafts
+  return rest
+}
+
+export function chatDraftReducer(drafts: ChatDrafts, action: DraftAction): ChatDrafts {
+  if (action.type === 'sync') {
+    const { owner } = action
+    // Only the foreground owner gets a chat view. Keep background drafts until that
+    // owner returns, but remove ended launches and sessions moved to another window.
+    for (const key of Object.keys(drafts)) {
+      if (!action.live.has(key)) drafts = storeDraft(drafts, key, undefined)
+    }
+    if (!owner) return drafts
+    const current = draftForChat(drafts[owner], action.chat)
+    // A launch may fail after IPC succeeds. Keep the choice for retries until an answer arrives.
+    if (current?.reviewer && current.reviewer.previousChatKey !== current.chatKey &&
+        action.chat?.messages?.some(message => message.kind === 'answer')) {
+      return storeDraft(drafts, owner, { ...current, reviewer: null })
+    }
+    return storeDraft(drafts, owner, current)
+  }
+  const { owner } = action
+  const entry = drafts[owner]
+  switch (action.type) {
+    case 'edit':
+    case 'image':
+    case 'reviewer': {
+      const current = draftForChat(entry, action.chat) ?? {
+        chatKey: chatKey(action.chat), message: null, reviewer: null, pending: null, startId: null,
+      }
+      if (action.type === 'reviewer') {
+        const reviewer = action.key ? { key: action.key, previousChatKey: current.chatKey } : null
+        return storeDraft(drafts, owner, { ...current, reviewer })
+      }
+      const text = action.type === 'edit' ? action.text : current.message?.text ?? ''
+      const image = action.type === 'image' ? action.image : current.message?.image
+      const message = image ? { text, image } : text ? { text } : null
+      return storeDraft(drafts, owner, { ...current, message })
+    }
+    case 'close':
+      // Closing an empty composer still resets the picker. A draft must keep its intended recipient.
+      return entry?.reviewer && !entry.message && !entry.pending ? storeDraft(drafts, owner, { ...entry, reviewer: null }) : drafts
+    case 'submit':
+      if (entry?.message !== action.submitted || entry.pending) return drafts
+      return storeDraft(drafts, owner, { ...entry, pending: action.submitted, startId: action.startId })
+    case 'settle':
+      if (entry?.pending !== action.submitted) return drafts
+      return storeDraft(drafts, owner, {
+        ...entry, pending: null, startId: action.success ? entry.startId : null,
+        message: action.success && entry.message === action.submitted ? null : entry.message,
+      })
+    case 'clear':
+      // A successful start can still be waiting for its first chat view.
+      return entry ? storeDraft(drafts, owner, { ...entry, message: null }) : drafts
+    case 'discard':
+      return storeDraft(drafts, owner, undefined)
+  }
 }
 
 /** Show or hide the dock for the owner's Chat tab; other owners keep theirs. */

@@ -43,9 +43,13 @@ for (const cli of ['copilot', 'codex', 'claude', 'antigravity'] as const) test('
   const state = () => h.request('desktop:get-state')
   const chat = async () => (await state()).sessionChats?.[0]
   const endpoint = h.connectWslMeeting(tab)
-  const availability = (await state()).tabs.find(t => t.id === tab)!.wslChat
+  const owner = (await state()).tabs.find(t => t.id === tab)!
+  const availability = owner.wslChat
   assert.ok(availability && 'target' in availability)
-  const start = (wslTarget: string) => h.request('desktop:session-chat-action', tab, { type: 'start', text: 'First question', wslTarget })
+  assert.ok(owner.chatOwnerGeneration)
+  const start = (wslTarget: string, ownerGeneration = owner.chatOwnerGeneration) => h.request('desktop:session-chat-action', tab, {
+    type: 'start', text: 'First question', wslTarget, startId: 'first-send', ownerGeneration,
+  })
   await assert.rejects(start('stale'), /changed/)
   await assert.rejects(h.request('desktop:session-chat-action', tab, {
     type: 'start', text: '', wslTarget: availability.target, image: new Uint8Array(1),
@@ -53,6 +57,7 @@ for (const cli of ['copilot', 'codex', 'claude', 'antigravity'] as const) test('
   await start(availability.target)
   const first = await waitFor(chat, result => result?.stage === 'ready', 'first Linux answer')
   assert.ok(first)
+  assert.equal(first.startId, 'first-send')
   assert.ok(first.messages.some(m => m.text === 'Linux answer 1'))
   assert.equal(calls[0]?.root, root)
   assert.equal(calls[0]?.code?.head, head)
@@ -65,6 +70,7 @@ for (const cli of ['copilot', 'codex', 'claude', 'antigravity'] as const) test('
   await assert.rejects(start(availability.target), /Codex CLI is disabled/)
   assert.equal(canOpenSessionChat(false, await chat()), true)
   assert.equal(canOpenSessionChat(false, { ...first, stage: 'closed' }), false)
+  assert.equal(canOpenSessionChat(false, { ...first, stage: 'closed' }, true), true, 'an existing draft remains reachable')
   revision = 'e'.repeat(40)
   await assert.rejects(h.request('desktop:session-chat-action', tab, {
     type: 'send', text: 'Image', round: 1, chatId: first.id, image: new Uint8Array(1),
@@ -82,7 +88,12 @@ for (const cli of ['copilot', 'codex', 'claude', 'antigravity'] as const) test('
   else endpoint.close()
   assert.equal((await chat())?.stage, 'closed')
   await waitFor(() => calls.some(c => c.op === 'reviewer-close'), Boolean, 'Linux reviewer cleanup')
-  await assert.rejects(start(availability.target), /helper/)
+  const current = (await state()).tabs.find(t => t.id === tab)!
+  if (worktree) {
+    assert.notEqual(current.chatOwnerGeneration, owner.chatOwnerGeneration)
+    await assert.rejects(start(availability.target), /session changed/)
+  } else assert.equal(current.chatOwnerGeneration, owner.chatOwnerGeneration, 'a relay disconnect alone does not replace the owner')
+  await assert.rejects(start(availability.target, current.chatOwnerGeneration), /helper/)
 }))
 
 test('WSL reviewer Chat starts just the picked workspace reviewer and keeps it for follow-ups', async () => fixture(async h => {

@@ -323,7 +323,7 @@ export function wslChatAvailability(tab: DesktopSessionTab): NonNullable<Desktop
   return { target: promptHash(JSON.stringify([launch, tab.lastSessionId, tab.workspaceProfileId, wslKey(profile.wsl), tab.wslWorktree?.path])) }
 }
 
-export function startWslChat(tab: DesktopSessionTab, target: unknown, text: string, reviewerKey: unknown): void {
+export function startWslChat(tab: DesktopSessionTab, target: unknown, text: string, reviewerKey: unknown, startId?: string): void {
   const availability = wslChatAvailability(tab)
   if ('problem' in availability) throw new Error(availability.problem)
   if (availability.target !== target || shuttingDown()) throw new Error('The Linux session changed. Reopen Chat.')
@@ -333,7 +333,7 @@ export function startWslChat(tab: DesktopSessionTab, target: unknown, text: stri
   const project = root ?? profile.wsl!.root
   const settings = reviewSettings(profile)
   const overrides = chatReviewerOverride(profile, desktopConfig.reviewerEntries, reviewerKey)
-  const id = meetingHub.startChat({ tabId: tab.id, title: tab.title, folder: project }, text)
+  const id = meetingHub.startChat({ tabId: tab.id, title: tab.title, folder: project }, text, undefined, startId)
   // The roster belongs to the open chat. Later settings edits affect only the next chat.
   const current = () => meetingHub.isOpen(id) && wslMeetings.get(session)?.available === true
     && tabsState.tabs.some(t => t.id === tab.id && managedTabs.get(t.id)?.session === session

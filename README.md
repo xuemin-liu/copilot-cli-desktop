@@ -188,7 +188,7 @@ handle, only input/output/resize events.
 - **Recent open sessions** (sidebar **⋯** menu or **Ctrl+Tab**, including on macOS) selects the previous session
   across workspaces. Use **Ctrl+Tab**, **Ctrl+Shift+Tab** or the arrow keys to cycle, **Enter** to switch or
   **Esc** to cancel. Previewing a dormant session leaves it asleep.
-  Each open Chat tab keeps its own unsent draft when you switch. The list follows changes to the foreground tab,
+  Each session keeps its own unsent Chat draft when you switch or close the Chat tab. The list follows changes to the foreground tab,
   including when closing a tab brings another forward. Background output never moves a session up.
   Unvisited tabs come last. Reloading the window resets the order. Popped-out tabs and hidden reviewers are excluded.
   Tool terminals and embedded web pages keep their own keys.
@@ -573,15 +573,19 @@ Run `pnpm project-tools:check` for the native lifecycle and real-app layout chec
 
 **Session Chat.** Use the speech bubble in the session header to open Chat. Before your first message, use **Chat with** to choose one configured reviewer or leave **All reviewers** selected. Follow-ups go to the same participants. To change reviewers, stop the chat and start a new one. Your choice leaves workspace and Desktop reviewer settings unchanged.
 
-Press Enter or Ctrl+Enter (Cmd+Enter on macOS) to send, and Shift+Enter or Alt+Enter for a new line.
+Click **Send** or press Enter or Ctrl+Enter (Cmd+Enter on macOS) to send. Use Shift+Enter or Alt+Enter for a new line.
 
-When you close a Chat tab with an open conversation, choose **Stop chat and close** to end its background sessions, **Keep running** to reopen the same conversation later, or **Cancel** to leave the tab open. Closing the tab discards any unsent message. Hiding the panel or switching sessions keeps your draft and reviewer choice.
+Closing the Chat tab keeps your unsent draft, including any pasted image and reviewer choice, even before your first message. Reopen it in the same session to keep editing without sending anything. If your chosen reviewer is no longer available, choose again before sending. **Clear draft** removes the text and image.
+
+When a chat is running, **Keep running** closes the tab and keeps the conversation and draft. **Cancel** leaves the tab open. **Stop chat and close** discards the draft once the background sessions stop successfully. **Stop chat** within the panel keeps the draft and leaves the tab open.
+
+Drafts live only in memory in the current window. Hiding the panel or switching sessions or workspaces keeps them. Moving a session to another window, reloading or closing its window, or ending, unloading, restarting or replacing the owning CLI session clears its draft. This includes restarting the CLI with the same saved conversation. A different chat never inherits an earlier chat’s draft.
 
 In a local Chat, paste a screenshot into **Message** with Ctrl+V (Cmd+V on macOS). You can add a question, send the image alone or choose **Remove**. Chat accepts one PNG per message, up to 8 MiB, 8192 pixels per side and 16 megapixels. If the clipboard also contains plain text, Chat pastes the text. WSL Chat accepts text only.
 
 Sending shares the PNG with the chat’s background sessions. Each CLI needs an image viewing tool and access to the file to interpret it. Desktop keeps the image with the transcript and removes meeting folders at startup after a week without changes.
 
-Once Chat is ready for another question, its background sessions stop after 30 minutes without a new message. Sending a follow-up starts a fresh 30 minutes once the replies and discussion finish. Reading or typing a draft does not reset the timer. After an idle timeout, reopen Chat in the same session to read the answers or open the transcript before starting another chat.
+Once Chat is ready for another question, its background sessions stop after 30 minutes without a new message. Sending a follow-up starts a fresh 30 minutes once the replies and discussion finish. Reading, typing or reopening a draft does not reset the timer. After an idle timeout, reopen Chat in the same session to read the answers or open the transcript. The draft stays editable. Sending it starts a new chat.
 
 For the browser pane, native Local Overrides, authenticated ticket reading and CLI console/network commands,
 see [web app debugging](docs/browser-debug.md).
