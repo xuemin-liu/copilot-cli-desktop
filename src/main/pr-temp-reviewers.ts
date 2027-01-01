@@ -386,17 +386,19 @@ export function reviewerHelperDirAccess(
   helper: string,
   settingsPath: string,
   bypassPermissions = false,
+  chatImages?: string,
 ): { args: string[]; settings: string | null } {
+  const directories = chatImages ? [helper, chatImages] : [helper]
   if (cli === 'claude' && help && helpListsFlag(help, '--settings')) {
     return {
       args: ['--settings', settingsPath],
       settings: JSON.stringify({
-        permissions: { additionalDirectories: [helper] },
+        permissions: { additionalDirectories: directories },
         ...(bypassPermissions ? { skipDangerousModePermissionPrompt: true } : {}),
       }),
     }
   }
-  return { args: help && helpListsFlag(help, '--add-dir') ? ['--add-dir', helper] : [], settings: null }
+  return { args: help && helpListsFlag(help, '--add-dir') ? directories.flatMap(path => ['--add-dir', path]) : [], settings: null }
 }
 
 /**

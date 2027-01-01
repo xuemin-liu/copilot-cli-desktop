@@ -10,6 +10,7 @@
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
 import { requireEnabledCli } from './main-cli-policy.js'
+import { chatImageDirectory } from './session-chat-image.js'
 import {
   makeReviewerArea,
   planReviewerArea,
@@ -641,7 +642,9 @@ export async function launchMeetingReviewerSeatNow(
     const configArgs = [...await otherCliLaunchArgs(cli, resolution, configForLaunch), ...allowAllArgs, ...meetingArgs]
     const claudeSettingsPath = join(area.helper, CLAUDE_REVIEWER_SETTINGS_FILE)
     const claudeTrustsProject = cli === 'claude' && allowAll && await claudeProjectTrusted([claudeTrustFolderForCheckout(area.commonDir)])
-    const helperAccess = reviewerHelperDirAccess(cli, help, area.helper, claudeSettingsPath, cli === 'claude' && claudeBypassesPermissions(configArgs))
+    const chatFolder = group.chat && meetingHub.folderOf(group.meetingId)
+    const helperAccess = reviewerHelperDirAccess(cli, help, area.helper, claudeSettingsPath, cli === 'claude' && claudeBypassesPermissions(configArgs),
+      chatFolder ? chatImageDirectory(chatFolder) : undefined)
     if (helperAccess.settings !== null) await writeFile(claudeSettingsPath, helperAccess.settings, { encoding: 'utf8', mode: 0o600 })
     const env = withNativeCliUpdatePreference(cli, desktopConfig, { ...withCopilotPathAdditions(process.env, resolution.pathAdditions) })
     delete env.COPILOT_HOME
