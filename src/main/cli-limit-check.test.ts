@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
+import { antigravityListsSubcommand } from './agent-cli-settings.js'
 import { antigravityListsUsage, checkCliLimits, claudeAnswersUsage, CLAUDE_USAGE_ARGS, readCliLimits } from './cli-limit-check.js'
 
 const NOW = '2026-12-29T18:00:00.000Z'
@@ -13,7 +14,7 @@ async function home(t: TestContext, settings?: object): Promise<NodeJS.ProcessEn
   const dir = await mkdtemp(join(tmpdir(), 'limit-check-test-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
   if (settings) await writeFile(join(dir, 'settings.json'), JSON.stringify(settings))
-  return { CLAUDE_CONFIG_DIR: dir }
+  return { CLAUDE_CONFIG_DIR: dir, ANTIGRAVITY_GEMINI_DIR: dir }
 }
 
 test('only a Claude Code version known to answer /usage by itself is asked', () => {
@@ -95,15 +96,49 @@ test('Antigravity is signed out only when it asks to sign in', async t => {
   await assert.rejects(ask('Error: network unreachable\n'), /did not report/)
 })
 
-test('a check reads help from stderr, keeps errors out of the answer, stops on time and leaves no folder', async () => {
+test('Antigravity skips usage checks for Gemini API key mode and prefers agy login --status when available', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-limit-check-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const agyDir = join(dir, 'antigravity-cli')
+  await mkdir(agyDir, { recursive: true })
+  await writeFile(join(agyDir, 'settings.json'), '\uFEFF' + JSON.stringify({ modelProvider: 'gemini' }))
+  const apiKeySnap = await readCliLimits('antigravity', '1.6.7', { ANTIGRAVITY_GEMINI_DIR: dir }, async () => {
+    throw new Error('must not spawn agy in Gemini API key mode')
+  }, () => NOW)
+  assert.deepEqual([apiKeySnap.staleReason, apiKeySnap.windows], ['unsupported', []])
+
+  await writeFile(join(agyDir, 'settings.json'), JSON.stringify({}))
+  const helpWithLogin = 'Usage of agy:\n\nAvailable subcommands:\n  login           Sign in to your account\n  usage           Show account quota usage\n'
+  assert.equal(antigravityListsSubcommand(helpWithLogin, 'login'), true)
+  const calls: string[] = []
+  const runWithLogin = (statusText: string) => readCliLimits('antigravity', '1.6.7', { ANTIGRAVITY_GEMINI_DIR: dir }, async (args) => {
+    calls.push(args.join(' '))
+    if (args[0] === '--help') return helpWithLogin
+    if (args[0] === 'usage' && args[1] === '--help') return '  --json  Shorthand\n'
+    if (args[0] === 'usage') return ''
+    if (args[0] === 'login' && args[1] === '--status') return statusText
+    return ''
+  }, () => NOW)
+
+  const signedOut = await runWithLogin('Not signed in.\n')
+  assert.equal(signedOut.staleReason, 'signed-out')
+  assert.deepEqual(calls, ['--help', 'usage --help', 'usage --json', 'login --status'])
+
+  calls.length = 0
+  await assert.rejects(runWithLogin('Signed in as dev@example.com (Google OAuth).\n'), /did not report/)
+  assert.deepEqual(calls, ['--help', 'usage --help', 'usage --json', 'login --status'])
+})
+
+test('a check reads help from stderr, keeps errors out of the answer, stops on time and leaves no folder', async t => {
+  const env = { ...process.env, ...await home(t) }
   const left = async () => (await readdir(tmpdir())).filter(name => name.startsWith('copilot-desktop-limits-'))
   const before = await left()
   const program = (code: string) => ({ command: process.execPath, prefixArgs: ['-e', code, '--'], pathAdditions: [], version: '1.6.5' })
   const agy = `const a = process.argv.slice(1).join(' ')
     if (a.endsWith('--help')) console.error(${JSON.stringify(HELP + '  --json  Shorthand')})
     else { console.error('{"command":"noise"}'); console.log(JSON.stringify({ command: { name: 'usage', data: { groups: [{ buckets: [{ id: '3p-5h', remaining_fraction: 0.25 }] }] } } })) }`
-  const snapshot = await checkCliLimits('antigravity', program(agy), process.env, AbortSignal.timeout(30_000))
+  const snapshot = await checkCliLimits('antigravity', program(agy), env, AbortSignal.timeout(30_000))
   assert.deepEqual(snapshot.windows.map(w => [w.id, w.remainingPercent]), [['3p-5h', 25]])
-  await assert.rejects(checkCliLimits('antigravity', program('setInterval(() => {}, 1000)'), process.env, AbortSignal.timeout(500)), /too long/)
+  await assert.rejects(checkCliLimits('antigravity', program('setInterval(() => {}, 1000)'), env, AbortSignal.timeout(500)), /too long/)
   assert.deepEqual((await left()).filter(name => !before.includes(name)), [])
 })

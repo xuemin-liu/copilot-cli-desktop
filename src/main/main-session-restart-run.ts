@@ -22,6 +22,7 @@ import {
 } from './agent-cli.js'
 import { sessionCliLabel } from './session-cli.js'
 import {
+  antigravitySingleConversationArgs,
   conversationProcessArgs,
   otherCliModelSelection,
   type PerCliConfig,
@@ -450,6 +451,9 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
             configArgs = [...configArgs, ...quotaSpawn.args]
           }
         }
+      }
+      if (!sideCli && cli === 'antigravity') {
+        configArgs = [...configArgs, ...antigravitySingleConversationArgs(help, configArgs, stored && sessionId !== null)]
       }
       // Capture the latest reported pane size right before constructing the replacement:
       // the old session was already removed from managedTabs before the session-store and

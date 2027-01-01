@@ -302,7 +302,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
   const spawnArgs = rule && (() => rule.initialArgs(command.program))
   const launchId = randomUUID()
   const { toolSelection } = client
-  const launchOptions = { tools, launchId, directories: toolSelection.directories }
+  const launchOptions = { tools, launchId, directories: toolSelection.directories, antigravityOsc: cli === 'antigravity' }
   const launch = wslLaunch(client.target, command.program, command.args, launchOptions)
   await checkDistribution(client.target)
   const session: PtySession = new PtySession({

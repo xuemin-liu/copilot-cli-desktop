@@ -45,7 +45,7 @@ async function fixture(t: TestContext) {
   const run = (messages: Record<string, unknown>[], copy?: () => void, signal?: AbortSignal) => {
     const exchange: typeof readJsonLines = async (cli, args, folder, environment, processMessages, stop) => {
       assert.equal(cli, resolution)
-      assert.deepEqual(args, ['acp', '--stdio', '--include-default-customizations=false'])
+      assert.deepEqual(args, ['acp', '--include-default-customizations=false'])
       assert.equal(folder, cwd)
       assert.equal(environment, env)
       assert.ok(stop)

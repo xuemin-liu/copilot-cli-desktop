@@ -6,7 +6,7 @@ import type { ScreenActivity } from './types.js'
 import { isPassiveTerminalInput } from './session-task.js'
 import {
   classifyScreen, claudePrompt, claudeTurn, clippedInterrupt, composerBox, divider, hasCodexInterrupt,
-  hasCodexModelOrContext, interrupt, menu, shortcuts, startsClaudeRow, titledRule,
+  hasCodexModelOrContext, hasTrustPrompt, interrupt, menu, shortcuts, startsClaudeRow, titledRule,
 } from './terminal-controls.js'
 export { classifyScreen } from './terminal-controls.js'
 
@@ -28,6 +28,41 @@ function showsRunningTurn(rows: string[]): boolean {
 }
 /** Antigravity's first row of a draft too tall for its box. */
 const overflowRow = /^↑ \d+ more lines?$/
+
+const MAX_OSC7501_BYTES = 4096
+
+/**
+ * Parses an OSC 7501 Program Status Protocol payload emitted by Antigravity CLI (`v1.4.0+`).
+ * Returns `'working'` or `'approval-needed'` for active/blocked states, `'clear'` when the CLI
+ * reports idle/done/error/clear (handing control back to screen classification), or `undefined`
+ * for malformed/oversized/query payloads.
+ */
+export function parseOsc7501Activity(data: string): 'working' | 'approval-needed' | 'clear' | undefined {
+  if (!data || data.length > MAX_OSC7501_BYTES || data === '?') return undefined
+  let state: string | undefined
+  let kind: string | undefined
+  for (const part of data.split(':')) {
+    const eq = part.indexOf('=')
+    if (eq <= 0) continue
+    const key = part.slice(0, eq)
+    const value = part.slice(eq + 1)
+    if (key === 'state') state = value
+    else if (key === 'kind') kind = value
+  }
+  switch (state) {
+    case 'working':
+      return 'working'
+    case 'blocked':
+      return kind === 'permission' || kind === 'question' ? 'approval-needed' : 'clear'
+    case 'idle':
+    case 'done':
+    case 'error':
+    case 'clear':
+      return 'clear'
+    default:
+      return undefined
+  }
+}
 
 type Size = { cols: number; rows: number }
 const maxRows = 256
@@ -203,6 +238,8 @@ export class TerminalActivity {
   private pendingAtEnter = 0
   /** Copilot hides its cursor while the terminal is not focused, as after a click in the Git panel, and leaves it anywhere. */
   private cursorHidden = false
+  /** Active/blocked state reported by Antigravity CLI via OSC 7501; cleared back to screen classification on idle/done/error/clear. */
+  private oscActivity: 'working' | 'approval-needed' | null = null
   private value: ScreenActivity | null = null
 
   constructor(private readonly cli: SessionCli, size: Size, private readonly changed: () => void) {
@@ -277,6 +314,15 @@ export class TerminalActivity {
     this.term.parser.registerEscHandler({ final: '8' }, () => restore())
     this.term.parser.registerCsiHandler({ final: 's' }, save)
     this.term.parser.registerCsiHandler({ final: 'u' }, () => restore())
+    if (cli === 'antigravity') {
+      this.term.parser.registerOscHandler(7501, (data) => {
+        const parsed = parseOsc7501Activity(data)
+        if (parsed !== undefined) {
+          this.oscActivity = parsed === 'clear' ? null : parsed
+        }
+        return true
+      })
+    }
     for (const final of ['h', 'l']) {
       this.term.parser.registerCsiHandler({ prefix: '?', final }, params => {
         if (params.includes(25)) this.cursorHidden = final === 'l'
@@ -296,6 +342,12 @@ export class TerminalActivity {
   }
 
   get activity(): ScreenActivity | null { return this.value }
+
+  /** A paste must not rely on an idle badge from before the latest terminal write. */
+  get idleScreenVisible(): boolean {
+    return this.value === 'idle' && this.complete && this.oscActivity === null
+      && classifyScreen(this.cli, this.logicalTail()) === 'idle'
+  }
 
   /** The debounced activity can still describe a menu that just disappeared. */
   get copilotApprovalVisible(): boolean {
@@ -433,7 +485,8 @@ export class TerminalActivity {
 
   private readComposer(wslPaste: boolean): Composer | null {
     if (this.submitted && !(this.localCommand && this.drawnSinceEnter)) return null
-    if (this.value === 'working' || this.value === 'approval-needed') return null
+    // OSC can close the composer before the debounced badge catches up.
+    if (this.oscActivity !== null || this.value === 'working' || this.value === 'approval-needed') return null
     const rows = this.currentRows()
     if (!rows) return null
     const bottom = rows.findLastIndex(row => divider.test(row.trim()))
@@ -572,11 +625,12 @@ export class TerminalActivity {
       } else {
         // The old prompt can be echoed or repainted after Enter. Wait for
         // actual turn controls before trusting that same idle layout again.
-        const idle = this.value === 'idle' || (this.value === null && (!this.submitted || this.typed?.trim() !== '')
+        const activity = this.oscActivity ?? this.value
+        const idle = activity === 'idle' || (activity === null && (!this.submitted || this.typed?.trim() !== '')
           && this.complete && classifyScreen(this.cli, this.logicalTail()) === 'idle')
         // Even when the first idle frame has not arrived, a relay must confirm an empty Enter.
         const trackedEnter = wait !== 'turn' && data === '\r' && this.cli === 'copilot'
-        if (idle || trackedEnter || this.submitted === 'redraw' || this.idleBeforeResize || (this.value === null && this.draft) || this.awaitingRedraw) {
+        if (idle || trackedEnter || this.submitted === 'redraw' || this.idleBeforeResize || (activity === null && this.draft) || this.awaitingRedraw) {
           const command = local || startsNoTurn(this.typed)
           // An earlier Enter still waiting for its turn is not explained by this command.
           this.localCommand = command && (!this.submitted || this.localCommand)
@@ -973,7 +1027,13 @@ export class TerminalActivity {
       // Keep the submission guard through the first classification, even
       // when a history recall produces no printable input before Enter.
       if (this.awaitingRedraw && !this.fullyRedrawn()) return this.publish(null)
-      const result = classifyScreen(this.cli, this.logicalTail())
+      const tail = this.logicalTail()
+      const screenResult = classifyScreen(this.cli, tail)
+      const oscOverride = this.cli === 'antigravity' && this.oscActivity !== null
+        && !hasTrustPrompt(tail.map((line) => line.trim().replace(/\s+/g, ' ')))
+        ? this.oscActivity
+        : null
+      const result = oscOverride ?? screenResult
       // A complete working frame can prove a turn between queued writes.
       // Keep the last badge through a queued idle repaint, but never grant
       // new readiness until the whole queue has drained.

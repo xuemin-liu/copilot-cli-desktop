@@ -67,12 +67,17 @@
   font-weight: 650;
 }
 .session-quota-plan,
-.session-quota-provisional {
+.session-quota-provisional,
+.session-quota-active {
   font-size: 10px;
   padding: 1px 5px;
   border-radius: 4px;
   background: #252934;
   color: #9ba5b7;
+}
+.session-quota-active {
+  margin-left: 5px;
+  color: #9ec4ff;
 }
 .session-quota-meta {
   display: flex;

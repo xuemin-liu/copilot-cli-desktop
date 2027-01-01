@@ -64,7 +64,7 @@ function describe(error: unknown): string {
 /** How to get the CLI, for the message shown when it was not found. */
 export function agentCliInstallHint(cli: OtherCli): string {
   const { bin, npmPackage } = CLI_INSTALLATIONS[cli]
-  if (!npmPackage) return 'Install agy from https://antigravity.google/download, then try again.'
+  if (!npmPackage) return 'Install agy from https://antigravity.google/docs/getting-started?tab=cli, then try again.'
   return `Install it with \`npm install -g ${npmPackage}\`, make sure a terminal finds \`${bin}\`, then try again.`
 }
 

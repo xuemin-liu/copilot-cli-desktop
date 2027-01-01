@@ -329,7 +329,7 @@ test('a missing Antigravity CLI points to the official download', async () => {
   const found = await resolveAgentCli('antigravity', { platform: 'linux', findExecutable: async () => null })
   assert.equal(found.version, null)
   assert.equal(found.probeFailed, undefined)
-  assert.match(found.error ?? '', /Antigravity CLI was not found.*https:\/\/antigravity\.google\/download/)
+  assert.match(found.error ?? '', /Antigravity CLI was not found.*https:\/\/antigravity\.google\/docs\/getting-started\?tab=cli/)
 })
 
 test('a failed version probe for a located Antigravity CLI is distinguishable from a missing executable', async () => {
