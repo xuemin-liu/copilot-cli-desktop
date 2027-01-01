@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   AGENT_CLI_SETTINGS,
+  antigravitySingleConversationArgs,
   buildOtherCliLaunchArgs,
   claudeFamilyOverride,
   claudeModelNotRestored,
@@ -293,4 +294,15 @@ test('a model or effort the CLI cannot take is left out of a resume; permissions
   assert.deepEqual(withoutUnusableSelection('claude', model, null), { approval: 'plan' })
   const antigravity = { model: 'gemini-x' }
   assert.equal(withoutUnusableSelection('antigravity', antigravity, null), antigravity, 'it does not restore the model by itself')
+})
+
+test('Antigravity single-conversation guard prevents agentViewOnStart on bare interactive launches', () => {
+  const help = 'Usage of agy:\n  --settings  Session settings\n  --no-server  Embedded server\n'
+  assert.deepEqual(antigravitySingleConversationArgs(help, [], false), ['--settings', '{"agentViewOnStart":false}'])
+  assert.deepEqual(antigravitySingleConversationArgs(help, ['--no-server'], false), ['--settings', '{"agentViewOnStart":false}'])
+  assert.deepEqual(antigravitySingleConversationArgs(help, ['--settings', 'bridge.json'], false), [])
+  assert.deepEqual(antigravitySingleConversationArgs(help, ['--settings={"foo":true}'], false), [])
+  assert.deepEqual(antigravitySingleConversationArgs(help, [], true), [])
+  assert.deepEqual(antigravitySingleConversationArgs('  --no-server\n', [], false), [])
+  assert.deepEqual(antigravitySingleConversationArgs(null, [], false), [])
 })

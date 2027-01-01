@@ -301,8 +301,13 @@ export async function tabFolderProblem(tab: DesktopSessionTab, profile: Workspac
  */
 export function otherCliEnvironment(cli: OtherCli, resolution: AgentCliResolution, sideChat: boolean, extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
   const prWorkflows = bundledPrWorkflows()
+  const agyOscEnv = cli === 'antigravity' ? {
+    ...(process.env.AGY_CLI_OSC7501 === undefined ? { AGY_CLI_OSC7501: 'on' } : {}),
+    ...(process.env.AGY_CLI_OSC7501_MESSAGES === undefined ? { AGY_CLI_OSC7501_MESSAGES: 'brief' } : {}),
+  } : {}
   const env = withNativeCliUpdatePreference(cli, desktopConfig, {
     ...withCopilotPathAdditions(process.env, resolution.pathAdditions),
+    ...agyOscEnv,
     ...(extraEnv ?? {}),
     ...(sideChat ? {} : { COPILOT_DESKTOP_PR_TOOLS: prWorkflows.tools, COPILOT_DESKTOP_PR_STATE: prWorkflows.state }),
   })

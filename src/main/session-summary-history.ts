@@ -30,10 +30,13 @@ const MAX_ANTIGRAVITY_CHUNK_BYTES = 64 * 1024
 const ANTIGRAVITY_INDEX_RETRY_BUDGET_MS = 500
 const ANTIGRAVITY_INDEX_RETRY_DELAY_MS = 25
 const ANTIGRAVITY_CONTROL_COMMANDS = new Set([
-  'compact', 'resume', 'help', 'clear', 'exit', 'quit', 'rename', 'mcp', 'settings',
-  'effort', 'mode', 'permissions', 'config', 'theme', 'login', 'logout', 'auth',
-  'status', 'usage', 'copy', 'export', 'add-dir', 'open', 'cd', 'memory',
-  'plugin', 'plugins', 'hooks', 'skills', 'credentials', 'creds', 'doctor',
+  'add-dir', 'agents', 'artifact', 'branch', 'btw', 'changelog', 'clear', 'compact',
+  'config', 'context', 'conversation', 'copy', 'credentials', 'creds', 'credits',
+  'detach', 'diff', 'effort', 'exit', 'feedback', 'fork', 'help', 'hooks', 'keybindings',
+  'logout', 'mcp', 'migrate-agent-settings', 'new', 'open', 'permissions', 'plugin',
+  'plugins', 'projects', 'quit', 'quota', 'record', 'remote-control', 'rename', 'resume',
+  'rewind', 'settings', 'skills', 'statusline', 'switch', 'tasks', 'theme', 'thinking',
+  'title', 'undo', 'upgrade', 'usage', 'voice',
 ])
 
 export type Row = Record<string, unknown>
@@ -414,7 +417,7 @@ function isModelSelectionOnly(args: string): boolean {
   const words = match[1]!.trim().split(/\s+/)
   const tier = match[2]!.trim()
   if (words.length > 5 || /\s/.test(tier)) return false
-  const isTierWord = /^(?:low|medium|med|high|xhigh|max|min|auto|default|fast|thinking|pro|flash|lite|neon|carbon|helium|hydrogen)$/i.test(tier)
+  const isTierWord = /^(?:none|low|medium|med|high|xhigh|max|min|auto|default|fast|thinking|pro|flash|lite|neon|carbon|helium|hydrogen|argon)$/i.test(tier)
   const looksLikeDisplayName = words.every(word => /^[A-Z0-9][A-Za-z0-9._+-]*$/.test(word))
   return looksLikeDisplayName || (words.length === 1 && isTierWord)
 }

@@ -111,7 +111,7 @@ async function loadAntigravity(id: string, program: SwitchProgram): Promise<Mess
   const info = await lstat(file)
   if (!info.isFile() || await realpath(file) !== file && process.platform !== 'win32') throw new Error(unavailable)
   const roles = antigravitySteps(file, id)
-  const child = spawn(command, [...prefixArgs, 'acp', '--stdio', '--include-default-customizations=false'],
+  const child = spawn(command, [...prefixArgs, 'acp', '--include-default-customizations=false'],
     { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
   const timer = setTimeout(() => child.kill(), 15_000)
   child.on('error', () => child.stdout.destroy())

@@ -253,6 +253,21 @@ export function conversationProcessArgs(cli: OtherCli, help: string | null): str
 }
 
 /**
+ * Prevent a user's `agentViewOnStart: true` (`agy v1.6.0+`) from opening multi-conversation Agent View inside a
+ * single-conversation Desktop tab. Launches that already pass `--conversation` or `-i` stay in single-conversation
+ * view by themselves, and launches that already carry `--settings` (such as the status-line bridge) embed it there.
+ */
+export function antigravitySingleConversationArgs(
+  help: string | null,
+  existingArgs: readonly string[],
+  hasConversationOrPrompt: boolean,
+): string[] {
+  if (hasConversationOrPrompt || !help || !helpListsFlag(help, '--settings')) return []
+  if (existingArgs.some((arg) => arg === '--settings' || arg.startsWith('--settings='))) return []
+  return ['--settings', '{"agentViewOnStart":false}']
+}
+
+/**
  * Which configured fields a launch cannot apply: a level this build does not know, or a flag the resolved binary's
  * `--help` does not list. `help` is null when it could not be read; then every configured field is unverified and
  * blocked, so an unknown install never gets a desktop override it might reject or ignore. An empty config is always fine.

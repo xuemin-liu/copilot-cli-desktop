@@ -153,8 +153,13 @@ let capturedBytes = 0;
 let truncated = false;
 
 function hasApiResponse(cli, obj) {
-  if (cli === 'antigravity' && typeof obj.agent_state === 'string' && obj.agent_state.toLowerCase() !== 'idle') {
-    return false;
+  if (cli === 'antigravity') {
+    if (typeof obj.agent_state === 'string' && obj.agent_state.toLowerCase() !== 'idle') {
+      return false;
+    }
+    if (obj.cost && typeof obj.cost === 'object' && typeof obj.cost.total_usd === 'number' && Number.isFinite(obj.cost.total_usd) && obj.cost.total_usd > 0) {
+      return true;
+    }
   }
   if (obj.cost && typeof obj.cost === 'object' && typeof obj.cost.total_api_duration_ms === 'number' && obj.cost.total_api_duration_ms > 0) {
     return true;
@@ -208,7 +213,16 @@ function sanitize(cli, raw) {
       if (v.disabled === true) entry.disabled = true;
       if (Object.keys(entry).length > 0) out[k] = entry;
     }
-    return Object.keys(out).length > 0 ? { quota: out } : emptyResult;
+    if (Object.keys(out).length === 0) return emptyResult;
+    const result = { quota: out };
+    if (typeof obj.plan_tier === 'string' && obj.plan_tier.trim()) {
+      result.plan_tier = obj.plan_tier.trim().slice(0, 64);
+    }
+    if (obj.model && typeof obj.model === 'object' && !Array.isArray(obj.model)
+      && typeof obj.model.quota_bucket === 'string' && obj.model.quota_bucket.trim()) {
+      result.model = { quota_bucket: obj.model.quota_bucket.trim().slice(0, 64) };
+    }
+    return result;
   }
   return null;
 }
@@ -731,7 +745,10 @@ export class CliStatuslineBridge {
 
     const statusLineSettings = options.cli === 'claude'
       ? { statusLine: { type: 'command', command: statusLineCommand } }
-      : { statusLine: { type: 'command', command: statusLineCommand, enabled: true, padding, stack_with_default: stackWithDefault } }
+      : {
+        agentViewOnStart: false,
+        statusLine: { type: 'command', command: statusLineCommand, enabled: true, padding, stack_with_default: stackWithDefault },
+      }
     await writeFileAtomic(settingsPath, JSON.stringify(statusLineSettings))
 
     if (isAborted()) {

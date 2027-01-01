@@ -107,6 +107,11 @@ export function composerBox(lines: string[], prompt: RegExp) {
     ? { top, bottom } : null
 }
 
+export function hasTrustPrompt(lines: readonly string[]): boolean {
+  return lines.slice(-10).some(line => /^is this a project you trust/i.test(line)
+    || (/^(?:do you trust|trust )/i.test(line) && startupTrustPromptOnScreen(line)))
+}
+
 /** Only inspect the controls adjacent to the last composer. In particular, Codex
  * keeps its idle footer visible while a separate row shows the active turn. */
 export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity | null {
@@ -121,12 +126,11 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
   const index = box ? box.top + 1 : lines.findLastIndex(line => prompt.test(line))
   const tail = lines.slice(-10)
   const last = lines.at(-1) ?? ''
-  if (tail.some(line => /^is this a project you trust/i.test(line)
-    || (/^(?:do you trust|trust )/i.test(line) && startupTrustPromptOnScreen(line)))) return null
+  if (hasTrustPrompt(tail)) return null
 
   // A permission menu needs a question and actual choices. A standalone
   // question in the conversation, or in a draft, is not an approval.
-  const question = tail.findLastIndex(line => /^(?:would you like to (?:run|allow)|do you want to (?:proceed|allow|make|run|create)|allow |approve |permission (?:request|required))/i.test(line))
+  const question = tail.findLastIndex(line => /^(?:would you like to (?:run|allow)|do you want to (?:proceed|allow|make|run|create)|accept this file edit|allow |approve |permission (?:request|required))/i.test(line))
   if (question >= 0) {
     const options = tail.slice(question + 1)
     const choice = /^(?:[❯›>] )?(?:\d+[.)] )?(?:yes|allow|approve)\b/i
@@ -174,9 +178,11 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
       if (turn === 'unclear' || clipsClaudeInterrupt(lines.slice(box.bottom + 1))) return null
       return shortcuts.test(footer) || /shift\+tab to cycle|← for agents/i.test(footer) || claudeMode.test(footer) ? 'idle' : null
     case 'antigravity':
-      return shortcuts.test(footer) || /^(?:auto|accept edits|plan) · .+/i.test(footer)
+      return shortcuts.test(footer) || /^(?:auto|accept[- ]edits|plan) · .+/i.test(footer)
         // A narrow pane drops the mode, and a draft drops the shortcuts hint.
-        || /^gemini [\w. -]+ · (?:minimal|low|medium|high)$/i.test(footer) ? 'idle' : null
+        // Antigravity supports Gemini, Claude, and Orchestrator models, effort levels
+        // none/low/medium/high/xhigh/max, and optional trailing usageIndicators (v1.5.28+).
+        || /^(?:(?:gemini|claude) [\w. -]+ · (?:none|low|medium|high|xhigh|max)|orchestrator \([\w. -]+\))(?: (?:[▁-█] )?\d+%(?:\([^)]+\))?| resets \S+)?$/i.test(footer) ? 'idle' : null
     case 'copilot': {
       // Beside the Git panel Copilot drops `open sidebar`, clips hints (with `…` in 1.0.129+),
       // omits hints in Plan/Autopilot drafts, drops approval at <=42 cols, and cycles ○/◎/◉/● while working.

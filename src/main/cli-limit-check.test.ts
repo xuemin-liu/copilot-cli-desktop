@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import { antigravityListsUsage, checkCliLimits, claudeAnswersUsage, CLAUDE_USAGE_ARGS, readCliLimits } from './cli-limit-check.js'
+import { antigravityListsSubcommand, antigravityListsUsage, checkCliLimits, claudeAnswersUsage, CLAUDE_USAGE_ARGS, readCliLimits } from './cli-limit-check.js'
 
 const NOW = '2026-12-29T18:00:00.000Z'
 const HELP = 'Usage of agy:\n  --model  Model\n\nAvailable subcommands:\n  models          List available models\n  usage           Show account quota usage\n'
@@ -93,6 +93,39 @@ test('Antigravity is signed out only when it asks to sign in', async t => {
     args.includes('--help') ? HELP + '  --json  Shorthand\n' : stderr ? error : ''), () => NOW)
   assert.equal((await ask('Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n')).staleReason, 'signed-out')
   await assert.rejects(ask('Error: network unreachable\n'), /did not report/)
+})
+
+test('Antigravity skips usage checks for Gemini API key mode and prefers agy login --status when available', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-limit-check-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const agyDir = join(dir, 'antigravity-cli')
+  await mkdir(agyDir, { recursive: true })
+  await writeFile(join(agyDir, 'settings.json'), '\uFEFF' + JSON.stringify({ modelProvider: 'gemini' }))
+  const apiKeySnap = await readCliLimits('antigravity', '1.6.7', { ANTIGRAVITY_GEMINI_DIR: dir }, async () => {
+    throw new Error('must not spawn agy in Gemini API key mode')
+  }, () => NOW)
+  assert.deepEqual([apiKeySnap.staleReason, apiKeySnap.windows], ['unsupported', []])
+
+  await writeFile(join(agyDir, 'settings.json'), JSON.stringify({}))
+  const helpWithLogin = 'Usage of agy:\n\nAvailable subcommands:\n  login           Sign in to your account\n  usage           Show account quota usage\n'
+  assert.equal(antigravityListsSubcommand(helpWithLogin, 'login'), true)
+  const calls: string[] = []
+  const runWithLogin = (statusText: string) => readCliLimits('antigravity', '1.6.7', { ANTIGRAVITY_GEMINI_DIR: dir }, async (args) => {
+    calls.push(args.join(' '))
+    if (args[0] === '--help') return helpWithLogin
+    if (args[0] === 'usage' && args[1] === '--help') return '  --json  Shorthand\n'
+    if (args[0] === 'usage') return ''
+    if (args[0] === 'login' && args[1] === '--status') return statusText
+    return ''
+  }, () => NOW)
+
+  const signedOut = await runWithLogin('Not signed in.\n')
+  assert.equal(signedOut.staleReason, 'signed-out')
+  assert.deepEqual(calls, ['--help', 'usage --help', 'usage --json', 'login --status'])
+
+  calls.length = 0
+  await assert.rejects(runWithLogin('Signed in as dev@example.com (Google OAuth).\n'), /did not report/)
+  assert.deepEqual(calls, ['--help', 'usage --help', 'usage --json', 'login --status'])
 })
 
 test('a check reads help from stderr, keeps errors out of the answer, stops on time and leaves no folder', async () => {

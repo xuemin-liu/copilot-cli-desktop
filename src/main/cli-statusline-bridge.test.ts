@@ -601,6 +601,31 @@ test('bridge distinguishes startup payloads from post-API payloads without rate_
       assert.equal(events.length, 4)
       assert.deepEqual(events[3]?.payload, { apiResponded: true })
 
+      const costOnlyRun = await runNodeAsync([bridgeJs, agyConfigPath], JSON.stringify({
+        agent_state: 'idle',
+        cost: { total_usd: 0.12 },
+      }))
+      assert.equal(costOnlyRun.status, 0, costOnlyRun.stderr)
+      assert.equal(events.length, 5)
+      assert.deepEqual(events[4]?.payload, { apiResponded: true })
+
+      const quotaMetaRun = await runNodeAsync([bridgeJs, agyConfigPath], JSON.stringify({
+        agent_state: 'idle',
+        plan_tier: 'Pro',
+        model: { id: 'gemini-4-neon-high', quota_bucket: 'gemini-weekly' },
+        quota: { 'gemini-weekly': { remaining_fraction: 0.42, reset_in_seconds: 3600 } },
+      }))
+      assert.equal(quotaMetaRun.status, 0, quotaMetaRun.stderr)
+      assert.equal(events.length, 6)
+      assert.deepEqual(events[5]?.payload, {
+        plan_tier: 'Pro',
+        model: { quota_bucket: 'gemini-weekly' },
+        quota: { 'gemini-weekly': { remaining_fraction: 0.42, reset_in_seconds: 3600 } },
+      })
+
+      const agySettings = JSON.parse(await readFile(agyPrepared.args[1]!, 'utf8')) as { agentViewOnStart?: unknown }
+      assert.equal(agySettings.agentViewOnStart, false)
+
       await agyPrepared.cleanupFiles()
     } finally {
       await bridge.stop()

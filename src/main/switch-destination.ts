@@ -105,7 +105,7 @@ export async function createContinuation(program: SwitchProgram, history: Histor
     }
   } else {
     const settings = { toolPermission: 'strict', agentMode: '', permissions: {
-      deny: ['command(*)', 'read_file(*)', 'write_file(*)', 'execute_url(*)', 'read_url(*)', 'mcp(*)'],
+      deny: ['command(*)', 'read_file(*)', 'write_file(*)', 'execute_url(*)', 'read_url(*)', 'download_url(*)', 'mcp(*)'],
     } }
     const args = [...modelArgs, '--no-server', '--settings', JSON.stringify(settings), '--disable-slash-commands',
       '--input-format', 'stream-json', '--output-format', 'stream-json', '--print-timeout', '60s']

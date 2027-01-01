@@ -128,10 +128,16 @@ export function SessionQuotaDetails({
                 ? 0
                 : Math.min(100, Math.max(0, window.usedPercent))
 
+              const activeBucket = !snapshot.provisional && snapshot.activeBucketId === window.id
               return (
                 <div key={window.id} className={`session-quota-row session-quota-row-${severity}`}>
                   <div className="session-quota-row-top">
-                    <span className="session-quota-label">{window.label}</span>
+                    <span className="session-quota-label">
+                      {window.label}
+                      {activeBucket && (
+                        <span className="session-quota-active" title="Governing limit for the active model">active</span>
+                      )}
+                    </span>
                     <span className="session-quota-value">{valueText}</span>
                   </div>
                   {!window.disabled && !window.unlimited && window.usedPercent !== null && (

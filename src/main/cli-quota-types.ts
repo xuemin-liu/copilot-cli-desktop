@@ -59,6 +59,8 @@ export interface CliQuotaSnapshot {
   updatedAt: string | null
   staleReason: CliQuotaStaleReason | null
   error: string | null
+  /** Optional quota window ID currently governing the active model (e.g. Antigravity `model.quota_bucket`). */
+  activeBucketId?: string | null
   windows: CliQuotaWindow[]
 }
 
