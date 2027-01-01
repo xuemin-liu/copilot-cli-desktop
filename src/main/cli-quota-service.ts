@@ -633,7 +633,8 @@ export class CliQuotaService {
     this.contextHashes[event.cli] = event.contextKey
     this.snapshotVersions[event.cli]++
     this.statusLineInstallVersions[event.cli]++
-    this.snapshots[event.cli] = parsed
+    // A status line does not name the plan. What a check of the same account said about it still holds.
+    this.snapshots[event.cli] = parsed.planLabel === null && sameContext ? { ...parsed, planLabel: current.planLabel } : parsed
     this.scheduleExpiryTimer()
     this.emitState()
     this.queuePersist()

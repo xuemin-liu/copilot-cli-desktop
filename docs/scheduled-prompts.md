@@ -54,13 +54,13 @@ example “Auto chose Codex CLI (85% left)”. The project's model for the chose
 CLIs, including one you install later**, each with the permissions listed when you create the schedule or rule.
 
 **Reading limits.** A reading of the last five minutes is used as it is. Otherwise Desktop asks the CLIs first and waits up
-to 30 seconds. It runs `claude -p /usage` (2.1.356 or newer) and `agy usage --json`, which start no session and send no prompt.
+to 30 seconds. It asks Claude Code (2.1.356 or newer) for its usage record, or runs `claude -p /usage` where there is none, and runs `agy usage --json`, which start no session and send no prompt.
 **Refresh** on the usage card does the same. Keep **Show automatic CLI usage alerts and details in sidebar** on in
 Settings → Live CLI quotas: while it is off, Desktop reads no limits,
 does not notice a signed-out CLI, and Auto only prefers the CLI the project used last. In WSL, Desktop reads the limits of the Linux CLIs, with their own sign-ins.
 
-**Limits of Auto.** Percentages of different plans are not the same amount of work. Claude Code's limits are read from its
-English text. After you switch accounts in a CLI, the previous account's reading can decide for up to five minutes. WSL issue
+**Limits of Auto.** Percentages of different plans are not the same amount of work. Without a usage
+record, Claude Code's limits are read from its English text. After you switch accounts in a CLI, the previous account's reading can decide for up to five minutes. WSL issue
 fixes remain Copilot only. An older Desktop version cannot read a rule that uses Auto: it stops automatic work until you
 update again, and it puts an Auto schedule on hold.
 
