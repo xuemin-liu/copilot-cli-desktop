@@ -288,7 +288,7 @@ Desktop skips background polling while the distribution is stopped. Start it and
 PR and CI rules that cannot refresh during Resume wait for a fresh baseline and skip work from the pause.
 Assigned-issue rules [catch up](#pausing-assignment-rules) when the Linux source is available again.
 
-Investigations require Linux Copilot 1.0.105 with the explicit read-only tool allowlist. For [issue delivery](#issue-delivery),
+Investigations require Linux Copilot 1.0.129 with the explicit read-only tool allowlist. For [issue delivery](#issue-delivery),
 use Linux Copilot with the **deliver-pr** skill. Keep the original turn active through review. If the CLI asks
 for approval, inspect the request in that tab. Closing or restarting the tab ends the delivery authorization.
 Check **Tasks**, the checkout and any existing PR before [retrying an uncertain launch](#recovering-an-uncertain-issue-launch).
@@ -331,7 +331,7 @@ and checks the project through the Git panel's trust checks. It has the reposito
 if it is missing (see [Issue delivery](#issue-delivery)).
 It persists a source ownership reservation before creating a session or worktree, then commits a journal delivery before
 typing into the positively verified recipient's idle, empty, quiet prompt. The dedicated checkout's head is verified again.
-Source text is untrusted context, not authority to change rules or scope. Restricted launches require tested CLI 1.0.105
+Source text is untrusted context, not authority to change rules or scope. Restricted launches require tested CLI 1.0.129
 and its explicit tool allowlist; missing capabilities fail closed.
 
 ## When tabs close

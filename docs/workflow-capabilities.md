@@ -12,6 +12,12 @@ live check opens a fresh disposable conversation and verifies its binding, an id
 draft, and a multiline desktop nudge matched to the resulting root interaction and final answer.
 No crash-safe consumption receipt was established. Automatic resubmission remains unsupported.
 
+Observed 2027-01-01 on Windows with an isolated Copilot CLI 1.0.129 installed from npm (auto-update disabled): all
+five checks passed, and `result.json` recorded `launchVersion: 1.0.129`, `recordedVersion: 1.0.129` and
+`versionMatchesLaunchProbe: true`. The verified pin moved from 1.0.105 to 1.0.129; 1.0.106–1.0.128 remain blocked.
+Later CLI releases, including 1.0.130 and 2.x, stay blocked until separately re-verified. The check now fails when the
+live desktop-send session reports a different CLI version from the launcher probe.
+
 | Capability | Evidence | Product policy |
 | --- | --- | --- |
 | Submitted human turn | Live `user.message` plus the existing turn reader | Historical replay cannot authorize new work |
@@ -35,7 +41,7 @@ that version, and the old `session.start` of a resumed conversation describes it
 
 On December 4, 2026, the Windows desktop-send check verified recipient binding, the input gate, and prompt correlation.
 The launch probe returned 1.0.120, while the fresh session recorded 1.0.119. The evidence file records both versions and
-whether they match. These automatic sends still require 1.0.105. Enabling an unverified CLI through a runtime capability check would
+whether they match. These automatic sends verify one CLI version at a time; the current verified version is 1.0.129. Enabling an unverified CLI through a runtime capability check would
 require evidence tied to the running executable, including resumed sessions, in addition to the live recipient, input, and
 turn checks.
 

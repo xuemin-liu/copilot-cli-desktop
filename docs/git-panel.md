@@ -670,7 +670,7 @@ error and is never opened. This is checked again before every command, not only 
   `node scripts/wsl-workspace-check.mjs Rocky10 --git-questions` for WSL Copilot. Both checks use a local model fixture
   and the real reply helper for added, deleted and context lines and a follow-up. Replace `Rocky10` with your distribution.
   The WSL check also resumes a conversation and asks again after a slash command. Use a CLI without background
-  workflow polling, such as Copilot CLI 1.0.129, for that regression check.
+  workflow polling, such as Copilot CLI 1.0.128, for that regression check.
 - On Windows, `node scripts/wsl-cli-notes-check.mjs Rocky10 claude` checks **Ask**, **Add notes**, **Explain all changes** and
   **This is wrong** with the installed Linux Claude Code, and `… codex on-request` or `… codex never` with Codex. Use `Windows`
   instead of the distribution for the CLI on this computer. Only the model is a stand-in.

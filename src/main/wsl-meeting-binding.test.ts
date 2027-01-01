@@ -497,7 +497,7 @@ test('Linux desktop prompts require the launch PID, its sole lock and the exact 
     const dir = join(store, sessionId)
     await mkdir(dir, { recursive: true })
     await writeFile(join(dir, 'events.jsonl'), record('session.start', {
-      sessionId, context: { cwd: home }, startTime: new Date().toISOString(), copilotVersion: '1.0.105',
+      sessionId, context: { cwd: home }, startTime: new Date().toISOString(), copilotVersion: '1.0.129',
     }))
     await writeFile(join(dir, 'inuse.' + child.pid + '.lock'), '')
     return dir
@@ -508,7 +508,7 @@ test('Linux desktop prompts require the launch PID, its sole lock and the exact 
   assert.equal(await probe(), 'partial', 'overlap with a slow read waits without invalidating the owner')
   const verified = await first
   assert.ok(verified && verified !== 'partial' && verified !== 'more')
-  assert.equal(verified.version, '1.0.105')
+  assert.equal(verified.version, '1.0.129')
   const path = join(dir, 'events.jsonl')
   const send = async (...args: string[]) => {
     const answer = once(child.stdout, 'data')
@@ -571,7 +571,7 @@ test('Linux desktop prompts require the launch PID, its sole lock and the exact 
     if (!resume) await rename(path, path + '.old')
     const binding = new LinuxMeetingBinding(home, id)
     await binding.snapshot()
-    if (resume) await appendFile(path, record('session.resume', { context: { cwd: home }, copilotVersion: '1.0.105' }))
+    if (resume) await appendFile(path, record('session.resume', { context: { cwd: home }, copilotVersion: '1.0.129' }))
     else await create(id)
     const read = () => binding.probe(child.pid!, launchId, { op: 'prompt-status', fresh: true })
     const firstPage = await read()

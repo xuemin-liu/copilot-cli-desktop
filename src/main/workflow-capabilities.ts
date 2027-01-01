@@ -10,8 +10,8 @@ export interface TaskReportingCapability {
   tempReviewer?: boolean
 }
 
-/** Unattended launches, follow-ups and desktop sends still require the verified CLI. */
-export const WORKFLOW_CLI_VERSION = '1.0.105'
+/** Unattended launches, follow-ups and desktop sends require the verified CLI. */
+export const WORKFLOW_CLI_VERSION = '1.0.129'
 
 export function isWorkflowCliVersion(version: string | null | undefined): boolean {
   return version === WORKFLOW_CLI_VERSION

@@ -52,7 +52,7 @@ test('task reports require the owned current assignment and cannot complete task
   const report = { ...binding, outcome: 'ready', summary: 'Ready', question:'Review the rounding policy',artifacts:[{kind:'url',label:'PR',value:'https://github.com/owner/repo/pull/1'}],validation: [{name:'unit checks',status:'passed',revision:'abc123'}] }
   assert.deepEqual(await warnings(), [])
   assert.equal(harness.canFollowUp(SOURCE), false, 'reporting does not authorize automatic follow-ups')
-  harness.enableTasks(tabId, '1.0.105')
+  harness.enableTasks(tabId, '1.0.129')
   assert.equal(harness.canFollowUp(SOURCE), true)
   harness.enableTasks(tabId, '2.0.0-beta.3')
   for (let n = 0; n < 2; n++) {
@@ -138,7 +138,7 @@ test('task binding failures warn without disclosing diagnostics or surviving a s
   await writeFile(log,JSON.stringify({type:'session.start',data:{sessionId:SOURCE,startTime:new Date().toISOString()}})+'\n')
   await h.restoreSaved()
   const tab = (await h.request('desktop:get-state')).activeTabId!
-  h.enableTasks(tab,'1.0.129')
+  h.enableTasks(tab,'1.0.128')
   h.configureBinding(tab, 7700, [])
   const result = await h.meetingCommand(tab,'task-status',SOURCE)
   assert.equal(result.ok,false)

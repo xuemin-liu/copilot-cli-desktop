@@ -14,7 +14,7 @@ Set the wait time and nudge limit, then select **Start**.
   **Allow 10 more** continues it, up to 50 in all.
 - **Extra words** (optional): added to each nudge, for instance "Run the tests after each item."
 
-It works in local and WSL Copilot CLI sessions on the verified CLI version (1.0.105) whose conversation Desktop has verified. It
+It works in local and WSL Copilot CLI sessions on the verified CLI version (1.0.129) whose conversation Desktop has verified. It
 is not offered in side chats, remote sessions, temporary reviewers, other CLIs, or sessions in a review meeting, and it
 waits while automatic work is paused. If the session is idle when you start it, the first nudge goes after one wait; a
 session that has not started a conversation cannot use it.

@@ -2442,7 +2442,7 @@ if (!app.requestSingleInstanceLock()) {
       assertRepairIdle: assertWslRepairIdle,
       flushSettings: async () => { await configWriteQueue },
       plugins: async (signal) => {
-        const result = await runCopilotCommand(resolvedCopilot(), ['plugins', 'list', '--json'], { env: resourceCopilotEnvironment(), signal })
+        const result = await runCopilotCommand(resolvedCopilot(), ['plugin', 'list', '--json'], { env: resourceCopilotEnvironment(), signal })
         return JSON.parse(result.stdout) as unknown
       },
       exportUsage: async (path) => { if (!usageService) throw new Error('Usage unavailable'); await usageService.exportTo(path) },

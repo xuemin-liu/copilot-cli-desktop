@@ -892,7 +892,7 @@ test('a fresh WSL Codex close summary ends with the dialog while Linux is still 
   let summaries = 0
   h.stubWsl((_id, raw) => {
     const request = raw as import('./wsl-protocol.js').WslRequest
-    if (request.op === 'launch') return { program: '/bin/codex', args: [], sessionId: null, version: '1.0.105', warning: null }
+    if (request.op === 'launch') return { program: '/bin/codex', args: [], sessionId: null, version: '1.0.129', warning: null }
     if (request.op === 'session-summary') summaries++
     return undefined
   }, path => path)

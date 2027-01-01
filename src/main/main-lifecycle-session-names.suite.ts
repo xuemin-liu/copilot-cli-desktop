@@ -872,7 +872,7 @@ test('WSL names adopt verified Linux metadata, retain a pending manual name acro
     if (request.op === 'launch') {
       launches.push(request.session)
       return { program: '/bin/copilot', args: [request.session.id ? '--resume=' + SOURCE : '--session-id=' + SOURCE],
-        sessionId: SOURCE, version: '1.0.105', warning: null }
+        sessionId: SOURCE, version: '1.0.129', warning: null }
     }
     if (request.op === 'session-name') {
       probes++

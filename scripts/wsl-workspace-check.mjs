@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { stripVTControlCharacters as stripScreen } from 'node:util'
 import { listWslDistributions, wslLaunch } from '../dist/src/main/wsl-process.js'
 import { PR_WORKFLOW_SKILL_NAMES } from '../dist/src/main/bundled-skills.js'
-import { WORKFLOW_CLI_VERSION } from '../dist/src/main/workflow-capabilities.js'
+import { WORKFLOW_CLI_VERSION, isWorkflowCliVersion } from '../dist/src/main/workflow-capabilities.js'
 import { checkHosting, checkMeeting, checkReviewHosting, startMeetingModel } from './wsl-meeting-check.mjs'
 import { localReviewProvider } from './wsl-local-review-check.mjs'
 import { startReviewForge } from './wsl-pr-check.mjs'
@@ -1053,7 +1053,7 @@ if (!process.versions.electron) {
     // The CLI can draw one line in pieces, with other parts of the screen between them.
     const shows = async text => (await output()).includes(text) || !!managedTabs.get(tab.id)?.session?.currentScreenRows?.join('\n').includes(text)
     if (afterSlash) {
-      assert.ok(tab.cliVersion && tab.cliVersion !== WORKFLOW_CLI_VERSION, 'Use a CLI without background workflow polling for this check')
+      assert.ok(tab.cliVersion && !isWorkflowCliVersion(tab.cliVersion), 'Use a CLI without background workflow polling for this check')
       await until(async () => (await live())?.screenActivity === 'idle', 'first idle Copilot prompt')
       await ipc('writeTab', tab.id, 'Prepare the fixture conversation')
       await until(() => shows('Prepare the fixture conversation'), 'warmup prompt')
