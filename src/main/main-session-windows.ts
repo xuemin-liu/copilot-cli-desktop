@@ -10,6 +10,7 @@
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
 import { reviewerDocumentId } from './meeting-windows.js'
+import type { PtySession } from './pty-session.js'
 import { sessionAttachments } from './wsl-attachments.js'
 import {
   BrowserWindow,
@@ -164,6 +165,26 @@ export function navigableSessionIds(): ReadonlySet<string> {
   return new Set(tabsState.tabs.filter(tab => (multipleDocuments || !sessionWindows.has(tab.id)) && !tab.tempReviewer).map(tab => tab.id))
 }
 
+// A restart can reuse both the tab ID and the saved conversation ID. Only the live
+// process and its current conversation may share a renderer's unsent Chat draft.
+const chatOwners = new WeakMap<PtySession, number>()
+let nextChatOwner = 0
+
+export function forgetChatOwner(session: PtySession): void {
+  chatOwners.delete(session)
+}
+
+export function chatOwnerGeneration(tabId: string): number | undefined {
+  const session = managedTabs.get(tabId)?.session
+  if (!session) return undefined
+  let generation = chatOwners.get(session)
+  if (generation === undefined) {
+    generation = ++nextChatOwner
+    chatOwners.set(session, generation)
+  }
+  return generation
+}
+
 export function sessionWindowData(): { tabs: DesktopSessionTab[]; reviewerGroups: TempReviewerGroupView[] } {
   stripRetentionPass()
   return { tabs: state.tabs.map(tab => {
@@ -172,12 +193,15 @@ export function sessionWindowData(): { tabs: DesktopSessionTab[]; reviewerGroups
     if (attachments) tab = { ...tab, wslAttachmentCount: attachments.pending?.pending.length ?? 0, wslAttachmentError: !!attachments.error }
     const gitNotesReady = projectToolService?.hasGitNotesBridge(tab.id) ?? false
     const running = tab.status === 'running' || tab.status === 'approval-needed'
+    const chatOwner = running && !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer
+      ? chatOwnerGeneration(tab.id) : undefined
     const eligible = tab.wslDistro ? wslBrowserAllowed(tab) : sessionBrowserAllowed(tab)
     const wslCliCheck = tab.wslDistro && running && wslVersions.view(tab.id,
       desktopConfig.profiles.find(profile => profile.id === tab.workspaceProfileId)?.wsl, tab.cli ?? 'copilot')
     const invite = wslInviteTarget(tab)
     const history = tab.wslDistro && effectiveHistoryModel(tab.workspaceProfileId)
     return { ...tab, gitNotesReady,
+      ...(chatOwner !== undefined ? { chatOwnerGeneration: chatOwner } : {}),
       ...(!tab.reviewer && !tab.tempReviewer && (tab.conversationOnly ?? desktopConfig.conversationOnly)
         ? { conversationOnly: true } : {}),
       ...(invite ? { wslInvite: { target: invite.target, label: invite.label } } : {}),

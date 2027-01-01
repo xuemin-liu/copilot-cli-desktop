@@ -67,7 +67,10 @@ import {
   shuttingDown,
 } from './main-state.js'
 import { knownReviewerSessionIds } from './main-reviewer-tasks.js'
-import { ownsSessionTerminal } from './main-session-windows.js'
+import {
+  forgetChatOwner,
+  ownsSessionTerminal,
+} from './main-session-windows.js'
 import { wslSessionClient } from './main-session-start.js'
 import {
   copilotNames,
@@ -99,6 +102,10 @@ export function setTabSessionId(state: TabsState, tabId: string, lastSessionId: 
   const before = state.tabs.find(tab => tab.id === tabId)
   const next = updateTabSessionId(state, tabId, lastSessionId)
   const after = next.tabs.find(tab => tab.id === tabId)
+  if (before?.lastSessionId && before.lastSessionId !== lastSessionId) {
+    const session = managedTabs.get(tabId)?.session
+    if (session) forgetChatOwner(session)
+  }
   if (before?.catalogId && before.lastSessionId && after && catalogNativeKey(before) !== catalogNativeKey(after)) {
     after.catalogId = randomUUID()
   }

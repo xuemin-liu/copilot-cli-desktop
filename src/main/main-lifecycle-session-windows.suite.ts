@@ -13,13 +13,45 @@ import {
   DEFAULT_DESKTOP_CONFIG,
 } from './desktop-config.js'
 import { EMPTY_COPILOT_CAPABILITIES } from './copilot-command.js'
-import { fixture } from './main-lifecycle.harness.suite.js'
+import {
+  fixture,
+  FORK,
+} from './main-lifecycle.harness.suite.js'
 import {
   configure,
   exitAndWaitForCompletionNotice,
   savedUpdateTab,
+  SOURCE,
   trackStartup,
 } from './main-lifecycle.helpers.suite.js'
+
+test('Session Chat draft ownership follows the live process and first binding, never a replacement', async () => fixture(async (h, directory) => {
+  const profile = createWorkspaceProfile(directory)
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const id = (await h.createMain()).activeTabId!
+  const tab = async () => (await h.request('desktop:get-state')).tabs.find(candidate => candidate.id === id)!
+  const initial = await tab()
+  assert.equal(initial.lastSessionId, null)
+  assert.ok(initial.chatOwnerGeneration)
+  h.updateSessionId(id, SOURCE)
+  assert.equal((await tab()).chatOwnerGeneration, initial.chatOwnerGeneration, 'first discovery')
+  h.updateSessionId(id, FORK)
+  const switched = (await tab()).chatOwnerGeneration
+  assert.ok(switched && switched !== initial.chatOwnerGeneration)
+  h.updateSessionId(id, SOURCE)
+  const returned = (await tab()).chatOwnerGeneration
+  assert.ok(returned && returned !== switched && returned !== initial.chatOwnerGeneration, 'A to B to A')
+  await assert.rejects(h.request('desktop:session-chat-action', id, {
+    type: 'start', text: 'stale', startId: 'request', ownerGeneration: initial.chatOwnerGeneration,
+  }), /session changed/)
+  assert.deepEqual((await h.request('desktop:get-state')).sessionChats, [])
+  await h.request('desktop:restart-tab', id)
+  const restarted = await tab()
+  assert.ok(restarted.chatOwnerGeneration && restarted.chatOwnerGeneration !== returned)
+  await h.request('desktop:unload-tab', id)
+  assert.equal((await tab()).chatOwnerGeneration, undefined)
+}))
 
 test('pop-out transfers terminal ownership, focuses one window, and docks without stopping the CLI', async () => fixture(async (harness, directory) => {
   const profile = createWorkspaceProfile(directory)

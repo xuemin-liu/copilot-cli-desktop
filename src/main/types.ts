@@ -139,6 +139,8 @@ export interface DesktopSessionTab {
   wslPromptRecipient?: string | null
   /** Snapshot of the live meeting relay, independent of browser and terminal tools. */
   wslChat?: { target: string } | { problem: string }
+  /** Renderer snapshot only. Changes when the live CLI or its conversation is replaced. */
+  chatOwnerGeneration?: number
   wslInvite?: { target: string; label: string }
   /** Derived for renderer snapshots from the current Linux launch only. */
   wslSessionTools?: 'ready' | 'restart' | 'restricted'

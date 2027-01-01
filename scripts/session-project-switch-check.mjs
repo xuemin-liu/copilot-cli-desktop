@@ -120,7 +120,8 @@ if (!process.versions.electron) {
     const results = {}
 
     // Open Git in each project's own tool panel before switching between them.
-    await until('!!document.querySelector(".session-git-toggle") && !!document.querySelector(".xterm")', 'first session')
+    const ready = '!document.querySelector(".input-dialog") && !!document.querySelector(".xterm") && !!document.querySelector(".session-pane-focused .session-chat-toggle")'
+    await until(ready, 'first session ready for Chat')
     await waitForNavigation(false, false)
     await click('.session-git-toggle')
     await waitForRepos('one')
@@ -131,7 +132,9 @@ if (!process.versions.electron) {
     await click('.input-dialog button[type="submit"]')
     await until(`document.querySelectorAll(".sidebar-session").length === 2`, 'second session listed')
     assert.equal((await state()).activeProfileId, two.id, 'a new session in project two makes it active')
-    await click('.session-git-toggle')
+    // The sidebar can list the new session before the modal has released the toolbar.
+    await until(ready, 'second session ready for Chat')
+    await click('.session-pane-focused .session-git-toggle')
     await waitForRepos('two')
 
     // Both arrows stay usable in the collapsed sidebar, and history follows the same project-switch path.
@@ -201,13 +204,35 @@ if (!process.versions.electron) {
     key('Enter')
     await waitForProject(one)
     await waitForRepos('one')
+    const reopenChat = async text => {
+      await click('.session-pane-focused .session-chat-toggle')
+      await until(`document.activeElement === ${composer} && ${composer}?.value === ${JSON.stringify(text)}`, 'this project’s editable draft')
+    }
+    const closeChat = async name => {
+      await click('[aria-label="Close Chat tab"]')
+      await until(`!${composer}`, 'Chat tab closed')
+      await waitForRepos(name)
+    }
+    await reopenChat('')
+    await main.webContents.insertText('Unsent in project one')
+    await closeChat('one')
     key('Tab', ['control'])
     await until(`${recent}?.textContent.includes(${JSON.stringify(two.name)})`, 'return to Chat selected')
     key('Enter')
     await waitForProject(two)
     await until(`${composer}?.getClientRects().length && ${composer}.value === "Unsent in project two"`, 'Chat draft restored')
-    await click('[aria-label="Close Chat tab"]')
+    await closeChat('two')
+    await reopenChat('Unsent in project two')
+    await closeChat('two')
+    await click(back)
+    await waitForProject(one)
+    await reopenChat('Unsent in project one')
+    await closeChat('one')
+    await click(forward)
+    await waitForProject(two)
     await waitForRepos('two')
+    assert.deepEqual((await state()).sessionChats, [], 'reopening drafts never starts a chat')
+    results.chatDrafts = true
 
     await ui(`window.copilotDesktop.unloadTab(${JSON.stringify(selected.activeTabId)})`)
     key('Tab', ['control'])

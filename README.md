@@ -186,7 +186,7 @@ handle, only input/output/resize events.
 - **Recent open sessions** (sidebar **⋯** menu or **Ctrl+Tab**, including on macOS) selects the previous session
   across workspaces. Use **Ctrl+Tab**, **Ctrl+Shift+Tab** or the arrow keys to cycle, **Enter** to switch or
   **Esc** to cancel. Previewing a dormant session leaves it asleep.
-  Each open Chat tab keeps its own unsent draft when you switch. The list follows changes to the foreground tab,
+  Each session keeps its own unsent Chat draft when you switch or close the Chat tab. The list follows changes to the foreground tab,
   including when closing a tab brings another forward. Background output never moves a session up.
   Unvisited tabs come last. Reloading the window resets the order. Popped-out tabs and hidden reviewers are excluded.
   Tool terminals and embedded web pages keep their own keys.
@@ -569,9 +569,13 @@ A live session can use its own browser pages and shells in the background. The f
 
 Run `pnpm project-tools:check` for the native lifecycle and real-app layout checks.
 
-**Session Chat.** Use the speech bubble in the session header to open Chat. When you close a Chat tab with an open conversation, choose **Stop chat and close** to end its background sessions, **Keep running** to reopen the same conversation later, or **Cancel** to leave the tab open. Closing the tab discards any unsent message. Hiding the panel or switching sessions keeps your draft.
+**Session Chat.** Use the speech bubble in the session header to open Chat. Closing the Chat tab keeps your unsent draft, even before your first message. Reopen it in the same session to keep editing. Only **Send** submits the message. Use **Clear draft** to discard it.
 
-Once Chat is ready for another question, its background sessions stop after 30 minutes without a new message. Sending a follow-up starts a fresh 30 minutes once the replies and discussion finish. Reading or typing a draft does not reset the timer. After an idle timeout, reopen Chat in the same session to read the answers or open the transcript before starting another chat.
+When a chat is running, **Keep running** closes the tab and keeps the conversation and draft. **Cancel** leaves the tab open. **Stop chat and close** discards the draft once the background sessions stop successfully. **Stop chat** within the panel keeps the draft and leaves the tab open.
+
+Drafts live only in memory in the current window. Hiding the panel or switching sessions or workspaces keeps them. Moving a session to another window, reloading or closing its window, or ending, unloading, restarting or replacing the owning CLI session clears its draft. This includes restarting the CLI with the same saved conversation. A different chat never inherits an earlier chat’s draft.
+
+Once Chat is ready for another question, its background sessions stop after 30 minutes without a new message. Sending a follow-up starts a fresh 30 minutes once the replies and discussion finish. Reading, typing or reopening a draft does not reset the timer. After an idle timeout, reopen Chat in the same session to read the answers or open the transcript. The draft stays editable. Sending it starts a new chat.
 
 For the browser pane, native Local Overrides, authenticated ticket reading and CLI console/network commands,
 see [web app debugging](docs/browser-debug.md).

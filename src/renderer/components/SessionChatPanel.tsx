@@ -6,8 +6,8 @@ import { GIT_PANEL_DEFAULT_WIDTH, ProjectDock, type ProjectDockProps } from './P
 
 export const SESSION_CHAT_TOOL_ID = 'session-chat'
 
-export function CloseChatDialog({ chat, hasDraft, onCancel, onClose }: {
-  chat: SessionChatView; hasDraft: boolean; onCancel(): void; onClose(): void
+export function CloseChatDialog({ chat, hasDraft, onCancel, onKeepRunning, onStopAndClose }: {
+  chat: SessionChatView; hasDraft: boolean; onCancel(): void; onKeepRunning(): void; onStopAndClose(): void
 }): JSX.Element {
   const dialog = useRef<HTMLDialogElement>(null)
   const [pending, setPending] = useState(false)
@@ -27,7 +27,7 @@ export function CloseChatDialog({ chat, hasDraft, onCancel, onClose }: {
     try {
       await window.copilotDesktop.sessionChatAction(chat.ownerTabId, { type: 'stop', chatId: chat.id })
       // Switching owner or replacing the chat unmounts this dialog, invalidating this request.
-      if (dialog.current?.open) onClose()
+      if (dialog.current?.open) onStopAndClose()
     } catch (cause) {
       setError(errorMessage(cause))
       setPending(false)
@@ -40,11 +40,12 @@ export function CloseChatDialog({ chat, hasDraft, onCancel, onClose }: {
       <h2 id="close-chat-title">Close the Chat tab?</h2>
       <p id="close-chat-detail">Stop the background sessions or keep them running for follow-up questions.
         {' '}Once Chat is ready, it stops after {SESSION_CHAT_IDLE_MINUTES} minutes without a new message.
-        {hasDraft && ' Closing the tab discards your unsent message.'}</p>
+        {hasDraft && <> <strong>Keep running</strong> keeps your unsent message in memory in this window.
+          {' '}<strong>Stop chat and close</strong> discards it.</>}</p>
       {error && <p role="alert" className="input-dialog-error">{error}</p>}
       <div className="input-dialog-actions">
         <button type="button" disabled={pending} onClick={onCancel}>Cancel</button>
-        <button type="button" disabled={pending} onClick={onClose}>Keep running</button>
+        <button type="button" disabled={pending} onClick={onKeepRunning}>Keep running</button>
         <button type="button" disabled={pending} onClick={() => void stop()}>{pending ? 'Stopping…' : 'Stop chat and close'}</button>
       </div>
     </dialog>
@@ -81,8 +82,7 @@ const STAGE_LABEL: Record<SessionChatView['stage'], string> = {
   closed: 'Chat closed.',
 }
 
-export function SessionChatPanel({ draft, setDraft, onSent, tabId, title, chat, group, canStart, active, focusRequest, wslTarget }: {
-  wslTarget?: string | undefined
+export function SessionChatPanel({ draft, setDraft, onSend, busy, canEdit, tabId, title, chat, group, canStart, active, focusRequest }: {
   tabId: string
   title: string
   chat: SessionChatView | undefined
@@ -91,7 +91,9 @@ export function SessionChatPanel({ draft, setDraft, onSent, tabId, title, chat, 
   active: boolean
   draft: string
   setDraft: (text: string) => void
-  onSent: () => void
+  onSend: () => Promise<void>
+  busy: boolean
+  canEdit: boolean
   focusRequest: number
 }): JSX.Element {
   const composer = useRef<HTMLTextAreaElement>(null)
@@ -100,12 +102,11 @@ export function SessionChatPanel({ draft, setDraft, onSent, tabId, title, chat, 
   const followLatest = useRef(true)
   const lastFollowedScrollTop = useRef<number | null>(null)
   const sending = useRef(false)
-  const [busy, setBusy] = useState(false)
   const [stopping, setStopping] = useState(false)
   const [seatBusy, setSeatBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const open = chat !== undefined && chat.stage !== 'closed'
-  const canSend = open ? chat.stage === 'ready' : canStart
+  const canSend = canEdit && !busy && !stopping && Boolean(draft.trim()) && (open ? chat.stage === 'ready' : canStart)
   const lastMessageId = chat?.messages.at(-1)?.id
 
   const scrollToLatest = useCallback(() => {
@@ -136,21 +137,16 @@ export function SessionChatPanel({ draft, setDraft, onSent, tabId, title, chat, 
   const act = (action: SessionChatAction): Promise<void> => window.copilotDesktop.sessionChatAction(tabId, action)
   const submit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault()
-    const text = draft.trim()
-    if (!text || !canSend || sending.current || stopping) return
+    if (!canSend || sending.current) return
     sending.current = true
-    setBusy(true)
     setError(null)
     followLatest.current = true
     try {
-      await act(open ? { type: 'send', chatId: chat.id, round: chat.round, text }
-        : { type: 'start', text, ...(wslTarget ? { wslTarget } : {}) })
-      onSent()
+      await onSend()
     } catch (cause) {
       setError(errorMessage(cause))
     } finally {
       sending.current = false
-      setBusy(false)
     }
   }
   const stop = async (chatId: string): Promise<void> => {
@@ -208,8 +204,14 @@ export function SessionChatPanel({ draft, setDraft, onSent, tabId, title, chat, 
       </p>}
       {error && <p className="input-dialog-error" role="alert">{error}</p>}
       <form className="session-chat-composer" onSubmit={event => { void submit(event) }}>
-        <label htmlFor="session-chat-message">Message</label>
-        <textarea id="session-chat-message" ref={composer} rows={3} value={draft} maxLength={MAX_SESSION_CHAT_POST_CHARS}
+        <div className="session-chat-draft">
+          <label htmlFor="session-chat-message">Message</label>
+          {draft && <button type="button" disabled={busy || stopping} onClick={() => {
+            setDraft('')
+            composer.current?.focus()
+          }}>Clear draft</button>}
+        </div>
+        <textarea id="session-chat-message" ref={composer} rows={3} value={draft} disabled={!canEdit} maxLength={MAX_SESSION_CHAT_POST_CHARS}
           onChange={event => setDraft(event.target.value)} />
         <div className="input-dialog-actions">
           {chat && <button type="button" onClick={() => {
@@ -217,7 +219,7 @@ export function SessionChatPanel({ draft, setDraft, onSent, tabId, title, chat, 
             void act({ type: 'transcript', chatId: chat.id }).catch(cause => setError(errorMessage(cause)))
           }}>Open transcript</button>}
           {open && <button type="button" className="session-chat-stop" disabled={stopping} onClick={() => { void stop(chat.id) }}>Stop chat</button>}
-          <button type="submit" className="primary-button" disabled={!canSend || !draft.trim() || busy || stopping}>Send</button>
+          <button type="submit" className="primary-button" disabled={!canSend}>Send</button>
         </div>
       </form>
     </section>

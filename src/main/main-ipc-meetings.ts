@@ -60,6 +60,7 @@ import {
   shuttingDown,
 } from './main-state.js'
 import { assertTrustedIpcSender } from './main-paths.js'
+import { chatOwnerGeneration } from './main-session-windows.js'
 import {
   canControlSessionChat,
   startWslChat,
@@ -100,8 +101,11 @@ export function registerMeetingIpc(): void {
     if (action.type === 'start' || action.type === 'send') {
       if (typeof action.text !== 'string' || action.text.length > MAX_SESSION_CHAT_POST_CHARS) throw new Error('Invalid chat message.')
       if (action.type === 'start') {
+        const { startId, ownerGeneration } = action
+        if (startId !== undefined && (typeof startId !== 'string' || !isValidSessionId(startId))) throw new Error('Invalid chat start.')
+        if (ownerGeneration !== undefined && ownerGeneration !== chatOwnerGeneration(tabId)) throw new Error('The session changed. Reopen Chat.')
         const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
-        if (tab?.wslDistro) return startWslChat(tab, action.wslTarget, action.text)
+        if (tab?.wslDistro) return startWslChat(tab, action.wslTarget, action.text, startId)
         if (action.wslTarget !== undefined) throw new Error('The Linux session changed. Reopen Chat.')
         const host = resolveMeetingHostTab(tabId)
         if (shuttingDown() || !host.ok || !host.hostTab || !managedTabs.has(tabId) ||
@@ -110,7 +114,7 @@ export function registerMeetingIpc(): void {
         }
         const entries = meetingEntries(host.profile)
         if (typeof entries === 'string') throw new Error(entries)
-        const id = meetingHub.startChat(meetingParty(tabId), action.text)
+        const id = meetingHub.startChat(meetingParty(tabId), action.text, startId)
         void startMeetingReviewers({ meetingId: id, desktopTag: null, folder: null, hostTabId: tabId })
           .catch((error: unknown) => meetingHub.closeChat(id, error instanceof Error ? error.message : String(error)))
         return

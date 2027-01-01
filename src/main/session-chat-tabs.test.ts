@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { bindChatTabSelection, editChatDraft, chatTabSelected, closeChatTab, dockToggleSendsTools, replayPendingDockShow, openChatTab, pruneChatTabs, setChatTabVisible, type ChatTabs } from '../renderer/session-chat-tabs.js'
+import {
+  bindChatTabSelection, chatDraftOwner, chatDraftReducer, chatTabSelected, closeChatTab, dockToggleSendsTools,
+  draftForChat, ownsChatTab, replayPendingDockShow, openChatTab, pruneChatTabs, setChatTabVisible, type ChatTabs,
+} from '../renderer/session-chat-tabs.js'
 import { swapSelectionRevision } from './tool-tabs.js'
 
 test('opening, hiding and closing a Chat tab change only that session', () => {
@@ -115,16 +118,97 @@ test("a Show tabs click that waited for the session's tools is replayed as a Cha
   assert.equal(replayPendingDockShow('A', 'A', tools(false)), false)
 })
 
-test('each Chat tab keeps its draft until sent or closed, even if a previous send finishes late', () => {
-  let tabs = editChatDraft(openChatTab({}, 'A', 1), 'A', 'first')
-  const submitted = tabs.A?.draft
-  tabs = editChatDraft(openChatTab(tabs, 'B', 2), 'B', 'second')
-  tabs = openChatTab(tabs, 'A', 3)
-  assert.equal(tabs.A?.draft?.text, 'first')
-  assert.equal(tabs.B?.draft?.text, 'second')
-  assert.equal(editChatDraft(tabs, 'A', '', submitted).A?.draft?.text, '')
-  tabs = editChatDraft(tabs, 'A', 'edited')
-  assert.equal(editChatDraft(tabs, 'A', '', submitted), tabs)
-  tabs = closeChatTab(tabs, 'A')
-  assert.equal(editChatDraft(tabs, 'A', '', submitted), tabs)
+test('only sessions owned by this window keep their Chat tabs and drafts', () => {
+  assert.equal(ownsChatTab('A', undefined, ['B'], false), true)
+  assert.equal(ownsChatTab('B', undefined, ['B'], false), false)
+  assert.equal(ownsChatTab('A', undefined, [], true), false, 'document launcher')
+  for (const documents of [true, false]) {
+    assert.equal(ownsChatTab('A', 'A', ['A', 'B'], documents), true)
+    assert.equal(ownsChatTab('B', 'A', ['A', 'B'], documents), false)
+  }
+})
+
+const owner = chatDraftOwner({ id: 'a:b', workspaceProfileId: 'c', chatOwnerGeneration: 1 })!
+const chat = { id: 'Q001' }
+const live = new Set([owner])
+
+test('a draft is tied to one exact workspace, tab and live CLI generation, even before first Send', () => {
+  const other = chatDraftOwner({ id: 'b', workspaceProfileId: 'c:a', chatOwnerGeneration: 1 })!
+  const replacement = chatDraftOwner({ id: 'a:b', workspaceProfileId: 'c', chatOwnerGeneration: 2 })!
+  assert.notEqual(other, owner)
+  assert.notEqual(replacement, owner)
+  assert.equal(chatDraftOwner({ id: 'a:b', workspaceProfileId: 'c' }), null)
+  const text = '  first\n\nsecond  \n'
+  let drafts = chatDraftReducer({}, { type: 'edit', owner, text, chat: undefined })
+  drafts = chatDraftReducer(drafts, { type: 'edit', owner: other, text: 'second workspace', chat })
+  const both = new Set([owner, other])
+  assert.equal(chatDraftReducer(drafts, { type: 'sync', live: both, owner, chat: undefined }), drafts)
+  assert.equal(draftForChat(drafts[owner], undefined)?.message?.text, text)
+  assert.equal(draftForChat(drafts[owner], chat), undefined, 'an unrelated chat appeared')
+  assert.equal(draftForChat(drafts[other], chat)?.message?.text, 'second workspace')
+  assert.equal(drafts[replacement], undefined)
+  drafts = chatDraftReducer(drafts, { type: 'sync', live: new Set([replacement]), owner: replacement, chat: undefined })
+  assert.deepEqual(drafts, {})
+})
+
+test('a stopped transcript aging out keeps the draft, a different chat never receives it', () => {
+  let drafts = chatDraftReducer({}, { type: 'edit', owner, text: 'follow-up', chat })
+  const background = chatDraftReducer(drafts, { type: 'sync', live, owner: null, chat: undefined })
+  assert.equal(background, drafts)
+  drafts = chatDraftReducer(background, { type: 'sync', live, owner, chat: undefined })
+  assert.equal(draftForChat(drafts[owner], undefined)?.message?.text, 'follow-up')
+  const replacement = { id: 'Q00I' }
+  assert.equal(draftForChat(drafts[owner], replacement), undefined, 'synchronous access before pruning')
+  assert.deepEqual(chatDraftReducer(drafts, { type: 'sync', live, owner, chat: replacement }), {})
+})
+
+test('a late send can clear only the exact submitted edit, even while the Chat tab is closed', () => {
+  const text = 'follow-up'
+  let drafts = chatDraftReducer({}, { type: 'edit', owner, text, chat })
+  const submitted = drafts[owner]!.message!
+  drafts = chatDraftReducer(drafts, { type: 'submit', owner, submitted, startId: null })
+  assert.equal(draftForChat(drafts[owner], chat)?.pending, submitted)
+  const finish = { type: 'settle', owner, submitted, success: true } as const
+  assert.deepEqual(chatDraftReducer(drafts, finish), {})
+  assert.equal(chatDraftReducer(drafts, { ...finish, success: false })[owner]?.message, submitted)
+  const discarded = chatDraftReducer(drafts, { type: 'discard', owner })
+  assert.equal(chatDraftReducer(discarded, finish), discarded)
+  const empty = chatDraftReducer(drafts, { type: 'edit', owner, text: '', chat })
+  assert.deepEqual(chatDraftReducer(empty, finish), {})
+  const retyped = chatDraftReducer(empty, { type: 'edit', owner, text, chat })
+  assert.notEqual(retyped[owner]?.message, submitted)
+  assert.equal(chatDraftReducer(retyped, finish)[owner]?.message?.text, text)
+  const newer = chatDraftReducer(drafts, { type: 'edit', owner, text: 'new', chat })
+  assert.equal(chatDraftReducer(newer, finish)[owner]?.message?.text, 'new')
+  const replaced = chatDraftReducer(drafts, { type: 'edit', owner, text: 'another chat', chat: { id: 'Q002' } })
+  assert.equal(chatDraftReducer(replaced, finish), replaced)
+})
+
+test('only the requested start carries new edits from no chat or a closed chat, in either IPC order', () => {
+  for (const previous of [undefined, chat]) {
+    const started = { id: 'Q002', startId: 'request-1' }
+    let drafts = chatDraftReducer({}, { type: 'edit', owner, text: 'question', chat: previous })
+    const submitted = drafts[owner]!.message!
+    drafts = chatDraftReducer(drafts, { type: 'submit', owner, submitted, startId: started.startId })
+    const finish = { type: 'settle', owner, submitted, success: true } as const
+    const broadcast = { type: 'sync', owner, live, chat: started } as const
+    assert.equal(draftForChat(drafts[owner], { id: 'Q003', startId: 'unrelated' }), undefined)
+    const failed = chatDraftReducer(drafts, { ...finish, success: false })
+    assert.equal(failed[owner]?.message, submitted)
+    assert.equal(draftForChat(failed[owner], started), undefined)
+    for (const first of [finish, broadcast]) {
+      let current = chatDraftReducer(drafts, first)
+      const second = first === finish ? broadcast : finish
+      assert.deepEqual(chatDraftReducer(current, second), {}, 'no resurrection of sent text')
+      current = chatDraftReducer(current, { type: 'edit', owner, chat: first === finish ? previous : started, text: 'next' })
+      current = chatDraftReducer(current, second)
+      assert.equal(draftForChat(current[owner], started)?.message?.text, 'next')
+      assert.equal(current[owner]?.pending, null)
+      assert.equal(current[owner]?.startId, null)
+      assert.equal(draftForChat(current[owner], { id: 'Q003' }), undefined)
+      assert.equal(draftForChat(current[owner], { ...started, startId: 'another-start' }), undefined)
+    }
+    drafts = chatDraftReducer(drafts, { type: 'edit', owner, text: 'typed before both', chat: previous })
+    assert.equal(chatDraftReducer(chatDraftReducer(drafts, broadcast), finish)[owner]?.message?.text, 'typed before both')
+  }
 })
