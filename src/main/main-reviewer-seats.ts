@@ -57,6 +57,7 @@ import {
   claudeBypassesPermissions,
   claudeTrustFolderForCheckout,
   cleanupReviewerSeatCredentials,
+  codexReviewerUsesExec,
   otherCliReviewerOneShot,
   resolveCopilotReviewerPreset,
   resolveOtherCliReviewerArgs,
@@ -427,7 +428,8 @@ export async function launchTempReviewerSeatNow(
     if (resolution.version === null) throw new Error(resolution.error ?? `${sessionCliLabel(cli)} is not installed`)
     const help = await otherCliHelp(resolution)
     const { configForLaunch, allowAllArgs } = resolveOtherCliReviewerArgs(cli, savedConfig, allowAll, help, profile.name)
-    const configArgs = [...await otherCliLaunchArgs(cli, resolution, configForLaunch), ...allowAllArgs]
+    const codexExec = cli === 'codex' && codexReviewerUsesExec(allowAll, help)
+    const configArgs = [...await otherCliLaunchArgs(cli, resolution, configForLaunch, codexExec), ...allowAllArgs]
     const claudeSettingsPath = join(area.helper, CLAUDE_REVIEWER_SETTINGS_FILE)
     // Claude Code runs interactively (its work shows in the tab) only where it will not stop at its workspace trust
     // question: the reviewer checkout is a worktree, which takes its trust from the project's main repository folder,
@@ -639,7 +641,8 @@ export async function launchMeetingReviewerSeatNow(
     const { configForLaunch, allowAllArgs } = resolveOtherCliReviewerArgs(cli, seat.config, allowAll, help, profile.name, false)
     // Its own address for the meeting tools, as a tab that runs this CLI gets. Antigravity reads the one shared file.
     const meetingArgs = await otherCliMeetingArgs(cli, newMeetingTabTag(), resolution, area.checkout)
-    const configArgs = [...await otherCliLaunchArgs(cli, resolution, configForLaunch), ...allowAllArgs, ...meetingArgs]
+    const codexExec = cli === 'codex' && codexReviewerUsesExec(allowAll, help)
+    const configArgs = [...await otherCliLaunchArgs(cli, resolution, configForLaunch, codexExec), ...allowAllArgs, ...meetingArgs]
     const claudeSettingsPath = join(area.helper, CLAUDE_REVIEWER_SETTINGS_FILE)
     const claudeTrustsProject = cli === 'claude' && allowAll && await claudeProjectTrusted([claudeTrustFolderForCheckout(area.commonDir)])
     const chatFolder = group.chat && meetingHub.folderOf(group.meetingId)

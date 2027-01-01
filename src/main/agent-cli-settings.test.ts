@@ -32,6 +32,10 @@ test('model effort survives settings validation and restore and uses the install
     ['--permission-mode', 'plan', '--model', 'sonnet', '--effort', 'max'])
   assert.deepEqual(buildOtherCliLaunchArgs('codex', saved.codex),
     ['--model', 'gpt-6.2-sol', '--config', 'model_reasoning_effort="high"'])
+  const execHelp = '--model <model>\n--effort <LEVEL>'
+  assert.deepEqual(buildOtherCliLaunchArgs('codex', saved.codex, execHelp),
+    ['--model', 'gpt-6.2-sol', '--effort', 'high'])
+  assert.deepEqual(incompatibleOtherCliFields('codex', saved.codex, execHelp, true), [])
   assert.deepEqual(incompatibleOtherCliFields('codex', saved.codex, '--model <model>\n--config <key=value>'), [])
   assert.deepEqual(incompatibleOtherCliFields('codex', saved.codex, '--model <model>').map((field) => field.key), ['reasoningEffort'])
   assert.throws(() => validateOtherCliConfig({ codex: { reasoningEffort: 'wrong' } }, undefined), /does not support reasoning effort/)

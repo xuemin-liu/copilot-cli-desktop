@@ -240,18 +240,22 @@ export class OtherCliSettingsError extends Error {
  * The permission/model flags for a launch, checked against the resolved binary first: every configured field must be a
  * level this build knows whose flags the installed CLI's help lists. Nothing configured means no flags and no check.
  */
-export async function otherCliLaunchArgs(cli: OtherCli, resolution: AgentCliResolution, config: PerCliConfig | undefined): Promise<string[]> {
+export async function otherCliLaunchArgs(cli: OtherCli, resolution: AgentCliResolution, config: PerCliConfig | undefined, codexExec = false): Promise<string[]> {
   if (!config || Object.keys(config).length === 0) return []
-  return checkedOtherCliArgs(cli, config, await otherCliHelp(resolution))
+  // Interactive Codex and exec expose different flags. Cache each help page separately.
+  const execHelp = cli === 'codex' && codexExec && config.reasoningEffort
+    ? await otherCliHelp({ ...resolution, prefixArgs: [...resolution.prefixArgs, 'exec'] })
+    : null
+  return checkedOtherCliArgs(cli, config, execHelp ?? await otherCliHelp(resolution), !!execHelp)
 }
 
 /** The same for help text already read, so a restart that has stopped its process starts nothing more to build them. */
-export function checkedOtherCliArgs(cli: OtherCli, config: PerCliConfig | undefined, help: string | null): string[] {
-  const fields = incompatibleOtherCliFields(cli, config, help)
+export function checkedOtherCliArgs(cli: OtherCli, config: PerCliConfig | undefined, help: string | null, codexExec = false): string[] {
+  const fields = incompatibleOtherCliFields(cli, config, help, codexExec)
   if (fields.length > 0) {
     throw new OtherCliSettingsError(`${sessionCliLabel(cli)} cannot use ${fields.map((field) => `${field.label} "${field.value}" (${field.reason})`).join('; ')}.`, fields)
   }
-  return buildOtherCliLaunchArgs(cli, config)
+  return buildOtherCliLaunchArgs(cli, config, codexExec && help ? help : '')
 }
 
 /** A saved session was not started because the folder it would start in is missing: it is never started elsewhere. */

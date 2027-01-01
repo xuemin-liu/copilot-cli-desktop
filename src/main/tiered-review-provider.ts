@@ -1,3 +1,5 @@
+import { buildOtherCliLaunchArgs, helpListsFlag } from './agent-cli-settings.js'
+import { codexReadOnlyReviewArgs } from './codex-review-args.js'
 import { spawn } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -5,7 +7,6 @@ import type { CliModelOption } from './cli-model-catalog.js'
 import { detachedGroup, killProcessTree, startProcessWatchdog } from './process-tree.js'
 import { withCopilotPathAdditions } from './resolve-copilot.js'
 import type { ReviewerEntry } from './reviewer-settings.js'
-import { helpListsFlag } from './agent-cli-settings.js'
 import { ANSWER_SCHEMAS, ReviewSeatError, type ProviderUsage } from './tiered-review.js'
 import { TIERED_REVIEW_CLIS, invalidTieredModel } from './tiered-review-settings.js'
 
@@ -105,7 +106,7 @@ const FLAGS: Record<TieredCli, readonly string[]> = {
   codex: ['--sandbox', '--ignore-user-config', '--skip-git-repo-check', '--ephemeral', '--disable', '--json', '--model'],
 }
 
-function launchOptions(cli: TieredCli, entry: ReviewerEntry): string[] {
+function launchOptions(cli: TieredCli, entry: ReviewerEntry, execHelp: string): string[] {
   const model = entry.model!
   const effort = entry.reasoningEffort !== 'default' ? entry.reasoningEffort : undefined
   if (cli === 'claude') {
@@ -113,10 +114,8 @@ function launchOptions(cli: TieredCli, entry: ReviewerEntry): string[] {
       '--no-session-persistence', '--disable-slash-commands', '--output-format', 'json',
       '--model', model, ...(effort ? ['--effort', effort] : [])]
   }
-  return ['exec', '--ignore-user-config', '--sandbox', 'read-only', '-c', 'approval_policy="never"',
-    '-c', 'web_search="disabled"', '-c', 'mcp_servers={}', '--disable', 'shell_tool', '--disable', 'plugins',
-    '--disable', 'multi_agent', '--skip-git-repo-check', '--ephemeral', '--json', '--model', model,
-    ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : []), '-']
+  return ['exec', ...codexReadOnlyReviewArgs(execHelp), '--skip-git-repo-check', '--ephemeral', '--json',
+    ...buildOtherCliLaunchArgs('codex', { model, reasoningEffort: effort ?? '' }, execHelp), '-']
 }
 
 export function tieredProvider(options: {
@@ -146,7 +145,7 @@ export function tieredProvider(options: {
       }
       const input = `${instruction}\n\nMaterial:\n${JSON.stringify(packet)}`
       const schema = cli === 'claude' && helpListsFlag(help.out, '--json-schema') ? ANSWER_SCHEMAS.get(instruction) : undefined
-      const args = [...launchOptions(cli, entry), ...(schema ? ['--json-schema', JSON.stringify(schema)] : [])]
+      const args = [...launchOptions(cli, entry, help.out), ...(schema ? ['--json-schema', JSON.stringify(schema)] : [])]
       const result = await runProviderCli(executable, args, cwd, env, signal, input)
       if (result.code !== 0) {
         const unavailable = /(?:not supported|unknown (?:option|feature|model)|unrecognized (?:argument|option)|not (?:logged|signed) in|model.*(?:not found|unavailable|does not exist))/i.test(result.out + result.err)
