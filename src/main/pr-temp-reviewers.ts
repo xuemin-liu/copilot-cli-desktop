@@ -474,6 +474,10 @@ export function interactiveSeatsToReconcile(
   return found
 }
 
+export function codexReviewerUsesExec(oneShot: boolean, help: string | null): boolean {
+  return oneShot && (!help || /\bexec\b/.test(help))
+}
+
 /**
  * Builds the final CLI arguments for launching a non-Copilot temporary PR reviewer session (`claude`, `codex`, or
  * `antigravity`) with its initial review prompt. When `oneShot` is true (`reviewerAllowAll` enabled), uses each CLI's
@@ -527,7 +531,7 @@ export function buildOtherCliReviewerCliArgs(
     throw new Error('Could not confirm that this Antigravity CLI installation supports --prompt-interactive or --print.')
   }
   // Codex CLI: in one-shot mode use `codex exec` (never `codex exec resume --last` and preserving `--add-dir` for brief access).
-  if (oneShot && (!help || /\bexec\b/.test(help))) {
+  if (codexReviewerUsesExec(oneShot, help)) {
     // The legacy allow-all fallback uses a root option that exec does not accept.
     const approval = configArgs.indexOf('--ask-for-approval')
     if (approval >= 0 && configArgs[approval + 1] === 'never') {

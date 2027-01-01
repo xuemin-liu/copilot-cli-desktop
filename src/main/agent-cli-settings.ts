@@ -224,12 +224,16 @@ export interface IncompatibleField {
   reason: string
 }
 
-function fieldFlags(cli: OtherCli, key: string, value: string): { label: string; flags: string[] } | { label: string; unknown: true } {
+function effortFlag(cli: OtherCli, codexExecHelp: string): string {
+  return cli === 'codex' && !helpListsFlag(codexExecHelp, '--effort') ? '--config' : '--effort'
+}
+
+function fieldFlags(cli: OtherCli, key: string, value: string, codexExecHelp: string): { label: string; flags: string[] } | { label: string; unknown: true } {
   const descriptor = AGENT_CLI_SETTINGS[cli]
   if (key === MODEL_FIELD) return { label: 'Model', flags: ['--model'] }
   if (key === EFFORT_FIELD) {
     const label = 'Reasoning effort'
-    return effortLevels[cli].includes(value) ? { label, flags: [cli === 'codex' ? '--config' : '--effort'] } : { label, unknown: true }
+    return effortLevels[cli].includes(value) ? { label, flags: [effortFlag(cli, codexExecHelp)] } : { label, unknown: true }
   }
   const selector = descriptor.selectors.find((candidate) => candidate.key === key)
   if (!selector) return { label: key, unknown: true }
@@ -257,13 +261,13 @@ export function conversationProcessArgs(cli: OtherCli, help: string | null): str
  * `--help` does not list. `help` is null when it could not be read; then every configured field is unverified and
  * blocked, so an unknown install never gets a desktop override it might reject or ignore. An empty config is always fine.
  */
-export function incompatibleOtherCliFields(cli: OtherCli, config: PerCliConfig | undefined, help: string | null): IncompatibleField[] {
+export function incompatibleOtherCliFields(cli: OtherCli, config: PerCliConfig | undefined, help: string | null, codexExec = false): IncompatibleField[] {
   const fields: IncompatibleField[] = []
   const skipCodexSandbox = cli === 'codex' && config?.approval === 'allow-all'
   for (const [key, value] of Object.entries(config ?? {})) {
     if (!value) continue
     if (skipCodexSandbox && key === 'sandbox') continue
-    const shown = fieldFlags(cli, key, value)
+    const shown = fieldFlags(cli, key, value, codexExec && help ? help : '')
     if ('unknown' in shown) { fields.push({ key, label: shown.label, value, reason: 'not supported by this version of the desktop' }); continue }
     if (help === null) { fields.push({ key, label: shown.label, value, reason: `could not confirm that this ${cli} installation supports it` }); continue }
     const missing = shown.flags.filter((flag) => !helpListsFlag(help, flag))
@@ -278,7 +282,7 @@ export function incompatibleOtherCliFields(cli: OtherCli, config: PerCliConfig |
  * defaults — callers check compatibility BEFORE stopping a running session so an unusable setting cannot cost a live
  * process.
  */
-export function buildOtherCliLaunchArgs(cli: OtherCli, config: PerCliConfig | undefined): string[] {
+export function buildOtherCliLaunchArgs(cli: OtherCli, config: PerCliConfig | undefined, codexExecHelp = ''): string[] {
   if (!config) return []
   const descriptor = AGENT_CLI_SETTINGS[cli]
   const args: string[] = []
@@ -296,7 +300,7 @@ export function buildOtherCliLaunchArgs(cli: OtherCli, config: PerCliConfig | un
   const effort = config[EFFORT_FIELD]
   if (effort) {
     if (!effortLevels[cli].includes(effort)) throw new Error(`${cli} does not support reasoning effort "${effort}"`)
-    if (cli === 'codex') args.push('--config', `model_reasoning_effort="${effort}"`)
+    if (effortFlag(cli, codexExecHelp) === '--config') args.push('--config', `model_reasoning_effort="${effort}"`)
     else args.push('--effort', effort)
   }
   return args
