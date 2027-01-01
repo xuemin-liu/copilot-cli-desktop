@@ -318,6 +318,12 @@ test('provider adapters only accept structured messages from completed turns and
   assert.deepEqual(readTieredProviderResult('claude', JSON.stringify({
     type: 'result', subtype: 'success', is_error: false, result: message, usage: { output_tokens: 12 }, total_cost_usd: 0.02,
   })), { message, usage: { outputTokens: 12, costUsd: 0.02 } })
+  // An answer that the CLI checked against the schema comes beside the text.
+  for (const [structured_output, expected] of [[{ findings: [] }, message], [null, 'Here it is'], [undefined, 'Here it is']] as const) {
+    assert.equal(readTieredProviderResult('claude', JSON.stringify({
+      type: 'result', subtype: 'success', is_error: false, result: 'Here it is', structured_output,
+    })).message, expected)
+  }
   const codexMessage = { type: 'item.completed', item: { type: 'agent_message', text: message } }
   assert.throws(() => readTieredProviderResult('codex', JSON.stringify(codexMessage)), /did not complete/)
   assert.equal(readTieredProviderResult('codex', [codexMessage, { type: 'turn.completed' }].map(row => JSON.stringify(row)).join('\n')).message, message)
