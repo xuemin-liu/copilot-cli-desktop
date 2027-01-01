@@ -1,3 +1,4 @@
+import { codexReadOnlyReviewArgs } from './codex-review-args.js'
 import { spawn } from 'node:child_process'
 import { prVerificationInstructions } from './pr-verification.js'
 import { REPEATED_CLAIMS, REVIEW_DISCOVERY, REVIEW_SEVERITY } from './review-guidance.js'
@@ -94,7 +95,7 @@ async function execute(command: ReviewCommand, cwd: string, input: string, signa
   })
 }
 
-export function reviewArgs(entry: ReviewerEntry, postsOnly = false): string[] {
+export function reviewArgs(entry: ReviewerEntry, postsOnly = false, execHelp = ''): string[] {
   const { cli, model } = entry
   const effort = entry.reasoningEffort === 'default' ? '' : entry.reasoningEffort
   if (model && /^-|[\x00-\x1f]/.test(model)) throw new Error('Invalid Linux reviewer model.')
@@ -105,11 +106,9 @@ export function reviewArgs(entry: ReviewerEntry, postsOnly = false): string[] {
     '--sync-session=off', '--stream=off', '--output-format', 'json',
     ...(model ? ['--model', model] : []), ...(effort ? ['--reasoning-effort', effort] : []),
   ]
-  const selection = buildOtherCliLaunchArgs(cli, { model: model ?? '', reasoningEffort: effort ?? '' })
+  const selection = buildOtherCliLaunchArgs(cli, { model: model ?? '', reasoningEffort: effort ?? '' }, execHelp)
   if (cli === 'codex') return ['exec', ...(postsOnly ? ['--skip-git-repo-check'] : []),
-    '--ignore-user-config', '--sandbox', 'read-only', '-c', 'approval_policy="never"',
-    '-c', 'web_search="disabled"', '-c', 'mcp_servers={}', '--disable', 'shell_tool', '--disable', 'plugins',
-    '--disable', 'multi_agent', '--disable', 'hooks', '--ephemeral', '--json', ...selection, '-']
+    ...codexReadOnlyReviewArgs(execHelp), '--disable', 'hooks', '--ephemeral', '--json', ...selection, '-']
   if (cli === 'claude') return ['--print', '--tools', '', '--restricted', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
     '--settings', '{"disableAllHooks":true}', '--no-session-persistence', '--disable-slash-commands', '--output-format', 'json', ...selection]
   const settings = { toolPermission: 'strict', agentMode: '', permissions: {
@@ -134,7 +133,7 @@ export async function linuxReviewCommand(entry: ReviewerEntry, signal: AbortSign
   const env = withCopilotPathAdditions({ ...reviewerEnvironment(process.env), NO_COLOR: '1' }, resolved.pathAdditions)
   const command = { cli, program: resolved.command, env, args: [...resolved.prefixArgs, ...(cli === 'codex' ? ['exec'] : []), '--help'] }
   const { out, err } = await execute(command, '/', '', AbortSignal.any([signal, AbortSignal.timeout(15_000)]))
-  const args = reviewArgs(entry, postsOnly)
+  const args = reviewArgs(entry, postsOnly, out + '\n' + err)
   for (const arg of args) {
     if (arg.startsWith('--') && !(out + err).includes(arg.split('=')[0]!)) {
       throw new Error('Update Linux ' + cli + ' for read-only review (' + arg + ') and Retry.')

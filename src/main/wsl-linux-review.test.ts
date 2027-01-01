@@ -427,3 +427,18 @@ test('a short read, plausible output without a receipt and cancellation cannot c
   controller.abort()
   await assert.rejects(pending)
 })
+
+test('Codex exec adopts supported flags independently and keeps read-only restrictions', () => {
+  const entry = { cli: 'codex', id: 'a', model: 'example', reasoningEffort: 'high' } as const
+  const modern = reviewArgs(entry, true, '--effort <LEVEL> --web-search <MODE> --no-subagents')
+  assert.deepEqual(modern, [
+    'exec', '--skip-git-repo-check', '--ignore-user-config', '--sandbox', 'read-only', '-c', 'approval_policy="never"',
+    '--web-search', 'disabled', '-c', 'mcp_servers={}', '--disable', 'shell_tool', '--disable', 'plugins',
+    '--no-subagents', '--disable', 'hooks', '--ephemeral', '--json', '--model', 'example', '--effort', 'high', '-',
+  ])
+  const partial = reviewArgs(entry, false, '--web-search --effort-limit --subagents')
+  assert.ok(partial.includes('--web-search') && partial.includes('multi_agent'))
+  assert.ok(partial.includes('model_reasoning_effort="high"'))
+  assert.ok(reviewArgs(entry).includes('web_search="disabled"'))
+  assert.ok(!reviewArgs({ ...entry, reasoningEffort: 'default' }, false, '--effort').includes('--effort'))
+})

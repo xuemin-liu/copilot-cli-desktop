@@ -1,3 +1,5 @@
+import { buildOtherCliLaunchArgs } from './agent-cli-settings.js'
+import { codexReadOnlyReviewArgs } from './codex-review-args.js'
 import { spawn } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -102,7 +104,7 @@ const FLAGS: Record<TieredCli, readonly string[]> = {
   codex: ['--sandbox', '--ignore-user-config', '--skip-git-repo-check', '--ephemeral', '--disable', '--json', '--model'],
 }
 
-function launchOptions(cli: TieredCli, entry: ReviewerEntry): string[] {
+function launchOptions(cli: TieredCli, entry: ReviewerEntry, execHelp: string): string[] {
   const model = entry.model!
   const effort = entry.reasoningEffort !== 'default' ? entry.reasoningEffort : undefined
   if (cli === 'claude') {
@@ -110,10 +112,8 @@ function launchOptions(cli: TieredCli, entry: ReviewerEntry): string[] {
       '--no-session-persistence', '--disable-slash-commands', '--output-format', 'json',
       '--model', model, ...(effort ? ['--effort', effort] : [])]
   }
-  return ['exec', '--ignore-user-config', '--sandbox', 'read-only', '-c', 'approval_policy="never"',
-    '-c', 'web_search="disabled"', '-c', 'mcp_servers={}', '--disable', 'shell_tool', '--disable', 'plugins',
-    '--disable', 'multi_agent', '--skip-git-repo-check', '--ephemeral', '--json', '--model', model,
-    ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : []), '-']
+  return ['exec', ...codexReadOnlyReviewArgs(execHelp), '--skip-git-repo-check', '--ephemeral', '--json',
+    ...buildOtherCliLaunchArgs('codex', { model, reasoningEffort: effort ?? '' }, execHelp), '-']
 }
 
 export function tieredProvider(options: {
@@ -142,7 +142,7 @@ export function tieredProvider(options: {
         throw new ReviewSeatError('unavailable', 'This CLI version does not support the required read-only structured mode')
       }
       const input = `${instruction}\n\nMaterial:\n${JSON.stringify(packet)}`
-      const result = await runProviderCli(executable, launchOptions(cli, entry), cwd, env, signal, input)
+      const result = await runProviderCli(executable, launchOptions(cli, entry, help.out), cwd, env, signal, input)
       if (result.code !== 0) {
         const unavailable = /(?:not supported|unknown (?:option|feature|model)|unrecognized (?:argument|option)|not (?:logged|signed) in|model.*(?:not found|unavailable|does not exist))/i.test(result.out + result.err)
         throw new ReviewSeatError(unavailable ? 'unavailable' : 'failed',
