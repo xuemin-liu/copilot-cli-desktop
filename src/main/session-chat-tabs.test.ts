@@ -6,6 +6,34 @@ import {
 } from '../renderer/session-chat-tabs.js'
 import { swapSelectionRevision } from './tool-tabs.js'
 
+test('reviewer choices stay with the draft across switches and failed starts, then reset after an answer', () => {
+  const live = new Set(['A', 'B'])
+  let drafts = chatDraftReducer({}, { type: 'reviewer', owner: 'A', chat: undefined, key: 'one' })
+  assert.equal(drafts.B, undefined)
+  assert.deepEqual(chatDraftReducer(drafts, { type: 'close', owner: 'A' }), {}, 'empty tab resets its pick')
+  drafts = chatDraftReducer(drafts, { type: 'edit', owner: 'A', chat: undefined, text: 'question' })
+  drafts = chatDraftReducer(drafts, { type: 'reviewer', owner: 'B', chat: undefined, key: 'two' })
+  drafts = chatDraftReducer(drafts, { type: 'sync', live, owner: 'B', chat: undefined })
+  drafts = chatDraftReducer(drafts, { type: 'close', owner: 'A' })
+  assert.equal(drafts.A?.reviewer?.key, 'one')
+  const first = drafts.A!.message!
+  drafts = chatDraftReducer(drafts, { type: 'submit', owner: 'A', submitted: first, startId: 'attempt' })
+  const failed = { id: 'FAIL', startId: 'attempt', messages: [] }
+  drafts = chatDraftReducer(drafts, { type: 'sync', live, owner: 'A', chat: failed })
+  drafts = chatDraftReducer(drafts, { type: 'settle', owner: 'A', submitted: first, success: true })
+  assert.equal(drafts.A?.reviewer?.key, 'one', 'launch failed after IPC accepted the start')
+  drafts = chatDraftReducer(drafts, { type: 'edit', owner: 'A', chat: failed, text: 'retry' })
+  const submitted = drafts.A!.message!
+  drafts = chatDraftReducer(drafts, { type: 'submit', owner: 'A', submitted, startId: 'retry' })
+  const answered = { id: 'DONE', startId: 'retry', messages: [{ id: 2, kind: 'answer' as const, author: 'One', text: 'Hello' }] }
+  drafts = chatDraftReducer(drafts, { type: 'sync', live, owner: 'A', chat: answered })
+  drafts = chatDraftReducer(drafts, { type: 'settle', owner: 'A', submitted, success: true })
+  assert.equal(drafts.A, undefined)
+  assert.equal(drafts.B?.reviewer?.key, 'two')
+  drafts = chatDraftReducer(drafts, { type: 'reviewer', owner: 'A', chat: answered, key: 'new' })
+  assert.equal(chatDraftReducer(drafts, { type: 'sync', live, owner: 'A', chat: answered }), drafts, 'earlier answers do not reset a new pick')
+})
+
 test('an image stays in its own draft through edits and cannot be cleared by a stale send', () => {
   const file = new File(['fixture'], 'image.png', { type: 'image/png' })
   const chat = { id: 'Q001' }

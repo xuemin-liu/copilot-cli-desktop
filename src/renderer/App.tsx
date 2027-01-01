@@ -224,8 +224,9 @@ export function App(): JSX.Element {
   const finishChatClose = useCallback((ownerId: string): void => {
     setChatClose(null)
     focusAfterChatClose.current = true
+    if (draftOwner) updateDraft({ type: 'close', owner: draftOwner })
     setChatTabs(current => closeChatTab(current, ownerId))
-  }, [])
+  }, [draftOwner])
   useLayoutEffect(() => {
     if (currentChatTab || !focusAfterChatClose.current) return
     focusAfterChatClose.current = false
@@ -243,7 +244,7 @@ export function App(): JSX.Element {
     const action = chat && chat.stage !== 'closed'
       ? { type: 'send' as const, chatId: chat.id, round: chat.round, text }
       : { type: 'start' as const, startId: crypto.randomUUID(), ownerGeneration: chatOwner.chatOwnerGeneration,
-        text, ...(wslTarget ? { wslTarget } : {}) }
+        text, ...(draft.reviewer ? { reviewerKey: draft.reviewer.key } : {}), ...(wslTarget ? { wslTarget } : {}) }
     updateDraft({ type: 'submit', owner: draftOwner, submitted, startId: action.type === 'start' ? action.startId : null })
     let success = false
     try {
@@ -265,6 +266,8 @@ export function App(): JSX.Element {
   ) : null
   const chatPanel = currentChatTab && chatOwner ? (
     <SessionChatPanel draft={draft?.message?.text ?? ''} busy={Boolean(draft?.pending)} canEdit={draftOwner !== null}
+      reviewers={state.sessionChatReviewers ?? []} reviewerKey={draft?.reviewer?.key ?? ''}
+      selectReviewer={key => { if (draftOwner) updateDraft({ type: 'reviewer', owner: draftOwner, chat, key }) }}
       image={draft?.message?.image} wsl={!!chatOwner.wslDistro}
       setImage={image => { if (draftOwner) updateDraft({ type: 'image', owner: draftOwner, chat, image }) }}
       setDraft={text => { if (draftOwner) updateDraft({ type: 'edit', owner: draftOwner, chat, text }) }}

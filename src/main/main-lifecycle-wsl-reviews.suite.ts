@@ -96,9 +96,46 @@ for (const cli of ['copilot', 'codex', 'claude', 'antigravity'] as const) test('
   await assert.rejects(start(availability.target, current.chatOwnerGeneration), /helper/)
 }))
 
-test('WSL reviewer Chat can be stopped while Linux is verifying HEAD', async () => fixture(async h => {
+test('WSL reviewer Chat starts just the picked workspace reviewer and keeps it for follow-ups', async () => fixture(async h => {
+  const profile = meetingProject()
+  profile.reviewerOverride = true
+  profile.reviewerEntries = [{ id: 'one', cli: 'claude' }, { id: 'two', cli: 'codex', model: 'picked' }]
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const tab = await h.createWslCopilot(profile.id)
+  h.connectWslMeeting(tab)
+  h.stubWsl(() => ({ head: 'a'.repeat(40), identity: 'f'.repeat(64) }), path => path)
+  const calls = h.mockChatReviewers()
+  const state = () => h.request('desktop:get-state')
+  const initial = await state()
+  const availability = initial.tabs.find(t => t.id === tab)!.wslChat!
+  assert.ok('target' in availability)
+  const reviewerKey = initial.sessionChatReviewers![1]!.key
+  const start = (key: string) => h.request('desktop:session-chat-action', tab, { type: 'start', text: 'Hello', wslTarget: availability.target, reviewerKey: key })
+  await assert.rejects(start('unknown'), /no longer available/)
+  await h.requestSettings('desktop-settings:update-preferences', { disabledClis: ['claude'] })
+  await assert.rejects(start(reviewerKey), /disabled/)
+  assert.deepEqual((await state()).sessionChats, [])
+  await h.requestSettings('desktop-settings:update-preferences', { disabledClis: [] })
+  await start(reviewerKey)
+  const chat = async () => (await state()).sessionChats?.[0]
+  const first = await waitFor(chat, view => view?.stage === 'ready', 'solo answer')
+  assert.ok(first)
+  const seats = (await state()).tempReviewerGroups?.find(group => group.meetingId === first.id)?.seats
+  assert.equal(seats?.length, 1)
+  assert.match(seats![0]!.label, /picked/)
+  const send = { type: 'send', text: 'Again', chatId: first.id, round: 1 }
+  await assert.rejects(h.request('desktop:session-chat-action', tab, { ...send, reviewerKey }), /Invalid chat reviewer/)
+  await h.request('desktop:session-chat-action', tab, send)
+  await waitFor(chat, view => view?.stage === 'ready' && view.round === 2, 'solo follow-up')
+  assert.equal(calls.filter(c => c.op === 'reviewer-open').length, 1)
+  assert.equal(calls.filter(c => c.op === 'reviewer-turn').length, 2)
+  await h.request('desktop:session-chat-action', tab, { type: 'stop', chatId: first.id })
+}))
+
+for (const change of ['stop', 'edit']) test('WSL reviewer Chat cancels a single pick during HEAD verification on ' + change, async () => fixture(async h => {
   const project = meetingProject()
-  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id,
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [project], activeProfileId: project.id,
     reviewerEntries: [{ id: 'one', cli: 'codex' }] }, EMPTY_COPILOT_CAPABILITIES)
   h.createTestWindow()
   const tab = await h.createWslCopilot(project.id)
@@ -109,13 +146,16 @@ test('WSL reviewer Chat can be stopped while Linux is verifying HEAD', async () 
   const state = () => h.request('desktop:get-state')
   const availability = (await state()).tabs.find(t => t.id === tab)!.wslChat
   assert.ok(availability && 'target' in availability)
-  await h.request('desktop:session-chat-action', tab, { type: 'start', text: 'Hi', wslTarget: availability.target })
+  const reviewerKey = (await state()).sessionChatReviewers![0]!.key
+  await h.request('desktop:session-chat-action', tab, { type: 'start', text: 'Hi', wslTarget: availability.target, reviewerKey })
   await waitFor(() => release, Boolean, 'pin requested')
   const chat = (await state()).sessionChats![0]!
-  await h.request('desktop:session-chat-action', tab, { type: 'stop', chatId: chat.id })
+  if (change === 'stop') await h.request('desktop:session-chat-action', tab, { type: 'stop', chatId: chat.id })
+  else await h.requestSettings('desktop-settings:update-preferences', { reviewerEntries: [{ id: 'one', cli: 'claude' }] })
   release!()
-  await pause(50)
-  assert.equal((await state()).sessionChats![0]?.stage, 'closed')
+  const closed = await waitFor(async () => (await state()).sessionChats![0], view => view?.stage === 'closed', 'cancelled start')
+  if (change === 'edit') assert.match(closed!.closeReason!, /settings changed/)
+  else await pause(50)
   assert.equal(calls.length, 0)
 }))
 

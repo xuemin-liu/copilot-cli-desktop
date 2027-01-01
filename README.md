@@ -569,9 +569,11 @@ A live session can use its own browser pages and shells in the background. The f
 
 Run `pnpm project-tools:check` for the native lifecycle and real-app layout checks.
 
-**Session Chat.** Use the speech bubble in the session header to open Chat. Click **Send** or press Enter or Ctrl+Enter (Cmd+Enter on macOS) to send. Use Shift+Enter or Alt+Enter for a new line.
+**Session Chat.** Use the speech bubble in the session header to open Chat. Before your first message, use **Chat with** to choose one configured reviewer or leave **All reviewers** selected. Follow-ups go to the same participants. To change reviewers, stop the chat and start a new one. Your choice leaves workspace and Desktop reviewer settings unchanged.
 
-Closing the Chat tab keeps your unsent draft, including any pasted image, even before your first message. Reopen it in the same session to keep editing without sending anything. Use **Clear draft** to discard it.
+Click **Send** or press Enter or Ctrl+Enter (Cmd+Enter on macOS) to send. Use Shift+Enter or Alt+Enter for a new line.
+
+Closing the Chat tab keeps your unsent draft, including any pasted image and reviewer choice, even before your first message. Reopen it in the same session to keep editing without sending anything. If your chosen reviewer is no longer available, choose again before sending. **Clear draft** removes the text and image.
 
 When a chat is running, **Keep running** closes the tab and keeps the conversation and draft. **Cancel** leaves the tab open. **Stop chat and close** discards the draft once the background sessions stop successfully. **Stop chat** within the panel keeps the draft and leaves the tab open.
 

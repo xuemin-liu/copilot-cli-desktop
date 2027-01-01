@@ -45,13 +45,15 @@ interface DraftMessage { text: string; image?: File }
 interface ChatDraft {
   chatKey: string | null
   message: DraftMessage | null
+  /** A choice made while an earlier transcript is visible belongs to the next chat. */
+  reviewer: { key: string; previousChatKey: string | null } | null
   /** Identity, not text equality, protects edits during a send, including retyping the same text. */
   pending: DraftMessage | null
   /** Only our own start may carry an intervening edit into a new chat. */
   startId: string | null
 }
 export type ChatDrafts = Readonly<Record<string, ChatDraft>>
-type ChatIdentity = Pick<SessionChatView, 'id' | 'startId'> | undefined
+type ChatIdentity = (Pick<SessionChatView, 'id' | 'startId'> & Partial<Pick<SessionChatView, 'messages'>>) | undefined
 
 // A short meeting ID can be reused. Match its original start as well when available.
 function chatKey(chat: ChatIdentity): string | null {
@@ -69,6 +71,8 @@ export function draftForChat(entry: ChatDraft | undefined, chat: ChatIdentity): 
 type DraftAction =
   | { type: 'edit'; owner: string; chat: ChatIdentity; text: string }
   | { type: 'image'; owner: string; chat: ChatIdentity; image: File | null }
+  | { type: 'reviewer'; owner: string; chat: ChatIdentity; key: string }
+  | { type: 'close'; owner: string }
   | { type: 'submit'; owner: string; submitted: DraftMessage; startId: string | null }
   | { type: 'settle'; owner: string; submitted: DraftMessage; success: boolean }
   | { type: 'clear'; owner: string }
@@ -76,7 +80,7 @@ type DraftAction =
   | { type: 'sync'; live: ReadonlySet<string>; owner: string | null; chat: ChatIdentity }
 
 function storeDraft(drafts: ChatDrafts, owner: string, entry: ChatDraft | undefined): ChatDrafts {
-  if (entry && (entry.message || entry.pending || entry.startId)) {
+  if (entry && (entry.message || entry.reviewer || entry.pending || entry.startId)) {
     return drafts[owner] === entry ? drafts : { ...drafts, [owner]: entry }
   }
   if (!drafts[owner]) return drafts
@@ -92,19 +96,36 @@ export function chatDraftReducer(drafts: ChatDrafts, action: DraftAction): ChatD
     for (const key of Object.keys(drafts)) {
       if (!action.live.has(key)) drafts = storeDraft(drafts, key, undefined)
     }
-    return owner ? storeDraft(drafts, owner, draftForChat(drafts[owner], action.chat)) : drafts
+    if (!owner) return drafts
+    const current = draftForChat(drafts[owner], action.chat)
+    // A launch may fail after IPC succeeds. Keep the choice for retries until an answer arrives.
+    if (current?.reviewer && current.reviewer.previousChatKey !== current.chatKey &&
+        action.chat?.messages?.some(message => message.kind === 'answer')) {
+      return storeDraft(drafts, owner, { ...current, reviewer: null })
+    }
+    return storeDraft(drafts, owner, current)
   }
   const { owner } = action
   const entry = drafts[owner]
   switch (action.type) {
     case 'edit':
-    case 'image': {
-      const current = draftForChat(entry, action.chat) ?? { chatKey: chatKey(action.chat), message: null, pending: null, startId: null }
+    case 'image':
+    case 'reviewer': {
+      const current = draftForChat(entry, action.chat) ?? {
+        chatKey: chatKey(action.chat), message: null, reviewer: null, pending: null, startId: null,
+      }
+      if (action.type === 'reviewer') {
+        const reviewer = action.key ? { key: action.key, previousChatKey: current.chatKey } : null
+        return storeDraft(drafts, owner, { ...current, reviewer })
+      }
       const text = action.type === 'edit' ? action.text : current.message?.text ?? ''
       const image = action.type === 'image' ? action.image : current.message?.image
       const message = image ? { text, image } : text ? { text } : null
       return storeDraft(drafts, owner, { ...current, message })
     }
+    case 'close':
+      // Closing an empty composer still resets the picker. A draft must keep its intended recipient.
+      return entry?.reviewer && !entry.message && !entry.pending ? storeDraft(drafts, owner, { ...entry, reviewer: null }) : drafts
     case 'submit':
       if (entry?.message !== action.submitted || entry.pending) return drafts
       return storeDraft(drafts, owner, { ...entry, pending: action.submitted, startId: action.startId })

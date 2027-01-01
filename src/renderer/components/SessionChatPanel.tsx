@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState, type FormEvent, type JSX, type ReactNode } from 'react'
-import { CHAT_IMAGE_LIMIT, MAX_CHAT_IMAGE_BYTES, MAX_SESSION_CHAT_POST_CHARS, SESSION_CHAT_IDLE_MINUTES, WSL_CHAT_IMAGE_ERROR, type SessionChatAction, type SessionChatView } from '../../main/session-chat-types.js'
+import { CHAT_IMAGE_LIMIT, MAX_CHAT_IMAGE_BYTES, MAX_SESSION_CHAT_POST_CHARS, SESSION_CHAT_IDLE_MINUTES, WSL_CHAT_IMAGE_ERROR, type SessionChatAction, type SessionChatReviewer, type SessionChatView } from '../../main/session-chat-types.js'
 import type { TempReviewerGroupView } from '../../main/types.js'
 import { confirmKey, handleComposerKeyDown } from '../composer-shortcuts.js'
 import { errorMessage } from '../errors.js'
@@ -84,7 +84,11 @@ const STAGE_LABEL: Record<SessionChatView['stage'], string> = {
   closed: 'Chat closed.',
 }
 
-export function SessionChatPanel({ draft, setDraft, image, setImage, wsl, onClear, onSend, busy, canEdit, tabId, title, chat, group, canStart, active, focusRequest }: {
+export function SessionChatPanel({ draft, setDraft, image, setImage, wsl, onClear, onSend, busy, canEdit, tabId, title, chat, group, canStart, active, focusRequest,
+  reviewers, reviewerKey, selectReviewer }: {
+  reviewers: SessionChatReviewer[]
+  reviewerKey: string
+  selectReviewer(key: string): void
   image: File | undefined
   setImage: (image: File | null) => void
   wsl: boolean
@@ -112,7 +116,9 @@ export function SessionChatPanel({ draft, setDraft, image, setImage, wsl, onClea
   const [seatBusy, setSeatBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const open = chat !== undefined && chat.stage !== 'closed'
-  const canSend = open ? chat.stage === 'ready' : canStart
+  const selected = reviewers.find(reviewer => reviewer.key === reviewerKey)
+  const stale = reviewerKey !== '' && !selected
+  const canSend = open ? chat.stage === 'ready' : canStart && !stale && reviewers.length > 0
   const sendDisabled = !canEdit || !canSend || (!draft.trim() && !image) || busy || stopping
   const lastMessageId = chat?.messages.at(-1)?.id
 
@@ -211,6 +217,19 @@ export function SessionChatPanel({ draft, setDraft, image, setImage, wsl, onClea
       </p>}
       {error && <p className="input-dialog-error" role="alert">{error}</p>}
       <form className="session-chat-composer" onSubmit={event => { void submit(event) }}>
+        {!open && (reviewers.length ? (
+          <label className="session-chat-reviewer">
+            Chat with
+            <select value={reviewerKey} title={selected?.label} disabled={!canEdit || busy} onChange={event => {
+              selectReviewer(event.target.value)
+              setError(null)
+            }}>
+              {stale && <option value={reviewerKey} disabled>Reviewer unavailable. Choose again.</option>}
+              <option value="">All reviewers</option>
+              {reviewers.map(({ key, label }) => <option key={key} value={key}>{label}</option>)}
+            </select>
+          </label>
+        ) : <p className="session-chat-status">Add a reviewer in Settings to start a chat.</p>)}
         <div className="session-chat-draft">
           <label htmlFor="session-chat-message">Message</label>
           {(draft || image) && <button type="button" disabled={busy || stopping} onClick={() => {
