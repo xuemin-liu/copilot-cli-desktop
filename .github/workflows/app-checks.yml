@@ -4,7 +4,7 @@ name: Daily checks
 
 on:
   schedule:
-    # About six hours before the daily release in ci.yml. GitHub can start a scheduled run late.
+    # About three hours before the daily release in ci.yml. GitHub can start a scheduled run late.
     - cron: '23 9 * * *'
   workflow_dispatch:
   push:

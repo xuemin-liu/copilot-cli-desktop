@@ -126,7 +126,7 @@
   width: 100%;
   min-height: 58px;
   /* Reserve space for the conversation and composer controls at short dock heights. */
-  max-height: max(58px, min(40cqh, 100cqh - 190px));
+  max-height: max(58px, min(40cqh, 100cqh - 214px));
   resize: vertical;
   padding: 8px 10px;
   border: 1px solid #414957;
@@ -134,6 +134,14 @@
   background: #0d1118;
   color: inherit;
   font: inherit;
+}
+
+#session-chat-shortcuts {
+  display: block;
+  margin-top: 4px;
+  color: #a9b5c9;
+  font-size: 11px;
+  line-height: 1.45;
 }
 
 .session-chat-composer .input-dialog-actions {

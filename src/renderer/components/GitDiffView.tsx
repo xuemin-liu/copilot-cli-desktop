@@ -4,7 +4,7 @@ import type { DiffNoteSide, GitDiffNote, GitLineAnchor } from '../../main/git-di
 import { regenerationBlocker } from '../../main/git-note-refresh.js'
 import { coverChanges, type GitNotesRange } from '../../main/git-notes-review.js'
 import type { GitDiffView as GitDiff } from '../../main/git-types.js'
-import { isMac } from '../platform.js'
+import { confirmKey, handleComposerKeyDown } from '../composer-shortcuts.js'
 import { diffChangeSignature, diffLineKind, MAX_RENDERED_LINES, numberDiffLines } from '../../main/git-diff-lines.js'
 import type { DiffLineKind, NumberedDiffLine } from '../../main/git-diff-lines.js'
 import { DiffViewport, type ChangeNavigation } from './GitDiffNavigation.js'
@@ -180,7 +180,6 @@ const NOTICE: Record<string, string> = {
 }
 
 const MAX_COMMENT_INPUT = 2_000
-const confirmKey = isMac ? 'Cmd+Enter' : 'Ctrl+Enter'
 
 function DiffEditorInput({ label, placeholder, text, hint, pending, onEdit, onEnter, onConfirm, onCancel }: {
   label: string; placeholder: string; text: string; hint: string; pending: DiffCommentDraft['pending']
@@ -194,31 +193,7 @@ function DiffEditorInput({ label, placeholder, text, hint, pending, onEdit, onEn
       <textarea className="git-diff-comment-input" value={text} maxLength={MAX_COMMENT_INPUT} rows={2} autoFocus
         aria-label={label} aria-describedby={id} title={shortcuts} placeholder={placeholder} readOnly={!!pending}
         onChange={event => onEdit(event.target.value)}
-        onKeyDown={event => {
-          if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return
-          if (event.key !== 'Enter' && event.key !== 'Escape') return
-          event.stopPropagation()
-          const confirm = event.ctrlKey || event.metaKey
-          // Native Shift+Enter preserves Chromium's selection, length limit and undo history.
-          if (event.key === 'Enter' && event.shiftKey && !event.altKey && !confirm && !event.repeat && !pending) return
-          event.preventDefault()
-          if (pending || event.repeat) return
-          if (event.key === 'Escape') { onCancel(); return }
-          if (event.altKey || event.shiftKey) {
-            if (confirm) return
-            const input = event.currentTarget
-            if (input.value.length - (input.selectionEnd - input.selectionStart) >= MAX_COMMENT_INPUT) return
-            // Chromium's editing command preserves undo and fires the same input event as typing.
-            if (!document.execCommand('insertText', false, '\n')) {
-              input.setRangeText('\n', input.selectionStart, input.selectionEnd, 'end')
-              onEdit(input.value)
-            }
-            return
-          }
-          if (!text.trim()) return
-          if (confirm) onConfirm()
-          else onEnter()
-        }} />
+        onKeyDown={event => handleComposerKeyDown(event, { onEdit, onEnter, onConfirm, onCancel })} />
       <span className="git-diff-shortcuts" id={id}>{shortcuts}</span>
     </>
   )

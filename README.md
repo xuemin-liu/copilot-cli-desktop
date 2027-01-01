@@ -569,7 +569,9 @@ A live session can use its own browser pages and shells in the background. The f
 
 Run `pnpm project-tools:check` for the native lifecycle and real-app layout checks.
 
-**Session Chat.** Use the speech bubble in the session header to open Chat. Closing the Chat tab keeps your unsent draft, even before your first message. Reopen it in the same session to keep editing. Only **Send** submits the message. Use **Clear draft** to discard it.
+**Session Chat.** Use the speech bubble in the session header to open Chat. Click **Send** or press Enter or Ctrl+Enter (Cmd+Enter on macOS) to send. Use Shift+Enter or Alt+Enter for a new line.
+
+Closing the Chat tab keeps your unsent draft, even before your first message. Reopen it in the same session to keep editing without sending anything. Use **Clear draft** to discard it.
 
 When a chat is running, **Keep running** closes the tab and keeps the conversation and draft. **Cancel** leaves the tab open. **Stop chat and close** discards the draft once the background sessions stop successfully. **Stop chat** within the panel keeps the draft and leaves the tab open.
 
@@ -1965,7 +1967,7 @@ If a change needs a manual check before publication, follow the
 [release hold and recovery procedure](docs/release-recovery.md) **before merging**.
 
 For automatic daily releases, set both GitHub Actions repository variables
-`RELEASE_ON_MAIN=true` and `RELEASE_AUTO_PUBLISH=true`. Every day at 15:17 UTC, CI tests the newest `main` commit
+`RELEASE_ON_MAIN=true` and `RELEASE_AUTO_PUBLISH=true`. Every day at 12:17 UTC, CI tests the newest `main` commit
 on all three platforms. The `release-main` job then cuts the next patch tag from that tested commit and starts the
 Windows release workflow on the tag. Commits merged during the tests wait for the next release. Nothing is tagged
 when `main` has not changed since the last tag, or when a newer tag already contains the tested commit.
