@@ -63,6 +63,7 @@ export interface SettingsGeneralBridge {
   onUpdateStateChanged(listener: (state: DesktopSettingsSnapshot['update']) => void): () => void
   onPreferencesChanged(listener: (preferences: DesktopPreferences & { settingsRevision?: number }) => void): () => void
   onSnapshotChanged(listener: (state: SettingsSnapshotChange) => void): () => void
+  onOpenSearch(listener: (query: string) => void): () => void
   onCopilotStateChanged(
     listener: (state: Pick<DesktopSettingsSnapshot, 'cliVersion' | 'cliCapabilities' | 'cliMaintenance' | 'copilotModelCatalogRevision'>) => void,
   ): () => void
@@ -102,6 +103,11 @@ export const settingsGeneralBridge = ({ ipcRenderer }: SettingsBridgeParts): Set
     const handler: IpcListener = (_event, state) => listener(state)
     ipcRenderer.on('desktop-settings:snapshot-changed', handler)
     return () => ipcRenderer.removeListener('desktop-settings:snapshot-changed', handler)
+  },
+  onOpenSearch: (listener) => {
+    const handler: IpcListener = (_event, query) => listener(query)
+    ipcRenderer.on('desktop-settings:open-search', handler)
+    return () => ipcRenderer.removeListener('desktop-settings:open-search', handler)
   },
   onCopilotStateChanged: (listener) => {
     const handler: IpcListener = (_event, state) => listener(state)

@@ -1039,6 +1039,44 @@ test('issue delivery requires an enabled Codex meeting endpoint and host tools i
     { ...config, enabled_tools: ['meeting_start'] }, null]) assert.equal(await probe(incompatible), false)
 })
 
+test('settings HTTP MCP probe validates streamable_http url, bearer_token_env_var, and settings tools', async () => {
+  const launch = { command: 'codex', prefixArgs: [], pathAdditions: [] }
+  const name = 'desktop-settings-1234567890abcdef1234'
+  const url = 'http://127.0.0.1:4242/settings/mcp'
+  const bearerTokenEnvVar = 'COPILOT_DESKTOP_SETTINGS_TOKEN'
+  const tools = ['settings_get', 'settings_search', 'settings_open']
+  const overrides = [
+    '-c', `mcp_servers.${name}.url=${JSON.stringify(url)}`,
+    '-c', `mcp_servers.${name}.bearer_token_env_var=${JSON.stringify(bearerTokenEnvVar)}`,
+  ]
+  const valid = {
+    name,
+    enabled: true,
+    transport: { type: 'streamable_http', url, bearer_token_env_var: bearerTokenEnvVar },
+  }
+  const probe = (output: unknown) => codexAcceptsMcpOverride(launch, overrides, name, 'D:/repo', {
+    env: {},
+    requiredSettingsServer: { url, bearerTokenEnvVar, tools },
+    execFile: async (_, args, options) => {
+      assert.deepEqual(args, [...overrides, 'mcp', 'get', name, '--json'])
+      assert.equal(options.cwd, 'D:/repo')
+      if (output instanceof Error) throw output
+      return { stdout: JSON.stringify(output), stderr: '' }
+    },
+  })
+  assert.equal(await probe(valid), true)
+  for (const bad of [
+    { ...valid, enabled: false },
+    { ...valid, transport: { ...valid.transport, type: 'stdio' } },
+    { ...valid, transport: { ...valid.transport, url: url + '?x=1' } },
+    { ...valid, transport: { ...valid.transport, bearer_token_env_var: 'WRONG_ENV' } },
+    { ...valid, disabled_tools: ['settings_open'] },
+    { ...valid, enabled_tools: ['settings_get', 'settings_search'] },
+    new Error('config error'),
+    null,
+  ]) assert.equal(await probe(bad), false)
+})
+
 function writeAntigravitySummary(
   root: string,
   row: { id: string; workspaces: string[]; parentId?: string; nestingDepth?: number },

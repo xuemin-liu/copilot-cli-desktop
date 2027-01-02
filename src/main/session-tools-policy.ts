@@ -2,8 +2,44 @@ import type { DesktopSessionTab } from './types.js'
 import { AGENT_CLI_SETTINGS } from './agent-cli-settings.js'
 import { OTHER_CLIS } from './session-cli.js'
 
-export type SessionToolsPolicy = Partial<Pick<DesktopSessionTab,
-  'cli' | 'otherCliConfig' | 'wslDistro' | 'sideChat' | 'remote' | 'tempReviewer' | 'reviewer' | 'sessionPermissionPreset'>>
+export type SessionToolsPolicy = Omit<Partial<Pick<DesktopSessionTab,
+  'cli' | 'otherCliConfig' | 'wslDistro' | 'sideChat' | 'remote' | 'tempReviewer' | 'reviewer' | 'sessionPermissionPreset' | 'issueDelivery' | 'userInteractive'>>, 'userInteractive'> & {
+  /** Explicit positive launch provenance (default-deny). */
+  userInteractive?: boolean | undefined
+}
+
+export interface SettingsPolicyInput extends SessionToolsPolicy {
+  /** Actual Copilot launch mode (e.g. 'interactive', 'autopilot', 'plan', 'plan-autopilot'). */
+  launchMode?: string | null
+}
+
+function isCopilotPlanLaunchMode(mode: string | null | undefined): boolean {
+  return mode === 'plan' || mode === 'plan-autopilot'
+}
+
+/**
+ * Default-deny eligibility for Local Desktop settings access.
+ * Requires positive `userInteractive === true` launch provenance and excludes automated/delivery,
+ * reviewer, remote, side-chat, read-only, and plan-mode launches (including Copilot `plan` / `plan-autopilot`).
+ */
+export function sessionSettingsAllowed(session: SettingsPolicyInput | undefined): boolean {
+  if (!session || session.userInteractive !== true || session.issueDelivery === true) return false
+  if (!sessionBrowserAllowed(session)) return false
+  if (!session.cli && isCopilotPlanLaunchMode(session.launchMode)) return false
+  return true
+}
+
+/**
+ * Default-deny eligibility for WSL Desktop settings access.
+ * Requires positive `userInteractive === true` launch provenance and excludes automated/delivery,
+ * automatic WSL PR reviewers, reviewer, remote, side-chat, read-only, and plan-mode launches.
+ */
+export function wslSettingsAllowed(session: SettingsPolicyInput | undefined): boolean {
+  if (!session || session.userInteractive !== true || session.issueDelivery === true) return false
+  if (!wslBrowserAllowed(session)) return false
+  if (!session.cli && isCopilotPlanLaunchMode(session.launchMode)) return false
+  return true
+}
 
 /** Copilot-only capabilities, such as skill copying and desktop control. */
 export function wslSessionToolsAllowed(session: SessionToolsPolicy | undefined): boolean {
@@ -60,7 +96,7 @@ export function sessionTerminalAllowed(session: SessionToolsPolicy | undefined):
 }
 
 const INSTRUCTIONS = 'COPILOT_CUSTOM_INSTRUCTIONS_DIRS'
-const TOOL_VARIABLE = /^COPILOT_DESKTOP_(?:BROWSER|TERMINAL|CONTROL|GIT_NOTES)_/
+const TOOL_VARIABLE = /^COPILOT_DESKTOP_(?:BROWSER|TERMINAL|CONTROL|GIT_NOTES|SETTINGS)_/
 const GENERATED_INSTRUCTIONS = /(?:^|[\\/])browser-sessions[\\/][0-9a-f-]{36}[\\/]tab-\d+(?:[\\/]process-[^\\/]+)?[\\/]?$/i
 const envKey = (key: string): string => process.platform === 'win32' ? key.toUpperCase() : key
 

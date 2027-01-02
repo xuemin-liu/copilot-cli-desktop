@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { canCopyWslSkills, sessionBrowserAllowed, sessionDesktopAllowed, sessionTerminalAllowed, sessionToolsSpawnEnvironment, wslGitNotesAllowed, wslSessionToolsAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
+import { canCopyWslSkills, sessionBrowserAllowed, sessionDesktopAllowed, sessionSettingsAllowed, sessionTerminalAllowed, sessionToolsSpawnEnvironment, wslGitNotesAllowed, wslSessionToolsAllowed, wslSettingsAllowed, type SessionToolsPolicy, type SettingsPolicyInput } from './session-tools-policy.js'
 
 test('desktop control requires a native local Copilot session with known shell permissions', () => {
   for (const sessionPermissionPreset of ['default', 'trusted-directory', 'full-auto', 'full-access'] as const) {
@@ -77,18 +77,73 @@ test('only explicit tool capabilities survive a process environment merge', () =
       COPILOT_DESKTOP_TERMINAL_STATE: 'unrelated',
       COPILOT_DESKTOP_CONTROL_HELPER: 'unrelated',
       COPILOT_DESKTOP_GIT_NOTES_HELPER: 'unrelated',
-      ...(process.platform === 'win32' ? { Copilot_Desktop_Browser_Helper: 'mixed-case-unrelated' } : {}),
+      COPILOT_DESKTOP_SETTINGS_STATE: 'unrelated',
+      COPILOT_DESKTOP_SETTINGS_HELPER: 'unrelated',
+      COPILOT_DESKTOP_SETTINGS_GUIDE: 'unrelated',
+      COPILOT_DESKTOP_SETTINGS_TOKEN: 'unrelated',
+      ...(process.platform === 'win32' ? { Copilot_Desktop_Browser_Helper: 'mixed-case-unrelated', Copilot_Desktop_Settings_Token: 'mixed-case-token' } : {}),
     }
     const restricted = sessionToolsSpawnEnvironment(env)
     assert.equal(restricted[inherited], 'user-guide')
-    assert.deepEqual(Object.keys(restricted).filter(key => /^COPILOT_DESKTOP_(?:BROWSER|TERMINAL|CONTROL|GIT_NOTES)_/i.test(key)), [])
-    const allowed = sessionToolsSpawnEnvironment(env, { COPILOT_DESKTOP_BROWSER_STATE: 'own-endpoint' })
+    assert.deepEqual(Object.keys(restricted).filter(key => /^COPILOT_DESKTOP_(?:BROWSER|TERMINAL|CONTROL|GIT_NOTES|SETTINGS)_/i.test(key)), [])
+    const allowed = sessionToolsSpawnEnvironment(env, {
+      COPILOT_DESKTOP_BROWSER_STATE: 'own-endpoint',
+      COPILOT_DESKTOP_SETTINGS_TOKEN: 'own-token',
+    })
     assert.equal(allowed.COPILOT_DESKTOP_BROWSER_STATE, 'own-endpoint')
+    assert.equal(allowed.COPILOT_DESKTOP_SETTINGS_TOKEN, 'own-token')
+    assert.equal(allowed.COPILOT_DESKTOP_SETTINGS_STATE, undefined)
     assert.equal(allowed.COPILOT_DESKTOP_TERMINAL_STATE, undefined)
     assert.equal(allowed.COPILOT_DESKTOP_CONTROL_HELPER, undefined)
     assert.equal(allowed.COPILOT_DESKTOP_GIT_NOTES_HELPER, undefined)
   } finally {
     if (previous === undefined) delete process.env[inherited]
     else process.env[inherited] = previous
+  }
+})
+
+test('sessionSettingsAllowed and wslSettingsAllowed default-deny without userInteractive and exclude restricted modes', () => {
+  // Default-deny without explicit userInteractive: true.
+  assert.equal(sessionSettingsAllowed({}), false)
+  assert.equal(sessionSettingsAllowed({ userInteractive: false }), false)
+  assert.equal(sessionSettingsAllowed({ cli: 'claude' }), false)
+  assert.equal(wslSettingsAllowed({ wslDistro: 'Ubuntu', sessionPermissionPreset: 'default' }), false)
+
+  // Local interactive launches allowed for Copilot + all 3 other CLIs.
+  assert.equal(sessionSettingsAllowed({ userInteractive: true, sessionPermissionPreset: 'default', launchMode: 'interactive' }), true)
+  assert.equal(sessionSettingsAllowed({ userInteractive: true, sessionPermissionPreset: 'default', launchMode: 'autopilot' }), true)
+  for (const cli of ['claude', 'codex', 'antigravity'] as const) {
+    assert.equal(sessionSettingsAllowed({ userInteractive: true, cli }), true)
+  }
+
+  // Copilot plan / plan-autopilot excluded on both Local and WSL.
+  for (const launchMode of ['plan', 'plan-autopilot']) {
+    assert.equal(sessionSettingsAllowed({ userInteractive: true, sessionPermissionPreset: 'default', launchMode }), false)
+    assert.equal(wslSettingsAllowed({ userInteractive: true, wslDistro: 'Ubuntu', sessionPermissionPreset: 'default', launchMode }), false)
+  }
+
+  // Delivery, side-chat, remote, reviewer, tempReviewer, read-only, and other-CLI plan/read-only excluded.
+  const deniedList: SettingsPolicyInput[] = [
+    { issueDelivery: true },
+    { sideChat: true },
+    { remote: true },
+    { reviewer: true },
+    { tempReviewer: { seatId: 's1' } as NonNullable<SessionToolsPolicy['tempReviewer']> },
+    { sessionPermissionPreset: 'read-only' },
+    { cli: 'claude', otherCliConfig: { approval: 'plan' } },
+    { cli: 'antigravity', otherCliConfig: { approval: 'plan' } },
+    { cli: 'codex', otherCliConfig: { sandbox: 'read-only' } },
+  ]
+  for (const denied of deniedList) {
+    assert.equal(sessionSettingsAllowed({ userInteractive: true, ...denied }), false)
+  }
+
+  // WSL interactive launches allowed for Copilot + all 3 other CLIs when wslDistro is present.
+  assert.equal(wslSettingsAllowed({ userInteractive: true, wslDistro: 'Ubuntu', sessionPermissionPreset: 'default', launchMode: 'interactive' }), true)
+  for (const cli of ['claude', 'codex', 'antigravity'] as const) {
+    assert.equal(wslSettingsAllowed({ userInteractive: true, wslDistro: 'Ubuntu', cli }), true)
+    assert.equal(wslSettingsAllowed({ userInteractive: true, wslDistro: 'Ubuntu', cli, issueDelivery: true }), false)
+    assert.equal(wslSettingsAllowed({ userInteractive: true, wslDistro: 'Ubuntu', cli, reviewer: true }), false)
+    assert.equal(wslSettingsAllowed({ userInteractive: true, wslDistro: 'Ubuntu', cli, sideChat: true }), false)
   }
 })

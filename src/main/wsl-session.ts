@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { isWorkflowCliVersion } from './workflow-capabilities.js'
 import { browserInstructions } from './browser-session.js'
 import { WSL_GIT_NOTES_GUIDE } from './git-notes-helper.js'
+import { settingsHelperGuide } from './settings-mcp-config.js'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 // The global timer, so tests can drive the polling with mocked timers.
 const delay = (ms: number) => new Promise<void>(resolve => { setTimeout(resolve, ms).unref() })
@@ -360,9 +361,14 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
         const program = await readFile(new URL('./wsl-tool-helper.bundle.mjs', import.meta.url), 'utf8')
         // A new name each time cannot replace a server in the person's own Codex settings.
         const server = 'desktop-session-' + randomBytes(10).toString('hex')
+        // Fail closed for WSL Copilot settings if the capability probe failed.
+        const settingsEnabled = endpoint.settings === true && !(cli === 'copilot' && command.probeFailed === true)
+        const settingsMcp = settingsEnabled && (cli === 'claude' || (cli === 'copilot' && command.additionalMcpConfig === true))
         const folder = await relay.call({ op: 'tools', cli, sessionId: command.sessionId, launchId, bundle: {
           program, terminal: endpoint.terminal,
           ...(endpoint.desktop ? { desktop: true } : {}),
+          ...(settingsEnabled ? { settings: true, settingsGuide: settingsHelperGuide('linux') } : {}),
+          ...(settingsMcp ? { settingsMcp: true } : {}),
           browserGuide: 'Use absolute paths on Linux storage.\n\n' + browserInstructions('linux'),
           gitNotesGuide: WSL_GIT_NOTES_GUIDE,
           ...(cli === 'codex' ? { codex: { program: command.program, server } } : {}),
@@ -371,10 +377,17 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
         if (cli === 'copilot' && command.sessionId) {
           wslGitQuestionRelays.set(session, new WslPromptRelay(relay, endpoint, command.sessionId))
         }
-        const mcp = cli === 'codex' && folder.node
+        const prefixArgs = cli === 'codex' && folder.node
           ? wslCodexMcpArgs(folder.dir, folder.node, server, createHash('sha256').update(program).digest('hex')) : []
-        if (cli === 'codex') endpoint.codexTools(mcp.length > 0)
-        return { dir: folder.dir, mcp }
+        const suffixArgs = folder.settingsMcpConfig
+          ? cli === 'copilot'
+            ? [`--additional-mcp-config=@${folder.settingsMcpConfig}`]
+            : cli === 'claude'
+              ? ['--mcp-config', folder.settingsMcpConfig]
+              : []
+          : []
+        if (cli === 'codex') endpoint.codexTools(prefixArgs.length > 0)
+        return { dir: folder.dir, prefixArgs, suffixArgs }
       })
       try {
         options.signal?.throwIfAborted()
@@ -391,8 +404,9 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
         const endpoint = sessionTools?.(session)
         const opened = endpoint && await openTools(endpoint)
         options.signal?.throwIfAborted()
-        // Codex takes its overrides before a subcommand such as resume.
-        args = wslLaunch(client.target, command.program, [...opened?.mcp ?? [], ...command.args],
+        // Codex takes its -c overrides before subcommands such as resume; append Copilot/Claude MCP flags after command.args
+        // so gh-wrapped Copilot prefix args stay intact and variadic --mcp-config never swallows positional arguments.
+        args = wslLaunch(client.target, command.program, [...opened?.prefixArgs ?? [], ...command.args, ...opened?.suffixArgs ?? []],
           { ...launchOptions, meetingDir: dir, sessionDir: opened?.dir }).args
         if (request.requireStored) await checkDistribution(client.target)
         await checkSwitch?.(client.target.root)

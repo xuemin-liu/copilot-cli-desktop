@@ -26,6 +26,7 @@ test('parseCopilotCapabilities detects supported integration surfaces', () => {
     plugins: true,
     acp: true,
     changeDirectory: false,
+    additionalMcpConfig: false,
     supportedOptions: [
       '--acp', '--available-tools', '--connect', '--effort', '--mode', '--model', '--name', '--plugin-dir',
       '--remote', '--session-id',
@@ -33,6 +34,11 @@ test('parseCopilotCapabilities detects supported integration surfaces', () => {
     probeFailed: false,
   })
   assert.deepEqual(parseCopilotCapabilities('old copilot help'), EMPTY_COPILOT_CAPABILITIES)
+})
+
+test('parseCopilotCapabilities detects --additional-mcp-config support', () => {
+  assert.equal(parseCopilotCapabilities('Options:\n  --additional-mcp-config <json>\n').additionalMcpConfig, true)
+  assert.equal(parseCopilotCapabilities('Options:\n  --model <model>\n').additionalMcpConfig, false)
 })
 
 test('-C <directory> in Copilot help means a resumed session can be moved to another folder', () => {

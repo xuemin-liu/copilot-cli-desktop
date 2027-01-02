@@ -302,7 +302,7 @@ export function installApplicationMenu(): void {
         {
           label: 'Resume Session…',
           enabled: !desktopConfig.disabledClis.includes('copilot') && !activeWorkspaceProfile(desktopConfig)?.wsl && !installInProgress && desktopConfig.activeProfileId !== null && regularTabCount(tabsState) < desktopConfig.maxSessionTabs,
-          click: () => observe(createSessionTab(undefined, 'picker'), 'Could not open session picker'),
+          click: () => observe(createSessionTab(undefined, 'picker', null, [], null, null, { userInteractive: true }), 'Could not open session picker'),
         },
         {
           label: 'New Session with Attachments…',
@@ -497,6 +497,10 @@ export function copilotUserSettingsPath(): string {
 let previousScheduleLimits: ScheduleLimits | undefined
 export function currentScheduleLimits(): ScheduleLimits {
   return previousScheduleLimits ?? desktopConfig.scheduleLimits
+}
+
+export function currentSettingsPreferences(scheduleLimits = currentScheduleLimits()): DesktopPreferences {
+  return settingsPreferences(scheduleLimits)
 }
 
 function settingsPreferences(scheduleLimits = currentScheduleLimits()): DesktopPreferences {

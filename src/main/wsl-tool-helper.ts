@@ -10,7 +10,7 @@ import { MAX_BASELINE_BYTES, MAX_TEST_BYTES } from './browser-test-plan.js'
 import { MAX_TOOL_REPLY, WSL_RELAY_BUSY } from './wsl-protocol.js'
 import { terminalLineRequest } from './wsl-terminal-line.js'
 import { gitNotesReplyRequest, MAX_GIT_NOTES_STDIN, readBoundedStdin } from './git-notes-helper.js'
-import { serveCodexMcp } from './wsl-codex-mcp.js'
+import { serveCodexMcp, serveSettingsMcp } from './wsl-codex-mcp.js'
 
 // Codex's loader runs the bytes it has checked. Those have no file of their own, so it names the folder.
 const mcp = import.meta.dirname === undefined
@@ -144,6 +144,25 @@ async function desktop(command: string, args: string[]) {
 
 async function run(kind: string, command: string, args: string[]) {
   if (kind === 'desktop') return desktop(command, args)
+  if (kind === 'settings') {
+    let request: Record<string, unknown>
+    if (command === 'get' && args.length <= 1) {
+      request = { action: 'get', ...(args.length ? { scope: args[0] } : {}) }
+    } else if (command === 'search' && (args.length === 1 || args.length === 2)) {
+      request = { action: 'search', query: args[0], ...(args.length === 2 ? { scope: args[1] } : {}) }
+    } else if (command === 'open' && args.length <= 1) {
+      request = { action: 'open', ...(args.length ? { query: args[0] } : {}) }
+    } else if (command === 'json' && args.length === 0) {
+      const parsed = JSON.parse((await readBoundedStdin(process.stdin, 64 * 1024)).replace(/^\uFEFF/, '')) as unknown
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('json requires a JSON settings request object on stdin.')
+      }
+      request = parsed as Record<string, unknown>
+    } else {
+      throw new Error('Use get [scope], search "<query>" [scope], open [key-or-query], or json (stdin).')
+    }
+    return send({ kind: 'settings', request })
+  }
   if (kind === 'terminal') {
     let request
     if (command === 'request' && args.length === 1) {
@@ -218,6 +237,11 @@ async function run(kind: string, command: string, args: string[]) {
 process.umask(0o077)
 const [kind, command = 'status', ...args] = process.argv.slice(2)
 try {
-  if (mcp) await serveCodexMcp(process.stdin, process.stdout, send, topic => readFile(`${directory}/${topic}.md`, 'utf8'))
-  else console.log(JSON.stringify(await run(kind!, command, args)))
+  if (mcp) {
+    let includeSettings = false
+    try { includeSettings = JSON.parse(await readFile(directory + '/state.json', 'utf8')).settings === true } catch {}
+    await serveCodexMcp(process.stdin, process.stdout, send, topic => readFile(`${directory}/${topic}.md`, 'utf8'), includeSettings)
+  } else if (kind === 'settings-mcp') {
+    await serveSettingsMcp(process.stdin, process.stdout, send)
+  } else console.log(JSON.stringify(await run(kind!, command, args)))
 } catch (error) { console.error(error instanceof Error ? error.message : 'Session tool failed.'); process.exitCode = 1 }

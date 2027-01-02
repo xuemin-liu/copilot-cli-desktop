@@ -12,6 +12,8 @@ const delay = ms => new Promise(accept => setTimeout(accept, ms))
 
 if (!process.versions.electron) {
   const { build } = await import('esbuild')
+  const { ALL_CATALOG_ENTRIES } = await import('../dist/src/main/settings-catalog.js')
+  const catalogUiQueries = JSON.stringify(ALL_CATALOG_ENTRIES.map(e => ({ canonicalKey: e.canonicalKey, uiSearchQuery: e.uiSearchQuery })))
   await mkdir(artifacts, { recursive: true })
   await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: false }))
   await build({
@@ -107,12 +109,17 @@ if (!process.versions.electron) {
           queuedReviewers: 0,
           reviewerSlots: [],
         };
-        const listeners = { preferences: [], snapshot: [] };
-        window.fixture = { submitted: [], tieredSubmitted: [], profileSubmitted: [], notices: [], errors: [], pending: null, pendingPref: null };
+        const listeners = { preferences: [], snapshot: [], openSearch: [] };
+        window.fixture = { submitted: [], tieredSubmitted: [], profileSubmitted: [], notices: [], errors: [], pending: null, pendingPref: null, initialSearchQuery: undefined };
+        window.allCatalogEntries = ${catalogUiQueries};
         window.emitPreferences = payload => { for (const fn of listeners.preferences) fn(payload); };
         window.emitSnapshot = payload => { for (const fn of listeners.snapshot) fn(payload); };
+        window.emitOpenSearch = query => { for (const fn of listeners.openSearch) fn(query); };
         window.copilotDesktopSettings = {
-          get: async () => structuredClone(fullAppInitial),
+          get: async () => ({
+            ...structuredClone(fullAppInitial),
+            ...(window.fixture.initialSearchQuery !== undefined ? { initialSearchQuery: window.fixture.initialSearchQuery } : {}),
+          }),
           updatePreferences(patch) {
             return new Promise((resolve, reject) => { window.fixture.pendingPref = { resolve, reject, patch }; });
           },
@@ -141,6 +148,7 @@ if (!process.versions.electron) {
           onReviewerUsageChanged: () => () => {},
           onPreferencesChanged: fn => { listeners.preferences.push(fn); return () => {}; },
           onSnapshotChanged: fn => { listeners.snapshot.push(fn); return () => {}; },
+          onOpenSearch: fn => { listeners.openSearch.push(fn); return () => {}; },
           onCopilotStateChanged: () => () => {},
           onCodexUpdateChanged: () => () => {},
           onMigrationProgress: () => () => {},
@@ -481,6 +489,42 @@ if (!process.versions.electron) {
       assert.equal(await ui(`[...document.querySelectorAll('#full-app-host button')].some(b => b.textContent === 'Save reviewers')`), false, 'no ghost Save reviewers button')
       assert.equal(await ui(`document.querySelector('#full-app-host').textContent.includes('Default reviewers changed elsewhere')`), false, 'no ghost reviewer conflict banner')
       checks.push('Full SettingsApp clears settingsWarning, preserves rollback on stale preference broadcasts, and syncs global reviewerDraft on catch-up')
+
+      // 11. Settings search integration: onOpenSearch, repeated-query scroll-to-top, cold-start initialSearchQuery, and every ALL_CATALOG_ENTRIES uiSearchQuery matches a visible section.
+      await ui(`window.emitOpenSearch('Turn checkpoints')`)
+      await until(`document.querySelector('#full-app-host input[type=search]')?.value === 'Turn checkpoints'`, 'onOpenSearch updates search input')
+      assert.ok(await ui(`document.querySelectorAll('#full-app-host section').length >= 1`), 'Turn checkpoints query renders matching section')
+      // Repeated identical query still scrolls to top.
+      await ui(`window.scrollTo(0, 120)`)
+      await ui(`window.emitOpenSearch('Turn checkpoints')`)
+      await ui(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+      assert.equal(await ui(`window.scrollY`), 0, 'repeated identical open-search query scrolls to top')
+
+      // Every catalog entry uiSearchQuery must match at least one visible section in SettingsApp!
+      const missingQueries = await ui(`(async () => {
+        const seen = new Set();
+        const missing = [];
+        for (const entry of window.allCatalogEntries) {
+          if (seen.has(entry.uiSearchQuery)) continue;
+          seen.add(entry.uiSearchQuery);
+          window.emitOpenSearch(entry.uiSearchQuery);
+          await new Promise(r => setTimeout(r, 15));
+          const sections = document.querySelectorAll('#full-app-host section').length;
+          const empty = document.querySelector('#full-app-host').textContent.includes('No matching settings');
+          if (sections === 0 || empty) missing.push(entry);
+        }
+        window.emitOpenSearch('');
+        return missing;
+      })()`)
+      assert.deepEqual(missingQueries, [], 'every catalog entry uiSearchQuery matches a visible section in SettingsApp')
+
+      // Cold-start initialSearchQuery applies when SettingsApp mounts fresh.
+      await ui(`window.setShowFullApp(false)`)
+      await until(`!document.querySelector('#full-app-host')`, 'unmounted SettingsApp')
+      await ui(`window.fixture.initialSearchQuery = 'Window and startup'; window.setShowFullApp(true)`)
+      await until(`document.querySelector('#full-app-host input[type=search]')?.value === 'Window and startup'`, 'cold-start initialSearchQuery populated search box')
+      assert.ok(await ui(`document.querySelectorAll('#full-app-host section').length >= 1`), 'cold-start initialSearchQuery matched visible section')
+      checks.push('SettingsApp handles cold-start initialSearchQuery, warm onOpenSearch (including repeated-query scroll), and every catalog uiSearchQuery matches a visible section')
 
       assert.deepEqual(await ui(`window.fixture.errors`), [])
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, checks, electron: process.versions.electron }, null, 2))

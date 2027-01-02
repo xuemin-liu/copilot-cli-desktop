@@ -67,6 +67,8 @@ export interface NewTabInput {
   ownsLaunchWorktree?: true
   /** Keep delivery ownership independent of the process's lifetime. */
   issueDelivery?: boolean
+  /** Explicitly started interactively by the user (default-deny for Desktop settings tools). */
+  userInteractive?: true
   privateOverrides?: boolean
   tempReviewer?: TempReviewerTabInfo
   reviewer?: true
@@ -146,6 +148,8 @@ function newTab(state: TabsState, input: NewTabInput, status: SessionLifecycleSt
     ...(input.launchWorktreePath ? { launchWorktreePath: input.launchWorktreePath } : {}),
     ...(input.issueDelivery!==undefined && !input.sideChat && (input.wslDistro ? input.wslWorktree : input.launchWorktreePath)
       ? { issueDelivery: input.issueDelivery } : {}),
+    ...(input.userInteractive === true && !input.sideChat && !input.remote && !input.tempReviewer && !input.reviewer && input.issueDelivery !== true
+      ? { userInteractive: true as const } : {}),
     ...(input.ownsLaunchWorktree ? { ownsLaunchWorktree: true as const } : {}),
     ...(input.privateOverrides ? { privateOverrides: true as const } : {}),
     ...(input.autoTitle !== undefined ? { autoTitle: input.autoTitle } : {}),

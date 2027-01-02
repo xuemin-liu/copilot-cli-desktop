@@ -188,6 +188,8 @@ export interface WslToolsEndpoint extends WslRelayEndpoint {
   desktop?: import('./desktop-control.js').WslDesktopEndpoint
   /** Whether this launch gets the terminal helper. Every request is still checked on its own. */
   terminal: boolean
+  /** Whether this launch received a positive Desktop settings grant. Every request is still checked on the host. */
+  settings?: boolean
   /** Told once whether this launch's Codex took the MCP server. */
   codexTools(ready: boolean): void
 }

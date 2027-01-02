@@ -156,6 +156,7 @@ export function addDormantSessionTab(profile: WorkspaceProfile, candidate: Resto
       privateOverrides: candidate.privateOverrides === true,
       launchWorktree: false,
       ...(candidate.issueDelivery!==undefined && (profile.wsl ? wslWorktree : candidate.launchWorktreePath) && !candidate.sideChat ? { issueDelivery: candidate.issueDelivery } : {}),
+      ...(candidate.userInteractive === true && !candidate.sideChat && candidate.issueDelivery !== true ? { userInteractive: true as const } : {}),
       ...(candidate.ownsLaunchWorktree && candidate.launchWorktreePath && !sideCli ? { ownsLaunchWorktree: true as const } : {}),
       ...(candidate.launchWorktreePath ? { launchWorktreePath: candidate.launchWorktreePath } : {}),
       autoTitle: false,
@@ -193,6 +194,7 @@ export function addDormantSessionTab(profile: WorkspaceProfile, candidate: Resto
     launchWorktree: !profile.wsl && !candidate.sideChat && (candidate.launchWorktree ?? profile.launch.worktree === true),
     ...(candidate.launchWorktreePath && !candidate.sideChat ? { launchWorktreePath: candidate.launchWorktreePath } : {}),
     ...(candidate.issueDelivery!==undefined && (profile.wsl ? wslWorktree : candidate.launchWorktreePath) && !candidate.sideChat ? { issueDelivery: candidate.issueDelivery } : {}),
+    ...(candidate.userInteractive === true && !candidate.sideChat && candidate.issueDelivery !== true ? { userInteractive: true as const } : {}),
     ...(candidate.ownsLaunchWorktree && candidate.launchWorktreePath && !candidate.sideChat && !profile.wsl ? { ownsLaunchWorktree: true as const } : {}),
     // Older WSL labels were Desktop-only. Keep them unless explicitly marked automatic.
     autoTitle: candidate.autoTitle ?? (!profile.wsl && candidate.title === profile.name),

@@ -337,7 +337,7 @@ export async function startWslWorktreeSession(event: IpcMainInvokeEvent, source:
   return wslWorktreeSession(source, title, worktreePath === undefined ? { purpose: 'session' } : { path: worktreePath }, {
     check: () => { assertMainWindowSender(event); requireEnabledCli(choices.cli) },
     derive: profile => profile,
-    options: () => ({ ...dialogChoices(rest), nameFromHistory: !title, ...(files ? { wslFiles: files } : {}) }),
+    options: () => ({ ...dialogChoices(rest), nameFromHistory: !title, userInteractive: true, ...(files ? { wslFiles: files } : {}) }),
   })
 }
 

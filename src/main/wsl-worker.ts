@@ -385,7 +385,13 @@ async function handle(request: WslRequest, id: number, checkout?: CheckoutContex
     relay = helper
     opening = verifyRoot().then(() => helper.open())
     const dir = await opening
-    return request.op === 'meeting' ? dir : { dir, ...(helper.codexNode ? { node: helper.codexNode } : {}) }
+    return request.op === 'meeting'
+      ? dir
+      : {
+          dir,
+          ...(helper.codexNode ? { node: helper.codexNode } : {}),
+          ...(helper.settingsMcpConfig ? { settingsMcpConfig: helper.settingsMcpConfig } : {}),
+        }
   }
   if (picker && request.op === 'browse') return browse(request.path)
   if (picker && request.op === 'inspect-tools') return inspectLinuxTools(configuredPath)

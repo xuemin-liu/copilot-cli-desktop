@@ -1626,6 +1626,7 @@ export function SettingsApp(): JSX.Element | null {
   const [notice, setNotice] = useState<{ text: string; kind: NoticeKind } | null>(null)
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const [query, setQuery] = useState('')
+  const [pendingOpenSearch, setPendingOpenSearch] = useState<{ query: string; seq: number } | null>(null)
   const [visibleSections, setVisibleSections] = useState<Array<{ element: HTMLElement; title: string }>>([])
   const [storageResult, setStorageResult] = useState<LocalStorageResult | 'unavailable' | null>(null)
   const [measuringStorage, setMeasuringStorage] = useState(false)
@@ -1722,6 +1723,10 @@ export function SettingsApp(): JSX.Element | null {
         if (!active) return
         snapshotLoaded.current = true
         latestSettingsRevision.current = initial.settingsRevision
+        if (initial.initialSearchQuery !== undefined) {
+          const incoming = initial.initialSearchQuery
+          setPendingOpenSearch((prev) => ({ query: incoming, seq: (prev?.seq ?? 0) + 1 }))
+        }
         setSnapshot(initial)
       },
       error => { if (active) setLoadError(errorMessage(error)) },
@@ -1730,12 +1735,25 @@ export function SettingsApp(): JSX.Element | null {
   }, [loadAttempt])
 
   useEffect(() => {
+    if (!snapshot || !pendingOpenSearch) return
+    setQuery(pendingOpenSearch.query)
+    scrollRef.current?.scrollTo({ top: 0 })
+    window.scrollTo?.({ top: 0 })
+    searchRef.current?.focus()
+    searchRef.current?.select()
+    setPendingOpenSearch(null)
+  }, [snapshot, pendingOpenSearch])
+
+  useEffect(() => {
     const unsubscribeUpdate = window.copilotDesktopSettings.onUpdateStateChanged((update) => {
       setSnapshot((previous) => (previous ? { ...previous, update } : previous))
     })
     const unsubscribeUsage = window.copilotDesktopSettings.onReviewerUsageChanged(usage => {
       setSnapshot(previous => previous ? { ...previous, ...usage } : previous)
     })
+    const unsubscribeOpenSearch = window.copilotDesktopSettings.onOpenSearch?.((incoming) => {
+      setPendingOpenSearch((prev) => ({ query: incoming, seq: (prev?.seq ?? 0) + 1 }))
+    }) ?? (() => {})
     const unsubscribePreferences = window.copilotDesktopSettings.onPreferencesChanged((preferences) => {
       if (!snapshotLoaded.current) return
       if (!shouldApplySnapshotRevision(latestSettingsRevision.current, preferences.settingsRevision)) return
@@ -1778,6 +1796,7 @@ export function SettingsApp(): JSX.Element | null {
     return () => {
       unsubscribeUpdate()
       unsubscribeUsage()
+      unsubscribeOpenSearch()
       unsubscribePreferences()
       unsubscribeSnapshot()
       unsubscribeCopilotState()

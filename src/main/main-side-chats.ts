@@ -236,10 +236,11 @@ export async function forkAntigravityTab(tabId: string, sourceId: string, title:
         return await startWslTab(profile, {
           cli, id, title: name, preset: profile.permissionPreset, launch: { ...profile.launch, worktree: false },
           config: profile.otherCli?.antigravity, resumeMode: 'auto-resume', requireStored: true, antigravityFork: true,
-        }, privateOverrides, undefined, tab.wslWorktree, check)
+        }, privateOverrides, undefined, tab.wslWorktree, check, undefined, undefined, undefined, undefined, undefined, undefined, undefined, false, tab.userInteractive === true)
       }
       return await startOtherCliTab(profile, cli, name, folder.worktreePath ?? null, {
         privateOverrides, antigravityFork: true,
+        ...(tab.userInteractive === true ? { userInteractive: true as const } : {}),
         checkSwitch: async path => {
           await check(path)
           await checkAntigravityForkStore(id, path, process.env)

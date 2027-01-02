@@ -125,7 +125,7 @@ async function fanOutWslSessions(event: IpcMainInvokeEvent, profile: WorkspacePr
           check, derive: current => current, made,
           options: worktree => {
             if (worktree.branch !== name) throw new Error('The new worktree changed branches.')
-            return { wslFanOut: true }
+            return { wslFanOut: true, userInteractive: true }
           },
           onCreated(id, session) {
             created = { id, session }
@@ -170,7 +170,7 @@ export async function fanOutSessions(event: IpcMainInvokeEvent, profile: Workspa
       // A fresh session in its own worktree, whatever the profile's own launch setting says. Another tab can be created
       // while this one is being prepared, so the id comes from the creation itself, never from a before/after diff.
       let createdId: string | null = null
-      await createSessionTab({ ...profile, launch: { ...profile.launch, worktree: true } }, 'new', null, [], null, `${profile.name} ${index}/${count}`, {}, null, null, (tabId) => { createdId = tabId })
+      await createSessionTab({ ...profile, launch: { ...profile.launch, worktree: true } }, 'new', null, [], null, `${profile.name} ${index}/${count}`, { userInteractive: true }, null, null, (tabId) => { createdId = tabId })
       const created = createdId === null ? undefined : tabsState.tabs.find((tab) => tab.id === createdId)
       if (!created) { stopped = 'The session tab could not be found after it started.'; break }
       tabIds.push(created.id)

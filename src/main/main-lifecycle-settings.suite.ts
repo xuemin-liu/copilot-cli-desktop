@@ -690,3 +690,177 @@ test('settings service handles tiered review, launch-at-login, preserveName, pre
   assert.ok(failingTierErr instanceof Error && /tiered disk full/.test(failingTierErr.message))
   assert.equal((await h.requestSettings('desktop-settings:get') as { tieredReview: { timeoutMinutes: number } }).tieredReview.timeoutMinutes, 20)
 }))
+
+test('Phase 2 CLI settings tools: HTTP MCP/shell semantics, exclusions, null-ID adoption, revocation, reopen provenance, and settings_open', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  const fullCaps = {
+    ...capabilities,
+    sessionIdentity: true,
+    launchProfiles: true,
+    additionalMcpConfig: true,
+    supportedOptions: [...new Set([...capabilities.supportedOptions, '--plan', '--autopilot', '--mode', '--model', '--effort', '--additional-mcp-config'])],
+  }
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, fullCaps)
+  h.createTestWindow()
+
+  const readEndpoint = async (spawn: { env: Record<string, string | undefined> }) => {
+    const statePath = spawn.env.COPILOT_DESKTOP_BROWSER_STATE
+    assert.ok(statePath, 'expected COPILOT_DESKTOP_BROWSER_STATE on session spawn')
+    return JSON.parse(await readFile(statePath, 'utf8')) as { port: number; token: string }
+  }
+  const postMcp = async (endpoint: { port: number; token: string }, body: unknown, token = endpoint.token) => {
+    const res = await fetch(`http://127.0.0.1:${endpoint.port}/settings/mcp`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    return { status: res.status, text: await res.text() }
+  }
+  const postSettings = async (endpoint: { port: number; token: string }, body: unknown, token = endpoint.token) => {
+    const res = await fetch(`http://127.0.0.1:${endpoint.port}/settings`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    return { status: res.status, text: await res.text() }
+  }
+
+  // 1. User-interactive Copilot tab with additionalMcpConfig: true gets --additional-mcp-config and working /settings/mcp + /settings.
+  const created = await h.request('desktop:create-tab', 'new', profile.id) as { activeTabId: string; tabs: Array<{ id: string; userInteractive?: true }> }
+  const interactiveTabId = created.activeTabId
+  assert.equal(created.tabs.find((t) => t.id === interactiveTabId)?.userInteractive, true)
+  const copilotSpawn = h.spawns.at(-1)!
+  assert.ok(copilotSpawn.args.some((arg) => arg.startsWith('--additional-mcp-config=@')), 'Copilot gets --additional-mcp-config=@<file>')
+  const endpoint = await readEndpoint(copilotSpawn)
+
+  // Auth & HTTP method semantics: 401 wrong token, 405 GET, 202 notification.
+  assert.equal((await postMcp(endpoint, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }, '0'.repeat(64))).status, 401)
+  const getRes = await fetch(`http://127.0.0.1:${endpoint.port}/settings/mcp`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${endpoint.token}` },
+  })
+  assert.equal(getRes.status, 405)
+  assert.equal(getRes.headers.get('allow'), 'POST')
+  assert.equal((await postMcp(endpoint, { jsonrpc: '2.0', method: 'notifications/initialized' })).status, 202)
+
+  // initialize, tools/list, and tools/call succeed.
+  const initRes = await postMcp(endpoint, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })
+  assert.equal(initRes.status, 200)
+  const listRes = await postMcp(endpoint, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })
+  assert.equal(listRes.status, 200)
+  const listedTools = (JSON.parse(listRes.text).result.tools as Array<{ name: string; annotations?: { readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean } }>)
+  assert.deepEqual(listedTools.map((t) => t.name), ['settings_get', 'settings_search', 'settings_open'])
+  assert.equal(listedTools[0]?.annotations?.readOnlyHint, true)
+
+  const getToolRes = await postMcp(endpoint, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'settings_get', arguments: { scope: 'global' } } })
+  assert.equal(getToolRes.status, 200)
+  const getParsed = JSON.parse(JSON.parse(getToolRes.text).result.content[0].text) as { preferences: { trayEnabled: boolean } }
+  assert.equal(getParsed.preferences.trayEnabled, false)
+
+  // settings_open cold-start (pendingSettingsSearchQuery consumed ONLY in desktop-settings:get) + warm push.
+  const openRes = await postMcp(endpoint, { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'settings_open', arguments: { key: 'app.trayEnabled' } } })
+  assert.equal(openRes.status, 200)
+  const firstSettingsGet = await h.requestSettings('desktop-settings:get') as { initialSearchQuery?: string }
+  assert.equal(firstSettingsGet.initialSearchQuery, 'Window and startup')
+  const secondSettingsGet = await h.requestSettings('desktop-settings:get') as { initialSearchQuery?: string }
+  assert.equal(secondSettingsGet.initialSearchQuery, undefined)
+
+  // Warm settings window receives desktop-settings:open-search immediately.
+  const settingsWin = h.settingsWindow()!
+  settingsWin.messages.length = 0
+  const warmOpen = await postSettings(endpoint, { action: 'open', key: 'app.turnCheckpoints' })
+  assert.equal(warmOpen.status, 200)
+  assert.ok(settingsWin.messages.some((m) => m.channel === 'desktop-settings:open-search' && m.payload === 'Turn checkpoints'))
+
+  // 2. Copilot plan and plan-autopilot modes are denied (403 even on discovery, no settings MCP flag).
+  for (const mode of ['plan', 'plan-autopilot'] as const) {
+    profile.launch = { ...profile.launch, mode }
+    await h.request('desktop:create-tab', 'new', profile.id)
+    const planSpawn = h.spawns.at(-1)!
+    assert.equal(planSpawn.args.some((arg) => arg.startsWith('--additional-mcp-config=')), false, `no settings MCP flag in ${mode}`)
+    assert.equal(planSpawn.env.COPILOT_DESKTOP_SETTINGS_HELPER, undefined)
+    const planEndpoint = await readEndpoint(planSpawn)
+    assert.equal((await postMcp(planEndpoint, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })).status, 403)
+    assert.equal((await postSettings(planEndpoint, { action: 'get', scope: 'global' })).status, 403)
+  }
+  profile.launch = { ...profile.launch, mode: 'interactive' }
+
+  // 3. Null initial conversationId adopts first observed ID and revokes on subsequent ID change.
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [profile], activeProfileId: profile.id },
+    { ...fullCaps, sessionIdentity: false })
+  const nullIdCreated = await h.request('desktop:create-tab', 'new', profile.id) as { activeTabId: string }
+  const nullIdTab = nullIdCreated.activeTabId
+  const nullIdEndpoint = await readEndpoint(h.spawns.at(-1)!)
+  assert.equal((await postSettings(nullIdEndpoint, { action: 'get', scope: 'global' })).status, 200)
+  h.emitSessionIdForTest(nullIdTab, '11111111-1111-4111-8111-111111111111')
+  assert.equal((await postSettings(nullIdEndpoint, { action: 'get', scope: 'global' })).status, 200, 'first observed ID adopted cleanly')
+  h.emitSessionIdForTest(nullIdTab, '22222222-2222-4222-8222-222222222222')
+  const revoked = await postSettings(nullIdEndpoint, { action: 'get', scope: 'global' })
+  assert.equal(revoked.status, 403)
+  assert.match(revoked.text, /Restart this session/)
+
+  // 4. Copilot with additionalMcpConfig: false uses shell helper fallback; probeFailed: true fails closed (403).
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [profile], activeProfileId: profile.id },
+    { ...fullCaps, additionalMcpConfig: false, probeFailed: false })
+  await h.request('desktop:create-tab', 'new', profile.id)
+  const fallbackSpawn = h.spawns.at(-1)!
+  assert.equal(fallbackSpawn.args.some((arg) => arg.startsWith('--additional-mcp-config=')), false)
+  assert.ok(fallbackSpawn.env.COPILOT_DESKTOP_SETTINGS_HELPER, 'fallback shell helper env set via toolEnv')
+  assert.equal((await postSettings(await readEndpoint(fallbackSpawn), { action: 'get', scope: 'global' })).status, 200)
+
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [profile], activeProfileId: profile.id },
+    { ...fullCaps, probeFailed: true })
+  await h.request('desktop:create-tab', 'new', profile.id)
+  const probeFailedSpawn = h.spawns.at(-1)!
+  assert.equal(probeFailedSpawn.env.COPILOT_DESKTOP_SETTINGS_HELPER, undefined)
+  assert.equal((await postMcp(await readEndpoint(probeFailedSpawn), { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })).status, 403)
+
+  // 5. Other CLIs (Claude, Codex, Antigravity) get their agreed Local transports.
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, fullCaps)
+  h.mockOtherCliSideChat()
+  await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'claude' })
+  const claudeSpawn = h.spawns.at(-1)!
+  assert.ok(claudeSpawn.args.includes('--mcp-config'), 'Claude gets --mcp-config')
+  const claudeConfigPath = claudeSpawn.args[claudeSpawn.args.indexOf('--mcp-config') + 1]!
+  const claudeMcp = JSON.parse(await readFile(claudeConfigPath, 'utf8')) as { mcpServers: Record<string, { url: string }> }
+  assert.ok(claudeMcp.mcpServers['copilot-desktop-settings']?.url.endsWith('/settings/mcp'))
+
+  await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'codex' })
+  const codexSpawn = h.spawns.at(-1)!
+  assert.ok(codexSpawn.args.some((arg) => /^mcp_servers\.desktop-settings-[a-f0-9]+\.url=/.test(arg)), 'Codex gets HTTP settings MCP override')
+  assert.ok(codexSpawn.env.COPILOT_DESKTOP_SETTINGS_TOKEN, 'Codex gets bearer token via toolEnv')
+
+  await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'antigravity' })
+  const agySpawn = h.spawns.at(-1)!
+  assert.ok(agySpawn.env.COPILOT_DESKTOP_SETTINGS_HELPER, 'Antigravity gets shell helper via toolEnv')
+  assert.ok(agySpawn.env.COPILOT_DESKTOP_SETTINGS_GUIDE, 'Antigravity gets settings guide via toolEnv')
+  assert.equal(agySpawn.args.some((arg) => arg.includes('mcpServers')), false, 'Antigravity never passes mcpServers via --settings')
+  assert.equal((await postSettings(await readEndpoint(agySpawn), { action: 'get', scope: 'global' })).status, 200)
+
+  // 6. Legacy saved tab without userInteractive: true is default-denied on restore, while interactive tab keeps provenance across close + reopen.
+  const legacyProfile = createWorkspaceProfile(join(directory, 'legacy-ws'))
+  await mkdir(legacyProfile.path, { recursive: true })
+  legacyProfile.tabs = [
+    { title: 'Legacy tab', lastSessionId: '33333333-3333-4333-8333-333333333333', autoTitle: false },
+    { title: 'Interactive tab', lastSessionId: '44444444-4444-4444-8444-444444444444', autoTitle: false, userInteractive: true },
+  ]
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [profile, legacyProfile], activeProfileId: legacyProfile.id }, fullCaps)
+  await h.restore()
+  const restoredTabs = (await h.request('desktop:get-state') as { tabs: Array<{ id: string; title: string; userInteractive?: true }> }).tabs
+  const legacyTab = restoredTabs.find((t) => t.title === 'Legacy tab')!
+  const persistedInteractiveTab = restoredTabs.find((t) => t.title === 'Interactive tab')!
+  assert.equal(legacyTab.userInteractive, undefined)
+  assert.equal(persistedInteractiveTab.userInteractive, true)
+
+  const spawnsBeforeLegacy = h.spawns.length
+  await h.request('desktop:restart-tab', legacyTab.id)
+  assert.equal(h.spawns.length, spawnsBeforeLegacy + 1, 'legacy tab spawned fresh process')
+  const legacyEndpoint = await readEndpoint(h.spawns.at(-1)!)
+  assert.equal((await postMcp(legacyEndpoint, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })).status, 403, 'legacy tab denied settings access')
+
+  const spawnsBeforePersisted = h.spawns.length
+  await h.request('desktop:restart-tab', persistedInteractiveTab.id)
+  assert.equal(h.spawns.length, spawnsBeforePersisted + 1, 'persisted interactive tab spawned fresh process')
+  const persistedEndpoint = await readEndpoint(h.spawns.at(-1)!)
+  assert.equal((await postMcp(persistedEndpoint, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })).status, 200, 'persisted interactive tab retains settings access')
+}))

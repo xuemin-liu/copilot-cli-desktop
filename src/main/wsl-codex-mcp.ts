@@ -6,6 +6,7 @@ import { MAX_TEST_BYTES } from './browser-test-plan.js'
 import { MAX_GIT_NOTES_STDIN } from './git-notes-helper.js'
 import { parseBrowserTest } from '../cli/browser-test-client.js'
 import { mcpResponse, record, terminalTool, validTerminalArguments, type McpContent, type McpTool } from './session-mcp.js'
+import { mcpToolToSettingsRequest, SETTINGS_MCP_SERVER_NAME, SETTINGS_MCP_TOOLS } from './settings-tools.js'
 
 /**
  * Codex's sandbox can write to /tmp, where the helper is, and Codex can start its servers again. Run only the bytes that
@@ -156,8 +157,14 @@ export type CodexGuide = (topic: 'browser' | 'git-notes') => Promise<string>
 
 /** `send` relays one structured command to Desktop, which decides on every call whether this session may run it. */
 export function codexTool(name: string, args: Record<string, unknown>, send: (tool: unknown) => Promise<unknown>,
-  guide: CodexGuide): Promise<McpContent[]> | undefined {
+  guide: CodexGuide, includeSettings = false): Promise<McpContent[]> | undefined {
   const text = (value: unknown): McpContent => ({ type: 'text', text: JSON.stringify(value) })
+  if (includeSettings && SETTINGS_MCP_TOOLS.some(tool => tool.name === name)) {
+    let request
+    try { request = mcpToolToSettingsRequest(name, args) } catch (error) { return Promise.reject(error) }
+    if (!request) return
+    return send({ kind: 'settings', request }).then(result => [text(result)])
+  }
   if (codexNotesTools.some(tool => tool.name === name)) {
     let request
     try { request = notesRequest(name, args) } catch (error) { return Promise.reject(error) }
@@ -199,7 +206,8 @@ export function codexTool(name: string, args: Record<string, unknown>, send: (to
 
 /** Serve until Codex closes the input. Desktop takes one command of a session at a time, so calls wait their turn. */
 export async function serveCodexMcp(input: Readable, output: Writable, send: (tool: unknown, signal: AbortSignal) => Promise<unknown>,
-  guide: CodexGuide): Promise<void> {
+  guide: CodexGuide, includeSettings = false): Promise<void> {
+  const activeTools = includeSettings ? [...tools, ...SETTINGS_MCP_TOOLS] : tools
   const calls = new Map<unknown, AbortController>()
   let queue = Promise.resolve()
   const reply = (value: unknown): void => { if (value !== undefined) output.write(JSON.stringify(value) + '\n') }
@@ -213,8 +221,8 @@ export async function serveCodexMcp(input: Readable, output: Writable, send: (to
       continue
     }
     const server = (signal?: AbortSignal) => ({
-      name: 'desktop-session', tools,
-      call: (name: string, args: Record<string, unknown>) => codexTool(name, args, tool => send(tool, signal!), guide),
+      name: 'desktop-session', tools: activeTools,
+      call: (name: string, args: Record<string, unknown>) => codexTool(name, args, tool => send(tool, signal!), guide, includeSettings),
     })
     if (!record(message) || message.method !== 'tools/call' || !('id' in message)) { reply(await mcpResponse(message, server())); continue }
     const controller = new AbortController()
@@ -230,6 +238,55 @@ export async function serveCodexMcp(input: Readable, output: Writable, send: (to
     })
   }
   // Codex has gone. Closing the socket also ends a test that is still running.
+  for (const controller of calls.values()) controller.abort()
+  await queue
+}
+
+/**
+ * Settings-only stdio MCP server for WSL Claude Code and WSL Copilot CLI.
+ * Exposes strictly `SETTINGS_MCP_TOOLS` (never browser, terminal, or git-notes tools)
+ * and uses short-lived per-call socket connections via `send` so it never holds the relay slot.
+ */
+export async function serveSettingsMcp(
+  input: Readable,
+  output: Writable,
+  send: (tool: unknown, signal: AbortSignal) => Promise<unknown>,
+): Promise<void> {
+  const calls = new Map<unknown, AbortController>()
+  let queue = Promise.resolve()
+  const reply = (value: unknown): void => { if (value !== undefined) output.write(JSON.stringify(value) + '\n') }
+  const text = (value: unknown): McpContent => ({ type: 'text', text: JSON.stringify(value) })
+  for await (const line of createInterface({ input, crlfDelay: Infinity })) {
+    if (!line.trim()) continue
+    let message: unknown
+    try { message = JSON.parse(line) }
+    catch { reply({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }); continue }
+    if (record(message) && message.method === 'notifications/cancelled' && record(message.params)) {
+      calls.get(message.params.requestId)?.abort()
+      continue
+    }
+    const server = (signal?: AbortSignal) => ({
+      name: SETTINGS_MCP_SERVER_NAME,
+      tools: SETTINGS_MCP_TOOLS,
+      call: (name: string, args: Record<string, unknown>) => {
+        let request
+        try { request = mcpToolToSettingsRequest(name, args) } catch (error) { return Promise.reject(error) }
+        if (!request) return
+        return send({ kind: 'settings', request }, signal!).then(result => [text(result)])
+      },
+    })
+    if (!record(message) || message.method !== 'tools/call' || !('id' in message)) { reply(await mcpResponse(message, server())); continue }
+    const controller = new AbortController()
+    const { id } = message
+    calls.set(id, controller)
+    queue = queue.then(async () => {
+      if (!controller.signal.aborted) {
+        const answer = await mcpResponse(message, server(controller.signal))
+        if (!controller.signal.aborted) reply(answer)
+      }
+      if (calls.get(id) === controller) calls.delete(id)
+    })
+  }
   for (const controller of calls.values()) controller.abort()
   await queue
 }

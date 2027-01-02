@@ -12,7 +12,9 @@
 import {
   app,
   BrowserWindow,
+  type WebContents,
 } from 'electron'
+import { isLauncherShellUrl } from './renderer-trust.js'
 import { usesHostCliQuota } from './cli-quota-types.js'
 import { forgetMeetingSession } from './main-meeting-commands.js'
 import { onMeetingReviewerExit } from './main-meeting-reviewers.js'
@@ -78,6 +80,41 @@ import { desktopControl } from './main-desktop-control-start.js'
 export let waitingForLauncher = false
 
 export let settingsWindow: BrowserWindow | null = null
+let settingsWindowReadyForSearch = false
+let pendingSettingsSearchQuery: string | null = null
+
+export function consumePendingSettingsSearch(sender: WebContents): string | undefined {
+  if (!settingsWindow || settingsWindow.isDestroyed() || sender !== settingsWindow.webContents) return undefined
+  settingsWindowReadyForSearch = true
+  const query = pendingSettingsSearchQuery
+  pendingSettingsSearchQuery = null
+  return query ?? undefined
+}
+
+export async function openSettingsWithQuery(query?: string, platform = process.platform): Promise<void> {
+  const trimmed = query?.trim() ?? ''
+  if (!trimmed) {
+    await showSettingsWindow(platform)
+    return
+  }
+  if (settingsWindow && !settingsWindow.isDestroyed() && settingsWindowReadyForSearch
+    && isLauncherShellUrl(settingsWindow.webContents.getURL(), settingsUrl())) {
+    await showSettingsWindow(platform)
+    if (settingsWindow && !settingsWindow.isDestroyed()
+      && isLauncherShellUrl(settingsWindow.webContents.getURL(), settingsUrl())) {
+      settingsWindow.webContents.send('desktop-settings:open-search', trimmed)
+    }
+    return
+  }
+  pendingSettingsSearchQuery = trimmed
+  await showSettingsWindow(platform)
+  // If desktop-settings:get answered while showSettingsWindow was awaiting, push now so it is never stranded.
+  if (pendingSettingsSearchQuery === trimmed && settingsWindow && !settingsWindow.isDestroyed()
+    && settingsWindowReadyForSearch && isLauncherShellUrl(settingsWindow.webContents.getURL(), settingsUrl())) {
+    pendingSettingsSearchQuery = null
+    settingsWindow.webContents.send('desktop-settings:open-search', trimmed)
+  }
+}
 
 export let updateCheckTimer: NodeJS.Timeout | null = null
 
@@ -225,6 +262,8 @@ export async function showSettingsWindow(platform = process.platform): Promise<v
     if (settingsWindow === window) {
       migrationService?.cancel()
       settingsWindow = null
+      settingsWindowReadyForSearch = false
+      pendingSettingsSearchQuery = null
       cliQuotaService?.noteSettingsOpen(false)
     }
   })
