@@ -66,17 +66,17 @@ test('resize exposes interactions and distinguishes a partial history reprint fr
 })
 
 test('resize waits for delayed redraws but cannot hold a missing composer indefinitely', () => {
-  assert.equal(resizeHold(401, 0, null, false), null)
-  const late = resizeHold(390, 0, null, false)
-  assert.equal(late?.until, 540)
-  assert.equal(resizeHold(540, 0, late, false), null)
-  const hint = resizeHold(400, 400, late, true)
-  assert.equal(resizeHold(550, 500, hint, true), null)
-  assert.equal(resizeHold(460, 400, hint, false)?.until, 800)
+  assert.equal(resizeHold(1001, 0, null, false), null)
+  const late = resizeHold(990, 0, null, false)
+  assert.equal(late?.until, 1140)
+  assert.equal(resizeHold(1140, 0, late, false), null)
+  const hint = resizeHold(1000, 1000, late, true)
+  assert.equal(resizeHold(1150, 1100, hint, true), null)
+  assert.equal(resizeHold(1060, 1000, hint, false)?.until, 2000)
   let hold = resizeHold(0, 0, null, false)
-  for (let now = 100; now < 2000; now += 100) {
+  for (let now = 100; now < 4000; now += 100) {
     hold = resizeHold(now, now, hold, false)
     assert.ok(hold)
   }
-  assert.equal(resizeHold(2000, 2000, hold, false), null)
+  assert.equal(resizeHold(4000, 4000, hold, false), null)
 })
