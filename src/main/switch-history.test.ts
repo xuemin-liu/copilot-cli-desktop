@@ -32,7 +32,11 @@ test('Codex imports native messages without a model turn and checks the saved ro
           const message = process.env.UNSUPPORTED ? 'unknown variant' : 'thread not found: ' + req.params.threadId
           console.log(JSON.stringify({id:req.id,error:{code:-32600,message}}))
         }
-        else if (req.method === 'thread/start' && req.params.model === 'example') reply({thread:{id}, cwd:process.env.WRONG_CWD || process.cwd()})
+        else if (req.method === 'thread/start' && req.params.model === 'example') {
+          if ('approvalPolicy' in req.params || 'sandbox' in req.params) process.exit(1)
+          if (!process.argv.includes('read-only') || !process.argv.includes('never')) process.exit(1)
+          reply({thread:{id}, cwd:process.env.WRONG_CWD || process.cwd()})
+        }
         else if (req.method === 'thread/inject_items' && req.params.threadId === id) {
           if (process.env.FAIL_INJECT) return console.log(JSON.stringify({id:req.id,error:{code:-32601,message:line}}))
           const rows = [{type:'session_meta',payload:{id,cwd:process.cwd()}},

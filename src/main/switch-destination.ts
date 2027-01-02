@@ -87,9 +87,9 @@ async function importCodex(program: SwitchProgram, turns: Message[], modelArgs: 
     return await readJsonLines(program, [...args, 'app-server'], cwd, env, async (send, receive) => {
       const request = await codexRequests(send, receive, true)
       await checkCodexImport(request)
-      const result = await request('thread/start', {
-        cwd, sandbox: 'read-only', approvalPolicy: 'never', ...(model ? { model } : {}),
-      })
+      // Keep restrictions on the import process only. Codex persists thread-level
+      // permission overrides across resume, even though this import runs no turn.
+      const result = await request('thread/start', { cwd, ...(model ? { model } : {}) })
       const id = (result.thread as { id?: unknown } | undefined)?.id
       if (!isForkSessionId(id) || !await matchesWorkspace(result.cwd, cwd)) throw new Error(failed)
       checkingSource = true
