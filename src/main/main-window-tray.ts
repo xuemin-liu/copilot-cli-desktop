@@ -107,6 +107,8 @@ import {
 import { observe } from './main-workspaces.js'
 import {
   broadcastSettingsPreferences,
+  broadcastSettingsSnapshot,
+  bumpSettingsRevision,
   installApplicationMenu,
   revealOnStartup,
 } from './main-settings-windows.js'
@@ -294,12 +296,18 @@ export function showNotification(title: string, body: string, onClick = restoreM
 
 export async function rememberCloseBehavior(closeBehavior: CloseBehavior): Promise<void> {
   desktopConfig.closeBehavior = closeBehavior
+  let committed = false
   try {
-    await persistConfig()
+    await persistConfig(undefined, undefined, 'reject', () => {
+      committed = true
+      bumpSettingsRevision()
+      broadcastSettingsPreferences()
+      broadcastSettingsSnapshot()
+    })
   } catch (error) {
     await writeAppLog(`Failed to save close behavior: ${String(error)}`).catch(() => {})
   }
-  broadcastSettingsPreferences()
+  if (!committed) broadcastSettingsPreferences()
 }
 
 // `state.resolution?.version !== null` is true both when resolution

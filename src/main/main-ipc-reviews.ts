@@ -10,18 +10,9 @@
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
 import { requireEnabledCli } from './main-cli-policy.js'
-import { validateReviewerChoices } from './session-cli.js'
 import { projectOrigin } from './pr-review-launch.js'
 import { parseGithubPullUrl } from './workflow-github.js'
 import { localFolder } from './wsl-location.js'
-import {
-  invalidTieredModel,
-  TIERED_REVIEW_CLIS,
-  tieredReviewPlan,
-  type TieredReviewSettings,
-  validateTierCapacity,
-  validateTieredReview,
-} from './tiered-review-settings.js'
 import {
   validDelivery,
   validPullReview,
@@ -56,11 +47,8 @@ import {
   reviewerCapacityError,
 } from './main-meeting-reviewers.js'
 import { assertReviewerStopped } from './main-reviewer-capacity.js'
-import { persistReviewerSettings } from './main-other-cli.js'
-import {
-  type DesktopSettingsSnapshot,
-  settingsSnapshot,
-} from './main-settings-windows.js'
+import { saveTieredReview } from './main-settings-service.js'
+import type { DesktopSettingsSnapshot } from './main-settings-windows.js'
 import {
   assertTrustedIpcSender,
   assertTrustedSettingsSender,
@@ -77,9 +65,7 @@ import {
 import {
   sessionWindowId,
   snapshot,
-  syncWorkspaceState,
 } from './main-session-windows.js'
-import { assertWorkspaceListed } from './main-session-start.js'
 import { canControlSessionChat } from './main-side-chats.js'
 import { assertRunWindow } from './main-meeting-windows.js'
 import {
@@ -282,51 +268,8 @@ export function registerReviewIpc(): void {
   })
   ipcMain.handle('desktop-settings:save-tiered-review', async (event, profileId: unknown, value: unknown): Promise<DesktopSettingsSnapshot> => {
     assertTrustedSettingsSender(event)
-    const profile = desktopConfig.profiles.find(candidate => candidate.id === profileId && !candidate.general)
-    if (profileId !== null && !profile) throw new Error('Choose an open repository workspace')
-    const settings = value === null && profile ? undefined : validateTieredReview(value)
-    if (settings && settings.tier !== 'existing') {
-      const plan = tieredReviewPlan(settings)
-      const seats = [...plan.reviewers, ...(plan.checker ? [plan.checker] : [])]
-      await Promise.all(seats.map(async (entry, index) => {
-        const label = index === plan.reviewers.length ? 'Checker' : `Reviewer ${index + 1}`
-        const cli = TIERED_REVIEW_CLIS.find(cli => cli === entry.cli)
-        if (!cli) throw new Error(`${label} needs a supported CLI for tiered review`)
-        const problem = invalidTieredModel(entry, profile?.wsl ? await wsl.forProfile(profile.id).call({op:'tier-catalog',cli}) : await getModelCatalog(cli))
-        if (problem) throw new Error(`${label}. ${problem}`)
-      }))
-    }
-    let previous: TieredReviewSettings | undefined
-    let applied = false
-    await persistReviewerSettings(null, () => {
-      if (settings) {
-        const saved = profile?.tieredReview ?? desktopConfig.tieredReview
-        validateReviewerChoices(desktopConfig.disabledClis, settings.reviewers, saved.reviewers)
-        validateReviewerChoices(desktopConfig.disabledClis, settings.checker ? [settings.checker] : [], saved.checker ? [saved.checker] : [])
-      }
-      if (settings) validateTierCapacity(settings, desktopConfig, profile ? `Tiered review for "${profile.name}"` : 'Desktop tiered review')
-      if (profile) {
-        assertWorkspaceListed(profile)
-        previous = profile.tieredReview
-        applied = true
-        if (settings) profile.tieredReview = settings
-        else delete profile.tieredReview
-        syncWorkspaceState()
-      } else {
-        previous = desktopConfig.tieredReview
-        applied = true
-        desktopConfig.tieredReview = settings!
-      }
-    }, () => {
-      if (!applied) return
-      if (profile) {
-        if (previous) profile.tieredReview = previous
-        else delete profile.tieredReview
-        syncWorkspaceState()
-      } else if (previous) desktopConfig.tieredReview = previous
-    })
-    broadcastState()
-    return settingsSnapshot()
+    if (profileId !== null && typeof profileId !== 'string') throw new Error('Choose an open repository workspace')
+    return saveTieredReview(profileId, value)
   })
 }
 

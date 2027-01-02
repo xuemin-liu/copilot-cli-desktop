@@ -525,7 +525,9 @@ import {
 import {
   broadcastCopilotSettingsState,
   broadcastSettingsPreferences,
+  broadcastSettingsSnapshot,
   broadcastUpdateState,
+  bumpSettingsRevision,
   COPILOT_MAINTENANCE_BLOCKS_SESSIONS,
   installApplicationMenu,
   resolvedCopilot,
@@ -1308,8 +1310,35 @@ export function broadcastState(): void {
  * `onFailure` undoes it before the next queued write copies the config: a change that fails to save
  * is never written by another write.
  */
-export async function persistConfig(change?: () => void, onFailure?: () => void, whenBlocked: 'reject' | 'memory' = 'reject'): Promise<void> {
+let configWriteInFlight = false
+
+export function isConfigWriteInFlight(): boolean {
+  return configWriteInFlight
+}
+
+export function afterConfigWrite(callback: () => void): void {
+  const queue = configWriteQueue.then(
+    () => { try { callback() } catch {} },
+    () => { try { callback() } catch {} },
+  )
+  setConfigWriteQueue(queue)
+}
+
+export async function persistConfig(
+  change?: () => void,
+  onFailure?: () => void,
+  whenBlocked: 'reject' | 'memory' = 'reject',
+  onCommitted?: () => void,
+): Promise<void> {
   let started = false
+  const runCommitted = (): void => {
+    if (!onCommitted) return
+    try {
+      onCommitted()
+    } catch (error) {
+      void writeAppLog(`Config post-commit hook failed: ${String(error)}`).catch(() => {})
+    }
+  }
   const { operation, queue } = queueConfigWrite(
     configWriteQueue,
     async () => {
@@ -1319,6 +1348,7 @@ export async function persistConfig(change?: () => void, onFailure?: () => void,
         return
       }
       started = true
+      configWriteInFlight = true
       change?.()
       const nextConfig = structuredClone(desktopConfig)
       if (!pendingFallbackExclusiveCreate) {
@@ -1337,12 +1367,16 @@ export async function persistConfig(change?: () => void, onFailure?: () => void,
           throw error
         }
         setLegacyTabSanitizationUnflushed(false)
+        configWriteInFlight = false
+        runCommitted()
         return
       }
       try {
         await writeDesktopConfigExclusive(configPath(), nextConfig)
         pendingFallbackExclusiveCreate = false
         setLegacyTabSanitizationUnflushed(false)
+        configWriteInFlight = false
+        runCommitted()
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
           pendingFallbackExclusiveCreate = false
@@ -1352,7 +1386,14 @@ export async function persistConfig(change?: () => void, onFailure?: () => void,
         throw error
       }
     },
-    () => { if (started) onFailure?.() },
+    () => {
+      if (!started) return
+      try {
+        onFailure?.()
+      } finally {
+        configWriteInFlight = false
+      }
+    },
   )
   setConfigWriteQueue(queue)
   await operation
@@ -2461,7 +2502,13 @@ if (!app.requestSingleInstanceLock()) {
         if (migrated || sanitized) await saveSettingsAtStartup(true)
         syncWorkspaceState()
       },
-      publishSettings: () => { broadcastState(); broadcastSettingsPreferences(); updateTrayVisibility() },
+      publishSettings: () => {
+        bumpSettingsRevision()
+        broadcastState()
+        broadcastSettingsPreferences()
+        broadcastSettingsSnapshot()
+        updateTrayVisibility()
+      },
     }))
     migrationService!.recoveryIssues = recovery.issues
     migrationService!.recoveryJournals = recovery.journals
