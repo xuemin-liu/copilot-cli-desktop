@@ -58,14 +58,19 @@ export interface ResizeHold {
   until: number
 }
 
+export const RESIZE_SETTLE_MS = 1000
+export const RESIZE_MAX_HOLD_MS = 4000
+const RESIZE_LATE_CLEAR_MS = 150
+const RESIZE_HINT_MS = 150
+
 /** A late clear still needs time to repaint. Repeated resizes can extend
- * the wait, but only a recognized composer can reset the two-second limit. */
+ * the wait, but only a recognized composer can reset the four-second limit. */
 export function resizeHold(now: number, resizedAt: number, previous: ResizeHold | null, uncertain: boolean): ResizeHold | null {
-  const settle = resizedAt + 400
+  const settle = resizedAt + RESIZE_SETTLE_MS
   if (!previous && now >= settle) return null
   const since = previous?.since ?? now
   const hintSince = uncertain ? previous?.hintSince ?? now : null
-  const until = Math.min(Math.max(settle, since + 150), since + 2000, hintSince === null ? Infinity : hintSince + 150)
+  const until = Math.min(Math.max(settle, since + RESIZE_LATE_CLEAR_MS), since + RESIZE_MAX_HOLD_MS, hintSince === null ? Infinity : hintSince + RESIZE_HINT_MS)
   return now < until ? { since, hintSince, until } : null
 }
 

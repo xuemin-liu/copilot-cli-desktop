@@ -151,12 +151,10 @@ function Updates({ updates, after, viewer }: { updates: ConversationTurn['update
   </div>
 }
 
-function Messages({ turns, working, terminal }: { turns: ConversationTurn[]; working: boolean; terminal: TerminalRef }) {
-  const [viewer, setViewer] = useState<TextViewer | null>(null)
+function Messages({ turns, working, terminal, viewer }: { turns: ConversationTurn[]; working: boolean; terminal: TerminalRef; viewer: TextViewer | null }) {
   const [preview, setPreview] = useState('')
   const scroll = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
-  useEffect(() => { void loadViewer('text').then(setViewer).catch(() => {}) }, [])
   useLayoutEffect(() => {
     if (scroll.current && follow.current) scroll.current.scrollTop = scroll.current.scrollHeight
   }, [turns, working, viewer])
@@ -213,9 +211,17 @@ function explanation(tab: DesktopSessionTab, view: ConversationView | undefined,
 export function ConversationPane({ tab, terminal }: { tab: DesktopSessionTab; terminal: TerminalRef }) {
   const [notice, setNotice] = useState<HTMLElement | null>(null)
   useEffect(() => { setNotice(document.getElementById(conversationNoticeSlot(tab.id))) }, [tab.id])
+  const enabled = tab.status === 'running' && !tab.remote && !tab.sideChat
+  const [viewer, setViewer] = useState<TextViewer | null>(() => window.copilotFileViewers?.text ?? null)
+  useEffect(() => {
+    if (!enabled || viewer) return
+    let active = true
+    void loadViewer('text').then(loaded => { if (active) setViewer(loaded) }).catch(() => {})
+    return () => { active = false }
+  }, [enabled, viewer])
   const reader = useRef<HTMLElement>(null)
   const layout = useComposer(terminal, tab.cli ?? 'copilot', reader)
-  const view = useConversation(tab.id, tab.status === 'running' && !tab.remote && !tab.sideChat)
+  const view = useConversation(tab.id, enabled)
   const reason = explanation(tab, view, layout)
   if (reason || !layout || view?.kind !== 'ready') {
     return notice && createPortal(<span role="status" title={reason}>{reason}</span>, notice)
@@ -229,6 +235,6 @@ export function ConversationPane({ tab, terminal }: { tab: DesktopSessionTab; te
         void window.copilotDesktop.setConversationOnly(tab.id, false).catch(() => {})
       }}>Full Terminal</button>
     </header>
-    <Messages turns={view.turns} working={working} terminal={terminal} />
+    <Messages turns={view.turns} working={working} terminal={terminal} viewer={viewer} />
   </section>
 }

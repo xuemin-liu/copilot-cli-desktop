@@ -262,18 +262,79 @@ if (!process.versions.electron) {
       await checkReader()
       await stopWatching()
       await resize(1024, 780)
+      const clearAt = Date.now()
       await output('\x1b[2J\x1b[H')
       await delay(80)
       assert.ok(await ui('!!' + shown))
       await until('!' + shown)
+      assert.ok(Date.now() - clearAt < 2500, 'missing composer stayed held too long')
       await paint(layouts.codex)
       await until(shown)
+      // Antigravity runs in alt-screen and on Windows ConPTY can take ~550-600ms after
+      // a resize to finish clearing and repainting its boxed composer. Cover both an
+      // active hold (>400ms) and a late clear (>400ms after fit) without unmounting.
+      const redrawAntigravity = async (draft = ['> draft', '  second line']) => {
+        const [cols, rows] = await ui('sizes.at(-1)')
+        const top = rows - draft.length - 2
+        const border = '─'.repeat(cols)
+        await output('\x1b[2J\x1b[' + top + ';1H' + [border, ...draft, border,
+          '? for shortcuts                                auto · Gemini Neon · high'].join('\r\n') + '\x1b[' + (rows - 2) + ';8H')
+        await until("document.querySelector('.xterm-rows').children[" + top + "]?.textContent.includes('draft')")
+      }
+      await output('\x1b[?1049h')
+      await ui('change({cli: "antigravity"})')
+      await redrawAntigravity()
+      await until(shown)
+      await watchReader()
+      await resize(720, 620)
+      await output('\x1b[2J\x1b[HThought for 12s\r\nEdited 1 file\r\n')
+      await delay(520)
+      await checkReader()
+      await output('\x1b[2J\x1b[H? for shortcuts                                auto · Gemini Neon · high')
+      await delay(80)
+      await checkReader()
+      await redrawAntigravity()
+      await checkReader()
+      // Late clear after a grow where the old composer stayed valid at fit time.
+      await resize(1024, 780)
+      await delay(520)
+      await output('\x1b[2J\x1b[H')
+      await delay(80)
+      await checkReader()
+      await redrawAntigravity()
+      await checkReader()
+      await stopWatching()
+      // Remounting Conversation Only after viewer-text.js is loaded must render formatted
+      // Markdown on the very first frame without flashing .conversation-plain.
+      const watchPlainFlash = () => ui(`
+        window.plainFlashes = 0
+        window.plainObserver = new MutationObserver(records => {
+          for (const record of records) {
+            for (const node of record.addedNodes) {
+              if (node instanceof Element && (node.matches('.conversation-plain') || node.querySelector('.conversation-plain'))) {
+                window.plainFlashes++
+              }
+            }
+          }
+        })
+        plainObserver.observe(document.querySelector('.terminal-pane'), { childList: true, subtree: true })
+      `)
+      const stopPlainFlash = () => ui('plainObserver.disconnect(); plainFlashes')
       await resize(1024, 210)
       await delay(80)
       assert.ok(await ui('!' + shown), 'too little space for the reader')
+      await watchPlainFlash()
       await resize(1024, 780)
-      await paint(layouts.codex)
-      await until(shown)
+      await redrawAntigravity()
+      await until(shown + " && document.querySelectorAll('.conversation-markdown').length > 0")
+      assert.equal(await stopPlainFlash(), 0, 'flashed raw .conversation-plain on resize remount')
+      await toggle()
+      await until('!' + shown)
+      await watchPlainFlash()
+      await toggle()
+      await until(shown + " && document.querySelectorAll('.conversation-markdown').length > 0")
+      assert.equal(await stopPlainFlash(), 0, 'flashed raw .conversation-plain on toggle remount')
+      await output('\x1b[?1049l')
       assert.ok(await ui("originalTerminal === document.querySelector('.xterm')"))
       assert.deepEqual(await ui('writes'), ['x'])
       await toggle()
