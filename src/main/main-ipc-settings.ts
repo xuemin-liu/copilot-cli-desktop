@@ -17,13 +17,7 @@ import {
   shell,
 } from 'electron'
 import type { DefaultsEdit } from './workspace-defaults.js'
-import { prepareDefaultsEdit } from './workspace-settings-save.js'
 import type { PermissionPreset } from './permission-presets.js'
-import {
-  type CopilotProviderConfig,
-  isCopilotProviderType,
-  validateProviderConfig,
-} from './provider-config.js'
 import { isReviewerCli } from './session-cli.js'
 import type { ResumeMode } from './resume-args.js'
 import type { SessionLaunchConfig } from './session-launch.js'
@@ -43,32 +37,27 @@ import {
   logBrowserError,
   sharedBrowserHistory,
 } from './main-tool-windows.js'
+import { refreshMenus } from './main-window-tray.js'
 import {
-  refreshMenus,
-  setLaunchAtLogin,
-} from './main-window-tray.js'
-import {
-  invalidateCopilotModelCatalog,
-  persistReviewerSettings,
-} from './main-other-cli.js'
-import { updateWorkspaceProfile } from './main-workspaces.js'
-import {
-  settingsSnapshot,
-  updateDesktopPreferences,
-} from './main-settings-windows.js'
+  currentLocalStorageRevision,
+  isCheckpointSettingsWriteInProgress,
+  saveDesktopPreferences,
+  saveLaunchAtLogin,
+  saveProvider,
+  saveWorkspaceDefaults,
+  saveWorkspaceProfile,
+} from './main-settings-service.js'
+import { settingsSnapshot } from './main-settings-windows.js'
 import {
   assertUpdateIdle,
   assertUpdateReady,
   prepareUpdateSessions,
 } from './main-app-update.js'
 import { assertTrustedSettingsSender } from './main-paths.js'
-import { syncWorkspaceState } from './main-session-windows.js'
 import { stopAllSessions } from './main-session-close.js'
 import {
-  broadcastState,
   getModelCatalog,
   measureLocalStorage,
-  persistConfig,
   RELEASES_URL,
   writeAppLog,
   wsl,
@@ -98,9 +87,6 @@ export let updateQuitTimer: NodeJS.Timeout | undefined
 export let installInProgress = false
 export function setInstallInProgress(value: typeof installInProgress): typeof installInProgress { return installInProgress = value }
 
-let checkpointSettingsWrites = 0
-let localStorageRevision = 0
-
 export function registerSettingsIpc(): void {
   ipcMain.handle('desktop-settings:measure-local-storage', async (event): Promise<LocalStorageResult> => {
     assertTrustedSettingsSender(event)
@@ -108,10 +94,10 @@ export function registerSettingsIpc(): void {
       || event.senderFrame !== settingsWindow.webContents.mainFrame) {
       throw new Error('Local storage measurement requires the Settings window.')
     }
-    if (checkpointSettingsWrites) return { status: 'checkpoint-update' }
-    const revision = localStorageRevision
+    if (isCheckpointSettingsWriteInProgress()) return { status: 'checkpoint-update' }
+    const revision = currentLocalStorageRevision()
     const result = await measureLocalStorage(revision)
-    return revision === localStorageRevision ? result : { status: 'checkpoint-update' }
+    return revision === currentLocalStorageRevision() ? result : { status: 'checkpoint-update' }
   })
   ipcMain.handle('desktop-settings:get', (event) => {
     assertTrustedSettingsSender(event, true)
@@ -132,16 +118,7 @@ export function registerSettingsIpc(): void {
     if (!preferences || typeof preferences !== 'object' || Array.isArray(preferences)) {
       throw new Error('Invalid desktop preferences')
     }
-    const values = preferences as Record<string, unknown>
-    if (typeof values.turnCheckpoints !== 'boolean') return updateDesktopPreferences(values)
-    // This spans the preference write and checkpoint deletion, even if Settings is reopened.
-    localStorageRevision++
-    checkpointSettingsWrites++
-    try {
-      return await updateDesktopPreferences(values)
-    } finally {
-      checkpointSettingsWrites--
-    }
+    return saveDesktopPreferences(preferences as Record<string, unknown>)
   })
 
   ipcMain.handle('desktop-settings:clear-shared-browser-data', async (event) => {
@@ -164,26 +141,14 @@ export function registerSettingsIpc(): void {
     history.clear()
     await history.flush()
   })
-  ipcMain.handle('desktop-settings:set-launch-at-login', (event, enabled: unknown) => {
+  ipcMain.handle('desktop-settings:set-launch-at-login', async (event, enabled: unknown) => {
     assertTrustedSettingsSender(event)
     if (typeof enabled !== 'boolean') throw new Error('Invalid launch-at-login preference')
-    setLaunchAtLogin(enabled)
-    return settingsSnapshot()
+    return saveLaunchAtLogin(enabled)
   })
   ipcMain.handle('desktop-settings:update-workspace-defaults', async (event, edit: DefaultsEdit) => {
     assertTrustedSettingsSender(event)
-    let undo: (() => void) | undefined
-    await persistReviewerSettings(() => prepareDefaultsEdit(desktopConfig, edit).required, catalogs => {
-      undo = prepareDefaultsEdit(desktopConfig, edit).apply(catalogs)
-      syncWorkspaceState()
-    }, () => {
-      if (!undo) return
-      undo()
-      syncWorkspaceState()
-      broadcastState()
-    })
-    broadcastState()
-    return settingsSnapshot()
+    return saveWorkspaceDefaults(edit)
   })
   ipcMain.handle('desktop-settings:update-workspace-profile', async (
     event,
@@ -215,7 +180,7 @@ export function registerSettingsIpc(): void {
     ) {
       throw new Error('Invalid workspace profile')
     }
-    await updateWorkspaceProfile(
+    return saveWorkspaceProfile(
       profileId,
       name,
       permissionPreset as PermissionPreset,
@@ -229,7 +194,6 @@ export function registerSettingsIpc(): void {
       prVerificationMode,
       wslHistoryModel,
     )
-    return settingsSnapshot()
   })
   ipcMain.handle('desktop-settings:remove-workspace-profile', async (event, profileId: unknown) => {
     assertTrustedSettingsSender(event)
@@ -239,45 +203,7 @@ export function registerSettingsIpc(): void {
   })
   ipcMain.handle('desktop-settings:update-provider', async (event, provider: unknown) => {
     assertTrustedSettingsSender(event)
-    if (!provider || typeof provider !== 'object' || Array.isArray(provider)) {
-      throw new Error('Invalid Copilot provider configuration')
-    }
-    const value = provider as Record<string, unknown>
-    if (
-      !isCopilotProviderType(value.type)
-      || typeof value.baseUrl !== 'string'
-      || typeof value.model !== 'string'
-      || typeof value.offline !== 'boolean'
-    ) {
-      throw new Error('Invalid Copilot provider configuration')
-    }
-    const next: CopilotProviderConfig = {
-      type: value.type,
-      baseUrl: value.baseUrl.trim().slice(0, 2_048),
-      model: value.model.trim().slice(0, 200),
-      offline: value.offline,
-    }
-    validateProviderConfig(next)
-    // Changed when this save's turn in the write queue comes, and undone if it is not written,
-    // so a provider that failed to save neither takes effect nor reaches disk with a later write.
-    let previous: { provider: CopilotProviderConfig } | null = null
-    let providerChanged = false
-    await persistConfig(() => {
-      previous = { provider: desktopConfig.provider }
-      providerChanged = JSON.stringify(desktopConfig.provider) !== JSON.stringify(next)
-      desktopConfig.provider = next
-      if (providerChanged) invalidateCopilotModelCatalog()
-    }, () => {
-      if (!previous) return
-      desktopConfig.provider = previous.provider
-      // A catalog or usage refresh may have started for the provider that was not saved.
-      if (providerChanged) {
-        invalidateCopilotModelCatalog()
-        void cliQuotaService?.invalidateCopilotContext()
-      }
-    })
-    if (providerChanged) void cliQuotaService?.invalidateCopilotContext()
-    return settingsSnapshot()
+    return saveProvider(provider)
   })
 }
 

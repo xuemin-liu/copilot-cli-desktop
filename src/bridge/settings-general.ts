@@ -9,6 +9,7 @@ import type { OtherCliConfig } from '../main/agent-cli-settings.js'
 import type { CliModelOption } from '../main/cli-model-catalog.js'
 import type { CodexUpdateState } from '../main/codex-npm-update.js'
 import type { DesktopPreferences } from '../main/desktop-config.js'
+import type { SettingsSnapshotChange } from '../main/main-settings-windows.js'
 import type { PermissionPreset } from '../main/permission-presets.js'
 import type { CopilotProviderConfig } from '../main/provider-config.js'
 import type { ResumeMode } from '../main/resume-args.js'
@@ -60,7 +61,8 @@ export interface SettingsGeneralBridge {
   openReleases(): Promise<void>
   openRollbackRelease(): Promise<void>
   onUpdateStateChanged(listener: (state: DesktopSettingsSnapshot['update']) => void): () => void
-  onPreferencesChanged(listener: (preferences: DesktopPreferences) => void): () => void
+  onPreferencesChanged(listener: (preferences: DesktopPreferences & { settingsRevision?: number }) => void): () => void
+  onSnapshotChanged(listener: (state: SettingsSnapshotChange) => void): () => void
   onCopilotStateChanged(
     listener: (state: Pick<DesktopSettingsSnapshot, 'cliVersion' | 'cliCapabilities' | 'cliMaintenance' | 'copilotModelCatalogRevision'>) => void,
   ): () => void
@@ -95,6 +97,11 @@ export const settingsGeneralBridge = ({ ipcRenderer }: SettingsBridgeParts): Set
     const handler: IpcListener = (_event, preferences) => listener(preferences)
     ipcRenderer.on('desktop-settings:preferences-changed', handler)
     return () => ipcRenderer.removeListener('desktop-settings:preferences-changed', handler)
+  },
+  onSnapshotChanged: (listener) => {
+    const handler: IpcListener = (_event, state) => listener(state)
+    ipcRenderer.on('desktop-settings:snapshot-changed', handler)
+    return () => ipcRenderer.removeListener('desktop-settings:snapshot-changed', handler)
   },
   onCopilotStateChanged: (listener) => {
     const handler: IpcListener = (_event, state) => listener(state)

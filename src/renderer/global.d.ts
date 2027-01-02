@@ -61,6 +61,7 @@ export interface CopilotDesktopBridge extends
   UsageMigrationBridge {}
 
 export interface DesktopSettingsSnapshot extends DesktopPreferences, ReviewerUsage {
+  settingsRevision: number
   workspaceDefaults: WorkspaceDefaults
   workspaceRevision: string
   settingsWarning?: string

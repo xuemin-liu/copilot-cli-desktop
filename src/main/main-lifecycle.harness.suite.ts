@@ -440,6 +440,14 @@ export interface Harness {
   maintain(operation: 'install' | 'update'): Promise<void>
   maintenanceStatus(): string
   requestSettings(name: string, ...args: unknown[]): Promise<unknown>
+  setPackagedForTest(packaged: boolean): void
+  settingsServiceForTest(): {
+    currentRevision(): number
+    saveDesktopPreferences(values: Record<string, unknown>, options?: { preCommitCheck?: () => void; onCommitted?: () => void }): Promise<unknown>
+    saveWorkspaceProfile(profileId: string, name: string, permissionPreset: unknown, defaultResumeMode: unknown, launch: unknown, otherCli: unknown, reviewerEntries?: unknown, reviewerOverride?: unknown, changes?: unknown, useDesktopDefaults?: unknown, prVerificationMode?: unknown, wslHistoryModel?: unknown, options?: { preserveName?: boolean; preCommitCheck?: () => void; onCommitted?: () => void }): Promise<unknown>
+    saveTieredReview(profileId: string | null, value: unknown, options?: { preCommitCheck?: () => void; onCommitted?: () => void }): Promise<unknown>
+    saveLaunchAtLogin(enabled: boolean, options?: { preCommitCheck?: () => void; onCommitted?: () => void }): Promise<unknown>
+  }
   requestWithFrame(name: string, frameUrl: string): Promise<unknown>
   browserBounds(): unknown
   browserConfigs: { settings: string; options: { partition: string; endpointPath: string; devtoolsPartition?: string } }[]
@@ -504,7 +512,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { dirname } from 'node:path';
         import { fileURLToPath } from 'node:url';
         const fixtureDirectory = dirname(fileURLToPath(import.meta.url));
-        export const app = Object.assign(new EventEmitter(), { quitCalls: 0, requestSingleInstanceLock: () => false, quit() { this.quitCalls++; }, getPath: () => fixtureDirectory, getAppPath: () => fixtureDirectory, getVersion: () => '0.1.44' });
+        export const app = Object.assign(new EventEmitter(), { isPackaged: false, openAtLogin: false, quitCalls: 0, requestSingleInstanceLock: () => false, quit() { this.quitCalls++; }, getPath: () => fixtureDirectory, getAppPath: () => fixtureDirectory, getVersion: () => '0.1.44', getLoginItemSettings() { return { openAtLogin: this.openAtLogin }; }, setLoginItemSettings(options) { this.openAtLogin = Boolean(options?.openAtLogin); } });
         const handlers = new Map();
         export const ipcMain = { handle: (name, handler) => handlers.set(name, handler), invoke: (name, ...args) => handlers.get(name)(...args) };
         const allWindows = []; let applicationMenu = null;
@@ -948,7 +956,16 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           reviewLaunches,
           unverifiedProvenanceLaunchIds,
         } from './main-reviewer-tasks.js';
-        import { revealOnStartup } from './main-settings-windows.js';
+        import {
+          currentSettingsRevision,
+          revealOnStartup,
+        } from './main-settings-windows.js';
+        import {
+          saveDesktopPreferences,
+          saveLaunchAtLogin,
+          saveTieredReview,
+          saveWorkspaceProfile,
+        } from './main-settings-service.js';
         import { reconcileDesktopSends } from './main-send-timer.js';
         import { refreshMenus } from './main-window-tray.js';
         import {
@@ -2798,6 +2815,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           maintain: maintainCopilotCli,
           maintenanceStatus: () => copilotMaintenance.status,
           requestSettings: (name, ...args) => ipcMain.invoke(name, { senderFrame: { url: settingsUrl() }, sender: { isDestroyed: () => settingsSenderDestroyed } }, ...args),
+          setPackagedForTest(packaged) { app.isPackaged = packaged; },
+          settingsServiceForTest: () => ({
+            currentRevision: currentSettingsRevision,
+            saveDesktopPreferences,
+            saveWorkspaceProfile,
+            saveTieredReview,
+            saveLaunchAtLogin,
+          }),
           requestWithFrame: async (name, frameUrl) => ipcMain.invoke(name, { senderFrame: { url: frameUrl }, sender: mainWindow?.webContents }),
           browserBounds: () => lastBounds,
           browserConfigs,

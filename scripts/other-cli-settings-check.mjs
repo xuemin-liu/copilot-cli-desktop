@@ -363,7 +363,7 @@ if (!process.versions.electron) {
       contextBridge.exposeInMainWorld('copilotDesktopSettings', {
         get: async () => state,
         getModelCatalog: async (cli) => cli === 'copilot' ? [{id: 'auto', label: 'Auto', efforts: []}] : [],
-        onUpdateStateChanged: unsubscribe, onPreferencesChanged: unsubscribe, onReviewerUsageChanged: unsubscribe, onCopilotStateChanged: unsubscribe, onCodexUpdateChanged: unsubscribe,
+        onUpdateStateChanged: unsubscribe, onPreferencesChanged: unsubscribe, onSnapshotChanged: unsubscribe, onReviewerUsageChanged: unsubscribe, onCopilotStateChanged: unsubscribe, onCodexUpdateChanged: unsubscribe,
         onMigrationProgress: unsubscribe,
         migrationStatus: async () => ({ recoveryIssues: [], recoveryJournals: [], backups: [], warnings: [], lastImport: null, busy: false, progress: null }),
         usageReport: async () => { throw new Error('Usage is unavailable in this fixture') },

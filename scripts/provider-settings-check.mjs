@@ -19,10 +19,103 @@ if (!process.versions.electron) {
       contents: `
         import { createRoot } from 'react-dom/client';
         import { useState } from 'react';
-        import { ProviderSettings } from './src/renderer/components/SettingsApp';
+        import { ProviderSettings, SettingsApp, TieredReviewEditor, WorkspaceProfileEditor } from './src/renderer/components/SettingsApp';
         const initial = { type: 'github', baseUrl: '', model: '', offline: false };
-        window.fixture = { submitted: [], notices: [], errors: [], pending: null };
+        const baseLaunch = { model: '', reasoningEffort: 'default', contextTier: 'default', mode: 'interactive', maxAutopilotContinues: null, maxAiCredits: null, agent: '', worktree: false, screenReader: false, remoteControl: 'inherit', remoteExport: 'inherit' };
+        const baseDefaults = { permissionPreset: 'default', defaultResumeMode: 'auto-resume', launch: baseLaunch };
+        const initialProfile = { id: 'p1', name: 'Alpha', path: 'C:\\\\Alpha', ...baseDefaults, useDesktopDefaults: true, overriddenFields: [], tabs: [] };
+        const initialSnapshot = {
+          settingsRevision: 1,
+          reviewerListLimit: 8,
+          tieredReview: { tier: 'existing', concurrency: null, quorum: null, timeoutMinutes: null, reviewers: [], checker: null },
+          profiles: [initialProfile],
+          workspaceDefaults: baseDefaults,
+          reviewerEntries: [{ id: 'r1', cli: 'copilot' }],
+        };
+        const fullAppInitial = {
+          ...initialSnapshot,
+          settingsRevision: 6,
+          settingsReadOnly: false,
+          settingsWarning: 'Initial warning that should clear',
+          workspaceRevision: 'wrev-1',
+          launchAtLogin: false,
+          launchAtLoginAvailable: false,
+          globalShortcutRegistered: false,
+          globalShortcutAccelerator: 'Ctrl+Alt+Space',
+          credentials: null,
+          activeProfileId: 'p1',
+          rollbackVersion: null,
+          provider: initial,
+          copilotModelCatalogRevision: 0,
+          cliVersion: '1.0.0',
+          cliCapabilities: { sessionIdentity: false, toolAllowlist: false, launchProfiles: false, remoteSessions: false, plugins: false, acp: false, changeDirectory: false, supportedOptions: [], probeFailed: false },
+          cliMaintenance: { running: false, action: null, message: '' },
+          codexUpdate: { status: 'idle', installedVersion: null, latestVersion: null, message: '' },
+          update: { status: 'idle', version: null, message: '' },
+          cliAutoUpdate: { enabled: false, channel: 'stable', available: true, source: 'config' },
+          cliUpdates: { copilot: true, codex: true, claude: true, antigravity: true },
+          prReviewerTimeoutOverrideMs: null,
+          meetingSeatJoinOverrideMs: null,
+          meetingSeatDeliveryOverrideMs: null,
+          nativeCliUpdatesBlocked: [],
+          resources: { status: 'idle', output: '', message: '' },
+          access: { permissionPreset: 'default', permissionLabel: 'Default', permissionSource: 'profile', elevation: 'standard-user', warning: null },
+          notifications: true,
+          trayEnabled: false,
+          closeBehavior: 'quit',
+          globalShortcutEnabled: false,
+          multipleDocuments: false,
+          automaticUpdateChecks: false,
+          allowClaudeAutoUpdate: true,
+          allowAntigravityAutoUpdate: true,
+          autoUpdateCodex: false,
+          reopenShortcut: 't',
+          turnCheckpoints: false,
+          openFilesOutsideWorkspace: false,
+          desktopControl: false,
+          browserProfile: 'separate',
+          browserOverrides: 'shared',
+          conversationOnly: false,
+          maxSessionTabs: 20,
+          gitFetchTimeoutSeconds: 60,
+          gitReadTimeoutSeconds: 30,
+          worktreeTimeoutMinutes: 10,
+          worktreeCleanup: 'ask',
+          meetingMaxRounds: 6,
+          meetingRoundTimeoutMinutes: 15,
+          meetingSeatJoinMinutes: { copilot: 5, claude: 5, codex: 5, antigravity: 5 },
+          meetingSeatDeliveryMinutes: { copilot: 5, claude: 5, codex: 5, antigravity: 5 },
+          meetingDiscussion: false,
+          reviewerAllowAll: true,
+          prReviewRoundLimit: true,
+          prVerificationMode: 'verified',
+          prReviewMaxRounds: 9,
+          prReviewerTimeoutMinutes: 15,
+          rereviewOnTargetAdvance: false,
+          minorFindingDeferral: false,
+          minorFindingDeferralRounds: 4,
+          disabledClis: [],
+          showCliUsage: false,
+          scheduleLimits: { maxActive: 50, maxPerSession: 20, maxPerProject: 30, maxRunsPerHour: 60, minIntervalSeconds: 60, maxRuntimeMinutes: 30 },
+          automationDiscoverySeconds: 300,
+          automationRetrySeconds: 60,
+          automationRuleLimit: 10,
+          hiddenReviewerSlots: 4,
+          meetingParticipantLimit: 6,
+          activeReviewers: 0,
+          activeMeetings: 0,
+          queuedReviewers: 0,
+          reviewerSlots: [],
+        };
+        const listeners = { preferences: [], snapshot: [] };
+        window.fixture = { submitted: [], tieredSubmitted: [], profileSubmitted: [], notices: [], errors: [], pending: null, pendingPref: null };
+        window.emitPreferences = payload => { for (const fn of listeners.preferences) fn(payload); };
+        window.emitSnapshot = payload => { for (const fn of listeners.snapshot) fn(payload); };
         window.copilotDesktopSettings = {
+          get: async () => structuredClone(fullAppInitial),
+          updatePreferences(patch) {
+            return new Promise((resolve, reject) => { window.fixture.pendingPref = { resolve, reject, patch }; });
+          },
           updateProvider(config) {
             window.fixture.submitted.push({ ...config });
             if (window.fixture.mode === 'defer') {
@@ -34,19 +127,78 @@ if (!process.versions.electron) {
             const normalized = { ...config, baseUrl: config.baseUrl.trim(), model: config.model.trim() };
             return Promise.resolve({ provider: normalized });
           },
+          saveTieredReview(profileId, value) {
+            window.fixture.tieredSubmitted.push({ profileId, value });
+            return Promise.resolve({ ...initialSnapshot, tieredReview: value ?? initialSnapshot.tieredReview });
+          },
+          updateWorkspaceProfile(profileId, name) {
+            window.fixture.profileSubmitted.push({ profileId, name });
+            return Promise.resolve({ ...initialSnapshot, profiles: [{ ...initialProfile, name }] });
+          },
+          getModelCatalog: async () => [],
+          measureLocalStorage: async () => ({ totalBytes: 0, breakdown: [] }),
+          onUpdateStateChanged: () => () => {},
+          onReviewerUsageChanged: () => () => {},
+          onPreferencesChanged: fn => { listeners.preferences.push(fn); return () => {}; },
+          onSnapshotChanged: fn => { listeners.snapshot.push(fn); return () => {}; },
+          onCopilotStateChanged: () => () => {},
+          onCodexUpdateChanged: () => () => {},
+          onMigrationProgress: () => () => {},
+          onCliQuotasChanged: () => () => {},
+          migrationStatus: async () => ({ busy: false, exclusive: false, progress: { phase: 'idle', message: '', percent: null }, recoveryIssues: [], recoveryJournals: [], lastImport: null, backups: [], warnings: [] }),
+          migrationBackups: async () => ({ busy: false, exclusive: false, progress: { phase: 'idle', message: '', percent: null }, recoveryIssues: [], recoveryJournals: [], lastImport: null, backups: [], warnings: [] }),
+          migrationWslDistributions: async () => [],
+          usageReport: async () => ({
+            month: '2027-01', timezone: 'UTC',
+            totals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 },
+            models: [], sessions: [],
+            unallocated: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 },
+            lastCollected: null, lastBackup: null, warnings: [], databasePath: '',
+          }),
+          getCliQuotas: async () => ({
+            enabled: false,
+            refreshing: {},
+            snapshots: {
+              copilot: { cli: 'copilot', installed: null, planLabel: null, source: 'none', provisional: false, updatedAt: null, staleReason: null, error: null, windows: [] },
+              claude: { cli: 'claude', installed: null, planLabel: null, source: 'none', provisional: false, updatedAt: null, staleReason: null, error: null, windows: [] },
+              codex: { cli: 'codex', installed: null, planLabel: null, source: 'none', provisional: false, updatedAt: null, staleReason: null, error: null, windows: [] },
+              antigravity: { cli: 'antigravity', installed: null, planLabel: null, source: 'none', provisional: false, updatedAt: null, staleReason: null, error: null, windows: [] },
+            },
+          }),
+          refreshCliQuotas: async () => ({
+            enabled: false,
+            refreshing: {},
+            snapshots: {
+              copilot: { cli: 'copilot', installed: null, planLabel: null, source: 'none', provisional: false, updatedAt: null, staleReason: null, error: null, windows: [] },
+              claude: { cli: 'claude', installed: null, planLabel: null, source: 'none', provisional: false, updatedAt: null, staleReason: null, error: null, windows: [] },
+              codex: { cli: 'codex', installed: null, planLabel: null, source: 'none', provisional: false, updatedAt: null, staleReason: null, error: null, windows: [] },
+              antigravity: { cli: 'antigravity', installed: null, planLabel: null, source: 'none', provisional: false, updatedAt: null, staleReason: null, error: null, windows: [] },
+            },
+          }),
+          refreshCopilotResources: async () => ({ status: 'idle', output: '', message: '' }),
         };
         window.addEventListener('error', event => window.fixture.errors.push(event.message));
         window.addEventListener('unhandledrejection', event => window.fixture.errors.push(String(event.reason)));
         function Fixture() {
           const [provider, setProvider] = useState(initial);
           const [tick, setTick] = useState(0);
+          const [snap, setSnap] = useState(initialSnapshot);
+          const [showFullApp, setShowFullApp] = useState(false);
           window.setProvider = setProvider;
           window.bumpTick = () => setTick(n => n + 1);
+          window.setSnap = setSnap;
+          window.setShowFullApp = setShowFullApp;
           const onSave = (operation, success, failure) => operation.then(
-            next => { setProvider(next.provider); window.fixture.notices.push({ kind: 'success', text: success }); },
+            next => { if (next?.provider) setProvider(next.provider); window.fixture.notices.push({ kind: 'success', text: success }); },
             error => { window.fixture.notices.push({ kind: 'error', text: failure + ': ' + (error?.message ?? String(error)) }); },
           );
-          return <div data-tick={tick}><ProviderSettings provider={provider} onSave={onSave} /></div>;
+          const p = snap.profiles[0];
+          if (showFullApp) return <div id="full-app-host"><SettingsApp /></div>;
+          return <div data-tick={tick}>
+            <ProviderSettings provider={provider} onSave={onSave} />
+            <div id="tiered-host"><TieredReviewEditor snapshot={snap} catalogs={{}} save={onSave} /></div>
+            {p && <div id="profile-host"><WorkspaceProfileEditor profile={p} active={true} defaults={snap.workspaceDefaults} defaultReviewers={snap.reviewerEntries} reviewerListLimit={snap.reviewerListLimit} defaultVerification="verified" modelCatalogs={{}} onSave={onSave} /></div>}
+          </div>;
         }
         createRoot(document.getElementById('root')).render(<Fixture />);
       `,
@@ -83,6 +235,7 @@ if (!process.versions.electron) {
         width: 720, height: 600, show: false,
         webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false },
       })
+      win.webContents.on('console-message', (event) => { if (event.level === 'error') console.error('[renderer]', event.message) })
       await win.loadFile(join(artifacts, 'index.html'))
       const ui = code => win.webContents.executeJavaScript(code)
       const until = async (code, label) => {
@@ -150,6 +303,8 @@ if (!process.versions.electron) {
       await ui(`window.setProvider(${JSON.stringify(importedD)})`)
       await ui(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`)
       assert.equal((await readForm()).model, 'unsaved-local', 'unsaved edits survive unrelated rerenders and imports')
+      assert.equal((await readForm()).buttons.find(b => b.text === 'Save provider')?.disabled, true, 'external change while dirty disables Save provider until reload/discard')
+      assert.ok((await readForm()).buttons.some(b => b.text === 'Reload latest'), 'conflict banner offers Reload latest')
       await clickButton('Discard changes')
       await until(`document.querySelector('section input[type=text]').value === 'model-d'`, 'Discard changes restores imported provider')
       assert.equal((await readForm()).offline, false)
@@ -200,6 +355,132 @@ if (!process.versions.electron) {
       await ui(`window.setProvider(${JSON.stringify(importedF)})`)
       await until(`document.querySelector('section input[type=text]').value === 'claude-next'`, 'subsequent import refreshes after successful save')
       checks.push('Failed save preserves draft and successful save displays normalized values and stays clean')
+
+      // 7. TieredReviewEditor blocks Save when scoped workspace is removed, shows "Removed workspace", and lets user select "Desktop default".
+      await setField('#tiered-host select', 'p1')
+      await ui(`(() => {
+        const selects = document.querySelectorAll('#tiered-host select');
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(selects[1], 'lite');
+        selects[1].dispatchEvent(new Event('change', { bubbles: true }));
+      })()`)
+      await ui(`window.setSnap(prev => ({ ...prev, profiles: [] }))`)
+      await until(`document.querySelector('#tiered-host [role="alert"]')?.textContent?.includes('removed')`, 'removed-workspace banner shown in TieredReviewEditor')
+      const scopeInfo = await ui(`(() => {
+        const select = document.querySelector('#tiered-host select');
+        return { value: select.value, text: select.selectedOptions[0]?.textContent ?? '', optionCount: select.options.length };
+      })()`)
+      assert.equal(scopeInfo.value, 'p1', 'removed-workspace select stays on removed scope value')
+      assert.equal(scopeInfo.text, 'Removed workspace', 'removed-workspace select shows Removed workspace')
+      const tieredSaveDisabled = await ui(`[...document.querySelectorAll('#tiered-host button')].find(b => b.textContent === 'Save PR review settings')?.disabled`)
+      assert.equal(tieredSaveDisabled, true, 'TieredReviewEditor disables Save when scoped workspace was removed')
+      assert.equal(await ui(`window.fixture.tieredSubmitted.length`), 0)
+      await setField('#tiered-host select', '')
+      await until(`!document.querySelector('#tiered-host [role="alert"]')`, 'selecting Desktop default clears removed-workspace alert')
+      checks.push('TieredReviewEditor blocks Save when scoped workspace is removed and lets user select Desktop default')
+
+      // 8. WorkspaceProfileEditor clean name syncs on external update, ignores unrelated Desktop defaults/global reviewer saves (including mode + launch drafts), and flags workspace-owned conflicts.
+      await ui(`window.setSnap(prev => ({ ...prev, profiles: [{ id: 'p1', name: 'Alpha', path: 'C:\\\\Alpha', permissionPreset: 'default', defaultResumeMode: 'auto-resume', launch: prev.workspaceDefaults.launch, useDesktopDefaults: true, overriddenFields: [], tabs: [] }] }))`)
+      await until(`document.querySelector('#profile-host input[type=text]')?.value === 'Alpha'`, 'WorkspaceProfileEditor mounted')
+      await ui(`window.setSnap(prev => ({ ...prev, profiles: [{ ...prev.profiles[0], name: 'Alpha External' }] }))`)
+      await until(`document.querySelector('#profile-host input[type=text]')?.value === 'Alpha External'`, 'clean WorkspaceProfileEditor follows external rename')
+      await setField('#profile-host input[type=text]', 'Alpha Local Draft')
+      // Turn off "Use Desktop defaults for this workspace" and edit an unpinned launch field too.
+      await ui(`document.querySelector('#profile-host .workspace-default-toggle input[type=checkbox]').click()`)
+      await until(`!document.querySelector('#profile-host .workspace-default-toggle input[type=checkbox]').checked`, 'unchecked Use Desktop defaults for this workspace')
+      await ui(`(() => {
+        const label = [...document.querySelectorAll('#profile-host label')].find(el => el.textContent.includes('Custom agent'));
+        const input = label?.querySelector('input[type=text]');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'local-agent');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`)
+      // Saving Desktop defaults (which updates inherited launch.model & launch.agent) and default reviewers must NOT conflict with name/mode/unpinned launch drafts.
+      await ui(`window.setSnap(prev => ({
+        ...prev,
+        reviewerEntries: [{ id: 'r1', cli: 'claude' }],
+        workspaceDefaults: { ...prev.workspaceDefaults, launch: { ...prev.workspaceDefaults.launch, model: 'gpt-5', agent: 'default-agent' } },
+        profiles: [{ ...prev.profiles[0], launch: { ...prev.profiles[0].launch, model: 'gpt-5', agent: 'default-agent' } }],
+      }))`)
+      await ui(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+      assert.equal(await ui(`document.querySelector('#profile-host [role="alert"]')`), null, 'unrelated defaults/reviewer saves do not trigger conflict on name, mode, or unpinned launch drafts')
+      assert.equal(await ui(`[...document.querySelectorAll('#profile-host button')].find(b => b.textContent === 'Save profile')?.disabled`), false, 'Save profile stays enabled after unrelated defaults/reviewer saves')
+      assert.equal(await ui(`document.querySelector('#profile-host input[type=text]')?.value`), 'Alpha Local Draft', 'name draft survives unrelated defaults/reviewer saves')
+      assert.equal(await ui(`document.querySelector('#profile-host .workspace-default-toggle input[type=checkbox]').checked`), false, 'mode draft survives unrelated defaults save')
+      // Concurrent external rename DOES conflict and disables Save profile.
+      await ui(`window.setSnap(prev => ({ ...prev, profiles: [{ ...prev.profiles[0], name: 'Alpha Concurrent' }] }))`)
+      await until(`document.querySelector('#profile-host [role="alert"]')?.textContent?.includes('changed elsewhere')`, 'WorkspaceProfileEditor shows conflict banner')
+      assert.equal(await ui(`[...document.querySelectorAll('#profile-host button')].find(b => b.textContent === 'Save profile')?.disabled`), true, 'Save profile disabled on conflict')
+      await ui(`[...document.querySelectorAll('#profile-host button')].find(b => b.textContent === 'Reload latest').click()`)
+      await until(`document.querySelector('#profile-host input[type=text]')?.value === 'Alpha Concurrent'`, 'Reload latest restores live profile name')
+      checks.push('WorkspaceProfileEditor syncs clean props, ignores unrelated defaults/reviewer saves across name/mode/launch drafts, and guards workspace-owned conflicts')
+
+      // 9. TieredReviewEditor allows pinning an inheriting workspace to the equal inherited value.
+      await setField('#tiered-host select', 'p1')
+      await ui(`(() => {
+        const selects = document.querySelectorAll('#tiered-host select');
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(selects[1], 'lite');
+        selects[1].dispatchEvent(new Event('change', { bubbles: true }));
+      })()`)
+      await ui(`(() => {
+        const selects = document.querySelectorAll('#tiered-host select');
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(selects[1], 'existing');
+        selects[1].dispatchEvent(new Event('change', { bubbles: true }));
+      })()`)
+      const pinSaveDisabled = await ui(`[...document.querySelectorAll('#tiered-host button')].find(b => b.textContent === 'Save PR review settings')?.disabled`)
+      assert.equal(pinSaveDisabled, false, 'inheriting workspace can save an equal override')
+      await ui(`[...document.querySelectorAll('#tiered-host button')].find(b => b.textContent === 'Save PR review settings').click()`)
+      await until(`window.fixture.tieredSubmitted.length === 1`, 'pinning equal inherited tiered review submitted')
+      assert.equal(await ui(`window.fixture.tieredSubmitted[0].profileId`), 'p1')
+      assert.equal(await ui(`window.fixture.tieredSubmitted[0].value.tier`), 'existing')
+      checks.push('TieredReviewEditor lets an inheriting workspace pin an explicit equal override')
+
+      // 10. Full SettingsApp checks: global reviewerDraft catch-up, stale preferences rollback, and settingsWarning clearing.
+      await ui(`window.setShowFullApp(true)`)
+      await until(`!!document.querySelector('#full-app-host h2')`, 'full SettingsApp mounted')
+      // 10a. Initial settingsWarning clears when full onSnapshotChanged omits/clears settingsWarning.
+      assert.ok(await ui(`document.querySelector('#full-app-host').textContent.includes('Initial warning that should clear')`), 'initial warning visible')
+      await ui(`window.emitSnapshot({
+        settingsRevision: 7,
+        workspaceDefaults: { permissionPreset: 'default', defaultResumeMode: 'auto-resume', launch: { model: '', reasoningEffort: 'default', contextTier: 'default', mode: 'interactive', maxAutopilotContinues: null, maxAiCredits: null, agent: '', worktree: false, screenReader: false, remoteControl: 'inherit', remoteExport: 'inherit' } },
+        workspaceRevision: 'wrev-2',
+        tieredReview: { tier: 'existing', concurrency: null, quorum: null, timeoutMinutes: null, reviewers: [], checker: null },
+        launchAtLogin: false,
+        profiles: [{ id: 'p1', name: 'Alpha', path: 'C:\\\\Alpha', permissionPreset: 'default', defaultResumeMode: 'auto-resume', launch: { model: '', reasoningEffort: 'default', contextTier: 'default', mode: 'interactive', maxAutopilotContinues: null, maxAiCredits: null, agent: '', worktree: false, screenReader: false, remoteControl: 'inherit', remoteExport: 'inherit' }, useDesktopDefaults: true, overriddenFields: [], tabs: [] }],
+        activeProfileId: 'p1',
+        provider: { type: 'github', baseUrl: '', model: '', offline: false },
+        copilotModelCatalogRevision: 0,
+        globalShortcutRegistered: false,
+        settingsReadOnly: false,
+      })`)
+      await until(`!document.querySelector('#full-app-host').textContent.includes('Initial warning that should clear')`, 'cleared settingsWarning disappears on full snapshot change')
+      // 10b. Stale onPreferencesChanged does not clear preferenceEdits before failed optimistic toggle rollback.
+      const notifSelector = `(() => {
+        const label = [...document.querySelectorAll('#full-app-host label')].find(el => el.textContent.includes('Show native notifications'));
+        return label?.querySelector('input[type=checkbox]');
+      })()`
+      assert.equal(await ui(`${notifSelector}.checked`), true)
+      await ui(`${notifSelector}.click()`)
+      await until(`${notifSelector}.checked === false && !!window.fixture.pendingPref`, 'optimistic notifications toggle applied')
+      await ui(`window.emitPreferences({ notifications: true, settingsRevision: 4 })`)
+      await ui(`window.fixture.pendingPref.reject(new Error('Migration busy')); window.fixture.pendingPref = null`)
+      await until(`${notifSelector}.checked === true`, 'failed optimistic toggle rolled back despite stale broadcast')
+      // 10c. Global reviewerDraft syncs back to null when live catches up, preventing ghost draft/conflict on next update.
+      await ui(`(() => {
+        const section = [...document.querySelectorAll('#full-app-host section')].find(el => el.querySelector('h2')?.textContent === 'Reviewers');
+        const select = [...section.querySelectorAll('select')].find(el => el.value === 'copilot');
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, 'claude');
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`)
+      await until(`[...document.querySelectorAll('#full-app-host button')].some(b => b.textContent === 'Save reviewers')`, 'global reviewerDraft became dirty')
+      await ui(`window.emitPreferences({ reviewerEntries: [{ id: 'r1', cli: 'claude' }], settingsRevision: 8 })`)
+      await until(`![...document.querySelectorAll('#full-app-host button')].some(b => b.textContent === 'Save reviewers')`, 'global reviewerDraft cleared when live caught up')
+      await ui(`window.emitPreferences({ reviewerEntries: [{ id: 'r1', cli: 'codex' }], settingsRevision: 9 })`)
+      await until(`(() => {
+        const section = [...document.querySelectorAll('#full-app-host section')].find(el => el.querySelector('h2')?.textContent === 'Reviewers');
+        return [...section.querySelectorAll('select')].some(el => el.value === 'codex');
+      })()`, 'subsequent reviewer update renders cleanly without resurrecting stale draft')
+      assert.equal(await ui(`[...document.querySelectorAll('#full-app-host button')].some(b => b.textContent === 'Save reviewers')`), false, 'no ghost Save reviewers button')
+      assert.equal(await ui(`document.querySelector('#full-app-host').textContent.includes('Default reviewers changed elsewhere')`), false, 'no ghost reviewer conflict banner')
+      checks.push('Full SettingsApp clears settingsWarning, preserves rollback on stale preference broadcasts, and syncs global reviewerDraft on catch-up')
 
       assert.deepEqual(await ui(`window.fixture.errors`), [])
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, checks, electron: process.versions.electron }, null, 2))

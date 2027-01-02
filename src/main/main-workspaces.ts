@@ -122,6 +122,10 @@ import {
   persistProfileTabs,
   refreshMenus,
 } from './main-window-tray.js'
+import {
+  broadcastSettingsSnapshot,
+  bumpSettingsRevision,
+} from './main-settings-windows.js'
 import { persistReviewerSettings } from './main-other-cli.js'
 
 /** `activate`: show this project's last saved tab; restoring other projects' tabs in the background leaves focus alone. */
@@ -313,11 +317,14 @@ export async function updateWorkspaceProfile(
   useDesktopDefaults?: unknown,
   prVerificationMode?: unknown,
   wslHistoryModel?: unknown,
+  options?: { preserveName?: boolean; preCommitCheck?: () => void; onCommitted?: () => void },
 ): Promise<void> {
   const profile = desktopConfig.profiles.find((candidate) => candidate.id === profileId)
   if (!profile) throw new Error('The selected workspace profile no longer exists')
   const normalizedName = name.trim()
-  if (!normalizedName || normalizedName.length > 100) throw new Error('Workspace name must contain 1–100 characters')
+  if (!options?.preserveName && (!normalizedName || normalizedName.length > 100)) {
+    throw new Error('Workspace name must contain 1–100 characters')
+  }
   if (!isPermissionPreset(permissionPreset)) throw new Error('Invalid permission preset')
   if (!isResumeMode(defaultResumeMode)) throw new Error('Invalid resume mode')
   // With the switch, the list is the workspace's own (0 or more rows, or omitted to keep the saved one). Without it, as
@@ -371,14 +378,16 @@ export async function updateWorkspaceProfile(
   }
   await persistReviewerSettings(requiredClis, (catalogs) => {
     assertWorkspaceListed(profile)
+    options?.preCommitCheck?.()
     if (history && !readHistoryModel(history, profile.wsl)) throw new Error('The WSL workspace changed. Reopen Settings.')
+    const effectiveName = options?.preserveName ? profile.name : normalizedName
     const { settings, checks } = draft()
     checks.validate(catalogs)
     const next = nextReviewers()
     if (next && next !== 'clear' && !profile.general) {
       validateReviewerChoices(desktopConfig.disabledClis, next.own ?? [], workspaceOwnReviewers(profile) ?? desktopConfig.reviewerEntries)
       const changed = !sameReviewerEntries(next.own ?? [], workspaceOwnReviewers(profile) ?? [])
-      const label = `Workspace "${normalizedName}"`
+      const label = `Workspace "${effectiveName}"`
       if (next.override && (changed || !profile.reviewerOverride)) {
         validateActiveList(next.own?.length ?? 0, desktopConfig, label)
       } else if (changed) {
@@ -390,7 +399,7 @@ export async function updateWorkspaceProfile(
       profile: { ...profile },
       reviewers: { reviewerOverride: profile.reviewerOverride, reviewerEntries: profile.reviewerEntries, inactiveReviewerEntries: profile.inactiveReviewerEntries },
     }
-    profile.name = normalizedName
+    profile.name = effectiveName
     replaceLaunchSettings(profile, settings)
     if (next === 'clear') restoreReviewers({})
     else if (next) setWorkspaceReviewers(profile, next.override, next.own)
@@ -416,6 +425,11 @@ export async function updateWorkspaceProfile(
     syncWorkspaceState()
     // A window sent state while the write was pending holds the unsaved profile until told again.
     broadcastState()
+    broadcastSettingsSnapshot()
+  }, () => {
+    bumpSettingsRevision()
+    broadcastSettingsSnapshot()
+    options?.onCommitted?.()
   })
   if (history) pendingHistorySettings.delete(history)
   broadcastState()

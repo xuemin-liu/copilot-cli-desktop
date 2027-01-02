@@ -567,3 +567,126 @@ test('disabled CLI blocks the whole tier for a reviewer or active checker, befor
   await h.requestSettings('desktop-settings:update-preferences', { disabledClis: ['claude'] })
   await assert.rejects(start(), /Claude Code is disabled/)
 }))
+
+test('settings service handles tiered review, launch-at-login, preserveName, preCommitCheck, onCommitted errors, and rollback broadcasts', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  const second = createWorkspaceProfile(join(directory, 'second-project'))
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [profile, second], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  await h.openSettings(process.platform)
+  const settingsWin = h.settingsWindow()!
+  const service = h.settingsServiceForTest()
+
+  // 1. save-tiered-review succeeds, bumps settingsRevision, broadcasts snapshot-changed, and rolls back on failure.
+  await h.refreshCodexCatalog()
+  const rev0 = service.currentRevision()
+  const tiered = { tier: 'lite' as const, concurrency: 1, quorum: 1, timeoutMinutes: 20, reviewers: [{ id: 'r1', cli: 'codex' as const, model: 'small' }], checker: null }
+  const afterTier = await h.requestSettings('desktop-settings:save-tiered-review', null, tiered) as { settingsRevision: number; tieredReview: typeof tiered }
+  assert.equal(afterTier.settingsRevision, rev0 + 1)
+  assert.equal(afterTier.tieredReview.tier, 'lite')
+  assert.ok(settingsWin.messages.some((msg) => msg.channel === 'desktop-settings:snapshot-changed' && (msg.payload as { settingsRevision: number }).settingsRevision === rev0 + 1))
+
+  const failTier = Promise.reject(new Error('disk full'))
+  failTier.catch(() => {})
+  h.holdConfigWrite(failTier)
+  await assert.rejects(h.requestSettings('desktop-settings:save-tiered-review', null, { ...tiered, timeoutMinutes: 25 }), /disk full/)
+  assert.equal(service.currentRevision(), rev0 + 1)
+  const snapAfterTierFail = await h.requestSettings('desktop-settings:get') as { tieredReview: typeof tiered }
+  assert.equal(snapAfterTierFail.tieredReview.timeoutMinutes, 20)
+
+  // 2. set-launch-at-login rejects when unpackaged, succeeds when packaged (serialized), and honors preCommitCheck.
+  await assert.rejects(h.requestSettings('desktop-settings:set-launch-at-login', true), /installed builds/)
+  if (process.platform !== 'linux') {
+    h.setPackagedForTest(true)
+    const revBeforeLogin = service.currentRevision()
+    await assert.rejects(service.saveLaunchAtLogin(true, { preCommitCheck: () => { throw new Error('stale login check') } }), /stale login check/)
+    assert.equal(service.currentRevision(), revBeforeLogin)
+    const afterLogin = await h.requestSettings('desktop-settings:set-launch-at-login', true) as { settingsRevision: number; launchAtLogin: boolean }
+    assert.equal(afterLogin.launchAtLogin, true)
+    assert.equal(afterLogin.settingsRevision, revBeforeLogin + 1)
+    h.setPackagedForTest(false)
+  }
+
+  // 3. onCommitted throwing never rejects a durable save or triggers rollback.
+  const revBeforeHook = service.currentRevision()
+  const afterHookThrow = await service.saveDesktopPreferences({ notifications: false }, {
+    onCommitted: () => { throw new Error('post-commit listener boom') },
+  }) as { settingsRevision: number; notifications: boolean }
+  assert.equal(afterHookThrow.notifications, false)
+  assert.equal(afterHookThrow.settingsRevision, revBeforeHook + 1)
+  await h.flushConfig()
+  assert.equal((await readDesktopConfig(join(directory, 'desktop.json'))).notifications, false)
+
+  // 4. preCommitCheck rejection inside the write queue mutates nothing.
+  await assert.rejects(service.saveDesktopPreferences({ notifications: true }, {
+    preCommitCheck: () => { throw new Error('conflict detected') },
+  }), /conflict detected/)
+  assert.equal((await h.requestSettings('desktop-settings:get') as { notifications: boolean }).notifications, false)
+
+  // 5. preserveName skips upfront name check and preserves a concurrent live rename.
+  await h.requestSettings('desktop-settings:update-workspace-profile',
+    profile.id, 'Renamed Live', profile.permissionPreset, profile.defaultResumeMode, profile.launch, undefined)
+  const afterPreserve = await service.saveWorkspaceProfile(
+    profile.id, '', profile.permissionPreset, profile.defaultResumeMode, profile.launch, undefined,
+    undefined, undefined, { 'launch.screenReader': { value: true } }, undefined, undefined, undefined,
+    { preserveName: true },
+  ) as { profiles: Array<{ id: string; name: string; launch: { screenReader: boolean } }> }
+  const updated = afterPreserve.profiles.find((entry) => entry.id === profile.id)!
+  assert.equal(updated.name, 'Renamed Live')
+  assert.equal(updated.launch.screenReader, true)
+
+  // 6. Single preference write broadcasts once, and failed write B queued behind A never leaks uncommitted B.
+  settingsWin.messages.length = 0
+  await service.saveDesktopPreferences({ notifications: true })
+  const singlePrefMsgs = settingsWin.messages.filter((msg) => msg.channel === 'desktop-settings:preferences-changed')
+  assert.equal(singlePrefMsgs.length, 1)
+
+  const revBeforeAB = service.currentRevision()
+  settingsWin.messages.length = 0
+  let releaseA!: () => void
+  const gateA = new Promise<void>((resolve) => { releaseA = resolve })
+  let startedA!: () => void
+  const aStarted = new Promise<void>((resolve) => { startedA = resolve })
+  h.holdDesktopConfigWrite((cfg) => cfg.maxSessionTabs === 25, () => gateA, () => startedA())
+  const writeA = service.saveDesktopPreferences({ maxSessionTabs: 25 })
+  await aStarted
+  const writeB = service.saveDesktopPreferences({ maxSessionTabs: 30 }).then(() => null, (error: unknown) => error)
+  h.holdDesktopConfigWrite((cfg) => cfg.maxSessionTabs === 30, () => Promise.reject(new Error('second write failed')))
+  releaseA()
+  await writeA
+  const writeBError = await writeB
+  assert.ok(writeBError instanceof Error && /second write failed/.test(writeBError.message))
+  assert.equal(service.currentRevision(), revBeforeAB + 1)
+  const prefMsgsDuringAB = settingsWin.messages.filter((msg) => msg.channel === 'desktop-settings:preferences-changed')
+  assert.equal(prefMsgsDuringAB.some((msg) => (msg.payload as { maxSessionTabs?: number }).maxSessionTabs === 30), false)
+  const lastSnapMsg = [...settingsWin.messages].reverse().find((msg) => msg.channel === 'desktop-settings:snapshot-changed')
+  assert.equal((lastSnapMsg?.payload as { settingsRevision: number } | undefined)?.settingsRevision, revBeforeAB + 1)
+  assert.equal((await h.requestSettings('desktop-settings:get') as { maxSessionTabs: number }).maxSessionTabs, 25)
+
+  // 7. Activating another workspace broadcasts only activeProfileId without bumping settingsRevision or leaking in-flight writes.
+  const revBeforeActivate = service.currentRevision()
+  let releaseFailingTier!: () => void
+  const gateFailingTier = new Promise<void>((resolve) => { releaseFailingTier = resolve })
+  let tierWriteStarted!: () => void
+  const onTierWriteStarted = new Promise<void>((resolve) => { tierWriteStarted = resolve })
+  h.holdDesktopConfigWrite(
+    (cfg) => cfg.tieredReview.timeoutMinutes === 33,
+    () => gateFailingTier.then(() => { throw new Error('tiered disk full') }),
+    () => tierWriteStarted(),
+  )
+  const failingTier = h.requestSettings('desktop-settings:save-tiered-review', null, { ...tiered, timeoutMinutes: 33 })
+    .then(() => null, (error: unknown) => error)
+  await onTierWriteStarted
+  settingsWin.messages.length = 0
+  const activatePromise = h.request('desktop:activate-profile', second.id)
+  // activateProfile broadcasts activeProfileId synchronously before awaiting persistConfig.
+  assert.equal(service.currentRevision(), revBeforeActivate)
+  const activateMsg = settingsWin.messages.find((msg) => msg.channel === 'desktop-settings:snapshot-changed')
+  assert.ok(activateMsg)
+  assert.deepEqual(activateMsg.payload, { settingsRevision: revBeforeActivate, activeProfileId: second.id })
+  releaseFailingTier()
+  await activatePromise
+  const failingTierErr = await failingTier
+  assert.ok(failingTierErr instanceof Error && /tiered disk full/.test(failingTierErr.message))
+  assert.equal((await h.requestSettings('desktop-settings:get') as { tieredReview: { timeoutMinutes: number } }).tieredReview.timeoutMinutes, 20)
+}))
