@@ -22,4 +22,11 @@ test('the client end of a loopback connection is told apart from the server end'
   assert.equal(await loopbackPeerPid(socket.remotePort, port, [process.pid, client.pid]), client.pid)
   assert.equal(await loopbackPeerPid(port, socket.remotePort, [process.pid, client.pid]), process.pid)
   assert.equal(await loopbackPeerPid(socket.remotePort, port, [process.pid]), null)
+  // A short-lived child can exit between the process snapshot and the socket lookup.
+  const exited = spawn(process.execPath, ['-e', ''], { windowsHide: true, stdio: 'ignore' })
+  const [code] = await once(exited, 'exit')
+  assert.equal(code, 0)
+  assert.ok(exited.pid)
+  assert.equal(await loopbackPeerPid(socket.remotePort, port, [exited.pid, client.pid, process.pid]), client.pid)
+  assert.equal(await loopbackPeerPid(socket.remotePort, port, [exited.pid, process.pid]), null)
 })
