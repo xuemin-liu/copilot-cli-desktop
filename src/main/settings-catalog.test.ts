@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { resolve } from 'node:path'
 import test from 'node:test'
 import {
   createWorkspaceProfile,
@@ -125,6 +126,9 @@ test('checkPreferenceCliWritable enforces UI-only and enable-only turnCheckpoint
   assert.equal(checkPreferenceCliWritable({ openFilesOutsideWorkspace: true }).allowed, false)
   assert.equal(checkPreferenceCliWritable({ reviewerAllowAll: false }).allowed, false)
   assert.equal(checkPreferenceCliWritable({ disabledClis: ['codex'] }).allowed, false)
+  assert.equal(checkPreferenceCliWritable({ toString: true }).allowed, false)
+  assert.equal(checkPreferenceCliWritable({ constructor: true }).allowed, false)
+  assert.equal(checkPreferenceCliWritable({ hasOwnProperty: true }).allowed, false)
 })
 
 test('checkWorkspaceAccessExclusion enforces individual-field path, inactiveLaunchPins, and access pins', () => {
@@ -156,10 +160,12 @@ test('checkWorkspaceAccessExclusion enforces individual-field path, inactiveLaun
   assert.equal(checkDefaultsAccessExclusion(defaults, { 'launch.model': { value: 'gpt-5' } }).allowed, true)
   assert.equal(checkDefaultsAccessExclusion(defaults, { 'launch.model': 'reset' }).allowed, false)
   assert.equal(checkDefaultsAccessExclusion(defaults, { 'otherCli.claude.approval': { value: 'allow-all' } }).allowed, false)
+  assert.equal(checkDefaultsAccessExclusion(defaults, { toString: { value: true } } as never).allowed, false)
+  assert.equal(checkWorkspaceAccessExclusion(defaults, following, { constructor: { value: true } } as never).allowed, false)
 })
 
 test('projectSettingsForCli allowlists fields and omits tabs, raw paths, provider.baseUrl, and wslHistoryModel secrets', () => {
-  const local = createWorkspaceProfile('D:\\Secret\\ProjectA')
+  const local = createWorkspaceProfile(resolve('Secret', 'ProjectA'))
   local.tabs = [{ title: 'Private Tab', lastSessionId: '11111111-1111-1111-1111-111111111111' }]
   const wslProfile = createWorkspaceProfile({ guid: '{11111111-1111-1111-1111-111111111111}', name: 'Ubuntu', root: '/home/secret/repo' })
   wslProfile.wslHistoryModel = {

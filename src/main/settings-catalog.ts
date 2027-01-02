@@ -1191,6 +1191,12 @@ export function checkWorkspaceAccessExclusion(
     }
   }
   for (const key of keys) {
+    if (!Object.hasOwn(WORKSPACE_FIELD_CATALOG, key)) {
+      return {
+        allowed: false,
+        reason: `Unknown workspace setting "${key}".`,
+      }
+    }
     if (ACCESS_FIELD_SET.has(key)) {
       return {
         allowed: false,
@@ -1227,6 +1233,12 @@ export function checkDefaultsAccessExclusion(
   changes: WorkspaceChanges,
 ): { allowed: boolean; reason?: string } {
   for (const key of Object.keys(changes) as WorkspaceField[]) {
+    if (!Object.hasOwn(WORKSPACE_FIELD_CATALOG, key)) {
+      return {
+        allowed: false,
+        reason: `Unknown workspace setting "${key}".`,
+      }
+    }
     if (ACCESS_FIELD_SET.has(key)) {
       return {
         allowed: false,
@@ -1260,9 +1272,11 @@ export function checkDefaultsAccessExclusion(
 
 /** Check whether a preference write is permitted from a CLI under v1 rules. */
 export function checkPreferenceCliWritable(values: Record<string, unknown>): { allowed: boolean; reason?: string } {
-  for (const key of Object.keys(values) as Array<keyof DesktopPreferences>) {
-    const entry = PREFERENCE_CATALOG[key]
-    if (!entry) return { allowed: false, reason: `Unknown setting "${key}".` }
+  for (const key of Object.keys(values)) {
+    if (!Object.hasOwn(PREFERENCE_CATALOG, key)) {
+      return { allowed: false, reason: `Unknown setting "${key}".` }
+    }
+    const entry = PREFERENCE_CATALOG[key as keyof DesktopPreferences]
     if (entry.cliWrite === 'ui-only') {
       return { allowed: false, reason: `${entry.title} can only be changed in the Settings window.` }
     }

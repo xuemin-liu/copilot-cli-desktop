@@ -85,6 +85,7 @@ import { setFocusedPeekTabId } from './main-document-mode.js'
 import { selectSessionInMain } from './main-tab-selection.js'
 import { addDormantSessionTab } from './main-dormant-tabs.js'
 import {
+  broadcastActiveProfile,
   broadcastSettingsSnapshot,
   bumpSettingsRevision,
 } from './main-settings-windows.js'
@@ -105,7 +106,7 @@ export async function activateProfile(profileId: string, { allowFreshSession = t
   }
   syncWorkspaceState()
   broadcastState()
-  broadcastSettingsSnapshot()
+  broadcastActiveProfile(profile.id)
   refreshMenus()
   // Tabs from an inactive profile keep running rather than closing, so
   // switching TO a profile that already has tabs must switch the active tab

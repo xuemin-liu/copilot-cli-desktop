@@ -635,8 +635,14 @@ test('settings service handles tiered review, launch-at-login, preserveName, pre
   assert.equal(updated.name, 'Renamed Live')
   assert.equal(updated.launch.screenReader, true)
 
-  // 6. Failed write B queued behind successful write A: A commits & bumps, B rolls back and broadcasts equal revision.
+  // 6. Single preference write broadcasts once, and failed write B queued behind A never leaks uncommitted B.
+  settingsWin.messages.length = 0
+  await service.saveDesktopPreferences({ notifications: true })
+  const singlePrefMsgs = settingsWin.messages.filter((msg) => msg.channel === 'desktop-settings:preferences-changed')
+  assert.equal(singlePrefMsgs.length, 1)
+
   const revBeforeAB = service.currentRevision()
+  settingsWin.messages.length = 0
   let releaseA!: () => void
   const gateA = new Promise<void>((resolve) => { releaseA = resolve })
   let startedA!: () => void
@@ -651,17 +657,36 @@ test('settings service handles tiered review, launch-at-login, preserveName, pre
   const writeBError = await writeB
   assert.ok(writeBError instanceof Error && /second write failed/.test(writeBError.message))
   assert.equal(service.currentRevision(), revBeforeAB + 1)
+  const prefMsgsDuringAB = settingsWin.messages.filter((msg) => msg.channel === 'desktop-settings:preferences-changed')
+  assert.equal(prefMsgsDuringAB.some((msg) => (msg.payload as { maxSessionTabs?: number }).maxSessionTabs === 30), false)
   const lastSnapMsg = [...settingsWin.messages].reverse().find((msg) => msg.channel === 'desktop-settings:snapshot-changed')
   assert.equal((lastSnapMsg?.payload as { settingsRevision: number } | undefined)?.settingsRevision, revBeforeAB + 1)
   assert.equal((await h.requestSettings('desktop-settings:get') as { maxSessionTabs: number }).maxSessionTabs, 25)
 
-  // 7. Activating another workspace broadcasts activeProfileId without bumping settingsRevision.
+  // 7. Activating another workspace broadcasts only activeProfileId without bumping settingsRevision or leaking in-flight writes.
   const revBeforeActivate = service.currentRevision()
+  let releaseFailingTier!: () => void
+  const gateFailingTier = new Promise<void>((resolve) => { releaseFailingTier = resolve })
+  let tierWriteStarted!: () => void
+  const onTierWriteStarted = new Promise<void>((resolve) => { tierWriteStarted = resolve })
+  h.holdDesktopConfigWrite(
+    (cfg) => cfg.tieredReview.timeoutMinutes === 33,
+    () => gateFailingTier.then(() => { throw new Error('tiered disk full') }),
+    () => tierWriteStarted(),
+  )
+  const failingTier = h.requestSettings('desktop-settings:save-tiered-review', null, { ...tiered, timeoutMinutes: 33 })
+    .then(() => null, (error: unknown) => error)
+  await onTierWriteStarted
   settingsWin.messages.length = 0
-  await h.request('desktop:activate-profile', second.id)
+  const activatePromise = h.request('desktop:activate-profile', second.id)
+  // activateProfile broadcasts activeProfileId synchronously before awaiting persistConfig.
   assert.equal(service.currentRevision(), revBeforeActivate)
   const activateMsg = settingsWin.messages.find((msg) => msg.channel === 'desktop-settings:snapshot-changed')
   assert.ok(activateMsg)
-  assert.equal((activateMsg.payload as { settingsRevision: number; activeProfileId: string }).settingsRevision, revBeforeActivate)
-  assert.equal((activateMsg.payload as { activeProfileId: string }).activeProfileId, second.id)
+  assert.deepEqual(activateMsg.payload, { settingsRevision: revBeforeActivate, activeProfileId: second.id })
+  releaseFailingTier()
+  await activatePromise
+  const failingTierErr = await failingTier
+  assert.ok(failingTierErr instanceof Error && /tiered disk full/.test(failingTierErr.message))
+  assert.equal((await h.requestSettings('desktop-settings:get') as { tieredReview: { timeoutMinutes: number } }).tieredReview.timeoutMinutes, 20)
 }))

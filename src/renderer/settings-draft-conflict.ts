@@ -5,10 +5,11 @@ import type { CopilotProviderConfig } from '../main/provider-config.js'
 import type { ReviewerEntry } from '../main/reviewer-settings.js'
 import type { TieredReviewSettings } from '../main/tiered-review-settings.js'
 import type { WorkspaceProfile } from '../main/types.js'
-import type {
-  WorkspaceDefaults,
-  WorkspaceField,
-  WorkspacePins,
+import {
+  workspaceValue,
+  type WorkspaceDefaults,
+  type WorkspaceField,
+  type WorkspacePins,
 } from '../main/workspace-defaults.js'
 import type { WslHistoryModel } from '../main/wsl-history-model.js'
 import type { PrVerificationMode } from '../main/pr-verification.js'
@@ -41,10 +42,12 @@ export function editTrackedDraft<T>(
   nextValue: T,
   saving: boolean,
   equals: (left: T, right: T) => boolean,
+  options?: { collapseOnEqual?: boolean },
 ): TrackedDraft<T> | null {
-  if (!saving && current === null && equals(nextValue, live)) return null
+  const collapseOnEqual = options?.collapseOnEqual ?? true
+  if (collapseOnEqual && !saving && current === null && equals(nextValue, live)) return null
   const base = current ? current.base : live
-  if (!saving && !current?.conflicted && equals(nextValue, live)) return null
+  if (collapseOnEqual && !saving && !current?.conflicted && equals(nextValue, live)) return null
   return {
     value: nextValue,
     base,
@@ -55,7 +58,7 @@ export function editTrackedDraft<T>(
 /**
  * Reconciles an incoming live value against an editor's tracked draft.
  * - While `saving === true`, defers conflict marking so the editor's own broadcast before IPC reply never raises a false conflict.
- * - If the incoming live value now equals the user's draft, collapses cleanly to `null` (live caught up).
+ * - If `collapseOnEqual` is true (default) and the incoming live value now equals the user's draft, collapses cleanly to `null` (live caught up).
  * - If the incoming live value differs from `base` while a dirty draft is active (and not saving), marks `conflicted: true`.
  */
 export function reconcileTrackedDraft<T>(
@@ -63,10 +66,11 @@ export function reconcileTrackedDraft<T>(
   live: T,
   saving: boolean,
   equals: (left: T, right: T) => boolean,
+  options?: { collapseOnEqual?: boolean },
 ): TrackedDraft<T> | null {
   if (current === null) return null
   if (saving) return current
-  if (equals(current.value, live)) return null
+  if ((options?.collapseOnEqual ?? true) && equals(current.value, live)) return null
   const conflicted = current.conflicted || !equals(current.base, live)
   if (conflicted === current.conflicted) return current
   return { ...current, conflicted }
@@ -106,9 +110,10 @@ export function failTrackedDraftSave<T>(
   current: TrackedDraft<T> | null,
   live: T,
   equals: (left: T, right: T) => boolean,
+  options?: { collapseOnEqual?: boolean },
 ): TrackedDraft<T> | null {
   if (current === null) return null
-  if (equals(current.value, live)) return null
+  if ((options?.collapseOnEqual ?? true) && equals(current.value, live)) return null
   return {
     value: current.value,
     base: current.base,
@@ -150,19 +155,51 @@ export interface WorkspaceProfileEditableSlice {
   inactiveReviewerEntries: ReviewerEntry[] | undefined
   prVerificationMode: PrVerificationMode | undefined
   wslHistoryModel: WslHistoryModel | undefined
-  workspaceDefaults: WorkspaceDefaults
-  globalReviewers: ReviewerEntry[] | undefined
 }
 
+export interface WorkspaceProfileLaunchFieldBase {
+  value: unknown
+  overridden: boolean
+  useDesktopDefaults: boolean
+  inactiveLaunchPins: WorkspacePins | undefined
+}
+
+export interface WorkspaceProfileDraftBases {
+  name?: string
+  mode?: {
+    permissionPreset: WorkspaceDefaults['permissionPreset']
+    defaultResumeMode: WorkspaceDefaults['defaultResumeMode']
+    launch: WorkspaceDefaults['launch']
+    otherCli: WorkspaceDefaults['otherCli']
+    overriddenFields: WorkspaceField[]
+    useDesktopDefaults: boolean
+    inactiveLaunchPins: WorkspacePins | undefined
+  }
+  launchFields?: Partial<Record<WorkspaceField, WorkspaceProfileLaunchFieldBase>>
+  reviewers?: {
+    reviewerOverride: boolean
+    reviewerEntries: ReviewerEntry[] | undefined
+    inactiveReviewerEntries: ReviewerEntry[] | undefined
+  }
+  verification?: { value: PrVerificationMode | undefined }
+  wslHistory?: { value: WslHistoryModel | undefined }
+}
+
+export type WorkspaceProfileDraftGroup =
+  | { kind: 'name' }
+  | { kind: 'mode' }
+  | { kind: 'launchFields'; fields: readonly WorkspaceField[] }
+  | { kind: 'reviewers' }
+  | { kind: 'verification' }
+  | { kind: 'wslHistory' }
+
 /**
- * Extracts only the editable value slice for `WorkspaceProfileEditor` conflict detection.
- * Deliberately excludes `tabs`, `path`, `activeProfileId`, `settingsRevision`, and `workspaceRevision`
- * so ordinary session tab activity never triggers false conflicts.
+ * Extracts only the workspace profile's own editable value slice for conflict detection.
+ * Deliberately excludes `tabs`, `path`, `activeProfileId`, `settingsRevision`, `workspaceRevision`,
+ * Desktop defaults, and global reviewers so edits in other sections never invalidate unrelated workspace drafts.
  */
 export function workspaceProfileEditableSlice(
   profile: WorkspaceProfile,
-  defaults: WorkspaceDefaults,
-  globalReviewers?: readonly ReviewerEntry[],
 ): WorkspaceProfileEditableSlice {
   return {
     name: profile.name,
@@ -178,9 +215,117 @@ export function workspaceProfileEditableSlice(
     inactiveReviewerEntries: profile.inactiveReviewerEntries?.map((entry) => ({ ...entry })),
     prVerificationMode: profile.prVerificationMode,
     wslHistoryModel: profile.wslHistoryModel ? { ...profile.wslHistoryModel } : undefined,
-    workspaceDefaults: structuredClone(defaults),
-    globalReviewers: globalReviewers ? globalReviewers.map((entry) => ({ ...entry })) : undefined,
   }
+}
+
+function launchFieldBase(slice: WorkspaceProfileEditableSlice, field: WorkspaceField): WorkspaceProfileLaunchFieldBase {
+  const defaultsView: WorkspaceDefaults = {
+    permissionPreset: slice.permissionPreset,
+    defaultResumeMode: slice.defaultResumeMode,
+    launch: slice.launch,
+    ...(slice.otherCli ? { otherCli: slice.otherCli } : {}),
+  }
+  return {
+    value: workspaceValue(defaultsView, field),
+    overridden: slice.overriddenFields.includes(field),
+    useDesktopDefaults: slice.useDesktopDefaults,
+    inactiveLaunchPins: slice.inactiveLaunchPins ? structuredClone(slice.inactiveLaunchPins) : undefined,
+  }
+}
+
+export function captureWorkspaceProfileDraftBase(
+  current: WorkspaceProfileDraftBases,
+  live: WorkspaceProfileEditableSlice,
+  group: WorkspaceProfileDraftGroup,
+): WorkspaceProfileDraftBases {
+  switch (group.kind) {
+    case 'name':
+      return current.name !== undefined ? current : { ...current, name: live.name }
+    case 'mode':
+      return current.mode !== undefined
+        ? current
+        : {
+            ...current,
+            mode: {
+              permissionPreset: live.permissionPreset,
+              defaultResumeMode: live.defaultResumeMode,
+              launch: { ...live.launch },
+              otherCli: live.otherCli ? structuredClone(live.otherCli) : undefined,
+              overriddenFields: [...live.overriddenFields],
+              useDesktopDefaults: live.useDesktopDefaults,
+              inactiveLaunchPins: live.inactiveLaunchPins ? structuredClone(live.inactiveLaunchPins) : undefined,
+            },
+          }
+    case 'launchFields': {
+      let nextFields = current.launchFields
+      for (const field of group.fields) {
+        if (nextFields?.[field] !== undefined) continue
+        if (!nextFields) nextFields = {}
+        else if (nextFields === current.launchFields) nextFields = { ...current.launchFields }
+        nextFields[field] = launchFieldBase(live, field)
+      }
+      return nextFields && nextFields !== current.launchFields ? { ...current, launchFields: nextFields } : current
+    }
+    case 'reviewers':
+      return current.reviewers !== undefined
+        ? current
+        : {
+            ...current,
+            reviewers: {
+              reviewerOverride: live.reviewerOverride,
+              reviewerEntries: live.reviewerEntries?.map((entry) => ({ ...entry })),
+              inactiveReviewerEntries: live.inactiveReviewerEntries?.map((entry) => ({ ...entry })),
+            },
+          }
+    case 'verification':
+      return current.verification !== undefined
+        ? current
+        : { ...current, verification: { value: live.prVerificationMode } }
+    case 'wslHistory':
+      return current.wslHistory !== undefined
+        ? current
+        : {
+            ...current,
+            wslHistory: { value: live.wslHistoryModel ? { ...live.wslHistoryModel } : undefined },
+          }
+  }
+}
+
+export function hasWorkspaceProfileDraftConflict(
+  bases: WorkspaceProfileDraftBases,
+  live: WorkspaceProfileEditableSlice,
+): boolean {
+  if (bases.name !== undefined && bases.name !== live.name) return true
+  if (bases.mode !== undefined) {
+    const liveMode = {
+      permissionPreset: live.permissionPreset,
+      defaultResumeMode: live.defaultResumeMode,
+      launch: live.launch,
+      otherCli: live.otherCli,
+      overriddenFields: live.overriddenFields,
+      useDesktopDefaults: live.useDesktopDefaults,
+      inactiveLaunchPins: live.inactiveLaunchPins,
+    }
+    if (!sameJsonValue(bases.mode, liveMode)) return true
+  }
+  if (bases.launchFields) {
+    for (const field of Object.keys(bases.launchFields) as WorkspaceField[]) {
+      const base = bases.launchFields[field]
+      if (!base) continue
+      if (!sameJsonValue(base, launchFieldBase(live, field))) return true
+    }
+  }
+  if (bases.reviewers !== undefined) {
+    const liveReviewers = {
+      reviewerOverride: live.reviewerOverride,
+      reviewerEntries: live.reviewerEntries,
+      inactiveReviewerEntries: live.inactiveReviewerEntries,
+    }
+    if (!sameJsonValue(bases.reviewers, liveReviewers)) return true
+  }
+  if (bases.verification !== undefined && bases.verification.value !== live.prVerificationMode) return true
+  if (bases.wslHistory !== undefined && !sameJsonValue(bases.wslHistory.value, live.wslHistoryModel)) return true
+  return false
 }
 
 export function sameJsonValue(left: unknown, right: unknown): boolean {

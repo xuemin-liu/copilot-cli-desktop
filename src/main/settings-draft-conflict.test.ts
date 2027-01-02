@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict'
+import { resolve } from 'node:path'
 import test from 'node:test'
 import { createWorkspaceProfile } from './desktop-config.js'
-import { LEGACY_WORKSPACE_DEFAULTS } from './workspace-defaults.js'
 import {
+  captureWorkspaceProfileDraftBase,
   editTrackedDraft,
   failTrackedDraftSave,
   finishTrackedDraftSave,
   hasEditedFieldConflict,
+  hasWorkspaceProfileDraftConflict,
   isTieredReviewScopeRemoved,
   reconcileTrackedDraft,
   sameJsonValue,
@@ -56,6 +58,13 @@ test('tracked draft defers conflict while saving, flags external changes when id
   const reverted = editTrackedDraft(initial, draft, initial, true, sameProviderValue)
   assert.equal(failTrackedDraftSave(reverted, initial, sameProviderValue), null)
   assert.equal(failTrackedDraftSave(draft, external, sameProviderValue)?.conflicted, true)
+
+  // With collapseOnEqual: false (e.g. inheriting workspace pinning an equal override), equal drafts stay open.
+  const pinnedEqual = editTrackedDraft(initial, draft, initial, false, sameProviderValue, { collapseOnEqual: false })
+  assert.ok(pinnedEqual)
+  assert.equal(pinnedEqual.conflicted, false)
+  assert.equal(reconcileTrackedDraft(pinnedEqual, initial, false, sameProviderValue, { collapseOnEqual: false })?.conflicted, false)
+  assert.ok(failTrackedDraftSave(pinnedEqual, initial, sameProviderValue, { collapseOnEqual: false }))
 })
 
 test('hasEditedFieldConflict checks only edited fields and isTieredReviewScopeRemoved detects deleted scopes', () => {
@@ -68,22 +77,35 @@ test('hasEditedFieldConflict checks only edited fields and isTieredReviewScopeRe
   assert.equal(isTieredReviewScopeRemoved('p1', [{ id: 'p2' }]), true)
 })
 
-test('workspaceProfileEditableSlice ignores tab churn and detects editable field and global reviewer changes', () => {
-  const profile = createWorkspaceProfile('D:\\Projects\\Alpha')
-  const defaults = structuredClone(LEGACY_WORKSPACE_DEFAULTS)
-  const reviewers = [{ id: 'r1', cli: 'copilot' as const }]
-
-  const before = workspaceProfileEditableSlice(profile, defaults, reviewers)
+test('workspaceProfileEditableSlice ignores tab churn and per-group bases avoid false conflicts from unrelated edits', () => {
+  const profile = createWorkspaceProfile(resolve('Projects', 'Alpha'))
+  const before = workspaceProfileEditableSlice(profile)
   const withTabChurn = {
     ...profile,
     tabs: [{ title: 'Renamed Tab', lastSessionId: '22222222-2222-2222-2222-222222222222' }],
   }
-  assert.equal(sameJsonValue(before, workspaceProfileEditableSlice(withTabChurn, defaults, reviewers)), true)
+  assert.equal(sameJsonValue(before, workspaceProfileEditableSlice(withTabChurn)), true)
 
-  const renamed = { ...profile, name: 'Beta' }
-  assert.equal(sameJsonValue(before, workspaceProfileEditableSlice(renamed, defaults, reviewers)), false)
+  // Editing name alone does not conflict when Desktop defaults update inherited launch settings.
+  let bases = captureWorkspaceProfileDraftBase({}, before, { kind: 'name' })
+  const afterDefaultsUpdate = workspaceProfileEditableSlice({
+    ...profile,
+    launch: { ...profile.launch, model: 'gpt-5' },
+  })
+  assert.equal(hasWorkspaceProfileDraftConflict(bases, afterDefaultsUpdate), false)
 
-  const changedGlobalReviewers = [{ id: 'r1', cli: 'claude' as const }]
-  assert.equal(sameJsonValue(before, workspaceProfileEditableSlice(profile, defaults, changedGlobalReviewers)), false)
-  assert.equal(sameReviewerEntryList(reviewers, changedGlobalReviewers), false)
+  // Starting a launch field edit after the defaults update captures the new visible base without conflicting.
+  bases = captureWorkspaceProfileDraftBase(bases, afterDefaultsUpdate, { kind: 'launchFields', fields: ['launch.model'] })
+  assert.equal(hasWorkspaceProfileDraftConflict(bases, afterDefaultsUpdate), false)
+
+  // Concurrent external rename or launch-model change on an edited field DOES flag a conflict.
+  assert.equal(hasWorkspaceProfileDraftConflict(bases, workspaceProfileEditableSlice({ ...profile, name: 'Beta' })), true)
+  assert.equal(
+    hasWorkspaceProfileDraftConflict(bases, workspaceProfileEditableSlice({ ...profile, launch: { ...profile.launch, model: 'other' } })),
+    true,
+  )
+
+  const reviewers = [{ id: 'r1', cli: 'copilot' as const }]
+  const changedReviewers = [{ id: 'r1', cli: 'claude' as const }]
+  assert.equal(sameReviewerEntryList(reviewers, changedReviewers), false)
 })

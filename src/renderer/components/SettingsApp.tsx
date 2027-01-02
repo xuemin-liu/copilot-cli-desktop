@@ -46,18 +46,21 @@ import { MAX_MAX_SESSION_TABS } from '../../main/session-tab-limit.js'
 import { errorMessage } from '../errors.js'
 import { matchesSearch, searchHits, searchTerms } from '../settings-search.js'
 import {
+  captureWorkspaceProfileDraftBase,
   editTrackedDraft,
   failTrackedDraftSave,
   finishTrackedDraftSave,
   hasEditedFieldConflict,
+  hasWorkspaceProfileDraftConflict,
   isTieredReviewScopeRemoved,
   reconcileTrackedDraft,
-  sameJsonValue,
+  sameProviderValue,
   sameReviewerEntryList,
   sameTieredReviewValue,
   shouldApplySnapshotRevision,
   type TrackedDraft,
-  type WorkspaceProfileEditableSlice,
+  type WorkspaceProfileDraftBases,
+  type WorkspaceProfileDraftGroup,
   workspaceProfileEditableSlice,
 } from '../settings-draft-conflict.js'
 
@@ -462,7 +465,9 @@ export function TieredReviewEditor({ snapshot, catalogs, save }: { snapshot: Des
   }, [linuxId])
   const available = linuxId ? linuxModels : catalogs
   const liveValue = profile?.tieredReview ?? global
-  const reconciled = scopeRemoved ? tracked : reconcileTrackedDraft(tracked, liveValue, saving, sameTieredReviewValue)
+  const inheritingScope = Boolean(profile && !profile.tieredReview)
+  const draftOptions = { collapseOnEqual: !inheritingScope }
+  const reconciled = scopeRemoved ? tracked : reconcileTrackedDraft(tracked, liveValue, saving, sameTieredReviewValue, draftOptions)
   useEffect(() => {
     if (!scopeRemoved && reconciled !== tracked) setTracked(reconciled)
   }, [scopeRemoved, reconciled, tracked])
@@ -473,7 +478,7 @@ export function TieredReviewEditor({ snapshot, catalogs, save }: { snapshot: Des
   const defaults = tierDefaults(current.tier)
   const update = (fields: Partial<TieredReviewSettings>) => {
     const nextValue = { ...current, ...fields }
-    setTracked(prev => editTrackedDraft(liveValue, prev, nextValue, saving, sameTieredReviewValue))
+    setTracked(prev => editTrackedDraft(liveValue, prev, nextValue, saving, sameTieredReviewValue, draftOptions))
   }
   const persist = (value: TieredReviewSettings | null): void => {
     if (scopeRemoved) return
@@ -490,7 +495,7 @@ export function TieredReviewEditor({ snapshot, catalogs, save }: { snapshot: Des
         }
         return result
       }, error => {
-        setTracked(prev => failTrackedDraftSave(prev, liveValue, sameTieredReviewValue))
+        setTracked(prev => failTrackedDraftSave(prev, liveValue, sameTieredReviewValue, draftOptions))
         throw error
       })
     void save(operation, 'PR review settings saved')
@@ -502,7 +507,8 @@ export function TieredReviewEditor({ snapshot, catalogs, save }: { snapshot: Des
   )
   return <fieldset className="settings-form-grid" disabled={saving}>
     <legend>Manual PR review</legend>
-    <label>Settings for<select value={scopeRemoved ? '' : (profile?.id ?? '')} onChange={event => { setScope(event.target.value); setTracked(null) }}>
+    <label>Settings for<select value={scopeRemoved ? scope : (profile?.id ?? '')} onChange={event => { setScope(event.target.value); setTracked(null) }}>
+      {scopeRemoved && <option value={scope} disabled>Removed workspace</option>}
       <option value="">Desktop default</option>
       {snapshot.profiles.filter(profile => !profile.general).map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
     </select></label>
@@ -1025,7 +1031,7 @@ export function WorkspaceProfileEditor({
   const [verification, setVerification] = useState<PrVerificationMode | null>()
   const [historyEdit, setHistoryEdit] = useState<WslHistoryModel>()
   const [ownReviewersDraft, setOwnReviewersDraft] = useState<ReviewerEntry[] | undefined>(undefined)
-  const [draftBaseSlice, setDraftBaseSlice] = useState<WorkspaceProfileEditableSlice | null>(null)
+  const [draftBases, setDraftBases] = useState<WorkspaceProfileDraftBases>({})
 
   const liveOwnReviewers = (() => {
     const own = profile.reviewerOverride ? profile.reviewerEntries ?? [] : profile.inactiveReviewerEntries
@@ -1046,7 +1052,7 @@ export function WorkspaceProfileEditor({
   }
   const useHistory = history.title || history.summary
 
-  const liveSlice = workspaceProfileEditableSlice(profile, defaults, profile.general ? undefined : defaultReviewers)
+  const liveSlice = workspaceProfileEditableSlice(profile)
   const dirty = nameDraft !== undefined
     || modeDraft !== undefined
     || Object.keys(changes).length > 0
@@ -1054,8 +1060,8 @@ export function WorkspaceProfileEditor({
     || ownReviewersDraft !== undefined
     || verification !== undefined
     || historyEdit !== undefined
-  const markDirty = (): void => {
-    setDraftBaseSlice((current) => current ?? liveSlice)
+  const markDirty = (group: WorkspaceProfileDraftGroup): void => {
+    setDraftBases((current) => captureWorkspaceProfileDraftBase(current, liveSlice, group))
   }
   const resetDrafts = (): void => {
     setNameDraft(undefined)
@@ -1065,12 +1071,12 @@ export function WorkspaceProfileEditor({
     setOwnReviewersDraft(undefined)
     setVerification(undefined)
     setHistoryEdit(undefined)
-    setDraftBaseSlice(null)
+    setDraftBases({})
   }
   useEffect(() => {
-    if (!dirty && draftBaseSlice !== null) setDraftBaseSlice(null)
-  }, [dirty, draftBaseSlice])
-  const conflicted = !saving && dirty && draftBaseSlice !== null && !sameJsonValue(draftBaseSlice, liveSlice)
+    if (!dirty && Object.keys(draftBases).length > 0) setDraftBases({})
+  }, [dirty, draftBases])
+  const conflicted = !saving && dirty && hasWorkspaceProfileDraftConflict(draftBases, liveSlice)
   const workspaceModels = reviewerWorkspaceModels(launch, otherCli)
   const effortErrors = profile.wsl ? [] : [
     profileModelEffortError(sessionCliLabel('copilot'), modelCatalogs.copilot, launch, profile.launch),
@@ -1095,7 +1101,7 @@ export function WorkspaceProfileEditor({
       <div className="settings-form-grid">
         <label>Profile name
           <input type="text" maxLength={100} value={name} onChange={(event) => {
-            markDirty()
+            markDirty({ kind: 'name' })
             setNameDraft(event.target.value)
           }} />
         </label>
@@ -1104,7 +1110,7 @@ export function WorkspaceProfileEditor({
             <input type="checkbox" checked={follow} disabled={saving}
               aria-describedby={`launch-help-${profile.id}`}
               onChange={event => {
-                markDirty()
+                markDirty({ kind: 'mode' })
                 setModeDraft(event.target.checked)
               }} />
             Use Desktop defaults for this workspace
@@ -1131,11 +1137,11 @@ export function WorkspaceProfileEditor({
       {!follow && <LaunchFields settings={settings} wsl={!!profile.wsl}
         modelCatalogs={profile.wsl ? { copilot: [], claude: [], codex: [], antigravity: [] } : modelCatalogs}
         update={patch => {
-          markDirty()
+          markDirty({ kind: 'launchFields', fields: Object.keys(patch) as WorkspaceField[] })
           setChanges(current => ({ ...current, ...patch }))
         }} />}
       {profile.wsl && <WslHistorySettings value={history} saving={saving} change={next => {
-        markDirty()
+        markDirty({ kind: 'wslHistory' })
         setHistoryEdit(next)
       }} />}
       <div className="other-cli-settings">
@@ -1149,7 +1155,7 @@ export function WorkspaceProfileEditor({
         ) : <>
         <VerificationDepth mode={verification === undefined ? profile.prVerificationMode ?? null : verification}
           inherited={defaultVerification} disabled={saving} onChange={next => {
-            markDirty()
+            markDirty({ kind: 'verification' })
             setVerification(next)
           }} />
         <label className="settings-row">
@@ -1157,7 +1163,7 @@ export function WorkspaceProfileEditor({
             type="checkbox"
             checked={reviewerOverride}
             onChange={(event) => {
-              markDirty()
+              markDirty({ kind: 'reviewers' })
               setReviewerOverrideDraft(event.target.checked)
             }}
           />
@@ -1185,7 +1191,7 @@ export function WorkspaceProfileEditor({
             disabled={saving}
             minEntries={0}
             onChange={(entries) => {
-              markDirty()
+              markDirty({ kind: 'reviewers' })
               setOwnReviewersDraft(entries)
             }}
           />
@@ -1222,6 +1228,7 @@ export function WorkspaceProfileEditor({
                 // Do not discard a draft edit made while the previous save was pending.
                 const saved = next.profiles.find(item => item.id === profile.id)
                 if (saved) {
+                  const savedSlice = workspaceProfileEditableSlice(saved)
                   setNameDraft(current => current === submittedName ? undefined : current)
                   setModeDraft(undefined)
                   setVerification(undefined)
@@ -1237,7 +1244,20 @@ export function WorkspaceProfileEditor({
                     }
                     return remaining
                   })
-                  setDraftBaseSlice(workspaceProfileEditableSlice(saved, next.workspaceDefaults, saved.general ? undefined : next.reviewerEntries))
+                  setDraftBases(current => {
+                    let nextBases: WorkspaceProfileDraftBases = {}
+                    if (current.name !== undefined) nextBases = captureWorkspaceProfileDraftBase(nextBases, savedSlice, { kind: 'name' })
+                    if (current.reviewers !== undefined) nextBases = captureWorkspaceProfileDraftBase(nextBases, savedSlice, { kind: 'reviewers' })
+                    if (current.launchFields) {
+                      const remainingFields = (Object.keys(current.launchFields) as WorkspaceField[]).filter(
+                        field => !changes[field] || workspaceValue(saved, field) !== workspaceValue(settings, field),
+                      )
+                      if (remainingFields.length > 0) {
+                        nextBases = captureWorkspaceProfileDraftBase(nextBases, savedSlice, { kind: 'launchFields', fields: remainingFields })
+                      }
+                    }
+                    return nextBases
+                  })
                 }
                 return next
               }),
@@ -1301,26 +1321,20 @@ export function ProviderSettings({
   onSave: Save
 }): JSX.Element {
   const [saving, setSaving] = useState(false)
-  const [draft, setDraft] = useState<CopilotProviderConfig | null>(null)
-  const [draftBase, setDraftBase] = useState<CopilotProviderConfig | null>(null)
-  const activeDraft = !saving && draft !== null && sameProviderConfig(draft, provider) ? null : draft
+  const [tracked, setTracked] = useState<TrackedDraft<CopilotProviderConfig> | null>(null)
+  const reconciled = reconcileTrackedDraft(tracked, provider, saving, sameProviderValue)
+  useEffect(() => {
+    if (reconciled !== tracked) setTracked(reconciled)
+  }, [reconciled, tracked])
+  const activeDraft = reconciled?.value ?? null
   const value = activeDraft ?? provider
   const custom = value.type !== 'github'
-  const conflicted = !saving && activeDraft !== null && draftBase !== null && !sameProviderConfig(draftBase, provider)
-  useEffect(() => {
-    if (!saving && draft !== null && sameProviderConfig(draft, provider)) {
-      setDraft(null)
-      setDraftBase(null)
-    }
-  }, [saving, draft, provider])
+  const conflicted = reconciled?.conflicted === true
   const update = (patch: Partial<CopilotProviderConfig>): void => {
-    const next = editProviderDraft(provider, draft, patch, saving)
-    setDraft(next)
-    setDraftBase((current) => next === null ? null : (current ?? provider))
+    setTracked((prev) => editTrackedDraft(provider, prev, { ...(prev?.value ?? provider), ...patch }, saving, sameProviderValue))
   }
   const clearDraft = (): void => {
-    setDraft(null)
-    setDraftBase(null)
+    setTracked(null)
   }
   return (
     <section>
@@ -1384,12 +1398,11 @@ export function ProviderSettings({
             setSaving(true)
             void onSave(
               window.copilotDesktopSettings.updateProvider(submitted).then((next) => {
-                setDraft((current) => {
-                  const remaining = reconcileProviderAfterSave(submitted, current, next.provider)
-                  setDraftBase(remaining === null ? null : next.provider)
-                  return remaining
-                })
+                setTracked((prev) => finishTrackedDraftSave(prev, submitted, next.provider, next.provider, sameProviderValue))
                 return next
+              }, (error: unknown) => {
+                setTracked((prev) => failTrackedDraftSave(prev, provider, sameProviderValue))
+                throw error
               }),
               'Saved model provider. New sessions will use it.',
               'Could not save the model provider',
@@ -1642,6 +1655,8 @@ export function SettingsApp(): JSX.Element | null {
   const [savingCheckpoints, setSavingCheckpoints] = useState(false)
   const checkpointSavePending = useRef(false)
   const preferenceEdits = useRef(new Map<string, Partial<DesktopSettingsSnapshot>>())
+  const snapshotLoaded = useRef(false)
+  const latestSettingsRevision = useRef<number | undefined>(undefined)
   const storagePending = useRef(false)
   const storageGeneration = useRef(0)
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -1726,7 +1741,12 @@ export function SettingsApp(): JSX.Element | null {
   useEffect(() => {
     let active = true
     void window.copilotDesktopSettings.get().then(
-      initial => { if (active) setSnapshot(initial) },
+      initial => {
+        if (!active) return
+        snapshotLoaded.current = true
+        latestSettingsRevision.current = initial.settingsRevision
+        setSnapshot(initial)
+      },
       error => { if (active) setLoadError(errorMessage(error)) },
     )
     return () => { active = false }
@@ -1740,6 +1760,9 @@ export function SettingsApp(): JSX.Element | null {
       setSnapshot(previous => previous ? { ...previous, ...usage } : previous)
     })
     const unsubscribePreferences = window.copilotDesktopSettings.onPreferencesChanged((preferences) => {
+      if (!snapshotLoaded.current) return
+      if (!shouldApplySnapshotRevision(latestSettingsRevision.current, preferences.settingsRevision)) return
+      if (preferences.settingsRevision !== undefined) latestSettingsRevision.current = preferences.settingsRevision
       for (const key of Object.keys(preferences)) {
         if (key !== 'settingsRevision') preferenceEdits.current.delete(key)
       }
@@ -1754,10 +1777,19 @@ export function SettingsApp(): JSX.Element | null {
       })
     })
     const unsubscribeSnapshot = window.copilotDesktopSettings.onSnapshotChanged?.((change) => {
+      if (!snapshotLoaded.current) return
+      if (!shouldApplySnapshotRevision(latestSettingsRevision.current, change.settingsRevision)) return
+      if (change.settingsRevision !== undefined) latestSettingsRevision.current = change.settingsRevision
       setSnapshot((previous) => {
         if (!previous) return previous
         if (!shouldApplySnapshotRevision(previous.settingsRevision, change.settingsRevision)) return previous
-        return { ...previous, ...change }
+        if (!('workspaceDefaults' in change)) return { ...previous, ...change }
+        const { settingsWarning: _previousWarning, ...rest } = previous
+        return {
+          ...rest,
+          ...change,
+          ...(change.settingsWarning ? { settingsWarning: change.settingsWarning } : {}),
+        }
       })
     }) ?? (() => {})
     const unsubscribeCopilotState = window.copilotDesktopSettings.onCopilotStateChanged((copilotState) => {
@@ -1776,6 +1808,13 @@ export function SettingsApp(): JSX.Element | null {
     }
   }, [])
 
+  const reconciledReviewers = snapshot
+    ? reconcileTrackedDraft(reviewerDraft, snapshot.reviewerEntries, savingReviewers, sameReviewerEntryList)
+    : reviewerDraft
+  useEffect(() => {
+    if (snapshot && reconciledReviewers !== reviewerDraft) setReviewerDraft(reconciledReviewers)
+  }, [snapshot, reconciledReviewers, reviewerDraft])
+
   if (!snapshot) return <div className="loading-screen">
     {loadError === null ? <p>Loading settings…</p> : <div>
       <p role="alert">Could not load settings. {loadError}</p>
@@ -1784,6 +1823,8 @@ export function SettingsApp(): JSX.Element | null {
   </div>
 
   const refresh = (next: DesktopSettingsSnapshot): void => {
+    snapshotLoaded.current = true
+    latestSettingsRevision.current = next.settingsRevision
     preferenceEdits.current.clear()
     setSnapshot(next)
   }
@@ -2205,7 +2246,6 @@ export function SettingsApp(): JSX.Element | null {
         <TieredReviewEditor snapshot={snapshot} catalogs={modelCatalogs} save={save} />
         <p className="settings-disclaimer">Default reviewer list for meetings and pull requests. A workspace can set its own list.</p>
         {(() => {
-          const reconciledReviewers = reconcileTrackedDraft(reviewerDraft, snapshot.reviewerEntries, savingReviewers, sameReviewerEntryList)
           const reviewerConflicted = reconciledReviewers?.conflicted === true
           return <>
             {reviewerConflicted && <div className="settings-warning" role="alert">

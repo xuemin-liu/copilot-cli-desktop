@@ -546,20 +546,25 @@ function settingsPreferences(scheduleLimits = currentScheduleLimits()): DesktopP
   }
 }
 
-export interface SettingsSnapshotChange {
-  settingsRevision: number
-  workspaceDefaults: WorkspaceDefaults
-  workspaceRevision: string
-  tieredReview: TieredReviewSettings
-  launchAtLogin: boolean
-  profiles: WorkspaceProfile[]
-  activeProfileId: string | null
-  provider: CopilotProviderConfig
-  copilotModelCatalogRevision: number
-  globalShortcutRegistered: boolean
-  settingsReadOnly: boolean
-  settingsWarning?: string
-}
+export type SettingsSnapshotChange =
+  | {
+      settingsRevision: number
+      activeProfileId: string | null
+    }
+  | {
+      settingsRevision: number
+      workspaceDefaults: WorkspaceDefaults
+      workspaceRevision: string
+      tieredReview: TieredReviewSettings
+      launchAtLogin: boolean
+      profiles: WorkspaceProfile[]
+      activeProfileId: string | null
+      provider: CopilotProviderConfig
+      copilotModelCatalogRevision: number
+      globalShortcutRegistered: boolean
+      settingsReadOnly: boolean
+      settingsWarning?: string
+    }
 
 let settingsRevision = 0
 
@@ -581,6 +586,16 @@ export function broadcastSettingsPreferences(): void {
   })
 }
 
+export function broadcastActiveProfile(activeProfileId: string | null): void {
+  const window = settingsWindow
+  if (!window || window.isDestroyed() || !isLauncherShellUrl(window.webContents.getURL(), settingsUrl())) return
+  const payload: SettingsSnapshotChange = {
+    settingsRevision,
+    activeProfileId,
+  }
+  window.webContents.send('desktop-settings:snapshot-changed', payload)
+}
+
 export function broadcastSettingsSnapshot(): void {
   const window = settingsWindow
   if (!window || window.isDestroyed() || !isLauncherShellUrl(window.webContents.getURL(), settingsUrl())) return
@@ -596,7 +611,7 @@ export function broadcastSettingsSnapshot(): void {
     copilotModelCatalogRevision,
     globalShortcutRegistered: globalShortcut.isRegistered(GLOBAL_TOGGLE_SHORTCUT),
     settingsReadOnly: configWritesBlocked,
-    ...(settingsWarning ? { settingsWarning } : {}),
+    settingsWarning,
   }
   window.webContents.send('desktop-settings:snapshot-changed', payload)
 }
@@ -830,9 +845,6 @@ export async function updateDesktopPreferences(
     broadcastSettingsSnapshot()
     options?.onCommitted?.()
   })
-  // A later queued save may already be staging its own group. Only publish ours.
-  if (desktopConfig.scheduleLimits === stagedScheduleLimits) previousScheduleLimits = undefined
-  broadcastSettingsPreferences()
   // Only a committed preference change may wake automatic work.
   const scheduleChanged = AUTOMATION_FIELDS.some(({ key }) => key in values)
   if (scheduleChanged) automations?.setSchedule(automationSchedule(desktopConfig))

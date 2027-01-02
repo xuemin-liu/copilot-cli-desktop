@@ -1310,6 +1310,20 @@ export function broadcastState(): void {
  * `onFailure` undoes it before the next queued write copies the config: a change that fails to save
  * is never written by another write.
  */
+let configWriteInFlight = false
+
+export function isConfigWriteInFlight(): boolean {
+  return configWriteInFlight
+}
+
+export function afterConfigWrite(callback: () => void): void {
+  const queue = configWriteQueue.then(
+    () => { try { callback() } catch {} },
+    () => { try { callback() } catch {} },
+  )
+  setConfigWriteQueue(queue)
+}
+
 export async function persistConfig(
   change?: () => void,
   onFailure?: () => void,
@@ -1334,6 +1348,7 @@ export async function persistConfig(
         return
       }
       started = true
+      configWriteInFlight = true
       change?.()
       const nextConfig = structuredClone(desktopConfig)
       if (!pendingFallbackExclusiveCreate) {
@@ -1352,6 +1367,7 @@ export async function persistConfig(
           throw error
         }
         setLegacyTabSanitizationUnflushed(false)
+        configWriteInFlight = false
         runCommitted()
         return
       }
@@ -1359,6 +1375,7 @@ export async function persistConfig(
         await writeDesktopConfigExclusive(configPath(), nextConfig)
         pendingFallbackExclusiveCreate = false
         setLegacyTabSanitizationUnflushed(false)
+        configWriteInFlight = false
         runCommitted()
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
@@ -1369,7 +1386,14 @@ export async function persistConfig(
         throw error
       }
     },
-    () => { if (started) onFailure?.() },
+    () => {
+      if (!started) return
+      try {
+        onFailure?.()
+      } finally {
+        configWriteInFlight = false
+      }
+    },
   )
   setConfigWriteQueue(queue)
   await operation
