@@ -62,10 +62,34 @@ test('decodes Antigravity user step payloads preferring f19.2 and falling back t
     hasNonTextItem: true,
   })
 
-  // Detects non-text-only prompts (e.g. image without text).
-  const nonTextOnly = fieldBytes(3, fieldBytes(2, 'image-only'))
+  // Detects non-text-only prompts (context item f19.3.2, media f19.9, images f19.5, and f19.9 beside empty f19.2/f19.3.1).
+  const nonTextOnly = fieldBytes(3, fieldBytes(2, 'context-only'))
   assert.deepEqual(decodeAntigravityUserStep(userPayload(nonTextOnly), 3), {
     text: null,
+    hasNonTextItem: true,
+  })
+  assert.deepEqual(decodeAntigravityUserStep(userPayload(fieldBytes(9, 'media-blob')), 3), {
+    text: null,
+    hasNonTextItem: true,
+  })
+  assert.deepEqual(decodeAntigravityUserStep(userPayload(fieldBytes(5, 'image-blob')), 3), {
+    text: null,
+    hasNonTextItem: true,
+  })
+  assert.deepEqual(decodeAntigravityUserStep(userPayload(Buffer.concat([
+    fieldBytes(2, ''),
+    fieldBytes(3, fieldBytes(1, '')),
+    fieldBytes(9, 'media-blob'),
+  ])), 3), {
+    text: null,
+    hasNonTextItem: true,
+  })
+  // Text prompt with f19.9 media beside it still decodes its text cleanly.
+  assert.deepEqual(decodeAntigravityUserStep(userPayload(Buffer.concat([
+    fieldBytes(2, 'Describe this screenshot'),
+    fieldBytes(9, 'media-blob'),
+  ])), 3), {
+    text: 'Describe this screenshot',
     hasNonTextItem: true,
   })
 

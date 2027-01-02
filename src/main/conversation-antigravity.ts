@@ -210,6 +210,8 @@ export async function antigravityConversation(id: string, cwd: string, files: Aw
           if (i === steps.length - 1 && turns.length) break
           return { kind: 'waiting' }
         }
+        // Never silently drop a completed textless prompt when a turn's steps follow it.
+        if (i + 1 < steps.length && steps[i + 1]!.step_type !== 14) throw new Error(invalid)
         continue
       }
       if (i === steps.length - 1 && turns.length) break

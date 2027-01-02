@@ -355,16 +355,37 @@ test('Antigravity reads native step_payload without conversations_fts and guards
   database(index, db => db.exec("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0, step_count = 9"))
   assert.deepEqual(await read(), { kind: 'ready', turns: [planned, { ...completed, updates }] })
 
-  // Completed non-text-only prompt (e.g. image-only) rejects as unsupported rather than hiding the turn.
+  // Completed non-text-only prompts (f19.3.2, f19.9 media, f19.5 images, or f19.9 beside empty text) reject as unsupported.
   database(trajectory, db => {
     db.prepare('UPDATE steps SET step_payload = ? WHERE idx = 8').run(agyUserStep(null, { nonTextItem: true }))
   })
   await assert.rejects(read())
+  for (const body of [
+    protoFieldBytes(9, 'media-attachment'),
+    protoFieldBytes(5, 'image-attachment'),
+    Buffer.concat([protoFieldBytes(2, ''), protoFieldBytes(3, protoFieldBytes(1, '')), protoFieldBytes(9, 'media-attachment')]),
+  ]) {
+    database(trajectory, db => {
+      db.prepare('UPDATE steps SET step_payload = ? WHERE idx = 8').run(
+        Buffer.concat([protoFieldVarint(1, 14), protoFieldVarint(4, 3), protoFieldBytes(19, body)]),
+      )
+    })
+    await assert.rejects(read())
+  }
+  // A textless completed prompt followed by a reply also rejects rather than silently hiding the turn.
+  database(trajectory, db => {
+    db.prepare('UPDATE steps SET step_payload = ? WHERE idx = 8').run(agyUserStep(null))
+    db.prepare('INSERT INTO steps VALUES (?, ?, ?, ?, ?)').run(9, 15, 3, 0, agyPlannerStep('Reply to textless prompt'))
+  })
+  database(index, db => db.exec('UPDATE conversation_summaries SET step_count = 10'))
+  await assert.rejects(read())
 
   // Unsupported step_format rejects.
   database(trajectory, db => {
+    db.prepare('DELETE FROM steps WHERE idx = 9').run()
     db.prepare('UPDATE steps SET step_format = 1, step_payload = ? WHERE idx = 8').run(agyUserStep('hi'))
   })
+  database(index, db => db.exec('UPDATE conversation_summaries SET step_count = 9'))
   await assert.rejects(read())
 })
 

@@ -102,11 +102,14 @@ function unwrapStep(payload: Uint8Array, stepType: 14 | 15, status: number, body
   return body
 }
 
+const NON_TEXT_USER_FIELDS = new Set([5, 7, 9, 10, 11])
+
 /** Decode Antigravity's native protobuf payload for a USER_INPUT (step_type 14) row. */
 export function decodeAntigravityUserStep(payload: Uint8Array, status: number): DecodedAntigravityUserStep | null {
   const body = unwrapStep(payload, 14, status, 19)
   if (!body) return null
   let userResponseBytes: Uint8Array | undefined
+  let hasNonTextItem = false
   const items: Uint8Array[] = []
   for (const entry of readFields(body)) {
     if (entry.field === 2) {
@@ -115,14 +118,16 @@ export function decodeAntigravityUserStep(payload: Uint8Array, status: number): 
     } else if (entry.field === 3) {
       if (entry.wire !== 2) throw new Error(invalid)
       items.push(entry.bytes!)
+    } else if (NON_TEXT_USER_FIELDS.has(entry.field)) {
+      if (entry.wire !== 2) throw new Error(invalid)
+      hasNonTextItem = true
     }
   }
   if (userResponseBytes !== undefined) {
     const userResponse = decodeUtf8(userResponseBytes)
-    if (userResponse.trim().length > 0) return { text: userResponse, hasNonTextItem: false }
+    if (userResponse.trim().length > 0) return { text: userResponse, hasNonTextItem }
   }
   const parts: string[] = []
-  let hasNonTextItem = false
   for (const item of items) {
     let textBytes: Uint8Array | undefined
     for (const sub of readFields(item)) {
