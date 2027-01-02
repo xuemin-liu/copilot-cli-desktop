@@ -26,11 +26,15 @@ import {
   type IncompatibleField,
 } from './agent-cli-settings.js'
 import { assertAntigravityForkVersion } from './antigravity-fork.js'
+import { codexWithoutMcp } from './codex-side-chat.js'
 import { worktreeNameFor } from './session-store-discovery.js'
 import { createOtherCliWorktree } from './session-worktree-launch.js'
 import { resolveLinkedWorktree } from './git-discovery.js'
 import type { SessionFolderMissing } from './types.js'
 import {
+  assertSideChatFlags,
+  CLAUDE_SIDE_CHAT_ARGS,
+  CODEX_EXTENSIONS_OFF,
   isSideChatOtherCli,
   otherCliSideChatWarning,
 } from './side-chat.js'
@@ -57,6 +61,7 @@ import {
   createOtherCliSession,
   meetingTabTags,
   newMeetingTabTag,
+  otherCliEnvironment,
   otherCliCanFork,
   otherCliLaunchArgs,
   OtherCliSettingsError,
@@ -145,7 +150,7 @@ export async function startOtherCliTab(
   cli: OtherCli,
   titleOverride: string | null,
   worktreeRoot: string | null,
-  options: { nameFromHistory?: boolean; scheduledSpawn?: typeof spawnNodePty; issueDelivery?: true; privateOverrides?: boolean; authorizeAutomatic?: () => boolean; side?: OtherCliSideChatStart; antigravityFork?: true; newWorktree?: true; checkSwitch?: (cwd: string) => Promise<void> },
+  options: { nameFromHistory?: boolean; scheduledSpawn?: typeof spawnNodePty; mcpTask?: true; issueDelivery?: true; privateOverrides?: boolean; authorizeAutomatic?: () => boolean; side?: OtherCliSideChatStart; antigravityFork?: true; newWorktree?: true; checkSwitch?: (cwd: string) => Promise<void> },
   onCreated: ((tabId: string, session: PtySession) => void) | null,
   continuation: string | null = null,
 ): Promise<DesktopState> {
@@ -204,7 +209,7 @@ export async function startOtherCliTab(
         cwd = linked.root
         worktreeRoot = cwd
       }
-      const meetingArgs = await otherCliMeetingArgs(cli, meetingTag, resolution, cwd, options.issueDelivery)
+      const meetingArgs = options.mcpTask ? [] : await otherCliMeetingArgs(cli, meetingTag, resolution, cwd, options.issueDelivery)
       if (options.issueDelivery) {
         const url = guestMcp.url()
         if (!url || skillProvisioningFailed.has(cli) ||
@@ -217,9 +222,14 @@ export async function startOtherCliTab(
         if (cli !== 'antigravity' || !continuation || !processArgs.includes('--no-server')) throw new Error('Cannot resume this Antigravity fork.')
       }
       configArgs = [...configArgs, ...processArgs, ...meetingArgs]
+      if (options.mcpTask && isSideChatOtherCli(cli)) {
+        assertSideChatFlags(cli, await otherCliHelp(resolution))
+        configArgs = cli === 'claude' ? [...configArgs, ...CLAUDE_SIDE_CHAT_ARGS]
+          : await codexWithoutMcp(resolution, [...configArgs, ...CODEX_EXTENSIONS_OFF], cwd, otherCliEnvironment(cli, resolution, true))
+      }
     }
     inlineCodex = await supportsCodexInline(resolution)
-    if (!side && (cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
+    if (!side && !options.mcpTask && (cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
       if (!desktopConfig.showCliUsage) {
         quotaSkipReason = 'disabled'
       } else {
@@ -246,7 +256,7 @@ export async function startOtherCliTab(
         !!continuation || !!options.scheduledSpawn,
       )]
     }
-    if (!side) sessionTools = await prepareSessionTools(id, profile.id, {
+    if (!side && !options.mcpTask) sessionTools = await prepareSessionTools(id, profile.id, {
       cli, ...(otherCliConfig ? { otherCliConfig } : {}),
     }, {}, { resolution, cwd }).catch(sessionToolSetupFailed)
     if (sessionTools) configArgs.push(...sessionTools.terminalArgs)
@@ -282,7 +292,7 @@ export async function startOtherCliTab(
         inlineCodex, side: side.forkFrom !== undefined ? { forkFrom: side.forkFrom } : {},
       })
       : createOtherCliSession(cli, resolution, cwd, continuation ?? (cli === 'claude' ? randomUUID() : null), !!continuation, configArgs, {
-        inlineCodex, scheduledSpawn: options.scheduledSpawn, extraEnv: quotaSpawn?.envAdditions, toolEnv: sessionTools?.env,
+        inlineCodex, scheduledSpawn: options.scheduledSpawn, extraEnv: quotaSpawn?.envAdditions, toolEnv: sessionTools?.env, mcpTask: options.mcpTask,
       })
     setTabsState(createTab(tabsState, {
       id,
@@ -300,7 +310,7 @@ export async function startOtherCliTab(
       privateOverrides: options.privateOverrides ?? desktopConfig.browserOverrides === 'private',
       canFork: side ? false : otherCliCanFork(cli),
       launchWorktree: false,
-      ...(createdName || options.issueDelivery ? { ownsLaunchWorktree: true as const, issueDelivery: options.issueDelivery===true } : {}),
+      ...(createdName || options.issueDelivery || (options.mcpTask && worktreeRoot) ? { ownsLaunchWorktree: true as const, issueDelivery: options.issueDelivery===true } : {}),
       ...(worktreeRoot ? { launchWorktreePath: worktreeRoot } : {}),
       autoTitle: false,
       ...(side ? {

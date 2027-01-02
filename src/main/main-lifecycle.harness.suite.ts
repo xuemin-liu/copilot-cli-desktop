@@ -46,6 +46,8 @@ export interface Harness {
   shellCalls: { action: string; target: string }[]
   beforeTrash(callback: () => void): void
   createTestWindow(): void
+  prepareMcpSession: typeof import('./main-mcp-sessions.js').prepareMcpSession
+  decideMcpLaunch(allow: boolean): string
   startupWindow(hidden: boolean, platform: NodeJS.Platform): void
   secondInstance(args: string[]): void
   startTestDesktopControl(): Promise<void>
@@ -516,7 +518,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         export const BrowserWindow = class extends EventEmitter {
           destroyed = false; focused = 0; title = ''; messages = []; loads = 0;
           constructor(options = {}) { super(); this.initialTitle = this.title = options.title || ''; allWindows.push(this); }
-          static focusedWindow = null; static failLoad = null;
+          static focusedWindow = null; static failLoad = null; static mcpConsent = null;
+          async loadURL(url) {
+            if (!url.startsWith('data:text/html;charset=utf-8,')) throw new Error('Unexpected launch dialog');
+            BrowserWindow.mcpConsent = this;
+            this.page = decodeURIComponent(url.slice(url.indexOf(',') + 1));
+          }
           static getFocusedWindow() { return this.focusedWindow; }
           static fromWebContents(contents) { return allWindows.find(window => window.webContents === contents && !window.destroyed) || null; }
           webContents = Object.assign(new EventEmitter(), {
@@ -623,6 +630,9 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       // The probe and the fork run Codex; their own tests cover them. Here they record what they were given.
       './codex-side-chat.js': `
         export const codexSideChatFixture = { calls: [], fork: async () => '33333333-3333-4333-8333-333333333333' };
+        export async function codexWithoutMcp(resolution, args) {
+          return [...args, '-c', 'mcp_servers.codex_tui.enabled=false'];
+        }
         export async function codexSideChatRootArgs(resolution, configArgs, cwd, env) {
           codexSideChatFixture.calls.push({ kind: 'probe', configArgs: [...configArgs], cwd, prTools: env.COPILOT_DESKTOP_PR_TOOLS });
           return [...configArgs, '--no-daemon', '--sandbox', 'read-only', '--ask-for-approval', 'never', '--disable', 'plugins', '--disable', 'apps', '--disable', 'hooks', '-c', 'mcp_servers.fixture.enabled=false'];
@@ -1120,6 +1130,15 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             return state
           },
           createTestWindow() { setMainWindow(createWindow(false)); mainWindow.url = shellUrl(); },
+          prepareMcpSession,
+          decideMcpLaunch(allow) {
+            const window = BrowserWindow.mcpConsent;
+            if (!window || window.destroyed) throw new Error('Missing consent window');
+            window.isFocused = () => true;
+            const url = window.page.split('href="')[allow ? 2 : 1].split('"')[0];
+            window.webContents.emit('will-navigate', { preventDefault() {} }, url);
+            return window.page;
+          },
           startupWindow(hidden, platform) {
             setMainWindow(createWindow(false));
             if (consumeStartupVisibility(hidden)) revealOnStartup(mainWindow, platform);

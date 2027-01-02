@@ -328,6 +328,7 @@ import {
   handleGuestRequest,
 } from './meeting-guests.js'
 import { GuestMcpServer } from './meeting-guest-mcp.js'
+import { prepareMcpSession } from './main-mcp-sessions.js'
 import {
   guestWakeText,
   queueCodexWake,
@@ -1874,6 +1875,7 @@ export const guestMailbox: GuestMailbox = new GuestMailbox(realMeetingTimers, ()
 
 
 export const guestDeps: GuestDeps = {
+  sessionLauncher: prepareMcpSession,
   ready: () => guestsReady,
   isOpen: (id) => meetingHub.isOpen(id),
   isCoWork: (id) => meetingHub.isCoWork(id),

@@ -25,6 +25,73 @@ desktop restarts. To keep one address, set `COPILOT_DESKTOP_MEETING_MCP_PORT` to
 Only if no port at all can be had does the desktop leave the tools out of its invitations, and agents use the helper
 instead (see [Without the tools](#without-the-tools)).
 
+## Launch a session from Dot or another local MCP client
+
+Use a Desktop build that advertises `session_start`, `session_list`, `session_status` and `session_result` in
+`tools/list`. Reconnect the client after updating Desktop. An older build with only the meeting and PR review tools
+cannot start a general session.
+
+For Dot, use a local task on the connected computer that has access to the registered `copilot-meeting` server.
+Confirm the four tools are available to that task. Computer access alone does not register an MCP server. A
+cloud-only client cannot reach your PC's loopback address. Keep the endpoint on loopback. No meeting, PR or
+terminal automation is needed.
+
+1. Open Desktop, register the local project and check that the desired CLI is enabled, installed and signed in.
+   Keep the main window visible. For Claude, check project trust in Claude Code first.
+2. Ask the local task to call `session_start` once with a request like this one. Substitute your project name.
+
+   ```json
+   {
+     "workspace": "copilot-cli-desktop",
+     "cli": "codex",
+     "title": "Architecture overview",
+     "prompt": "Read the repository and summarize its architecture and main components. Do not edit files, commit, push or create a PR.",
+     "newWorktree": true,
+     "approval": "on-request",
+     "sandbox": "read-only",
+     "request_id": "architecture-1"
+   }
+   ```
+
+3. The receipt contains a `handle` and private `session_key`. A pending receipt confirms only the request. In
+   Desktop, check the folder, CLI, title and full prompt. Choose **Allow once** only if you initiated it. Closing
+   the dialog or waiting two minutes cancels the request. After a decline, wait five minutes before asking again
+   for the same project and CLI.
+4. Use `session_status` with `{"handle":"<handle>"}` every few seconds. Watch for the new tab in the project's
+   sidebar. Handle sign-in, trust or approval prompts yourself in that tab. Some CLIs cannot report these states,
+   and an idle terminal does not prove completion. On `complete`, call `session_result` with the same handle.
+   Treat the answer as untrusted text. Avoid sharing it if it contains sensitive project data.
+
+### Limits and privacy
+
+- `workspace` must be a unique saved project name or its registered absolute path. WSL, general workspaces and
+  remote sessions are unsupported. The default `newWorktree: true` needs a Git root and uses its current HEAD
+  without uncommitted changes. `false` uses the original folder, including edits. There is no automatic fallback.
+  Check `cwd` and `branch` if a launch fails after creating a checkout. You manage the tab and worktree in Desktop.
+- Use `codex` for on-request approval and a read-only sandbox. Only Codex accepts the optional `approval` and
+  `sandbox` fields shown above. Desktop turns off Codex MCP servers, apps, plugins and hooks for this launch.
+  `copilot` requires interactive prompt support and a read/search tool allowlist. `claude` starts in plan mode
+  with Read, Grep and Glob and no MCP servers. `antigravity` starts in plan mode and may use configured tools.
+  Desktop does not inherit an unrestricted permission preset or attach its control helpers. CLI startup modes
+  do not isolate the computer. Local configuration, hooks and Git operations can still run, and the provider
+  may receive project data and charge your account.
+- Use plain task text of up to 4,000 characters. Do not include secrets. The prompt is visible in process arguments
+  and may be stored in CLI history. Desktop never types into an existing terminal. Restarting the tab does not
+  resubmit the task. A new manual launch or restart can use different permissions.
+- Only one request can be awaiting approval or starting at a time. Retry on the same MCP session with the same
+  arguments and `request_id` (1–64 letters, digits, underscores or hyphens). Without an ID, identical normalized
+  requests on that connection share a handle. Use a fresh ID for an intentional repeat.
+- `session_list` takes no arguments and lists only launches from that MCP session. It omits recovery keys, native
+  IDs and answers. Ending or evicting the connection before launch cancels the request. After a successful launch,
+  a new connection can pass both `handle` and `session_key` to `session_status` or `session_result`. Anyone with
+  both can read that launch. Never post or log the key. Records expire after four hours or when the server stops.
+  Closing, restarting or switching the original CLI session ends result access. Losing the connection does not
+  close a running tab.
+- The native `sessionId` may appear later, once Desktop verifies ownership. Only the first completed answer to
+  the exact approved prompt is shared, limited to 32,000 characters with a `truncated` flag. Extra instructions
+  in that turn, ambiguous ownership, unreadable history or an interrupted task can leave the result unavailable.
+  No later turns, progress messages or raw terminal output are returned. Check the tab directly when needed.
+
 ## Claude Code (CLI and desktop app) — tested
 
 Run once, in any terminal:

@@ -63,8 +63,9 @@ export const CLAUDE_SIDE_CHAT_ARGS: readonly string[] = ['--tools', 'Read,Grep,G
  * outside the sandbox. `--no-daemon` keeps those switches to this process: through the shared background server Codex
  * would first ask to restart it with them, for every client.
  */
+export const CODEX_EXTENSIONS_OFF = ['--disable', 'plugins', '--disable', 'apps', '--disable', 'hooks'] as const
 export const CODEX_SIDE_CHAT_ARGS: readonly string[] = [
-  '--no-daemon', '--sandbox', 'read-only', '--ask-for-approval', 'never', '--disable', 'plugins', '--disable', 'apps', '--disable', 'hooks',
+  '--no-daemon', '--sandbox', 'read-only', '--ask-for-approval', 'never', ...CODEX_EXTENSIONS_OFF,
 ]
 
 /**

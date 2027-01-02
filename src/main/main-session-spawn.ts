@@ -316,6 +316,8 @@ export async function startSessionTab(
   /** `privateOverrides`: the new-session dialog's choice; absent means the Settings default (or, restored, as saved).
    * `worktreePath`: the existing worktree chosen there, checked against the project's worktrees before anything starts. */
   sideOptions: { scheduledSpawn?: typeof spawnNodePty; sideChat?: true; sideParentTabId?: string; privateOverrides?: boolean; worktreePath?: string; issueDelivery?: true; authorizeAutomatic?:()=>boolean; cli?: OtherCli; carryStandalonePeek?: true
+    /** A separately approved MCP task. No helper injection, even when this is an ordinary visible tab. */
+    mcpTask?: true
     /** Only an unnamed New session dialog can request this. Never inferred from a placeholder or restored tab. */
     nameFromHistory?: boolean
     /** Explicit dialog request only. Other CLIs never inherit Copilot's worktree setting. */
@@ -441,7 +443,7 @@ export async function startSessionTab(
       plan.env = reviewerEnvironment(plan.env, reviewer.area.home, reviewer.area.github)
       plan.env = await prepareMeetingSessionEnvironment(reviewer.area.helper, await meetingControl.register(id), plan.env, { version: plan.cliVersion, sideChat: false, remote: false, preset: sessionPermissionPreset })
       await verifyReviewerPolicy(reviewer.area, reviewer.policy)
-    } else if (await protectBrowserSessionsRoot(browserSessionRoot()).then(() => true, sessionToolSetupFailed)) {
+    } else if (!sideOptions.mcpTask && await protectBrowserSessionsRoot(browserSessionRoot()).then(() => true, sessionToolSetupFailed)) {
       sessionTools = await prepareSessionTools(id, profile.id, {
         ...(sideOptions.sideChat ? { sideChat: true } : {}), remote: Boolean(connectSessionId), sessionPermissionPreset,
       }, plan.env).catch(sessionToolSetupFailed)
@@ -523,6 +525,7 @@ export async function startSessionTab(
       canFork: !connectSessionId && !sideOptions.sideChat && !sideOptions.reviewer && supportsSessionFork(state.resolution?.version ?? null),
       ...(connectSessionId || sideOptions.reviewer ? {} : { launchWorktree: profile.launch.worktree === true }),
       ...(existingWorktree ? { launchWorktreePath: existingWorktree.root } : {}),
+      ...(sideOptions.mcpTask && existingWorktree ? { ownsLaunchWorktree: true as const } : {}),
       ...(sideOptions.issueDelivery ? { ownsLaunchWorktree: true as const, issueDelivery: true as const } : {}),
       autoTitle,
     }, desktopConfig.maxSessionTabs)
