@@ -559,7 +559,7 @@ export class BrowserDebug {
   private controlState(pageId: number): BrowserDebugState {
     const page = this.pages.get(pageId)
     if (!page) throw new Error('Page closed; run tabs, then select a page ID.')
-    const { errorPageId: _errorPageId, ...snapshot } = this.snapshot
+    const { errorPageId: _errorPageId, ...snapshot } = this.buildSnapshot(pageId, null)
     return { ...snapshot, activePageId: pageId, url: shownUrl(page), loading: page.loading,
       canGoBack: page.contents.navigationHistory.canGoBack(), canGoForward: page.contents.navigationHistory.canGoForward(),
       zoomFactor: page.contents.getZoomFactor(), error: page.error, testing: this.reader.testState }
@@ -586,9 +586,13 @@ export class BrowserDebug {
     this.reader.add(contents, popup && opener !== null ? opener : undefined)
     this.followRecording(contents.id)
     if (activate) {
-      this.endFind(true, this.activePageId)
-      if (this.reader.testingPage(this.activePageId)) {
-        this.reader.stopTest(popup && opener !== null ? { reason: 'popup-selected', pageId: contents.id, openerId: opener } : { reason: 'page-selected', pageId: contents.id })
+      const previousPage = this.pages.get(this.activePageId)
+      if (previousPage && this.isMainHosted(previousPage)) {
+        this.endFind(true, this.activePageId)
+        if (this.reader.testingPage(this.activePageId)) {
+          this.reader.stopTest(popup && opener !== null ? { reason: 'popup-selected', pageId: contents.id, openerId: opener } : { reason: 'page-selected', pageId: contents.id })
+        }
+        this.reader.cancelPick(this.activePageId)
       }
       this.activePageId = contents.id; this.state.view = 'page'
     }
@@ -1206,9 +1210,12 @@ export class BrowserDebug {
     if (!page) throw new Error('Unknown browser page')
     if (id !== this.activePageId) {
       const previous = this.activePageId
-      this.endFind(true, previous)
-      if (this.reader.testingPage(previous)) this.reader.stopTest({ reason: 'page-selected', pageId: id })
-      this.reader.cancelPick(previous)
+      const previousPage = this.pages.get(previous)
+      if (previousPage && this.isMainHosted(previousPage)) {
+        this.endFind(true, previous)
+        if (this.reader.testingPage(previous)) this.reader.stopTest({ reason: 'page-selected', pageId: id })
+        this.reader.cancelPick(previous)
+      }
     }
     this.activePageId = id
     this.showView(page.viewMode ?? 'page', id)
@@ -1469,11 +1476,13 @@ export class BrowserDebug {
     void this.settingsWrite.catch(error => { page.error = `Could not save browser URL: ${String(error)}` })
   }
 
-  private buildSnapshot(pageId: number, allowedPageIds?: ReadonlySet<number>): BrowserDebugState {
-    const page = this.pages.get(pageId)
-    const allowed = allowedPageIds ?? this.allowedPanelPages?.(pageId) ?? null
+  private buildSnapshot(pageId: number, allowedPageIds?: ReadonlySet<number> | null): BrowserDebugState {
+    const allowed = allowedPageIds === undefined ? (this.allowedPanelPages?.(pageId) ?? null) : allowedPageIds
+    const candidate = (!allowed || allowed.has(pageId)) ? this.pages.get(pageId) : undefined
+    const page = candidate && !candidate.contents.isDestroyed() ? candidate : undefined
+    const effectivePageId = page ? pageId : 0
     const base: BrowserDebugState = {
-      activePageId: pageId,
+      activePageId: effectivePageId,
       pages: [...this.pages]
         .filter(([id]) => !allowed || allowed.has(id))
         .map(([id, entry]) => ({
@@ -1499,9 +1508,9 @@ export class BrowserDebug {
       network: allowed ? this.state.network.filter(entry => allowed.has(entry.pageId)) : this.state.network,
       sitePermissions: this.sitePermissions.list(),
       history: this.history.list(),
-      testing: this.reader.testStateFor(pageId, allowed ?? undefined),
+      testing: this.reader.testStateFor(effectivePageId, allowed ?? undefined),
     }
-    if (!page || page.contents.isDestroyed()) return base
+    if (!page) return base
     const contents = page.contents
     const permits = (id: number): boolean => allowed ? allowed.has(id) : this.panelAllowsPage(id)
     base.url = shownUrl(page)
@@ -1522,7 +1531,7 @@ export class BrowserDebug {
     if (activeInPanel && !page.certificateWarning && certificateExceptions(contents.session).coversHost(shownUrl(page))) base.certificateBypass = true
     base.devtools = page.devtools
     base.zoomFactor = contents.getZoomFactor()
-    const dialog = this.reader.pendingDialogFor(pageId, allowed ?? undefined)
+    const dialog = this.reader.pendingDialogFor(effectivePageId, allowed ?? undefined)
     if (dialog) base.dialog = dialog
     if (page.findQuery) base.find = { query: page.findQuery, ...(page.findResult ?? { matches: 0, active: 0 }) }
     base.canGoBack = contents.navigationHistory.canGoBack()
@@ -1536,7 +1545,7 @@ export class BrowserDebug {
   private refreshState(): void {
     if (this.disposed) return
     if (!this.pages.size) { this.state.pages = []; this.state.activePageId = 0; this.state.url = ''; return }
-    const next = this.buildSnapshot(this.activePageId)
+    const next = this.buildSnapshot(this.activePageId, null)
     this.state = { ...next, console: this.state.console, network: this.state.network }
   }
 
@@ -1577,9 +1586,11 @@ export class BrowserDebug {
 
   snapshotForPage(pageId: number, allowedPageIds?: ReadonlySet<number>): BrowserDebugState {
     if (this.disposed) throw new Error('Browser has closed')
+    const allowed = allowedPageIds ?? this.allowedPanelPages?.(pageId) ?? undefined
+    if (allowed && !allowed.has(pageId)) throw new Error('Unknown browser page')
     const page = this.pages.get(pageId)
     if (!page || page.contents.isDestroyed()) throw new Error('Browser page closed')
-    return structuredClone(this.buildSnapshot(pageId, allowedPageIds))
+    return structuredClone(this.buildSnapshot(pageId, allowed))
   }
 
   async open(): Promise<BrowserDebugState> {
@@ -2018,7 +2029,14 @@ export class BrowserDebug {
       // A popup window can always close; the last tab stays.
       else if (this.projectMode) void this.closePage(id).catch(error => this.reportError(String(error)))
       else if (page.window || [...this.pages.values()].filter(entry => !entry.window).length > 1) page.view.webContents.close()
-      return this.snapshotForPage(pageId === id && pageAction[1] === 'close-page' ? this.activePageId : (this.isMainHosted(targetPage) && pageAction[1] === 'select-page' ? id : pageId), allowed)
+      if (pageAction[1] === 'close-page' && pageId === id) {
+        if (this.pages.has(id) && !this.pages.get(id)!.contents.isDestroyed()) return this.snapshotForPage(id, allowed)
+        const nextAllowed = (!allowed || allowed.has(this.activePageId)) && this.pages.has(this.activePageId)
+          ? this.activePageId
+          : [...this.pages.keys()].find(entryId => !allowed || allowed.has(entryId))
+        return nextAllowed !== undefined ? this.snapshotForPage(nextAllowed, allowed) : structuredClone(this.buildSnapshot(0, allowed ?? new Set()))
+      }
+      return this.snapshotForPage(this.isMainHosted(targetPage) && pageAction[1] === 'select-page' ? id : pageId, allowed)
     }
     const contents = targetPage.contents
     switch (action) {
@@ -2040,20 +2058,22 @@ export class BrowserDebug {
   private showView(view: BrowserViewMode, pageId = this.activePageId): void {
     const page = this.pages.get(pageId)
     if (!page) return
-    if (view !== 'page') { this.reader.pageHidden(true, pageId); this.reader.cancelPick(pageId) }
+    if (view !== 'page') this.reader.cancelPick(pageId)
     if (pageId === this.activePageId && this.isMainHosted(page)) this.state.view = view
     page.viewMode = view
     page.devtools = ['console', 'network', 'devtools'].includes(view)
-    if (!page.devtools) { this.layout(); return }
-    page.panel = view === 'devtools' ? 'sources' : view as 'console' | 'network'
-    // The panel asking for a page's DevTools takes them from its window: the last request wins.
-    if (page.toolsHost === 'window') {
-      this.mountTools(page, null)
-      page.chrome?.fit()
-      this.syncWindow(page)
+    if (page.devtools) {
+      page.panel = view === 'devtools' ? 'sources' : view as 'console' | 'network'
+      // The panel asking for a page's DevTools takes them from its window: the last request wins.
+      if (page.toolsHost === 'window') {
+        this.mountTools(page, null)
+        page.chrome?.fit()
+        this.syncWindow(page)
+      }
+      this.ensureDevtools(page)
     }
-    this.ensureDevtools(page)
     this.layout()
+    if (view !== 'page') this.reader.pageHidden(true, pageId)
   }
 
   /** Create a page's native DevTools independently of which page or panel is visible. */
@@ -2200,12 +2220,21 @@ export class BrowserDebug {
       return { x, y, width, height }
     }
     for (const [id, page] of this.pages) {
+      const viewMode = this.pageViewMode(page)
       if (page.window) {
-        // A page window shows its page itself; its DevTools shows in the browser unless it is docked in that window.
+        // A page window shows its page itself; its DevTools shows in the browser panel unless docked in that window.
         if (page.dockWindow) this.detach(page)
+        if (page.tools && page.toolsHost !== 'window') {
+          if (mainAlive && mainBounds && (page.toolsHost === null || (page.toolsHost === 'owner' && page.toolsWindow !== this.owner))) {
+            this.mountTools(page, 'owner', this.owner)
+          }
+          page.tools.setVisible(Boolean(mainAlive && mainBounds && id === this.activePageId && page.devtools && ['console', 'network', 'devtools'].includes(viewMode)))
+          if (mainAlive && mainBounds && id === this.activePageId) {
+            page.tools.setBounds(scaleBounds(this.owner, mainBounds))
+          }
+        }
         continue
       }
-      const viewMode = this.pageViewMode(page)
       if (page.hostWindow) {
         if (page.hostWindow.isDestroyed()) {
           page.hostWindow = null; page.hostBounds = null; page.dockWindow = null; page.attached = false
@@ -2456,8 +2485,8 @@ export class BrowserDebug {
     if (url === '/status') {
       this.refreshState()
       const scoped = cursor ? this.controlState(pageId) : this.snapshot
-      const { console, network, pages, dialog, sitePermissions: _sitePermissions, history: _history, find: _find, overrides: _overrides, certificateWarning: _certificateWarning, recording: _recording, ...state } = scoped
-      const ownPages = pages.filter(page => cursor?.allowsPage?.(page.id) !== false).map(page => ({ id: page.id, url: sanitizedUrl(page.url), ...(page.window ? { window: true } : {}) }))
+      const { console, network, pages: _pages, dialog, sitePermissions: _sitePermissions, history: _history, find: _find, overrides: _overrides, certificateWarning: _certificateWarning, recording: _recording, ...state } = scoped
+      const ownPages = this.statusPages(cursor?.allowsPage)
       const mergedPages = [...ownPages]
       for (const entry of extraPages?.() ?? []) if (!mergedPages.some(page => page.id === entry.id)) mergedPages.push(entry)
       send(200, { ...state, ...(dialog && cursor?.allowsPage?.(dialog.pageId) !== false ? { dialog } : {}), url: sanitizedUrl(state.url),

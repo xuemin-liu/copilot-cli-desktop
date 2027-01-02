@@ -854,6 +854,27 @@ export class ProjectToolService {
     return true
   }
 
+  /** Resolve the browser tab to reveal in a session document panel without changing the agent's target. */
+  sessionBrowserTabId(profileId: string, sessionId: string, actor: ToolActor): string | null {
+    this.refreshConnections()
+    const root = this.projects.get(profileId)
+    if (!root) return null
+    const panel = this.panel(root, actor.ownerId)
+    const browserTabs = this.projectPanelTabs(panel).filter(entry => entry.kind === 'browser')
+    if (!browserTabs.length) return null
+    const bridge = this.bridges.get(sessionId)
+    const connected = bridge?.connected && bridge.pageId !== null
+      ? browserTabs.find(entry => entry.pageId === bridge.pageId)
+      : undefined
+    if (connected) return connected.id
+    const focusedPageId = actor.ownerId ? this.focusPages.get(actor.ownerId) : undefined
+    const focused = focusedPageId !== undefined ? browserTabs.find(entry => entry.pageId === focusedPageId) : undefined
+    if (focused) return focused.id
+    const active = browserTabs.find(entry => entry.id === panel.activeId)
+    if (active) return active.id
+    return (browserTabs.find(entry => !entry.detached) ?? browserTabs[0])?.id ?? null
+  }
+
   pageOwner(pageId: number): { profileId: string; ownerId: string | undefined; global?: true } | undefined {
     const globalTab = this.global.tabs.find(tab => tab.pageId === pageId)
     if (globalTab) return { profileId: GLOBAL_TOOLS_KEY, ownerId: undefined, global: true }

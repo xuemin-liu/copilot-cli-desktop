@@ -168,8 +168,8 @@ export function registerBrowserIpc(): void {
     if (multipleDocuments) {
       const actor = panelActor(event, tab.workspaceProfileId)
       if (!actor || actor.sessionId !== tabId) throw new Error('Open the browser from its session window.')
-      const page = projectTools().panelState(actor).projects[0]?.tabs.find(entry => entry.kind === 'browser')
-      await projectTools().action(actor.profileId, page ? { type: 'select', id: page.id } : { type: 'add', kind: 'browser' }, actor)
+      const browserTabId = projectTools().sessionBrowserTabId(actor.profileId, tab.id, actor)
+      await projectTools().action(actor.profileId, browserTabId ? { type: 'select', id: browserTabId } : { type: 'add', kind: 'browser' }, actor)
       return
     }
     await activateProfile(tab.workspaceProfileId)
