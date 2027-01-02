@@ -19,9 +19,20 @@ if (!process.versions.electron) {
       contents: `
         import { createRoot } from 'react-dom/client';
         import { useState } from 'react';
-        import { ProviderSettings } from './src/renderer/components/SettingsApp';
+        import { ProviderSettings, TieredReviewEditor, WorkspaceProfileEditor } from './src/renderer/components/SettingsApp';
         const initial = { type: 'github', baseUrl: '', model: '', offline: false };
-        window.fixture = { submitted: [], notices: [], errors: [], pending: null };
+        const baseLaunch = { model: '', reasoningEffort: 'default', contextTier: 'default', mode: 'interactive', maxAutopilotContinues: null, maxAiCredits: null, agent: '', worktree: false, screenReader: false, remoteControl: 'inherit', remoteExport: 'inherit' };
+        const baseDefaults = { permissionPreset: 'default', defaultResumeMode: 'auto-resume', launch: baseLaunch };
+        const initialProfile = { id: 'p1', name: 'Alpha', path: 'C:\\\\Alpha', ...baseDefaults, useDesktopDefaults: true, overriddenFields: [], tabs: [] };
+        const initialSnapshot = {
+          settingsRevision: 1,
+          reviewerListLimit: 8,
+          tieredReview: { tier: 'existing', concurrency: null, quorum: null, timeoutMinutes: null, reviewers: [], checker: null },
+          profiles: [initialProfile],
+          workspaceDefaults: baseDefaults,
+          reviewerEntries: [{ id: 'r1', cli: 'copilot' }],
+        };
+        window.fixture = { submitted: [], tieredSubmitted: [], profileSubmitted: [], notices: [], errors: [], pending: null };
         window.copilotDesktopSettings = {
           updateProvider(config) {
             window.fixture.submitted.push({ ...config });
@@ -34,19 +45,35 @@ if (!process.versions.electron) {
             const normalized = { ...config, baseUrl: config.baseUrl.trim(), model: config.model.trim() };
             return Promise.resolve({ provider: normalized });
           },
+          saveTieredReview(profileId, value) {
+            window.fixture.tieredSubmitted.push({ profileId, value });
+            return Promise.resolve({ ...initialSnapshot, tieredReview: value ?? initialSnapshot.tieredReview });
+          },
+          updateWorkspaceProfile(profileId, name) {
+            window.fixture.profileSubmitted.push({ profileId, name });
+            return Promise.resolve({ ...initialSnapshot, profiles: [{ ...initialProfile, name }] });
+          },
+          getModelCatalog: async () => [],
         };
         window.addEventListener('error', event => window.fixture.errors.push(event.message));
         window.addEventListener('unhandledrejection', event => window.fixture.errors.push(String(event.reason)));
         function Fixture() {
           const [provider, setProvider] = useState(initial);
           const [tick, setTick] = useState(0);
+          const [snap, setSnap] = useState(initialSnapshot);
           window.setProvider = setProvider;
           window.bumpTick = () => setTick(n => n + 1);
+          window.setSnap = setSnap;
           const onSave = (operation, success, failure) => operation.then(
-            next => { setProvider(next.provider); window.fixture.notices.push({ kind: 'success', text: success }); },
+            next => { if (next?.provider) setProvider(next.provider); window.fixture.notices.push({ kind: 'success', text: success }); },
             error => { window.fixture.notices.push({ kind: 'error', text: failure + ': ' + (error?.message ?? String(error)) }); },
           );
-          return <div data-tick={tick}><ProviderSettings provider={provider} onSave={onSave} /></div>;
+          const p = snap.profiles[0];
+          return <div data-tick={tick}>
+            <ProviderSettings provider={provider} onSave={onSave} />
+            <div id="tiered-host"><TieredReviewEditor snapshot={snap} catalogs={{}} save={onSave} /></div>
+            {p && <div id="profile-host"><WorkspaceProfileEditor profile={p} active={true} defaults={snap.workspaceDefaults} defaultReviewers={snap.reviewerEntries} reviewerListLimit={snap.reviewerListLimit} defaultVerification="verified" modelCatalogs={{}} onSave={onSave} /></div>}
+          </div>;
         }
         createRoot(document.getElementById('root')).render(<Fixture />);
       `,
@@ -150,6 +177,8 @@ if (!process.versions.electron) {
       await ui(`window.setProvider(${JSON.stringify(importedD)})`)
       await ui(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`)
       assert.equal((await readForm()).model, 'unsaved-local', 'unsaved edits survive unrelated rerenders and imports')
+      assert.equal((await readForm()).buttons.find(b => b.text === 'Save provider')?.disabled, true, 'external change while dirty disables Save provider until reload/discard')
+      assert.ok((await readForm()).buttons.some(b => b.text === 'Reload latest'), 'conflict banner offers Reload latest')
       await clickButton('Discard changes')
       await until(`document.querySelector('section input[type=text]').value === 'model-d'`, 'Discard changes restores imported provider')
       assert.equal((await readForm()).offline, false)
@@ -200,6 +229,33 @@ if (!process.versions.electron) {
       await ui(`window.setProvider(${JSON.stringify(importedF)})`)
       await until(`document.querySelector('section input[type=text]').value === 'claude-next'`, 'subsequent import refreshes after successful save')
       checks.push('Failed save preserves draft and successful save displays normalized values and stays clean')
+
+      // 7. TieredReviewEditor blocks Save when scoped workspace is removed (never falls back to global null).
+      await setField('#tiered-host select', 'p1')
+      await ui(`(() => {
+        const selects = document.querySelectorAll('#tiered-host select');
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(selects[1], 'lite');
+        selects[1].dispatchEvent(new Event('change', { bubbles: true }));
+      })()`)
+      await ui(`window.setSnap(prev => ({ ...prev, profiles: [] }))`)
+      await until(`document.querySelector('#tiered-host [role="alert"]')?.textContent?.includes('removed')`, 'removed-workspace banner shown in TieredReviewEditor')
+      const tieredSaveDisabled = await ui(`[...document.querySelectorAll('#tiered-host button')].find(b => b.textContent === 'Save PR review settings')?.disabled`)
+      assert.equal(tieredSaveDisabled, true, 'TieredReviewEditor disables Save when scoped workspace was removed')
+      assert.equal(await ui(`window.fixture.tieredSubmitted.length`), 0)
+      checks.push('TieredReviewEditor blocks Save when scoped workspace is removed')
+
+      // 8. WorkspaceProfileEditor clean name syncs on external update, and dirty draft flags conflict + disables Save.
+      await ui(`window.setSnap(prev => ({ ...prev, profiles: [{ id: 'p1', name: 'Alpha', path: 'C:\\\\Alpha', permissionPreset: 'default', defaultResumeMode: 'auto-resume', launch: prev.workspaceDefaults.launch, useDesktopDefaults: true, overriddenFields: [], tabs: [] }] }))`)
+      await until(`document.querySelector('#profile-host input[type=text]')?.value === 'Alpha'`, 'WorkspaceProfileEditor mounted')
+      await ui(`window.setSnap(prev => ({ ...prev, profiles: [{ ...prev.profiles[0], name: 'Alpha External' }] }))`)
+      await until(`document.querySelector('#profile-host input[type=text]')?.value === 'Alpha External'`, 'clean WorkspaceProfileEditor follows external rename')
+      await setField('#profile-host input[type=text]', 'Alpha Local Draft')
+      await ui(`window.setSnap(prev => ({ ...prev, profiles: [{ ...prev.profiles[0], name: 'Alpha Concurrent' }] }))`)
+      await until(`document.querySelector('#profile-host [role="alert"]')?.textContent?.includes('changed elsewhere')`, 'WorkspaceProfileEditor shows conflict banner')
+      assert.equal(await ui(`[...document.querySelectorAll('#profile-host button')].find(b => b.textContent === 'Save profile')?.disabled`), true, 'Save profile disabled on conflict')
+      await ui(`[...document.querySelectorAll('#profile-host button')].find(b => b.textContent === 'Reload latest').click()`)
+      await until(`document.querySelector('#profile-host input[type=text]')?.value === 'Alpha Concurrent'`, 'Reload latest restores live profile name')
+      checks.push('WorkspaceProfileEditor syncs clean props and guards dirty drafts on external updates')
 
       assert.deepEqual(await ui(`window.fixture.errors`), [])
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, checks, electron: process.versions.electron }, null, 2))

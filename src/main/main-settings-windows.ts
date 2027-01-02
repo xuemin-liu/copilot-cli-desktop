@@ -10,9 +10,12 @@
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
 import {
-  validateDisabledClis,
   validateReviewerChoices,
 } from './session-cli.js'
+import {
+  applyPreferenceCascades,
+  validatePreferenceValues,
+} from './settings-catalog.js'
 import { GIT_BUSY_MESSAGE } from './tool-tabs.js'
 import {
   type ScheduleLimits,
@@ -76,7 +79,6 @@ import {
   reviewerCatalogClis,
   reviewerWorkspaceModels,
   validateDesktopReviewerModels,
-  validateReviewerEntries,
   validateReviewerModelOverrides,
 } from './reviewer-settings.js'
 import { nativeCliUpdatesDisabledByEnvironment } from './cli-update-preferences.js'
@@ -455,6 +457,7 @@ export function recoverMainWindowPage(window: BrowserWindow): void {
 }
 
 export interface DesktopSettingsSnapshot extends DesktopPreferences, ReviewerUsage {
+  settingsRevision: number
   workspaceDefaults: WorkspaceDefaults
   workspaceRevision: string
   settingsWarning?: string
@@ -543,10 +546,59 @@ function settingsPreferences(scheduleLimits = currentScheduleLimits()): DesktopP
   }
 }
 
+export interface SettingsSnapshotChange {
+  settingsRevision: number
+  workspaceDefaults: WorkspaceDefaults
+  workspaceRevision: string
+  tieredReview: TieredReviewSettings
+  launchAtLogin: boolean
+  profiles: WorkspaceProfile[]
+  activeProfileId: string | null
+  provider: CopilotProviderConfig
+  copilotModelCatalogRevision: number
+  globalShortcutRegistered: boolean
+  settingsReadOnly: boolean
+  settingsWarning?: string
+}
+
+let settingsRevision = 0
+
+export function currentSettingsRevision(): number {
+  return settingsRevision
+}
+
+export function bumpSettingsRevision(): number {
+  settingsRevision += 1
+  return settingsRevision
+}
+
 export function broadcastSettingsPreferences(): void {
   const window = settingsWindow
-  if (!window || window.isDestroyed() || window.webContents.getURL() !== settingsUrl()) return
-  window.webContents.send('desktop-settings:preferences-changed', settingsPreferences())
+  if (!window || window.isDestroyed() || !isLauncherShellUrl(window.webContents.getURL(), settingsUrl())) return
+  window.webContents.send('desktop-settings:preferences-changed', {
+    ...settingsPreferences(),
+    settingsRevision,
+  })
+}
+
+export function broadcastSettingsSnapshot(): void {
+  const window = settingsWindow
+  if (!window || window.isDestroyed() || !isLauncherShellUrl(window.webContents.getURL(), settingsUrl())) return
+  const payload: SettingsSnapshotChange = {
+    settingsRevision,
+    workspaceDefaults: structuredClone(desktopConfig.workspaceDefaults),
+    workspaceRevision: workspaceRevision(desktopConfig),
+    tieredReview: desktopConfig.tieredReview,
+    launchAtLogin: launchAtLoginEnabled(),
+    profiles: desktopConfig.profiles.map((profile) => ({ ...profile })),
+    activeProfileId: desktopConfig.activeProfileId,
+    provider: { ...desktopConfig.provider },
+    copilotModelCatalogRevision,
+    globalShortcutRegistered: globalShortcut.isRegistered(GLOBAL_TOGGLE_SHORTCUT),
+    settingsReadOnly: configWritesBlocked,
+    ...(settingsWarning ? { settingsWarning } : {}),
+  }
+  window.webContents.send('desktop-settings:snapshot-changed', payload)
 }
 
 export async function settingsSnapshot(): Promise<DesktopSettingsSnapshot> {
@@ -559,6 +611,7 @@ export async function settingsSnapshot(): Promise<DesktopSettingsSnapshot> {
   return {
     ...settingsPreferences(),
     ...reviewerUsage(),
+    settingsRevision,
     workspaceDefaults: structuredClone(desktopConfig.workspaceDefaults),
     workspaceRevision: workspaceRevision(desktopConfig),
     settingsReadOnly: configWritesBlocked,
@@ -618,95 +671,11 @@ export function broadcastCopilotSettingsState(): void {
   }
 }
 
-export async function updateDesktopPreferences(values: Record<string, unknown>): Promise<DesktopSettingsSnapshot> {
-  const allowedKeys = new Set<keyof DesktopPreferences>([
-    'closeBehavior',
-    'trayEnabled',
-    'notifications',
-    'automaticUpdateChecks',
-    'allowClaudeAutoUpdate',
-    'allowAntigravityAutoUpdate',
-    'autoUpdateCodex',
-    'globalShortcutEnabled',
-    'reopenShortcut',
-    'browserProfile',
-    'browserOverrides',
-    'scheduleLimits',
-    'gitReadTimeoutSeconds',
-    'gitFetchTimeoutSeconds',
-    ...AUTOMATION_FIELDS.map(field => field.key),
-    'worktreeTimeoutMinutes',
-    'worktreeCleanup',
-    'meetingMaxRounds',
-    'meetingRoundTimeoutMinutes',
-    'meetingSeatJoinMinutes',
-    'meetingSeatDeliveryMinutes',
-    'meetingDiscussion',
-    'multipleDocuments',
-    'maxSessionTabs',
-    'conversationOnly',
-    ...REVIEWER_LIMIT_FIELDS.map(field => field.key),
-    'desktopControl',
-    'openFilesOutsideWorkspace',
-    'turnCheckpoints',
-    'reviewerEntries',
-    'reviewerAllowAll',
-    'prReviewRoundLimit',
-    'prVerificationMode',
-    'prReviewMaxRounds',
-    'prReviewerTimeoutMinutes',
-    'rereviewOnTargetAdvance',
-    'minorFindingDeferral',
-    'minorFindingDeferralRounds',
-    'disabledClis',
-    'showCliUsage',
-  ])
-  const keys = Object.keys(values)
-  if (keys.length === 0 || keys.some((key) => !allowedKeys.has(key as keyof DesktopPreferences))) {
-    throw new Error('Invalid desktop preferences')
-  }
-  const disabledClis = 'disabledClis' in values ? validateDisabledClis(values.disabledClis) : undefined
-  const validatedReviewerEntries = 'reviewerEntries' in values ? validateReviewerEntries(values.reviewerEntries) : null
-  if (
-    ('closeBehavior' in values && !isCloseBehavior(values.closeBehavior))
-    || ('trayEnabled' in values && typeof values.trayEnabled !== 'boolean')
-    || ('notifications' in values && typeof values.notifications !== 'boolean')
-    || ('automaticUpdateChecks' in values && typeof values.automaticUpdateChecks !== 'boolean')
-    || ('allowClaudeAutoUpdate' in values && typeof values.allowClaudeAutoUpdate !== 'boolean')
-    || ('allowAntigravityAutoUpdate' in values && typeof values.allowAntigravityAutoUpdate !== 'boolean')
-    || ('autoUpdateCodex' in values && typeof values.autoUpdateCodex !== 'boolean')
-    || ('reopenShortcut' in values && !isReopenShortcut(values.reopenShortcut))
-    || ('globalShortcutEnabled' in values && typeof values.globalShortcutEnabled !== 'boolean')
-    || ('browserProfile' in values && !isBrowserProfileMode(values.browserProfile))
-    || ('browserOverrides' in values && !isBrowserOverridesMode(values.browserOverrides))
-    || AUTOMATION_FIELDS.some(field => field.key in values && !validAutomationValue(field, values[field.key]))
-    || ('gitReadTimeoutSeconds' in values && !isGitReadSeconds(values.gitReadTimeoutSeconds))
-    || ('gitFetchTimeoutSeconds' in values && !isGitFetchSeconds(values.gitFetchTimeoutSeconds))
-    || ('worktreeTimeoutMinutes' in values && !isWorktreeTimeoutMinutes(values.worktreeTimeoutMinutes))
-    || ('worktreeCleanup' in values && !isWorktreeCleanupMode(values.worktreeCleanup))
-    || ('meetingMaxRounds' in values && !isMeetingMaxRounds(values.meetingMaxRounds))
-    || ('meetingRoundTimeoutMinutes' in values && !isMeetingRoundTimeoutMinutes(values.meetingRoundTimeoutMinutes))
-    || ('meetingSeatJoinMinutes' in values && !isMeetingSeatMinutes(values.meetingSeatJoinMinutes))
-    || ('meetingSeatDeliveryMinutes' in values && !isMeetingSeatMinutes(values.meetingSeatDeliveryMinutes))
-    || ('meetingDiscussion' in values && typeof values.meetingDiscussion !== 'boolean')
-    || ('multipleDocuments' in values && typeof values.multipleDocuments !== 'boolean')
-    || ('maxSessionTabs' in values && !isMaxSessionTabs(values.maxSessionTabs))
-    || ('conversationOnly' in values && typeof values.conversationOnly !== 'boolean')
-    || ('desktopControl' in values && typeof values.desktopControl !== 'boolean')
-    || ('openFilesOutsideWorkspace' in values && typeof values.openFilesOutsideWorkspace !== 'boolean')
-    || ('turnCheckpoints' in values && typeof values.turnCheckpoints !== 'boolean')
-    || ('reviewerAllowAll' in values && typeof values.reviewerAllowAll !== 'boolean')
-    || ('prReviewRoundLimit' in values && typeof values.prReviewRoundLimit !== 'boolean')
-    || ('prVerificationMode' in values && !isPrVerificationMode(values.prVerificationMode))
-    || ('prReviewerTimeoutMinutes' in values && !isPrReviewerTimeoutMinutes(values.prReviewerTimeoutMinutes))
-    || ('rereviewOnTargetAdvance' in values && typeof values.rereviewOnTargetAdvance !== 'boolean')
-    || ('prReviewMaxRounds' in values && !isPrReviewMaxRounds(values.prReviewMaxRounds))
-    || ('minorFindingDeferral' in values && typeof values.minorFindingDeferral !== 'boolean')
-    || ('minorFindingDeferralRounds' in values && !isMinorDeferralRounds(values.minorFindingDeferralRounds))
-    || ('showCliUsage' in values && typeof values.showCliUsage !== 'boolean')
-  ) {
-    throw new Error('Invalid desktop preferences')
-  }
+export async function updateDesktopPreferences(
+  values: Record<string, unknown>,
+  options?: { preCommitCheck?: () => void; onCommitted?: () => void },
+): Promise<DesktopSettingsSnapshot> {
+  const { disabledClis, reviewerEntries: validatedReviewerEntries } = validatePreferenceValues(values)
 
   let before: DesktopPreferences | null = null
   let applied: DesktopPreferences | null = null
@@ -730,6 +699,7 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
       )
     : null
   await persistReviewerSettings(requiredClis, (catalogs) => {
+    options?.preCommitCheck?.()
     if ('scheduleLimits' in values) {
       const error = scheduleLimitsError(values.scheduleLimits)
       if (error) throw new Error(error)
@@ -834,9 +804,7 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     if (typeof values.showCliUsage === 'boolean') desktopConfig.showCliUsage = values.showCliUsage
     // A remembered tray action is unusable without a tray icon. Move back to
     // the explicit prompt and restore a hidden window before persisting.
-    if (!desktopConfig.trayEnabled && desktopConfig.closeBehavior === 'tray') {
-      desktopConfig.closeBehavior = 'ask'
-    }
+    applyPreferenceCascades(desktopConfig)
     if (shortcutChanged) applyGlobalShortcut(desktopConfig.globalShortcutEnabled)
     updateTrayVisibility()
     applied = settingsPreferences(desktopConfig.scheduleLimits)
@@ -851,8 +819,16 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     if (shortcutChanged) applyGlobalShortcut(desktopConfig.globalShortcutEnabled)
     updateTrayVisibility()
     broadcastSettingsPreferences()
+    broadcastSettingsSnapshot()
     // A session window may have seen the staged list in an unrelated state update.
     if (validatedReviewerEntries) broadcastState()
+  }, () => {
+    // Clear staged schedule limits before broadcasting so listeners receive the committed values.
+    if (desktopConfig.scheduleLimits === stagedScheduleLimits) previousScheduleLimits = undefined
+    bumpSettingsRevision()
+    broadcastSettingsPreferences()
+    broadcastSettingsSnapshot()
+    options?.onCommitted?.()
   })
   // A later queued save may already be staging its own group. Only publish ours.
   if (desktopConfig.scheduleLimits === stagedScheduleLimits) previousScheduleLimits = undefined

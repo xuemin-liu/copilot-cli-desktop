@@ -119,8 +119,9 @@ export function persistReviewerSettings(
   requiredClis: (() => readonly ReviewerCli[]) | null,
   change: (catalogs: ReviewerModelCatalogs) => void,
   onFailure?: () => void,
+  onCommitted?: () => void,
 ): Promise<void> {
-  if (!requiredClis) return persistConfig(() => change({}), onFailure)
+  if (!requiredClis) return persistConfig(() => change({}), onFailure, 'reject', onCommitted)
   return saveWithReviewerCatalogs(
     () => {
       const known: ReviewerModelCatalogs = {}
@@ -131,7 +132,7 @@ export function persistReviewerSettings(
       return { required: requiredClis(), known, copilotRevision: copilotModelCatalogRevision }
     },
     getModelCatalog,
-    (catalogsForWrite) => persistConfig(() => change(catalogsForWrite()), onFailure),
+    (catalogsForWrite) => persistConfig(() => change(catalogsForWrite()), onFailure, 'reject', onCommitted),
   )
 }
 

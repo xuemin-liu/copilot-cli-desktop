@@ -81,6 +81,7 @@ import {
   startSessionTab,
   wslWorktreeSession,
 } from './main-session-spawn.js'
+import { broadcastSettingsSnapshot } from './main-settings-windows.js'
 import { settingsWindow } from './main-windows.js'
 import { PACKAGE_SMOKE_ENVIRONMENT } from './main-usage-update.js'
 import {
@@ -157,7 +158,7 @@ export function workspacesInUse(): Set<string> {
  */
 export function activateWorkspace(folder: string | WslLocation, options: { general?: boolean; manualSessionStart?: boolean } = {}): WorkspaceProfile {
   if (typeof folder !== 'string' && wsl.reservations.busy(folder.guid, folder.root, true)) throw new Error('This Linux checkout is being removed.')
-  return activateWorkspaceProfile(desktopConfig, folder, workspacesInUse(), {
+  const profile = activateWorkspaceProfile(desktopConfig, folder, workspacesInUse(), {
     ...options,
     onEvicted: (evicted) => {
       wsl.remove(evicted.id)
@@ -170,6 +171,8 @@ export function activateWorkspace(folder: string | WslLocation, options: { gener
       void writeAppLog(`The workspace ${evicted.name} (${workspaceLabel(evicted)}) was dropped to make room for ${typeof folder === 'string' ? folder : folder.root}; it had no sessions or tools.`).catch(() => {})
     },
   })
+  broadcastSettingsSnapshot()
+  return profile
 }
 
 export function isScriptedDevLaunch(): boolean {

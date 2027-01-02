@@ -84,6 +84,10 @@ import {
 import { setFocusedPeekTabId } from './main-document-mode.js'
 import { selectSessionInMain } from './main-tab-selection.js'
 import { addDormantSessionTab } from './main-dormant-tabs.js'
+import {
+  broadcastSettingsSnapshot,
+  bumpSettingsRevision,
+} from './main-settings-windows.js'
 import { publishRestoredTabs } from './main-session-reopen.js'
 
 export async function activateProfile(profileId: string, { allowFreshSession = true } = {}): Promise<DesktopState> {
@@ -101,6 +105,7 @@ export async function activateProfile(profileId: string, { allowFreshSession = t
   }
   syncWorkspaceState()
   broadcastState()
+  broadcastSettingsSnapshot()
   refreshMenus()
   // Tabs from an inactive profile keep running rather than closing, so
   // switching TO a profile that already has tabs must switch the active tab
@@ -163,7 +168,11 @@ export async function removeWorkspace(profileId: string): Promise<void> {
     restoreWorkspaceProfile(desktopConfig, removed)
     syncWorkspaceState()
     broadcastState()
+    broadcastSettingsSnapshot()
     refreshMenus()
+  }, 'reject', () => {
+    bumpSettingsRevision()
+    broadcastSettingsSnapshot()
   })
   wsl.remove(profileId)
   removeProjectSchedules(profileId)

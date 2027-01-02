@@ -525,7 +525,9 @@ import {
 import {
   broadcastCopilotSettingsState,
   broadcastSettingsPreferences,
+  broadcastSettingsSnapshot,
   broadcastUpdateState,
+  bumpSettingsRevision,
   COPILOT_MAINTENANCE_BLOCKS_SESSIONS,
   installApplicationMenu,
   resolvedCopilot,
@@ -1308,8 +1310,21 @@ export function broadcastState(): void {
  * `onFailure` undoes it before the next queued write copies the config: a change that fails to save
  * is never written by another write.
  */
-export async function persistConfig(change?: () => void, onFailure?: () => void, whenBlocked: 'reject' | 'memory' = 'reject'): Promise<void> {
+export async function persistConfig(
+  change?: () => void,
+  onFailure?: () => void,
+  whenBlocked: 'reject' | 'memory' = 'reject',
+  onCommitted?: () => void,
+): Promise<void> {
   let started = false
+  const runCommitted = (): void => {
+    if (!onCommitted) return
+    try {
+      onCommitted()
+    } catch (error) {
+      void writeAppLog(`Config post-commit hook failed: ${String(error)}`).catch(() => {})
+    }
+  }
   const { operation, queue } = queueConfigWrite(
     configWriteQueue,
     async () => {
@@ -1337,12 +1352,14 @@ export async function persistConfig(change?: () => void, onFailure?: () => void,
           throw error
         }
         setLegacyTabSanitizationUnflushed(false)
+        runCommitted()
         return
       }
       try {
         await writeDesktopConfigExclusive(configPath(), nextConfig)
         pendingFallbackExclusiveCreate = false
         setLegacyTabSanitizationUnflushed(false)
+        runCommitted()
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
           pendingFallbackExclusiveCreate = false
@@ -2461,7 +2478,13 @@ if (!app.requestSingleInstanceLock()) {
         if (migrated || sanitized) await saveSettingsAtStartup(true)
         syncWorkspaceState()
       },
-      publishSettings: () => { broadcastState(); broadcastSettingsPreferences(); updateTrayVisibility() },
+      publishSettings: () => {
+        bumpSettingsRevision()
+        broadcastState()
+        broadcastSettingsPreferences()
+        broadcastSettingsSnapshot()
+        updateTrayVisibility()
+      },
     }))
     migrationService!.recoveryIssues = recovery.issues
     migrationService!.recoveryJournals = recovery.journals
