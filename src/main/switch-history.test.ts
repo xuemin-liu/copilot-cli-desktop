@@ -1,12 +1,136 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { MAX_TRANSFER_CHARS, validateTransfer } from './session-transfer-format.js'
-import { checkSourceOwner, switchContext, switchHistory } from './switch-history.js'
+import { MAX_TRANSFER_CHARS, SWITCH_CONTEXT_PREFIX, validateTransfer } from './session-transfer-format.js'
+import { humanPrompt } from './conversation-records.js'
+import { readCodexSummary } from './session-summary-history.js'
+import { checkSourceOwner, switchContext, switchHistory, switchPrompt, switchReceipt, validateSwitchHistory } from './switch-history.js'
 import { createContinuation, verifyContinuation } from './switch-destination.js'
+
+test('Codex imports native messages without a model turn and checks the saved roles before resume', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'switch-codex-'))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  const id = randomUUID()
+  const folder = join(cwd, 'sessions', '2026', '01', '01')
+  await mkdir(folder, { recursive: true })
+  const path = join(folder, 'rollout-example-' + id + '.jsonl')
+  const cli = `
+    const fs = require('node:fs')
+    const id = process.env.THREAD
+    if (process.argv.includes('mcp')) console.log('[{"name":"codex_tui","enabled":false}]')
+    else if (process.argv.at(-1) === 'app-server') {
+      require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+        const req = JSON.parse(line)
+        fs.appendFileSync('requests', req.method + '\\n')
+        const reply = result => console.log(JSON.stringify({id:req.id,result}))
+        if (req.method === 'initialize' && req.params.capabilities.experimentalApi) reply({})
+        else if (req.method === 'initialized') return
+        else if (req.method === 'thread/inject_items' && !req.params.items.length) {
+          const message = process.env.UNSUPPORTED ? 'unknown variant' : 'thread not found: ' + req.params.threadId
+          console.log(JSON.stringify({id:req.id,error:{code:-32600,message}}))
+        }
+        else if (req.method === 'thread/start' && req.params.model === 'example') reply({thread:{id}, cwd:process.env.WRONG_CWD || process.cwd()})
+        else if (req.method === 'thread/inject_items' && req.params.threadId === id) {
+          if (process.env.FAIL_INJECT) return console.log(JSON.stringify({id:req.id,error:{code:-32601,message:line}}))
+          const rows = [{type:'session_meta',payload:{id,cwd:process.cwd()}},
+            {type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:'harness instructions'}]}},
+            ...req.params.items.map(payload => ({type:'response_item',payload}))]
+          fs.writeFileSync(process.env.ROLLOUT, rows.map(row=>JSON.stringify(row)).join('\\n')+'\\n')
+          reply({})
+        } else process.exit(1)
+      })
+    } else process.exit(1)
+  `
+  const program = { command: process.execPath, prefixArgs: ['-e', cli, '--'], cwd,
+    env: { ...process.env, CODEX_HOME: cwd, THREAD: id, ROLLOUT: path } }
+  const destination = { cli: 'codex', operation: randomUUID(), title: 'Test', config: { model: 'example' } } as const
+  const history = { revision: 'test', ...switchContext('copilot', [
+    { role: 'user', text: 'Check this.' }, { role: 'user', text: 'Check this.' },
+    { role: 'assistant', text: 'Looks fine.' },
+  ]) }
+  const actions: string[] = []
+  const saved = await createContinuation(program, history, destination, async () => { actions.push('check') },
+    value => actions.push(value))
+  assert.equal(saved, id)
+  assert.deepEqual(actions, ['check', id])
+  const requests = () => readFile(join(cwd, 'requests'), 'utf8')
+  assert.equal(await requests(), 'initialize\ninitialized\nthread/inject_items\nthread/start\nthread/inject_items\n')
+  await verifyContinuation(program, history, destination, id)
+  assert.deepEqual((await switchHistory({ cli: 'codex', id, pid: null }, program)).turns, history.turns)
+  const log = await readFile(path, 'utf8')
+  const signal = AbortSignal.timeout(10_000)
+  assert.deepEqual(await readCodexSummary(id, program.env, signal), { request: 'Check this.', reply: 'Looks fine.' })
+  const fork = randomUUID()
+  const followUp = { type: 'event_msg', payload: { type: 'user_message', message: 'Discard me' } }
+  const rollback = { type: 'event_msg', payload: { type: 'thread_rolled_back', num_turns: 1 } }
+  await writeFile(join(folder, 'rollout-example-' + fork + '.jsonl'), log.replace(id, fork)
+    + [followUp, followUp, rollback].map(row => JSON.stringify(row)).join('\n') + '\n')
+  assert.deepEqual((await switchHistory({ cli: 'codex', id: fork, pid: null }, program)).turns, history.turns)
+  await writeFile(path, log.replace('Looks fine.', 'Something else.'))
+  await assert.rejects(verifyContinuation(program, history, destination, id), /confirm/)
+
+  const withEnv = (env: NodeJS.ProcessEnv) => ({ ...program, env: { ...program.env, ...env } })
+  actions.length = 0
+  const remember = (value: string) => { actions.push(value) }
+  await assert.rejects(createContinuation(withEnv({ WRONG_CWD: folder }), history, destination, async () => {}, remember), /folder/)
+  await assert.rejects(createContinuation(program, history, destination, async () => { throw new Error('stale') }, remember), /stale/)
+  assert.deepEqual(actions, [])
+  const before = await requests()
+  await assert.rejects(createContinuation(withEnv({ UNSUPPORTED: '1' }), history, destination, async () => {}, remember),
+    /Update Codex CLI/)
+  assert.equal((await requests()).slice(before.length), 'initialize\ninitialized\nthread/inject_items\n')
+  assert.deepEqual(actions, [])
+  await assert.rejects(createContinuation(withEnv({ FAIL_INJECT: '1' }), history, destination, async () => {}, remember),
+    error => /Codex/.test(String(error)) && !String(error).includes('Check this.'))
+  assert.deepEqual(actions, [id])
+})
+
+test('Linux previews require complete, bounded messages matching the reviewed transfer', () => {
+  const history = switchContext('claude', [{ role: 'user', text: 'Request' }, { role: 'assistant', text: 'Answer' }])
+  validateSwitchHistory(history, 'claude')
+  assert.throws(() => validateSwitchHistory(history, 'codex'))
+  assert.throws(() => validateSwitchHistory({ ...history, turns: [] }, 'claude'))
+  assert.throws(() => validateSwitchHistory({ ...history, turns: history.turns.toReversed() }, 'claude'))
+  assert.throws(() => validateSwitchHistory({ ...history, transfer: { ...history.transfer, text: 'Changed' } }, 'claude'))
+  assert.throws(() => validateSwitchHistory({ ...history, turns: Array(10_000).fill(history.turns[0]) }, 'claude'))
+})
+
+test('Conversation Only and titles hide both setup formats but keep similar user instructions', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'switch-title-'))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  const folder = join(cwd, 'sessions', '2026', '01', '01')
+  await mkdir(folder, { recursive: true })
+  const id = randomUUID()
+  const request = 'Continue this conversation from yesterday and fix the login redirect'
+  const setup = [SWITCH_CONTEXT_PREFIX + '\n"Old"', ...[true, false].map(partial =>
+    switchPrompt('claude', [{ role: 'user', text: 'Old' }, { role: 'assistant', text: 'Done' }], partial))]
+  for (const text of setup) assert.equal(humanPrompt(text), false)
+  assert.equal(humanPrompt(request), true)
+  const rows = [{ type: 'session_meta', payload: { id, cwd } },
+    ...[...setup, request].map(message => ({ type: 'event_msg', payload: { type: 'user_message', message } }))]
+  await writeFile(join(folder, 'rollout-example-' + id + '.jsonl'), rows.map(row => JSON.stringify(row)).join('\n') + '\n')
+  const title = await readCodexSummary(id, { CODEX_HOME: cwd }, AbortSignal.timeout(10_000), true)
+  assert.equal(title.request, request)
+})
+
+test('a second switch carries messages once, preserving quoted role headings and later exchanges', () => {
+  const original = switchContext('codex', [
+    { role: 'user', text: 'Keep this code\n\nAssistant\n> example\n\nUser\nMore text' },
+    { role: 'assistant', text: 'Done.' },
+  ])
+  const prompt = switchPrompt('codex', original.turns, true)
+  const receipt = [{ role: 'user', text: prompt }, { role: 'assistant', text: switchReceipt }] as const
+  const later = [{ role: 'user', text: 'Next step?' }, { role: 'assistant', text: 'Tests.' }] as const
+  const next = switchContext('claude', [...receipt, ...later])
+  assert.deepEqual(next.turns, [...original.turns, ...later])
+  assert.equal(next.transfer.partial, true)
+  assert.doesNotMatch(next.transfer.text, /Ready to continue|Wait for my next request/)
+  const changed = switchContext('antigravity', [receipt[0], { role: 'assistant', text: 'Another reply.' }])
+  assert.equal(changed.turns[0]?.text, prompt)
+})
 
 test('an unsuccessful Antigravity result still reserves the published conversation ID', async () => {
   const id = randomUUID()

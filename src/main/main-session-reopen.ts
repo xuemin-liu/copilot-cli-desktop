@@ -143,7 +143,7 @@ export async function previewAgentSwitch(tabId: string): Promise<AgentSwitchPrev
   if (current.session !== initial.session) throw new Error(staleSwitch)
   const folder = await switchFolder(current)
   const available = current.profile.wsl ? await wsl.forProfile(current.profile.id).call({ op: 'clis' }) : await listSessionClis()
-  const { revision, transfer } = await readSwitch(current, folder)
+  const { revision, transfer, turns } = await readSwitch(current, folder)
   const { tab, profile, source } = switchSource(tabId)
   if (request !== latestSwitchRequest || source !== current.source || transfer.cli !== (tab.cli ?? 'copilot')) throw new Error(staleSwitch)
   const providerModel = desktopConfig.provider.type === 'github' ? '' : desktopConfig.provider.model
@@ -154,7 +154,7 @@ export async function previewAgentSwitch(tabId: string): Promise<AgentSwitchPrev
     token, request, tabId, source, folder, revision,
     destinations: new Map(choices.filter(choice => !choice.error).map(choice => [choice.cli, switchSettings(profile, choice.cli)])),
   })
-  return { token, title: tab.title, folder: folder.cwd, transfer, choices }
+  return { token, title: tab.title, folder: folder.cwd, transfer, turns, choices }
 }
 
 

@@ -443,7 +443,7 @@ interface Responses {
   'session-folder': string
   'session-name': WslNameRead | null
   connect: LinuxCommand
-  'switch-read': { revision: string; transfer: SessionTransfer }
+  'switch-read': { revision: string; transfer: SessionTransfer; turns: import('./session-transfer.js').Message[] }
   'switch-create': { id: string; verified: boolean }
   'import-skills': CopyResult[]
   checkpoints: string

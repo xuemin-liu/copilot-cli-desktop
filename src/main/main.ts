@@ -40,7 +40,10 @@ import './terminal-pr-preview.js'
 import './wsl-desktop-send.js'
 import { wslLaunchIds } from './wsl-session.js'
 import './wsl-skills.js'
-import { switchHistory } from './switch-history.js'
+import {
+  switchHistory,
+  validateSwitchHistory,
+} from './switch-history.js'
 import './switch-destination.js'
 import './wsl-meeting.js'
 import './wsl-meeting-invitation.js'
@@ -76,7 +79,6 @@ import './session-title.js'
 import './session-close-summary.js'
 import './session-transfer.js'
 import './session-transfer-file.js'
-import { validateTransfer } from './session-transfer-format.js'
 import { type SwitchFolder } from './session-agent-switch.js'
 import './session-agent-switch.js'
 import './session-close-summary-owner.js'
@@ -2163,7 +2165,7 @@ export async function readSwitch(current: ReturnType<typeof switchSource>, folde
     const source = { cli, id, launchId } as const
     const client = await wslSessionClient(profile, tab.wslWorktree?.path, tab.id)
     const history = await client.call({ op: 'switch-read', source })
-    validateTransfer(history.transfer)
+    validateSwitchHistory(history, cli)
     return { ...history, linux: { source, client } }
   }
   const pid = live ? session.processId : null

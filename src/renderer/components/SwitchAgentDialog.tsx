@@ -10,10 +10,48 @@ function cleanTitle(value: string): string {
   return cleanTransferText(value.slice(0, MAX_SESSION_TITLE_CHARS)).replace(/[\n\t]/g, ' ')
 }
 
+export interface CompletedSwitch extends AgentSwitchResult {
+  cli: SessionCli
+  turns: AgentSwitchPreview['turns']
+  partial: boolean
+}
+
+function Conversation({ turns, partial }: Pick<CompletedSwitch, 'turns' | 'partial'>): JSX.Element {
+  const list = useRef<HTMLOListElement>(null)
+  useEffect(() => {
+    const node = list.current!
+    node.scrollTop = node.scrollHeight
+  }, [turns])
+  return <div className="switch-agent-context">
+    <div>Conversation <small>{turns.length} messages{partial && ' · Condensed'}</small></div>
+    <ol ref={list} tabIndex={0} aria-label="Conversation history">
+      {turns.map(({ role, text }, index) => <li key={index} className={role}>
+        <strong>{role === 'user' ? 'You' : 'Assistant'}</strong>
+        <div dir="auto">{text}</div>
+      </li>)}
+    </ol>
+  </div>
+}
+
+export function SwitchHistoryDialog({ result, onClose }: { result: CompletedSwitch; onClose: () => void }): JSX.Element {
+  const dialog = useRef<HTMLDialogElement>(null)
+  useLayoutEffect(() => {
+    const element = dialog.current!
+    element.showModal()
+    return () => element.close()
+  }, [])
+  return <dialog ref={dialog} className="input-dialog switch-agent-dialog switch-history-dialog"
+    aria-labelledby="switch-history-heading" onCancel={onClose}>
+    <h2 id="switch-history-heading">History shared with {sessionCliLabel(result.cli)}</h2>
+    <Conversation turns={result.turns} partial={result.partial} />
+    <div className="input-dialog-actions"><button type="button" onClick={onClose}>Close</button></div>
+  </dialog>
+}
+
 export function SwitchAgentDialog({ tabId, atLimit, onClose }: {
   tabId: string
   atLimit: boolean
-  onClose: (result?: AgentSwitchResult) => void
+  onClose: (result?: CompletedSwitch) => void
 }): JSX.Element {
   const dialog = useRef<HTMLDialogElement>(null)
   const [revision, setRevision] = useState(0)
@@ -64,7 +102,7 @@ export function SwitchAgentDialog({ tabId, atLimit, onClose }: {
     try {
       const result = await window.copilotDesktop.switchSessionAgent(preview.token, cli, title.trim())
       if (result.retry) setRetry(true)
-      else onClose(result)
+      else onClose({ ...result, cli, turns: preview.turns, partial: preview.transfer.partial })
     } catch (cause) {
       setError(errorMessage(cause))
     } finally { setPending(false) }
@@ -77,7 +115,7 @@ export function SwitchAgentDialog({ tabId, atLimit, onClose }: {
     <h2 id="switch-agent-heading">Switch AI agent</h2>
     {!preview && !error && <p role="status">Checking the session folder and available agents…</p>}
     {preview && <>
-      <p><strong>{sessionCliLabel(preview.transfer.cli)}</strong> stays open. The new agent continues in the same folder with the conversation below.</p>
+      <p>Continue in the same folder. You can return to <strong>{sessionCliLabel(preview.transfer.cli)}</strong> in the original tab.</p>
       <div className="switch-agent-fields">
         <label>Switch to
           <select disabled={pending || retry} value={cli} onChange={event => setCli(event.target.value as SessionCli)}>
@@ -103,23 +141,23 @@ export function SwitchAgentDialog({ tabId, atLimit, onClose }: {
       </div>
       {!cli && <p role="alert">Enable or install another supported CLI to switch agents.</p>}
       {atLimit && !pending && <p role="alert">Close a session to make room for a new tab.</p>}
-      <label className="switch-agent-context">Conversation
-        <small>{preview.transfer.partial ? 'Condensed history' : 'Saved messages'}</small>
-        <textarea rows={7} readOnly value={preview.transfer.text} />
-      </label>
+      <Conversation turns={preview.turns} partial={preview.transfer.partial} />
       {normalized && <p role="status">Hidden formatting in the session name was removed.</p>}
       {preview.transfer.partial && <p>Long messages were shortened. Review the excerpts before switching.</p>}
-      <p>Switch shares this text with {choice?.label ?? 'the selected agent'} and saves it in its native history.
-        {cli !== 'copilot' && ' The agent will acknowledge it in a model turn that may use quota.'}</p>
+      {choice && <p>{choice.label} will save these messages in its history.
+        {cli === 'copilot' || cli === 'codex' ? ' No model turn is needed.'
+          : ' It will read them in one model turn that may use quota.'}</p>}
       {pending && <p role="status">Checking the conversation and preparing {choice?.label}…</p>}
-      {retry && !pending && <p role="alert">The destination session could not be verified or opened. Retry checks the same session.</p>}
+      {retry && !pending && <p role="alert">The destination session could not be verified or opened. Retry checks the same session.
+        Check the agent’s history before starting another switch.</p>}
     </>}
     {error && <p className="input-dialog-error" role="alert">{error}</p>}
     <div className="input-dialog-actions">
       <button type="button" disabled={pending} onClick={dismiss}>Cancel</button>
+      {retry && !error && <button type="button" disabled={pending} onClick={() => setRevision(value => value + 1)}>Reload conversation</button>}
       {error ? <button type="button" onClick={() => setRevision(value => value + 1)}>Reload conversation</button>
         : preview && <button type="button" className="primary-button" disabled={!ready}
-          onClick={() => void start()}>{pending ? 'Switching…' : retry ? 'Retry' : 'Switch'}</button>}
+          onClick={() => void start()}>{pending ? 'Switching…' : retry ? 'Retry' : choice ? 'Switch to ' + choice.label : 'Switch'}</button>}
     </div>
   </dialog>
 }
