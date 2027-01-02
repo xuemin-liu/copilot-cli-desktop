@@ -457,13 +457,14 @@ export function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolut
   configArgs: string[], terminal: {
     inlineCodex: boolean
     scheduledSpawn?: typeof spawnNodePty | undefined
+    mcpTask?: boolean | undefined
     dimensions?: { cols: number; rows: number } | undefined
     extraEnv?: Record<string, string> | undefined
     toolEnv?: NodeJS.ProcessEnv | undefined
     side?: { forkFrom?: string } | undefined
   }): PtySession {
   const { inlineCodex, dimensions, extraEnv, toolEnv, side } = terminal
-  const env = otherCliEnvironment(cli, resolution, side !== undefined, extraEnv)
+  const env = otherCliEnvironment(cli, resolution, side !== undefined || !!terminal.mcpTask, extraEnv)
   const resuming = sessionId !== null && stored
   const knownId = cli === 'claude' || resuming ? sessionId : null
   // The session may become ambiguous while the provider is scanning. Reserve the ID only

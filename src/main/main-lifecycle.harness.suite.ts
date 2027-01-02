@@ -46,6 +46,12 @@ export interface Harness {
   shellCalls: { action: string; target: string }[]
   beforeTrash(callback: () => void): void
   createTestWindow(): void
+  setTestWindowVisible(visible: boolean): void
+  prepareMcpSession: typeof import('./main-mcp-sessions.js').prepareMcpSession
+  mcpLaunchRegistry: import('./mcp-session-launch.js').SessionLaunchRegistry
+  testMcpServer(): import('./meeting-guest-mcp.js').GuestMcpServer
+  restoredMcpWorktree(projectId: string): { saved: boolean | undefined; restored: boolean | undefined; slots: number }
+  decideMcpLaunch(allow: boolean): string
   startupWindow(hidden: boolean, platform: NodeJS.Platform): void
   secondInstance(args: string[]): void
   startTestDesktopControl(): Promise<void>
@@ -238,7 +244,7 @@ export interface Harness {
   /** The percentage each CLI reports, and which are asked for it. */
   mockLimits(left: Partial<Record<SessionCli, number>>): SessionCli[]
   runOnceSchedule(projectId:string):Promise<{status:string;history:{result:string;sessionId?:string}[]}>
-  addBackgroundReviewer(profileId: string, hostTabId: string | null, id?: string): Promise<string>
+  addBackgroundReviewer(profileId: string, hostTabId: string | null, id?: string, cli?: 'claude' | 'antigravity'): Promise<string>
   setUnresolvedCopilot(): void
   enableTasks(tabId: string,supported?:boolean | string): void
   workflowNotice(message: string): void
@@ -524,7 +530,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         export const BrowserWindow = class extends EventEmitter {
           destroyed = false; focused = 0; title = ''; messages = []; loads = 0;
           constructor(options = {}) { super(); this.initialTitle = this.title = options.title || ''; allWindows.push(this); }
-          static focusedWindow = null; static failLoad = null;
+          static focusedWindow = null; static failLoad = null; static mcpConsent = null;
+          async loadURL(url) {
+            if (!url.startsWith('data:text/html;charset=utf-8,')) throw new Error('Unexpected launch dialog');
+            BrowserWindow.mcpConsent = this;
+            this.page = decodeURIComponent(url.slice(url.indexOf(',') + 1));
+          }
           static getFocusedWindow() { return this.focusedWindow; }
           static fromWebContents(contents) { return allWindows.find(window => window.webContents === contents && !window.destroyed) || null; }
           webContents = Object.assign(new EventEmitter(), {
@@ -631,6 +642,9 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       // The probe and the fork run Codex; their own tests cover them. Here they record what they were given.
       './codex-side-chat.js': `
         export const codexSideChatFixture = { calls: [], fork: async () => '33333333-3333-4333-8333-333333333333' };
+        export async function codexWithoutMcp(resolution, args) {
+          return [...args, '-c', 'mcp_servers.codex_tui.enabled=false'];
+        }
         export async function codexSideChatRootArgs(resolution, configArgs, cwd, env) {
           codexSideChatFixture.calls.push({ kind: 'probe', configArgs: [...configArgs], cwd, prTools: env.COPILOT_DESKTOP_PR_TOOLS });
           return [...configArgs, '--no-daemon', '--sandbox', 'read-only', '--ask-for-approval', 'never', '--disable', 'plugins', '--disable', 'apps', '--disable', 'hooks', '-c', 'mcp_servers.fixture.enabled=false'];
@@ -1137,6 +1151,36 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             return state
           },
           createTestWindow() { setMainWindow(createWindow(false)); mainWindow.url = shellUrl(); },
+          setTestWindowVisible(visible) { mainWindow.isVisible = () => visible; },
+          prepareMcpSession,
+          mcpLaunchRegistry: guestMcp.sessions.launches,
+          testMcpServer() {
+            return new GuestMcpServer(guestMailbox, { ...guestDeps, ready: () => true }, undefined, antigravityMeetingTabTag)
+          },
+          restoredMcpWorktree(projectId) {
+            const before = tabsState
+            try {
+              writeProfileTabsIntoConfig()
+              const profile = desktopConfig.profiles.find(item => item.id === projectId)
+              const tab = profile.tabs.find(item => item.ownsLaunchWorktree)
+              const saved = tab.issueDelivery
+              restoreDeliveryMarkers(null)
+              setTabsState({ ...before, tabs: [] })
+              addDormantSessionTab(profile, tab)
+              tabsState.tabs[0].status = 'running'
+              return { saved, restored: tabsState.tabs[0].issueDelivery, slots: automaticSlots(projectId).size }
+            } finally {
+              setTabsState(before)
+            }
+          },
+          decideMcpLaunch(allow) {
+            const window = BrowserWindow.mcpConsent;
+            if (!window || window.destroyed) throw new Error('Missing consent window');
+            window.isFocused = () => true;
+            const url = window.page.split('href="')[allow ? 2 : 1].split('"')[0];
+            window.webContents.emit('will-navigate', { preventDefault() {} }, url);
+            return window.page;
+          },
           startupWindow(hidden, platform) {
             setMainWindow(createWindow(false));
             if (consumeStartupVisibility(hidden)) revealOnStartup(mainWindow, platform);
@@ -1839,14 +1883,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               readLimits: async cli => { asked.push(cli); read.add(cli) } });
             return asked;
           },
-          async addBackgroundReviewer(profileId, hostTabId, id = 'tab-' + nextTabSequence++) {
+          async addBackgroundReviewer(profileId, hostTabId, id = 'tab-' + nextTabSequence++, cli = 'claude') {
             const session = new PtySession({ file: 'inert-pty', args: [], cwd: app.getPath('userData'), env: process.env, spawnPty: spawnNodePty, sessionId: null, discoverSessionIdFromOutput: false, monitorSessionPermissions: false, detectApprovals: false });
             managedTabs.set(id, { session });
             setTabsState(createBackgroundTab(tabsState, {
-              id, title: 'Review · Claude Code', cli: 'claude', workspaceProfileId: profileId,
+              id, title: 'Review · Claude Code', cli, workspaceProfileId: profileId,
               sessionPermissionPreset: null, sessionPermissionMode: null, permissionWarning: null,
               remote: false, cliVersion: '2.1.0', lastSessionId: null, canFork: false, launchWorktree: false, autoTitle: false,
-              tempReviewer: { groupId: 'g-test', hostTabId, seatId: 'claude', cli: 'claude', repository: 'o/r', prLabel: 'Meeting T1', prNumber: null, prUrl: null, meetingId: 'T1' },
+              tempReviewer: { groupId: 'g-test', hostTabId, seatId: cli, cli, repository: 'o/r', prLabel: 'Meeting T1', prNumber: null, prUrl: null, meetingId: 'T1' },
             }));
             syncTabState();
             broadcastState();
@@ -2851,6 +2895,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       plugins: [{ name: 'inert-os-boundaries', setup(builder) {
         // The temporary ESM entry is outside node_modules' search path.
         builder.onResolve({ filter: /^(@xterm\/headless|js-yaml|jsonc-parser)$/ }, args => ({ path: import.meta.resolve(args.path), external: true }))
+        // Keep loopback-peer.js next to node_modules so its Windows createRequire(import.meta.url) finds Koffi.
+        builder.onResolve({ filter: /^\.\/loopback-peer\.js$/ }, args => ({ path: import.meta.resolve(args.path), external: true }))
         // Bundle the store so its require('electron') cannot install Electron. Keep its own
         // transitive Conf as an external CommonJS require, which needs a filesystem path.
         builder.onResolve({ filter: /^electron-store$/ }, () => ({ path: storeEntry }))

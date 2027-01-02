@@ -21,6 +21,8 @@ interface Source {
   cwd: string
   env: NodeJS.ProcessEnv
   pid: number
+  /** External clients need fresh ownership checks even for an unchanged, previously verified answer. */
+  verifyEveryRead?: boolean
 }
 
 interface Log {
@@ -84,7 +86,7 @@ export class ConversationReader {
     this.binding ??= new SessionBindingReader(copilotSessionRoot(env), pid)
     // Revalidate the pinned process and locks on every read. As in the
     // activity monitor, let the reader reuse its bounded directory inventory.
-    const proof = await this.binding.read(id)
+    const proof = await this.binding.read(id, undefined, this.source.verifyEveryRead)
     if (proof.kind !== 'bound' || proof.sessionId !== id || proof.retained || !proof.deliveryReady) {
       throw new Error('Unverified session')
     }
@@ -152,7 +154,7 @@ export class ConversationReader {
     // verified, unchanged view may bypass the probe during this interval.
     const handleProbe = this.source.cli === 'codex' || this.source.cli === 'antigravity'
     const previous = this.saved?.stamp === stamp ? this.saved : undefined
-    if (handleProbe && previous && Date.now() - previous.checked < 15_000 && previous.digest === await sample?.()) {
+    if (!this.source.verifyEveryRead && handleProbe && previous && Date.now() - previous.checked < 15_000 && previous.digest === await sample?.()) {
       return previous.view
     }
     try { await this.owner() } catch {
@@ -164,7 +166,7 @@ export class ConversationReader {
     const digest = await sample?.()
     const cached = previous?.digest === digest ? previous : undefined
     const view = cached?.view ?? await project()
-    if (!cached) await this.owner()
+    if (!cached || this.source.verifyEveryRead) await this.owner()
     const state = await stable()
     if (!state || (!cached && digest !== await sample?.())) throw new Error('Conversation changed')
     if (view.kind === 'limit') this.log = undefined
