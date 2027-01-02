@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import {
   mkdir,
   readFile,
@@ -9,6 +10,7 @@ import {
 } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
+import { promisify } from 'node:util'
 import { EMPTY_COPILOT_CAPABILITIES } from './copilot-command.js'
 import { DEFAULT_DESKTOP_CONFIG } from './desktop-config.js'
 import { findGitForTests } from './fixtures/git-fixture.js'
@@ -190,9 +192,24 @@ test('a temporary Antigravity reviewer cannot start another tab through the shar
         assert.equal(result.isError, true)
         assert.match(result.content[0].text, /cannot request another Desktop launch/)
       }
+      // An npm wrapper can own the PTY while its child opens the shared MCP connection.
+      const child = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', `
+        const send = (method, params, id) => fetch(process.argv[1], {
+          method: 'POST', headers: { 'content-type': 'application/json', ...(id ? { 'mcp-session-id': id } : {}) },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+        })
+        const init = await send('initialize', { clientInfo: { name: 'codex' } })
+        await init.text()
+        const answer = await send('tools/call', {
+          name: 'session_start', arguments: { workspace: process.argv[2], cli: 'codex', prompt: 'Review', newWorktree: false },
+        }, init.headers.get('mcp-session-id'))
+        const { result } = await answer.json()
+        console.log(result.isError ? result.content[0].text : 'unexpected receipt')
+      `, server.url()!, root], { windowsHide: true, timeout: 30_000 })
+      assert.match(child.stdout, /cannot request another Desktop launch/)
       assert.throws(() => h.decideMcpLaunch(false), /Missing consent window/)
-      // A different local process must still be able to ask the person.
-      h.spawns[0]!.pid = process.ppid
+      // Once the reviewer has exited an outside caller can ask the person.
+      h.spawns[0]!.emitExit(0)
       const init = await send('initialize', {})
       await init.text()
       const receipt = await send('tools/call', {

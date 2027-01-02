@@ -84,6 +84,9 @@ terminal automation is needed.
 - Only one request can be awaiting approval or starting at a time. Retry on the same MCP session with the same
   arguments and `request_id` (1–64 letters, digits, underscores or hyphens). Without an ID, identical normalized
   requests on that connection share a handle. Use a fresh ID for an intentional repeat.
+- Desktop rejects launch requests it can trace to a reviewer, side chat or another MCP-launched tab, including
+  their child processes. Process and socket information can be unavailable. Any local program can attempt a
+  request, so always check the prompt and project before granting permission.
 - `session_list` takes no arguments and lists only launches from that MCP session. It omits recovery keys, native
   IDs and answers. Ending or evicting the connection before launch cancels the request. After a successful launch,
   a new connection can pass both `handle` and `session_key` to `session_status` or `session_result`. Anyone with

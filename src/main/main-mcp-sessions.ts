@@ -34,6 +34,7 @@ import {
   type PreparedLaunch,
 } from './mcp-session-launch.js'
 import { spawnNodePty } from './node-pty-backend.js'
+import { ownedProcessIds } from './process-tree.js'
 import { interactivePromptArgs } from './project-schedules.js'
 import type { PtySession } from './pty-session.js'
 import { worktreeNameFor } from './session-store-discovery.js'
@@ -82,7 +83,15 @@ export async function sessionLaunchPeerAllowed(clientPort: number, serverPort: n
     if (!session?.processId || !restrictedCaller(tab, session)) return []
     return [session.processId]
   })
-  return await loopbackPeerPid(clientPort, serverPort, [...new Set(restricted)]) === null
+  if (!restricted.length) return true
+  // The Windows socket lookup is in-process. Reject a direct caller without
+  // starting PowerShell to discover descendants.
+  if (process.platform === 'win32' && await loopbackPeerPid(clientPort, serverPort, restricted) !== null) return false
+  // A wrapper such as an npm launcher may start the CLI that owns the socket.
+  // Keep the known PTY roots even when the OS cannot supply a process snapshot.
+  const candidates = await ownedProcessIds(restricted)
+  for (const pid of restricted) candidates.add(pid)
+  return await loopbackPeerPid(clientPort, serverPort, [...candidates]) === null
 }
 
 function checkCaller(tag: string | null): void {

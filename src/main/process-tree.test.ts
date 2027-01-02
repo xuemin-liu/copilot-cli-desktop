@@ -12,6 +12,11 @@ test('the members of a process group are read from a pid and group listing', () 
   assert.deepEqual([...processDescendants('10 1\n11 10\n12 11\n13 1\n', 10)].sort(), [10, 11, 12])
 })
 
+test('one process snapshot covers several wrapper trees and ignores missing roots and unrelated children', () => {
+  const snapshot = '12 11\n11 10\n10 1\n21 20\n20 1\n31 30\n40 1\n41 40\n'
+  assert.deepEqual([...processDescendants(snapshot, [10, 20, 20, 30])].sort(), [10, 11, 12, 20, 21])
+})
+
 test('processes are reported by number only, never by what their command line says', () => {
   const listing = [' 4001  4000  4000 S    sh .git/hooks/pre-commit', ' 4002  4001  4000 S    sleep 15', ' 5001     1  5001 S    git diff -- pre-commit-notes.txt',
     ' 5002     1  5002 S    sleep 150', '40010     1 40010 R    sleep 15', 'not a row'].join('\n')
