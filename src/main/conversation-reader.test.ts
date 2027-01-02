@@ -255,6 +255,205 @@ test('Antigravity ignores transient WAL housekeeping, but detects committed chan
   } finally { writer.close() }
 })
 
+function protoVarint(value: number | bigint): Buffer {
+  let n = BigInt(value)
+  const out: number[] = []
+  do {
+    let b = Number(n & 0x7fn)
+    n >>= 7n
+    if (n > 0n) b |= 0x80
+    out.push(b)
+  } while (n > 0n)
+  return Buffer.from(out)
+}
+const protoFieldVarint = (field: number, value: number | bigint) => Buffer.concat([protoVarint((BigInt(field) << 3n) | 0n), protoVarint(value)])
+const protoFieldBytes = (field: number, data: Buffer | string) => {
+  const bytes = typeof data === 'string' ? Buffer.from(data, 'utf8') : data
+  return Buffer.concat([protoVarint((BigInt(field) << 3n) | 2n), protoVarint(bytes.length), bytes])
+}
+const agyUserStep = (text: string | null, options: { status?: number; nonTextItem?: boolean } = {}) => {
+  const body = text !== null ? protoFieldBytes(2, text) : options.nonTextItem ? protoFieldBytes(3, protoFieldBytes(2, 'image')) : Buffer.alloc(0)
+  return Buffer.concat([protoFieldVarint(1, 14), protoFieldVarint(4, options.status ?? 3), protoFieldBytes(19, body)])
+}
+const agyPlannerStep = (text: string | null, options: { status?: number; toolCall?: boolean } = {}) => {
+  const parts: Buffer[] = []
+  if (text !== null) parts.push(protoFieldBytes(1, text), protoFieldBytes(8, text))
+  if (options.toolCall) parts.push(protoFieldBytes(7, 'call_1'))
+  return Buffer.concat([protoFieldVarint(1, 15), protoFieldVarint(4, options.status ?? 3), protoFieldBytes(20, Buffer.concat(parts))])
+}
+
+async function antigravityPayloadStore(home: string, options: { withFts?: boolean } = {}) {
+  const root = join(home, 'antigravity-cli')
+  const index = join(root, 'conversation_summaries.db')
+  const trajectory = join(root, 'conversations', id + '.db')
+  await mkdir(join(root, 'conversations'), { recursive: true })
+  database(trajectory, db => {
+    db.exec('CREATE TABLE trajectory_meta(cascade_id); CREATE TABLE parent_references(parent); '
+      + 'CREATE TABLE steps(idx integer, step_type integer, status integer, step_format integer, step_payload blob)')
+    db.prepare('INSERT INTO trajectory_meta VALUES (?)').run(id)
+    const insert = db.prepare('INSERT INTO steps VALUES (?, ?, ?, ?, ?)')
+    insert.run(0, 14, 3, 0, agyUserStep(question))
+    insert.run(1, 15, 3, 0, agyPlannerStep('Working…', { toolCall: true }))
+    insert.run(2, 20, 3, 0, Buffer.alloc(0))
+    insert.run(3, 15, 3, 0, agyPlannerStep(answer))
+  })
+  database(index, db => {
+    db.exec('CREATE TABLE conversation_summaries(conversation_id,workspace_uris,parent_conversation_id,nesting_depth,non_top_level,status,not_fully_idle,has_waiting_steps,step_count)')
+    if (options.withFts) {
+      db.exec('CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id,chunk_index,user_body,user_step_byte_offsets,agent_body,agent_step_byte_offsets)')
+    }
+    db.prepare("INSERT INTO conversation_summaries VALUES (?,?,'',0,0,'CASCADE_RUN_STATUS_IDLE',0,0,4)")
+      .run(id, JSON.stringify([pathToFileURL(home).href]))
+  })
+  return { trajectory, index }
+}
+
+test('Antigravity reads native step_payload without conversations_fts and guards tool-call and stale step_count answers', async t => {
+  const cwd = await folder(t)
+  const env = { ANTIGRAVITY_GEMINI_DIR: cwd }
+  // Empty conversations_fts still renders directly from step_payload.
+  const { index, trajectory } = await antigravityPayloadStore(cwd, { withFts: true })
+  const read = async () => antigravityConversation(id, cwd, await antigravityFiles(id, env))
+  assert.deepEqual(await read(), plannedReady)
+  // Dropping conversations_fts completely still works in payload mode.
+  database(index, db => db.exec('DROP TABLE conversations_fts'))
+  assert.deepEqual(await read(), plannedReady)
+
+  // Stale IDLE summary (step_count still 4) with a trailing text+f20.7 planner step must NOT become the final answer.
+  database(trajectory, db => {
+    const insert = db.prepare('INSERT INTO steps VALUES (?, ?, ?, ?, ?)')
+    insert.run(4, 14, 3, 0, agyUserStep(question))
+    insert.run(5, 15, 3, 0, agyPlannerStep('Progress', { toolCall: true }))
+  })
+  const updates = [{ after: 1, text: 'Progress' }]
+  assert.deepEqual(await read(), { kind: 'ready', turns: [planned, { ...pending, updates }] })
+  // Even if step_count matches 6 and summary is IDLE, a planner step with f20.7 is never a final answer.
+  database(index, db => db.exec('UPDATE conversation_summaries SET step_count = 6'))
+  assert.deepEqual(await read(), { kind: 'ready', turns: [planned, { ...pending, state: 'unconfirmed', updates }] })
+
+  // Stale step_count (6 < 8) with a trailing text-only planner step stays pending until step_count catches up.
+  database(trajectory, db => {
+    const insert = db.prepare('INSERT INTO steps VALUES (?, ?, ?, ?, ?)')
+    insert.run(6, 21, 3, 0, Buffer.alloc(0))
+    insert.run(7, 15, 3, 0, agyPlannerStep(answer))
+  })
+  assert.deepEqual(await read(), { kind: 'ready', turns: [planned, { ...pending, updates: [...updates, { after: 1, text: answer }] }] })
+  database(index, db => db.exec('UPDATE conversation_summaries SET step_count = 8'))
+  assert.deepEqual(await read(), { kind: 'ready', turns: [planned, { ...completed, updates }] })
+
+  // In-progress (status !== 3) row with NULL payload is tolerated without returning unsupported.
+  database(trajectory, db => {
+    db.prepare('INSERT INTO steps VALUES (?, ?, ?, ?, ?)').run(8, 14, 2, 0, null)
+  })
+  database(index, db => db.exec("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_RUNNING', not_fully_idle = 1, step_count = 9"))
+  assert.deepEqual(await read(), { kind: 'ready', turns: [planned, { ...completed, updates }] })
+
+  // Completed empty prompt (no text, no non-text items) is skipped instead of trapping the conversation in waiting.
+  database(trajectory, db => {
+    db.prepare('UPDATE steps SET status = 3, step_payload = ? WHERE idx = 8').run(agyUserStep(null))
+  })
+  database(index, db => db.exec("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0, step_count = 9"))
+  assert.deepEqual(await read(), { kind: 'ready', turns: [planned, { ...completed, updates }] })
+
+  // Completed non-text-only prompts (f19.3.2, f19.9 media, f19.5 images, or f19.9 beside empty text) reject as unsupported.
+  database(trajectory, db => {
+    db.prepare('UPDATE steps SET step_payload = ? WHERE idx = 8').run(agyUserStep(null, { nonTextItem: true }))
+  })
+  await assert.rejects(read())
+  for (const body of [
+    protoFieldBytes(9, 'media-attachment'),
+    protoFieldBytes(5, 'image-attachment'),
+    Buffer.concat([protoFieldBytes(2, ''), protoFieldBytes(3, protoFieldBytes(1, '')), protoFieldBytes(9, 'media-attachment')]),
+  ]) {
+    database(trajectory, db => {
+      db.prepare('UPDATE steps SET step_payload = ? WHERE idx = 8').run(
+        Buffer.concat([protoFieldVarint(1, 14), protoFieldVarint(4, 3), protoFieldBytes(19, body)]),
+      )
+    })
+    await assert.rejects(read())
+  }
+  // A textless completed prompt followed by a reply also rejects rather than silently hiding the turn.
+  database(trajectory, db => {
+    db.prepare('UPDATE steps SET step_payload = ? WHERE idx = 8').run(agyUserStep(null))
+    db.prepare('INSERT INTO steps VALUES (?, ?, ?, ?, ?)').run(9, 15, 3, 0, agyPlannerStep('Reply to textless prompt'))
+  })
+  database(index, db => db.exec('UPDATE conversation_summaries SET step_count = 10'))
+  await assert.rejects(read())
+
+  // Unsupported step_format rejects.
+  database(trajectory, db => {
+    db.prepare('DELETE FROM steps WHERE idx = 9').run()
+    db.prepare('UPDATE steps SET step_format = 1, step_payload = ? WHERE idx = 8').run(agyUserStep('hi'))
+  })
+  database(index, db => db.exec('UPDATE conversation_summaries SET step_count = 9'))
+  await assert.rejects(read())
+})
+
+test('Antigravity payload reader enforces per-step and cumulative size caps while ignoring large non-14/15 steps', async t => {
+  const cwd = await folder(t)
+  const env = { ANTIGRAVITY_GEMINI_DIR: cwd }
+  const { trajectory, index } = await antigravityPayloadStore(cwd)
+  const read = async () => antigravityConversation(id, cwd, await antigravityFiles(id, env))
+
+  // A non-(14, 15) step over 1 MiB must not trip the payload limit.
+  database(trajectory, db => {
+    db.prepare('UPDATE steps SET step_payload = ? WHERE idx = 2').run(Buffer.alloc(1_200_000, 0x41))
+  })
+  assert.deepEqual(await read(), plannedReady)
+
+  // A single type 14/15 step over 1 MiB throws RangeError (limit).
+  database(trajectory, db => {
+    db.prepare('UPDATE steps SET step_payload = ? WHERE idx = 3').run(agyPlannerStep('x'.repeat(1_048_600)))
+  })
+  await assert.rejects(read(), RangeError)
+
+  // Cumulative type 14/15 payloads over 16 MiB throw RangeError (limit), even when each step is <= 1 MiB.
+  database(trajectory, db => {
+    db.prepare('UPDATE steps SET step_payload = ? WHERE idx = 3').run(agyPlannerStep(answer))
+    const insert = db.prepare('INSERT INTO steps VALUES (?, ?, ?, ?, ?)')
+    // Use an unknown binary field inside f20 so extracted text stays small while raw step_payload is ~900 KiB each.
+    const bigToolCall = Buffer.concat([
+      protoFieldVarint(1, 15),
+      protoFieldVarint(4, 3),
+      protoFieldBytes(20, protoFieldBytes(7, Buffer.alloc(900_000, 0x61))),
+    ])
+    for (let i = 4; i < 24; i++) insert.run(i, 15, 3, 0, bigToolCall)
+  })
+  database(index, db => db.exec('UPDATE conversation_summaries SET step_count = 24'))
+  await assert.rejects(read(), RangeError)
+})
+
+test('Antigravity detects committed step_payload writes in an active trajectory WAL', async t => {
+  const cwd = await folder(t)
+  const env = { ANTIGRAVITY_GEMINI_DIR: cwd }
+  const { index, trajectory } = await antigravityPayloadStore(cwd)
+  for (const file of [index, trajectory]) database(file, db => db.exec('PRAGMA journal_mode=WAL'))
+  const stamp = async () => (await antigravityFiles(id, env)).stamp
+  const before = await stamp()
+  assert.deepEqual(await antigravityConversation(id, cwd, await antigravityFiles(id, env)), plannedReady)
+  assert.equal(await stamp(), before)
+
+  const trajWriter = new DatabaseSync(trajectory)
+  const idxWriter = new DatabaseSync(index)
+  try {
+    trajWriter.exec('PRAGMA wal_autocheckpoint=0')
+    idxWriter.exec('PRAGMA wal_autocheckpoint=0')
+    const insert = trajWriter.prepare('INSERT INTO steps VALUES (?, ?, ?, ?, ?)')
+    insert.run(4, 14, 3, 0, agyUserStep('Second question'))
+    insert.run(5, 15, 3, 0, agyPlannerStep('Second answer'))
+    idxWriter.exec('UPDATE conversation_summaries SET step_count = 6')
+    const after = await stamp()
+    assert.notEqual(after, before)
+    assert.deepEqual(await antigravityConversation(id, cwd, await antigravityFiles(id, env)), {
+      kind: 'ready',
+      turns: [planned, { prompts: ['Second question'], updates: [], answer: 'Second answer', state: 'complete' }],
+    })
+  } finally {
+    trajWriter.close()
+    idxWriter.close()
+  }
+})
+
 for (const fixture of ['copilot', 'claude', 'codex', 'antigravity', 'antigravity-presence'] as const) {
   test('conversation reader verifies the live ' + fixture + ' launch in its own workspace', {
     skip: !['linux', 'darwin', 'win32'].includes(process.platform),

@@ -32,7 +32,7 @@ later replies still appear.
 | GitHub Copilot CLI | A top-level prompt and non-tool final answer share an interaction ID, and the model call ends. | Older logs without IDs or final-answer markers, split messages without a complete answer, or ambiguous session locks. |
 | Claude Code | The active parent chain links a user prompt to a message ending the turn without tools. The reader shows queued prompts and slash skills you invoke, including their arguments. Skill instructions and local commands such as `/model` stay hidden. | Missing parent or compaction links, incomplete skill records, skills with no recorded human origin, synthetic replies, or a missing PID/session record. |
 | Codex CLI | A user thread records prompt events, an explicit final answer and a matching turn completion. Several prompts can share a reply. | Rollouts without turn IDs, completion events or final-answer markers, conflicting rollouts, or unclear rollback history. |
-| Antigravity CLI | Indexed text matches the native SQLite steps. The last step of the turn is a completed planner reply. The latest turn also needs an idle session with no waiting steps. | An absent or lagging index, a legacy `.pb` store, or an unknown last step such as type 132. |
+| Antigravity CLI | Native SQLite step payloads (`step_payload`, with `conversations_fts` fallback for stores without payload columns) match the trajectory steps. The last step of the turn is a completed non-tool planner reply. The latest turn also needs an idle summary row with no waiting steps and a matching `step_count`. | A legacy `.pb` store, an unsupported `step_format`, an image-only prompt without text, an unknown last step such as type 132, or a stale summary row. |
 
 ## Platforms and limits
 
@@ -48,7 +48,8 @@ later replies still appear.
   Claude Code histories also fall back above 1,048,576 characters of prompts and replies, including earlier
   replies and abandoned branches.
   JSONL reads are limited to 128 MiB and 100,000 records.
-  Antigravity's index and conversation database together are limited to 256 MiB including sidecars.
+  Antigravity's index and conversation database together are limited to 256 MiB including sidecars,
+  with native step payloads limited to 1 MiB per prompt/reply step and 16 MiB in total.
 - The reader displays text and code. It leaves embedded HTML as text, replaces images with their descriptions,
   and opens HTTP(S) links only on activation. Hover over or focus a link to check its destination.
 
