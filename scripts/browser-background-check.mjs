@@ -144,6 +144,24 @@ if (!process.versions.electron) {
         browser.reader.evaluate = evaluate
         browser.setBounds(bounds)
       }
+      for (const view of ['console', 'network', 'devtools', 'activity']) {
+        browser.setBounds(bounds)
+        browser.action('view:page')
+        await delay(150)
+        const visibleOnly = run([{ ...wait, selector: '#never' }, visible, { action: 'screenshot' }])
+        const waitDeadline = Date.now() + 10000
+        while (browser.snapshot.testing.currentAction?.action !== 'waitFor') {
+          if (Date.now() > waitDeadline) throw new Error(`Timed out waiting for visible-only test setup (${view})`)
+          await delay(25)
+        }
+        assert.equal(browser.snapshot.testing.running, true, view)
+        browser.action(`view:${view}`)
+        assert.equal(browser.testActivity, null, `switching to ${view} clears activity badge immediately`)
+        const cancelled = await visibleOnly
+        assert.equal(cancelled.status, 'cancelled', `${view}: ${JSON.stringify(cancelled)}`)
+        assert.equal(cancelled.stop?.reason, 'page-hidden', `${view}: ${JSON.stringify(cancelled.stop)}`)
+        browser.action('view:page')
+      }
       for (const move of ['popOutPage', 'returnPage']) {
         const moving = run([{ ...wait, selector: '#never' }, visible])
         await delay(200)

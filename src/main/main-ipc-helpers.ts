@@ -96,13 +96,27 @@ export function panelActor(event: IpcMainInvokeEvent, profileId?: unknown) {
   return actor
 }
 
-export function browserForSender(event: IpcMainInvokeEvent, tabId: unknown): BrowserDebug {
+export function browserForSender(event: IpcMainInvokeEvent, tabId: unknown): { browser: BrowserDebug; pageId: number; allowedPageIds: ReadonlySet<number> } {
   assertTrustedIpcSender(event)
-  if (!mainWindow || event.sender !== mainWindow.webContents || typeof tabId !== 'string') throw new Error('Browser controls belong to the main window')
+  if (typeof tabId !== 'string') throw new Error('Browser controls belong to the main window')
+  const isMain = Boolean(mainWindow && event.sender === mainWindow.webContents)
+  const actor = !isMain && multipleDocuments ? documentActor(event.sender) : undefined
+  if (!isMain && !actor) throw new Error('Browser controls belong to the main window')
   const resource = projectTools().resource(tabId)
-  if (multipleDocuments && resource.tab.ownerId) throw new Error('Session pages use their own windows')
-  if (resource.browser.snapshot.activePageId !== resource.tab.pageId) throw new Error('Select this Browser tab first')
-  return resource.browser
+  const pageId = resource.tab.pageId!
+  if (isMain) {
+    if (multipleDocuments && resource.tab.ownerId) throw new Error('Session pages belong to their session window')
+    if (resource.browser.snapshot.activePageId !== pageId) throw new Error('Select this Browser tab first')
+  } else {
+    if (!resource.project || resource.project.profileId !== actor!.profileId || resource.tab.ownerId !== actor!.ownerId || resource.tab.detached) {
+      throw new Error('This browser tab belongs to another window')
+    }
+    if (!projectTools().isDocumentBrowserTabActive(actor!.profileId, actor!.ownerId, resource.tab.id)) {
+      throw new Error('Select this Browser tab first')
+    }
+  }
+  const allowedPageIds = projectTools().allowedPanelPagesFor(resource.project?.profileId ?? null, pageId)
+  return { browser: resource.browser, pageId, allowedPageIds }
 }
 
 /** A recording request from a Browser tab of the main window: the tab, once checked. */

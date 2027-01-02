@@ -323,17 +323,19 @@ function ProjectToolsContent({ project, desktop, tools, chatActive, visibleMain,
     {project.tabs.filter(tab => tab.kind === 'new').map(tab => <ToolLauncher key={tab.id} documentPanel={Boolean(project.documentPanel)} tabId={tab.id}
       profileId={project.profileId} folder={profile?.path ?? undefined} wsl={profile?.wsl?.name} windowsHome={tools.windowsHome} general={Boolean(profile?.general)} recent={tools.recent ?? []}
       shown={shown && selected?.id === tab.id} action={action} />)}
-    {shown && selected?.kind === 'browser' && (!selected.resource || project.documentPanel) && <button type="button" onClick={() => action({ type: 'select', id: selected.id })}>Open browser page</button>}
-    {project.tabs.filter(tab => tab.kind === 'browser' && tab.resource && !project.documentPanel).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-browser-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
+    {shown && selected?.kind === 'browser' && !selected.resource && <button type="button" onClick={() => action({ type: 'select', id: selected.id })}>Open browser page</button>}
+    {project.tabs.filter(tab => tab.kind === 'browser' && tab.resource).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-browser-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
       <BrowserPanel tabId={tab.resource!} sessionTitle={tab.title} independent {...browserPrompt}
         active={shown && project.visible && selected?.id === tab.id} obscured={obscured} dock={{
           openInWindow: () => action({ type: 'pop-out', id: tab.id }),
           settings: <details className="browser-settings"><summary>Browser settings</summary>
             <p>{tab.ownerId ? 'This browser tab belongs to its session.' : 'The active session can use this workspace tab.'}</p>
-            <label>Local Overrides for this project <select aria-label="Project Local Overrides" value={project.overrides}
-              onChange={event => action({ type: 'overrides', mode: event.target.value as 'shared' | 'private' })}>
-              <option value="shared">Shared settings</option><option value="private">Private project settings</option>
-            </select></label><p>Applies after all project browser tabs close and a browser is opened again.</p>
+            {project.documentPanel
+              ? <p>Change project Local Overrides from the main window.</p>
+              : <><label>Local Overrides for this project <select aria-label="Project Local Overrides" value={project.overrides}
+                onChange={event => action({ type: 'overrides', mode: event.target.value as 'shared' | 'private' })}>
+                <option value="shared">Shared settings</option><option value="private">Private project settings</option>
+              </select></label><p>Applies after all project browser tabs close and a browser is opened again.</p></>}
           </details>,
         }} />
     </div>)}

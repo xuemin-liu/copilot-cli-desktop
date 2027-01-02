@@ -481,20 +481,44 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         export function refuseNextBrowserClose() { refuseClose = true; }
         export class BrowserDebug {
           constructor(owner, settings, options) { this.options=options; browserConfigs.push({ settings, options }); }
-          pages = [{id:12,title:"Browser",url:""}];
+          pages = [{id:12,title:"Browser",url:"",hostWindow:null,hostBounds:null}];
           get pageCount(){return this.pages.length;}
           pageList(){return this.pages;}
           openerOf(){return null;}
           hasPage(id){return this.pages.some(p=>p.id===id);}
-          popOutPage(id){this.pages.find(page=>page.id===id).window=true;}
+          popOutPage(id){const page=this.pages.find(p=>p.id===id); if(page){page.window=true;page.hostWindow=null;page.hostBounds=null;}}
+          returnPage(id){const page=this.pages.find(p=>p.id===id); if(page){delete page.window;}}
           selectUiPage(id){this.snapshot.activePageId=id;}
-          createPage(){const id=this.pages.length+12;this.pages.push({id,title:"Browser",url:""});return id;}
+          createPage(){const id=this.pages.length+12;this.pages.push({id,title:"Browser",url:"",hostWindow:null,hostBounds:null});return id;}
           async closePage(id){if (refuseClose) { refuseClose = false; return false; } this.pages=this.pages.filter(p=>p.id!==id);this.options.changed?.();return true;}
           snapshot = { activePageId:12, url: '', console: [], network: [] };
+          snapshotForPage(pageId, allowed) {
+            const base = this.snapshot;
+            const page = this.pages.find(p => p.id === pageId);
+            if (!page || (pageId === base.activePageId && this.pages.length === 1)) return base;
+            return { ...base, activePageId: pageId, url: page.url || base.url,
+              console: allowed ? base.console.filter(entry => allowed.has(entry.pageId)) : base.console,
+              network: allowed ? base.network.filter(entry => allowed.has(entry.pageId)) : base.network };
+          }
           async open() { return this.snapshot; }
-          async navigate(url) { this.snapshot.url = url; return this.snapshot; }
-          action() { return this.snapshot; }
+          async loadUrl(id, url) { const page = this.pages.find(p => p.id === id); if (page) page.url = url; if (id === this.snapshot.activePageId) this.snapshot.url = url; }
+          async navigate(url) { return this.navigatePage(this.snapshot.activePageId, url); }
+          async navigatePage(id, url, allowed) { await this.loadUrl(id, url); return this.snapshotForPage(id, allowed); }
+          recordPageSelection() {}
+          action(act) { return this.actionForPage(this.snapshot.activePageId, act); }
+          actionForPage(id, _act, allowed) { return this.snapshotForPage(id, allowed); }
+          findInPage(id, _text, _forward, _next, allowed) { return this.snapshotForPage(id, allowed); }
+          stopFindInPage(id, allowed) { return this.snapshotForPage(id, allowed); }
+          async pickElementForPage() { return null; }
+          cancelPickForPage() {}
+          async screenshotPageToClipboard() { return { redacted: false }; }
+          async answerDialogForPage(_accept, _dialogPageId, id, allowed) { return this.snapshotForPage(id, allowed); }
           setBounds(bounds) { lastBounds = bounds; }
+          setPageBounds(id, hostWindow, bounds) { const page = this.pages.find(p => p.id === id); if (!page) return; if (bounds === null) { if (page.hostWindow === hostWindow) page.hostBounds = null; } else { page.hostWindow = hostWindow; page.hostBounds = bounds; } }
+          hidePageHost(id) { const page = this.pages.find(p => p.id === id); if (page) page.hostBounds = null; }
+          clearPageHost(id) { const page = this.pages.find(p => p.id === id); if (page) { page.hostWindow = null; page.hostBounds = null; } }
+          detachHostWindow(window) { for (const page of this.pages) if (page.hostWindow === window) { page.hostWindow = null; page.hostBounds = null; } }
+          windowReviewBusy() { return false; }
           setOwner() {}
           get activeRecording() { return null; }
           get testActivity() { return null; }

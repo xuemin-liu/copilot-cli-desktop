@@ -447,6 +447,7 @@ export function destroySessionWindow(id: string): void {
     const actor = documentActor(sender)
     if (actor) projectToolService?.resetDocument(actor.ownerId)
   }
+  projectToolService?.detachBrowserHost(window, !switchingDocuments)
   titleRequests.get(id)?.abort()
   sessionWindows.delete(id)
   windowPeeks.delete(id)

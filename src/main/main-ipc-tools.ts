@@ -34,6 +34,7 @@ import {
 import { assertTrustedIpcSender } from './main-paths.js'
 import {
   browserForSender,
+  documentActor,
   panelActor,
   recordingFlag,
   recordingId,
@@ -57,7 +58,7 @@ export function registerToolTabIpc(): void {
     assertTrustedIpcSender(event)
     const actor = panelActor(event)
     const initialWidth = typeof width === 'number' ? width : undefined
-    if (actor) projectTools().showDocument(actor.profileId, initialWidth)
+    if (actor) projectTools().showDocument(actor.profileId, initialWidth, actor.ownerId)
     else projectTools().showProject(desktopConfig.activeProfileId, initialWidth)
     return projectTools().panelState(actor)
   })
@@ -167,8 +168,8 @@ export function registerBrowserIpc(): void {
     if (multipleDocuments) {
       const actor = panelActor(event, tab.workspaceProfileId)
       if (!actor || actor.sessionId !== tabId) throw new Error('Open the browser from its session window.')
-      const page = projectTools().panelState(actor).projects[0]?.tabs.find(entry => entry.kind === 'browser')
-      await projectTools().action(actor.profileId, page ? { type: 'select', id: page.id } : { type: 'add', kind: 'browser' }, actor)
+      const browserTabId = projectTools().sessionBrowserTabId(actor.profileId, tab.id, actor)
+      await projectTools().action(actor.profileId, browserTabId ? { type: 'select', id: browserTabId } : { type: 'add', kind: 'browser' }, actor)
       return
     }
     await activateProfile(tab.workspaceProfileId)
@@ -180,9 +181,13 @@ export function registerBrowserIpc(): void {
     if (mainWindow && !mainWindow.isDestroyed()) { mainWindow.show(); mainWindow.focus() }
   })
 
-  ipcMain.handle('desktop:browser-open', (event, tabId: unknown) => browserForSender(event, tabId).snapshot)
+  ipcMain.handle('desktop:browser-open', (event, tabId: unknown) => {
+    const { browser, pageId, allowedPageIds } = browserForSender(event, tabId)
+    return browser.snapshotForPage(pageId, allowedPageIds)
+  })
   ipcMain.handle('desktop:browser-state', (event, tabId: unknown) => {
-    const state = browserForSender(event, tabId).snapshot
+    const { browser, pageId, allowedPageIds } = browserForSender(event, tabId)
+    const state = browser.snapshotForPage(pageId, allowedPageIds)
     // Only the panel's own session's recording; never part of what a CLI reads.
     try { state.recording = projectTools().recordingState(tabId as string) } catch { /* The tab is closing. */ }
     return state
@@ -215,40 +220,58 @@ export function registerBrowserIpc(): void {
   ipcMain.handle('desktop:browser-record-close', (event, tabId: unknown, id: unknown, discard: unknown) => {
     projectTools().closeRecordingReview(recordingTab(event, tabId), recordingId(id), recordingFlag(discard))
   })
-  ipcMain.handle('desktop:browser-navigate', (event, tabId: unknown, url: unknown) => {
-    const browser = browserForSender(event, tabId)
+  ipcMain.handle('desktop:browser-navigate', async (event, tabId: unknown, url: unknown) => {
+    const { browser, pageId } = browserForSender(event, tabId)
     if (typeof url !== 'string' || url.length > 8192) throw new Error('Invalid browser URL')
-    return browser.navigate(url)
+    await browser.loadUrl(pageId, url)
+    if (event.sender.isDestroyed()) throw new Error('Browser window has closed')
+    const latest = browserForSender(event, tabId)
+    return latest.browser.snapshotForPage(latest.pageId, latest.allowedPageIds)
   })
   ipcMain.handle('desktop:browser-action', (event, tabId: unknown, action: unknown) => {
-    const browser = browserForSender(event, tabId)
+    const { browser, pageId, allowedPageIds } = browserForSender(event, tabId)
     if (typeof action !== 'string') throw new Error('Invalid browser action')
-    return browser.action(action)
+    return browser.actionForPage(pageId, action, allowedPageIds)
   })
-  ipcMain.handle('desktop:browser-pick', (event, tabId: unknown) => browserForSender(event, tabId).pickElement())
+  ipcMain.handle('desktop:browser-pick', (event, tabId: unknown) => {
+    const { browser, pageId } = browserForSender(event, tabId)
+    return browser.pickElementForPage(pageId)
+  })
   ipcMain.handle('desktop:browser-pick-many', async (event, tabId: unknown) => {
-    const browser = browserForSender(event, tabId)
-    await browser.pickElement(text => { if (!event.sender.isDestroyed()) event.sender.send('desktop:browser-picked', tabId, text) })
+    const { browser, pageId } = browserForSender(event, tabId)
+    await browser.pickElementForPage(pageId, text => { if (!event.sender.isDestroyed()) event.sender.send('desktop:browser-picked', tabId, text) })
   })
-  ipcMain.handle('desktop:browser-dialog', (event, tabId: unknown, accept: unknown, pageId?: unknown) => {
-    const browser = browserForSender(event, tabId)
-    if (typeof accept !== 'boolean' || (pageId !== undefined && typeof pageId !== 'number')) throw new Error('Invalid dialog answer')
-    return browser.answerDialog(accept, pageId)
+  ipcMain.handle('desktop:browser-dialog', async (event, tabId: unknown, accept: unknown, dialogPageId?: unknown) => {
+    const { browser, pageId, allowedPageIds } = browserForSender(event, tabId)
+    if (typeof accept !== 'boolean' || (dialogPageId !== undefined && typeof dialogPageId !== 'number')) throw new Error('Invalid dialog answer')
+    await browser.answerDialogForPage(accept, dialogPageId, pageId, allowedPageIds)
+    if (event.sender.isDestroyed()) throw new Error('Browser window has closed')
+    const latest = browserForSender(event, tabId)
+    return latest.browser.snapshotForPage(latest.pageId, latest.allowedPageIds)
   })
-  ipcMain.handle('desktop:browser-screenshot', (event, tabId: unknown) => browserForSender(event, tabId).screenshotToClipboard())
+  ipcMain.handle('desktop:browser-screenshot', (event, tabId: unknown) => {
+    const { browser, pageId } = browserForSender(event, tabId)
+    return browser.screenshotPageToClipboard(pageId)
+  })
   ipcMain.handle('desktop:browser-find', (event, tabId: unknown, text: unknown, forward: unknown, next: unknown) => {
-    const browser = browserForSender(event, tabId)
+    const { browser, pageId, allowedPageIds } = browserForSender(event, tabId)
     if (typeof text !== 'string' || text.length > 500 || typeof forward !== 'boolean' || typeof next !== 'boolean') throw new Error('Invalid find request')
-    return browser.find(text, forward, next)
+    return browser.findInPage(pageId, text, forward, next, allowedPageIds)
   })
-  ipcMain.handle('desktop:browser-find-stop', (event, tabId: unknown) => browserForSender(event, tabId).stopFind())
-  ipcMain.handle('desktop:browser-pick-cancel', (event, tabId: unknown) => { browserForSender(event, tabId).cancelPick() })
+  ipcMain.handle('desktop:browser-find-stop', (event, tabId: unknown) => {
+    const { browser, pageId, allowedPageIds } = browserForSender(event, tabId)
+    return browser.stopFindInPage(pageId, allowedPageIds)
+  })
+  ipcMain.handle('desktop:browser-pick-cancel', (event, tabId: unknown) => {
+    const { browser, pageId } = browserForSender(event, tabId)
+    browser.cancelPickForPage(pageId)
+  })
   ipcMain.handle('desktop:browser-export', async (event, tabId: unknown, kind: unknown) => {
-    const browser = browserForSender(event, tabId)
+    const { browser, pageId, allowedPageIds } = browserForSender(event, tabId)
     if (kind !== 'console' && kind !== 'network') throw new Error('Invalid browser export')
     // One copy of the state: `snapshot` copies all of it each time it is read, and this used to read it once per entry.
-    const captured = browser.snapshot
-    const data = JSON.stringify(captured[kind].filter(entry => entry.pageId === captured.activePageId), null, 2)
+    const captured = browser.snapshotForPage(pageId, allowedPageIds)
+    const data = JSON.stringify(captured[kind].filter(entry => entry.pageId === pageId), null, 2)
     const owner = BrowserWindow.fromWebContents(event.sender)
     if (!owner || owner.isDestroyed()) throw new Error('Browser window has closed')
     const result = await dialog.showSaveDialog(owner, { title: `Save captured ${kind} log`,
@@ -258,8 +281,11 @@ export function registerBrowserIpc(): void {
   })
   ipcMain.handle('desktop:browser-bounds', (event, tabId: unknown, bounds: unknown) => {
     assertTrustedIpcSender(event)
-    if (event.sender !== mainWindow?.webContents || typeof tabId !== 'string') throw new Error('Invalid browser owner')
+    const isMain = Boolean(mainWindow && event.sender === mainWindow.webContents)
+    const actor = !isMain && multipleDocuments ? documentActor(event.sender) : undefined
+    if ((!isMain && !actor) || typeof tabId !== 'string') throw new Error('Invalid browser owner')
     if (bounds !== null && (!bounds || typeof bounds !== 'object' || !['x', 'y', 'width', 'height'].every(key => typeof (bounds as Record<string, unknown>)[key] === 'number' && Number.isFinite((bounds as Record<string, number>)[key]) && (bounds as Record<string, number>)[key]! >= 0 && (bounds as Record<string, number>)[key]! <= 20000))) throw new Error('Invalid browser bounds')
-    projectTools().bounds(tabId, bounds as import('./browser-debug-types.js').BrowserBounds | null)
+    const senderWindow = isMain ? mainWindow : BrowserWindow.fromWebContents(event.sender)
+    projectTools().bounds(tabId, bounds as import('./browser-debug-types.js').BrowserBounds | null, senderWindow)
   })
 }

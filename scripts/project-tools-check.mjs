@@ -433,6 +433,50 @@ if (!process.versions.electron) {
     await until(async () => await windowBadge() === null, 'session exit clears the detached toolbar')
     assert.equal((await beforeExit).body.status, 'cancelled')
     sessions.get('s2').status = 'running'; tools.refreshConnections()
+    // Two sessions' private pages must each appear in their own /status.pages regardless of which owner is active.
+    const siblingActor = { ownerId: sessions.get('sibling').browserProfileId, sessionId: 'sibling', document: true }
+    options.documentWindow = (profileId, owner) => profileId === 'p1' && [reopened.ownerId, siblingActor.ownerId].includes(owner) ? win : null
+    await tools.action('p1', { type: 'add', kind: 'browser', url: `${url}/sibling-private` }, siblingActor)
+    const siblingTab = documentState('sibling').projects[0].tabs.find(tab => tab.kind === 'browser')
+    await until(() => contents(siblingTab)?.getURL().endsWith('/sibling-private') && !contents(siblingTab).isLoading(), 'sibling page loaded')
+    tools.refreshConnections()
+    const s2MultiStatus = await s2('/status')
+    const sibMultiStatus = await sibling('/status')
+    assert.equal(s2MultiStatus.status, 200)
+    assert.equal(sibMultiStatus.status, 200)
+    assert.ok(s2MultiStatus.body.pages.some(entry => entry.id === reopened.pageId), `s2 missing own page in multi-doc status: ${JSON.stringify(s2MultiStatus.body.pages)}`)
+    assert.ok(sibMultiStatus.body.pages.some(entry => entry.id === siblingTab.pageId), `sibling missing own page in multi-doc status: ${JSON.stringify(sibMultiStatus.body.pages)}`)
+    // Adding a workspace browser in the launcher must not clear either session's /status.pages.
+    await tools.action('p1', { type: 'add', kind: 'browser', url: `${url}/launcher-shared` })
+    const sharedDocTab = state().tabs.find(tab => tab.kind === 'browser' && !tab.ownerId)
+    await until(() => contents(sharedDocTab)?.getURL().endsWith('/launcher-shared') && !contents(sharedDocTab).isLoading(), 'launcher shared page loaded')
+    tools.refreshConnections()
+    assert.ok((await s2('/status')).body.pages.some(entry => entry.id === reopened.pageId), 's2 keeps own page in /status after launcher browser opens')
+    assert.ok((await sibling('/status')).body.pages.some(entry => entry.id === siblingTab.pageId), 'sibling keeps own page in /status after launcher browser opens')
+    await tools.action('p1', { type: 'close', id: sharedDocTab.id })
+    // Single-document mode: background session still sees its own page in /status.pages while s2 is in front,
+    // and navigating its popped-out page from the toolbar loads cleanly without a false "Unknown browser page" error.
+    delete options.documentWindow
+    delete options.multipleDocuments
+    currentSession = 's2'; tools.refreshConnections()
+    const sibSingleStatus = await sibling('/status')
+    assert.equal(sibSingleStatus.status, 200)
+    assert.ok(sibSingleStatus.body.pages.some(entry => entry.id === siblingTab.pageId), `background sibling missing own page in single-doc status: ${JSON.stringify(sibSingleStatus.body.pages)}`)
+    browser.popOutPage(siblingTab.pageId)
+    const sibPage = browser.pages.get(siblingTab.pageId)
+    const sibToolbar = sibPage.chrome.toolbar.view.webContents
+    await until(() => !sibToolbar.isLoading(), 'sibling popout toolbar ready')
+    const bgTarget = `${url}/popout-bg-nav`
+    await sibToolbar.executeJavaScript(`document.getElementById("address").value=${JSON.stringify(bgTarget)};document.getElementById("address").form.requestSubmit()`)
+    await until(() => contents(siblingTab)?.getURL() === bgTarget && !contents(siblingTab).isLoading(), 'sibling popout loaded while s2 in front')
+    await delay(100)
+    assert.equal(sibPage.error, null, 'background pop-out navigation must not set false error')
+    assert.equal(sibPage.loadFailure, null, 'background pop-out navigation must not set loadFailure')
+    assert.equal((await sibling('/status')).body.error, null, 'background pop-out status must report no error')
+    options.multipleDocuments = () => true
+    options.documentWindow = (profileId, owner) => profileId === 'p1' && [reopened.ownerId, siblingActor.ownerId].includes(owner) ? win : null
+    currentSession = null; tools.refreshConnections()
+    await tools.action('p1', { type: 'close', id: siblingTab.id }, siblingActor)
     await tools.stopBridge('sibling')
     sessions.delete('sibling')
     assert.deepEqual((await s2(placement('return'), 'POST')).body, returnReply.body)
