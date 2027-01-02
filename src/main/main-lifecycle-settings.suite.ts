@@ -703,10 +703,18 @@ test('Phase 2 CLI settings tools: HTTP MCP/shell semantics, exclusions, null-ID 
   h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, fullCaps)
   h.createTestWindow()
 
-  const readEndpoint = async (spawn: { env: Record<string, string | undefined> }) => {
-    const statePath = spawn.env.COPILOT_DESKTOP_BROWSER_STATE
-    assert.ok(statePath, 'expected COPILOT_DESKTOP_BROWSER_STATE on session spawn')
-    return JSON.parse(await readFile(statePath, 'utf8')) as { port: number; token: string }
+  const readEndpoint = async (spawn: { env: Record<string, string | undefined> }, kind: 'settings' | 'browser' = 'settings') => {
+    const browserStatePath = spawn.env.COPILOT_DESKTOP_BROWSER_STATE
+    assert.ok(browserStatePath, 'expected COPILOT_DESKTOP_BROWSER_STATE on session spawn')
+    if (kind === 'browser') {
+      return JSON.parse(await readFile(browserStatePath, 'utf8')) as { port: number; token: string }
+    }
+    const settingsStatePath = join(browserStatePath, '..', 'settings-control.json')
+    try {
+      return JSON.parse(await readFile(settingsStatePath, 'utf8')) as { port: number; token: string }
+    } catch {
+      return JSON.parse(await readFile(browserStatePath, 'utf8')) as { port: number; token: string }
+    }
   }
   const postMcp = async (endpoint: { port: number; token: string }, body: unknown, token = endpoint.token) => {
     const res = await fetch(`http://127.0.0.1:${endpoint.port}/settings/mcp`, {
@@ -731,10 +739,19 @@ test('Phase 2 CLI settings tools: HTTP MCP/shell semantics, exclusions, null-ID 
   assert.equal(created.tabs.find((t) => t.id === interactiveTabId)?.userInteractive, true)
   const copilotSpawn = h.spawns.at(-1)!
   assert.ok(copilotSpawn.args.some((arg) => arg.startsWith('--additional-mcp-config=@')), 'Copilot gets --additional-mcp-config=@<file>')
-  const endpoint = await readEndpoint(copilotSpawn)
+  const endpoint = await readEndpoint(copilotSpawn, 'settings')
+  const browserEndpoint = await readEndpoint(copilotSpawn, 'browser')
+  assert.notEqual(endpoint.token, browserEndpoint.token, 'settings uses a dedicated token separate from browser/terminal control.json')
 
-  // Auth & HTTP method semantics: 401 wrong token, 405 GET, 202 notification.
+  // Auth & HTTP method semantics: 401 wrong token (or browser token on granted settings route, or settings token on /terminal), 405 GET, 202 notification.
   assert.equal((await postMcp(endpoint, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }, '0'.repeat(64))).status, 401)
+  assert.equal((await postMcp(endpoint, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }, browserEndpoint.token)).status, 401)
+  const termWithSettingsToken = await fetch(`http://127.0.0.1:${endpoint.port}/terminal`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${endpoint.token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'list' }),
+  })
+  assert.equal(termWithSettingsToken.status, 401, 'settings token is rejected on non-settings routes')
   const getRes = await fetch(`http://127.0.0.1:${endpoint.port}/settings/mcp`, {
     method: 'GET',
     headers: { Authorization: `Bearer ${endpoint.token}` },
@@ -829,6 +846,8 @@ test('Phase 2 CLI settings tools: HTTP MCP/shell semantics, exclusions, null-ID 
   const codexSpawn = h.spawns.at(-1)!
   assert.ok(codexSpawn.args.some((arg) => /^mcp_servers\.desktop-settings-[a-f0-9]+\.url=/.test(arg)), 'Codex gets HTTP settings MCP override')
   assert.ok(codexSpawn.env.COPILOT_DESKTOP_SETTINGS_TOKEN, 'Codex gets bearer token via toolEnv')
+  const codexBrowserEndpoint = await readEndpoint(codexSpawn, 'browser')
+  assert.notEqual(codexSpawn.env.COPILOT_DESKTOP_SETTINGS_TOKEN, codexBrowserEndpoint.token, 'Codex env never receives browser/terminal bridge token')
 
   await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'antigravity' })
   const agySpawn = h.spawns.at(-1)!

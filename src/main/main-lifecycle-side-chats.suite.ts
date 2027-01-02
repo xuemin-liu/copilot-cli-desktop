@@ -170,7 +170,19 @@ for (const inlineHelp of ['supported', 'missing', 'unavailable'] as const) {
     const inlineArgs = inlineHelp === 'unavailable' ? [] : ['--no-daemon', ...(inlineHelp === 'supported' ? ['--no-alt-screen'] : [])]
     assert.deepEqual(h.spawns.at(-1)!.args, [...inlineArgs, 'resume', SOURCE])
     await h.request('desktop:create-tab', 'new', profile.id, null, { cli: 'codex' })
-    assert.deepEqual(h.spawns.at(-1)!.args, inlineArgs)
+    const codexArgs = h.spawns.at(-1)!.args
+    const withoutSettingsMcp: string[] = []
+    let settingsOverrides = 0
+    for (let i = 0; i < codexArgs.length; i++) {
+      if (codexArgs[i] === '-c' && /^mcp_servers\.desktop-settings-[a-f0-9]+\./.test(codexArgs[i + 1] ?? '')) {
+        settingsOverrides++
+        i++
+        continue
+      }
+      withoutSettingsMcp.push(codexArgs[i]!)
+    }
+    assert.equal(settingsOverrides, 2, 'interactive Codex launch includes settings MCP overrides')
+    assert.deepEqual(withoutSettingsMcp, inlineArgs)
   }))
 }
 

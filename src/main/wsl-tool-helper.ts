@@ -142,9 +142,16 @@ async function desktop(command: string, args: string[]) {
   return { ...metadata, path }
 }
 
+async function stateAllowsSettings(): Promise<boolean> {
+  try { return JSON.parse(await readFile(directory + '/state.json', 'utf8')).settings === true } catch { return false }
+}
+
 async function run(kind: string, command: string, args: string[]) {
   if (kind === 'desktop') return desktop(command, args)
   if (kind === 'settings') {
+    if (!await stateAllowsSettings()) {
+      throw new Error('Desktop settings access is only available in user-initiated interactive sessions.')
+    }
     let request: Record<string, unknown>
     if (command === 'get' && args.length <= 1) {
       request = { action: 'get', ...(args.length ? { scope: args[0] } : {}) }
@@ -238,10 +245,12 @@ process.umask(0o077)
 const [kind, command = 'status', ...args] = process.argv.slice(2)
 try {
   if (mcp) {
-    let includeSettings = false
-    try { includeSettings = JSON.parse(await readFile(directory + '/state.json', 'utf8')).settings === true } catch {}
+    const includeSettings = await stateAllowsSettings()
     await serveCodexMcp(process.stdin, process.stdout, send, topic => readFile(`${directory}/${topic}.md`, 'utf8'), includeSettings)
   } else if (kind === 'settings-mcp') {
+    if (!await stateAllowsSettings()) {
+      throw new Error('Desktop settings access is only available in user-initiated interactive sessions.')
+    }
     await serveSettingsMcp(process.stdin, process.stdout, send)
   } else console.log(JSON.stringify(await run(kind!, command, args)))
 } catch (error) { console.error(error instanceof Error ? error.message : 'Session tool failed.'); process.exitCode = 1 }

@@ -125,33 +125,48 @@ async function resumeFixture(run: (h: Harness, root: string, profile: WorkspaceP
 const CLAUDE_SAVED = { approval: 'allow-all', model: 'opus', reasoningEffort: 'low' }
 const CLAUDE_ALLOW = '--dangerously-skip-permissions'
 
+function stripSettingsMcpArgs(args: readonly string[]): string[] {
+  const out: string[] = []
+  let stripped = 0
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--mcp-config' && args[i + 1]?.endsWith('settings-mcp.json')) {
+      stripped++
+      i++
+      continue
+    }
+    out.push(args[i]!)
+  }
+  assert.equal(stripped, 1, 'interactive Claude Code launch includes settings-mcp.json')
+  return out
+}
+
 test('a restarted Claude Code tab keeps the model and effort its conversation last used (#580)', () => resumeFixture(async (h, root, profile, record) => {
   profile.otherCli = { claude: CLAUDE_SAVED }
   const created = await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'claude' })
   const tabId = created.activeTabId!
   const id = created.tabs[0]!.lastSessionId!
   const fresh = [CLAUDE_ALLOW, '--model', 'opus', '--effort', 'low', '--session-id', id]
-  assert.deepEqual(h.spawns.at(-1)!.args, fresh)
+  assert.deepEqual(stripSettingsMcpArgs(h.spawns.at(-1)!.args), fresh)
   await h.request('desktop:restart-tab', tabId)
-  assert.deepEqual(h.spawns.at(-1)!.args, fresh, 'a conversation that was never stored starts with the saved settings')
+  assert.deepEqual(stripSettingsMcpArgs(h.spawns.at(-1)!.args), fresh, 'a conversation that was never stored starts with the saved settings')
 
   // Its first prompt reaches the store only as the process ends.
   h.blockSessionStop(tabId, record(id, 'high'), () => {})
   await h.request('desktop:restart-tab', tabId)
-  assert.deepEqual(h.spawns.at(-1)!.args, [CLAUDE_ALLOW, '--effort', 'high', '--resume', id])
+  assert.deepEqual(stripSettingsMcpArgs(h.spawns.at(-1)!.args), [CLAUDE_ALLOW, '--effort', 'high', '--resume', id])
   await record(id, 'max')
   await h.request('desktop:restart-tab', tabId)
-  assert.deepEqual(h.spawns.at(-1)!.args, [CLAUDE_ALLOW, '--effort', 'max', '--resume', id])
+  assert.deepEqual(stripSettingsMcpArgs(h.spawns.at(-1)!.args), [CLAUDE_ALLOW, '--effort', 'max', '--resume', id])
 
   // Claude Code would resume on the variable's model instead of the one that the session moved to.
   process.env.ANTHROPIC_MODEL = 'haiku'
   try { await h.request('desktop:restart-tab', tabId) } finally { delete process.env.ANTHROPIC_MODEL }
-  assert.deepEqual(h.spawns.at(-1)!.args, [CLAUDE_ALLOW, '--model', 'claude-sonnet-5-5', '--effort', 'max', '--resume', id])
+  assert.deepEqual(stripSettingsMcpArgs(h.spawns.at(-1)!.args), [CLAUDE_ALLOW, '--model', 'claude-sonnet-5-5', '--effort', 'max', '--resume', id])
 
   // The flags are built again after the stop, but not the meeting address, which can run the CLI.
   const meeting = h.mockMeetingArgs(['--mcp-config', 'tab.json'])
   await h.request('desktop:restart-tab', tabId)
-  assert.deepEqual(h.spawns.at(-1)!.args, [CLAUDE_ALLOW, '--effort', 'max', '--mcp-config', 'tab.json', '--resume', id])
+  assert.deepEqual(stripSettingsMcpArgs(h.spawns.at(-1)!.args), [CLAUDE_ALLOW, '--effort', 'max', '--mcp-config', 'tab.json', '--resume', id])
   assert.equal(meeting.count, 1)
 
   await h.flushConfig()
@@ -228,12 +243,12 @@ test('a model read from the conversation never stops a Claude Code tab from rest
     let recorded!: () => void
     h.blockSessionStop(tabId, new Promise<void>((resolve) => { recorded = resolve }), () => { void record(id, 'high').then(recorded) })
     let state = await h.request('desktop:restart-tab', tabId)
-    assert.deepEqual(h.spawns.at(-1)!.args, ['--effort', 'high', '--resume', id])
+    assert.deepEqual(stripSettingsMcpArgs(h.spawns.at(-1)!.args), ['--effort', 'high', '--resume', id])
     assert.equal(state.tabs[0]!.status, 'running')
     // Nothing is saved that the user could clear to get past it.
     h.mockOtherCliHelp(null)
     state = await h.request('desktop:restart-tab', tabId)
-    assert.deepEqual(h.spawns.at(-1)!.args, ['--resume', id])
+    assert.deepEqual(stripSettingsMcpArgs(h.spawns.at(-1)!.args), ['--resume', id])
     assert.equal(state.tabs[0]!.otherCliBlocked, undefined)
   } finally { delete process.env.ANTHROPIC_MODEL }
 }))

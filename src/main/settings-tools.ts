@@ -11,11 +11,13 @@ import {
   projectSettingsForCli,
   searchSettingsCatalog,
   SETTINGS_CATALOG_SCOPES,
+  WORKSPACE_FIELD_CATALOG,
   type ProjectSettingsInput,
   type ProjectedSettingsSnapshot,
   type SearchableCatalogEntry,
   type SettingsCatalogScope,
 } from './settings-catalog.js'
+import type { WorkspaceDefaults, WorkspaceField } from './workspace-defaults.js'
 
 export const SETTINGS_MCP_SERVER_NAME = 'copilot-desktop-settings'
 export const SETTINGS_TOOL_NAMES = ['settings_get', 'settings_search', 'settings_open'] as const
@@ -44,7 +46,7 @@ export const SETTINGS_MCP_TOOLS: readonly McpTool[] = [
           type: 'array',
           maxItems: MAX_SETTINGS_GET_KEYS,
           items: { type: 'string', minLength: 1, maxLength: 120 },
-          description: 'Optional canonical setting keys to inspect (e.g. ["app.closeBehavior", "workspaceDefaults.launch.model"]).',
+          description: 'Optional canonical setting keys to inspect (e.g. ["app.closeBehavior", "workspace.launch.model"]).',
         },
         workspaceId: {
           type: 'string',
@@ -310,6 +312,21 @@ function compactCatalogEntry(entry: SearchableCatalogEntry) {
   }
 }
 
+function readWorkspaceLaunchField(launchSettings: WorkspaceDefaults, field: string): unknown {
+  if (field === 'permissionPreset' || field === 'defaultResumeMode') return launchSettings[field]
+  if (field.startsWith('launch.')) {
+    const prop = field.slice('launch.'.length)
+    const value = (launchSettings.launch as unknown as Record<string, unknown>)[prop]
+    return value === undefined ? null : value
+  }
+  if (field.startsWith('otherCli.')) {
+    const [, cli, prop] = field.split('.')
+    const value = (launchSettings.otherCli as Record<string, Record<string, unknown>> | undefined)?.[cli!]?.[prop!]
+    return value === undefined ? null : value
+  }
+  return null
+}
+
 function readKeyValue(projected: ProjectedSettingsSnapshot, canonicalKey: string): unknown {
   if (canonicalKey === 'app.launchAtLogin') return projected.launchAtLogin
   if (canonicalKey === 'app.tieredReview') return projected.tieredReview
@@ -322,19 +339,19 @@ function readKeyValue(projected: ProjectedSettingsSnapshot, canonicalKey: string
     if (field === 'baseUrl') return { configured: projected.provider.baseUrlConfigured }
     return Object.hasOwn(projected.provider, field) ? (projected.provider as Record<string, unknown>)[field] : undefined
   }
-  if (canonicalKey.startsWith('workspaceDefaults.')) {
-    const field = canonicalKey.slice('workspaceDefaults.'.length)
-    if (field === 'permissionPreset' || field === 'defaultResumeMode') return projected.workspaceDefaults[field]
-    if (field.startsWith('launch.')) {
-      return (projected.workspaceDefaults.launch as unknown as Record<string, unknown>)[field.slice('launch.'.length)]
-    }
-    if (field.startsWith('otherCli.')) {
-      const [, cli, prop] = field.split('.')
-      return (projected.workspaceDefaults.otherCli as Record<string, Record<string, unknown>> | undefined)?.[cli!]?.[prop!]
-    }
-  }
   if (canonicalKey.startsWith('workspace.')) {
     const field = canonicalKey.slice('workspace.'.length)
+    if (Object.hasOwn(WORKSPACE_FIELD_CATALOG, field)) {
+      return {
+        desktopDefault: readWorkspaceLaunchField(projected.workspaceDefaults, field),
+        workspaces: projected.workspaces.map((ws) => ({
+          workspaceId: ws.id,
+          workspaceName: ws.name,
+          value: readWorkspaceLaunchField(ws.launchSettings, field),
+          overridden: ws.overriddenFields.includes(field as WorkspaceField),
+        })),
+      }
+    }
     return projected.workspaces.map((ws) => ({
       workspaceId: ws.id,
       workspaceName: ws.name,
@@ -343,14 +360,14 @@ function readKeyValue(projected: ProjectedSettingsSnapshot, canonicalKey: string
         : field === 'reviewerOverride'
           ? ws.reviewerOverride
           : field === 'reviewerEntries'
-            ? ws.reviewerEntries
+            ? (ws.reviewerEntries ?? null)
             : field === 'prVerificationMode'
-              ? ws.prVerificationMode
+              ? (ws.prVerificationMode ?? null)
               : field === 'tieredReview'
-                ? ws.tieredReview
+                ? (ws.tieredReview ?? null)
                 : field === 'wslHistoryModel'
-                  ? ws.wslHistoryModel
-                  : undefined,
+                  ? (ws.wslHistoryModel ?? null)
+                  : null,
     }))
   }
   return undefined

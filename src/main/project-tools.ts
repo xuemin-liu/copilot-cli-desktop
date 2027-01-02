@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { readFile, rm } from 'node:fs/promises'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
-import { basename, isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import type { BaseWindow, BrowserWindow } from 'electron'
 import { BrowserDebug, type WindowRecordControl, type WindowReviewAction } from './browser-debug.js'
 import type { BrowserCursor } from './browser-reader.js'
@@ -87,6 +87,7 @@ interface Bridge {
   terminalMcp?: boolean
   terminalGranted?: boolean
   settingsLaunchInstance?: string
+  settingsToken?: string
   server: Server | null
   wsl?: { distro: string; current(): boolean; sameProcess(): boolean; desktop?: WslToolsEndpoint['desktop'] }
   token: string
@@ -104,6 +105,8 @@ interface Bridge {
 export interface PreparedSessionBridge {
   readonly port: number
   readonly token: string
+  readonly settingsToken?: string
+  readonly settingsStatePath?: string
   readonly settingsLaunchInstance?: string
   activate(): void
   dispose(): Promise<void>
@@ -2653,9 +2656,12 @@ export class ProjectToolService {
   /** Prepare the next endpoint without changing the running process's bridge. */
   async prepareBridge(sessionId: string, profileId: string, endpoint: string, directory?: string, terminalHelperReady = false, terminalMcp?: boolean, settingsLaunchInstance?: string): Promise<PreparedSessionBridge> {
     const token = randomBytes(32).toString('hex')
+    const settingsToken = settingsLaunchInstance ? randomBytes(32).toString('hex') : undefined
+    const settingsStatePath = settingsToken ? join(dirname(endpoint), 'settings-control.json') : undefined
     const bridge: Bridge = {
       terminalHelperReady, server: null, token, endpoint, profileId, connected: false, globalAccess: false, pageId: null, uiPageId: null, revision: 0, globalRevision: 0,
       ...(settingsLaunchInstance ? { settingsLaunchInstance } : {}),
+      ...(settingsToken ? { settingsToken } : {}),
     }
     if (terminalMcp !== undefined) bridge.terminalMcp = terminalMcp
     if (directory) bridge.directory = directory
@@ -2665,8 +2671,12 @@ export class ProjectToolService {
       if (this.bridges.get(sessionId) !== bridge) { fail(409, 'This session tool connection is not active.'); return }
       const port = (server.address() as { port: number }).port
       if (request.headers.origin || request.headers.host !== `127.0.0.1:${port}`) { fail(403, 'Forbidden'); return }
-      if (!constantTimeTokenEqual(request.headers.authorization ?? '', `Bearer ${token}`)) { fail(401, 'Unauthorized'); return }
       if (request.url === '/settings/mcp' || request.url === '/settings') {
+        // Settings routes use a dedicated settings-only credential when granted so the general session-tools
+        // token never needs to enter child process environments. When no grant exists, still require the session
+        // bearer token before returning 403 so unauthenticated callers always receive 401.
+        const expectedAuth = bridge.settingsToken ? `Bearer ${bridge.settingsToken}` : `Bearer ${token}`
+        if (!constantTimeTokenEqual(request.headers.authorization ?? '', expectedAuth)) { fail(401, 'Unauthorized'); return }
         const settingsLaunch = bridge.settingsLaunchInstance
         const grantCheck = settingsLaunch ? this.options.hasActiveSettingsGrant?.(sessionId, settingsLaunch) : undefined
         if (!settingsLaunch || !grantCheck?.ok) {
@@ -2687,6 +2697,7 @@ export class ProjectToolService {
         }
         return
       }
+      if (!constantTimeTokenEqual(request.headers.authorization ?? '', `Bearer ${token}`)) { fail(401, 'Unauthorized'); return }
       this.refreshConnections()
       const mcp = bridge.terminalMcp === true && request.url === '/terminal/mcp'
       const authorizeNotes = (): string => {
@@ -2794,7 +2805,11 @@ export class ProjectToolService {
     bridge.server = server
     try {
       await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
-      await writeFileAtomic(endpoint, JSON.stringify({ pid: process.pid, port: (server.address() as { port: number }).port, token }))
+      const boundPort = (server.address() as { port: number }).port
+      await writeFileAtomic(endpoint, JSON.stringify({ pid: process.pid, port: boundPort, token }))
+      if (settingsStatePath && settingsToken) {
+        await writeFileAtomic(settingsStatePath, JSON.stringify({ pid: process.pid, port: boundPort, token: settingsToken }))
+      }
       if (this.stopping) throw new Error('Workspace tools are shutting down')
       this.preparedBridges.add(bridge)
     } catch (error) {
@@ -2805,6 +2820,8 @@ export class ProjectToolService {
     return {
       port: boundPort,
       token,
+      ...(settingsToken ? { settingsToken } : {}),
+      ...(settingsStatePath ? { settingsStatePath } : {}),
       ...(settingsLaunchInstance ? { settingsLaunchInstance } : {}),
       activate: () => {
         if (this.stopping || this.bridges.has(sessionId) || !this.preparedBridges.delete(bridge)) {

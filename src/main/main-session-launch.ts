@@ -110,15 +110,15 @@ export async function prepareSessionTools(tabId: string, profileId: string, poli
       windowsCodex ? terminalArgs.length > 0 : undefined, settingsLaunchInstance)
     let settingsArgs: string[] = []
     let settingsEnv: NodeJS.ProcessEnv = {}
-    if (settingsLaunchInstance) {
+    if (settingsLaunchInstance && bridge.settingsToken && bridge.settingsStatePath) {
       try {
         if (policy.cli === 'claude') {
-          settingsArgs = await writeClaudeSettingsMcpConfig(directory, bridge.port, bridge.token)
+          settingsArgs = await writeClaudeSettingsMcpConfig(directory, bridge.port, bridge.settingsToken)
         } else if (policy.cli === 'codex' && launch) {
           const prepared = await prepareCodexSettingsMcp(
             directory,
             bridge.port,
-            bridge.token,
+            bridge.settingsToken,
             (args, server, url, bearerTokenEnvVar, tools) => codexAcceptsMcpOverride(
               launch.resolution,
               args,
@@ -131,13 +131,13 @@ export async function prepareSessionTools(tabId: string, profileId: string, poli
           settingsArgs = prepared.args
           settingsEnv = prepared.env
         } else if (policy.cli === 'antigravity') {
-          const helper = await prepareSettingsShellHelper(directory, endpoint)
+          const helper = await prepareSettingsShellHelper(directory, bridge.settingsStatePath)
           settingsEnv = helper.env
         } else if (!policy.cli) {
           if (copilotCapabilities.additionalMcpConfig) {
-            settingsArgs = await writeCopilotSettingsMcpConfig(directory, bridge.port, bridge.token)
+            settingsArgs = await writeCopilotSettingsMcpConfig(directory, bridge.port, bridge.settingsToken)
           } else {
-            const helper = await prepareSettingsShellHelper(directory, endpoint)
+            const helper = await prepareSettingsShellHelper(directory, bridge.settingsStatePath)
             settingsEnv = helper.env
             const instructionsDir = join(directory, '.github', 'instructions')
             await mkdir(instructionsDir, { recursive: true })

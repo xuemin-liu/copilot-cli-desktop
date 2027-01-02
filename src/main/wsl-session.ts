@@ -254,7 +254,7 @@ function freshConversation(request: WslSession, command: import('./wsl-protocol.
 
 export async function prepareWslSession(client: WslClient, request: WslSession, discovery: WslDiscoverySource, dimensions?: { cols: number; rows: number },
   meeting?: (session: PtySession) => WslRelayEndpoint, bundle?: { tools: string; explicitOnly: boolean },
-  sessionTools?: (session: PtySession) => WslToolsEndpoint | undefined, checkSwitch?: ((cwd: string) => Promise<void>) | undefined, rule?: WslRuleLaunch,
+  sessionTools?: (session: PtySession, launch?: { probeFailed?: boolean }) => WslToolsEndpoint | undefined, checkSwitch?: ((cwd: string) => Promise<void>) | undefined, rule?: WslRuleLaunch,
   observe?: (session: PtySession, client: WslClient, cli: WslSession['cli'], version: string, boundary?: number) => () => void,
   checkTransfer?: (cwd: string) => Promise<void>) {
   const { cli } = request
@@ -401,7 +401,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
         })
         if (rule?.action === 'delivery' && !dir) throw new Error('The Linux meeting helper is required for delivery.')
         options.signal?.throwIfAborted()
-        const endpoint = sessionTools?.(session)
+        const endpoint = sessionTools?.(session, { probeFailed: command.probeFailed === true })
         const opened = endpoint && await openTools(endpoint)
         options.signal?.throwIfAborted()
         // Codex takes its -c overrides before subcommands such as resume; append Copilot/Claude MCP flags after command.args

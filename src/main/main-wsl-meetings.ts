@@ -278,7 +278,7 @@ export interface WslReviewerApproval {
 /** The session tools connection of one launch: this process, CLI, folder and conversation. `root`: as for `wslMeetingFor`. */
 export function wslToolsFor(profile: WorkspaceProfile, cli: WslSession['cli'], root?: string, rule?: WslRuleLaunch) {
   const target = profile.wsl!
-  return (session: PtySession) => {
+  return (session: PtySession, launch?: { probeFailed?: boolean }) => {
     const matches = (tab: DesktopSessionTab | undefined): tab is DesktopSessionTab => !!tab && tab.workspaceProfileId === profile.id
       && tab.wslDistro === target.name && (tab.cli ?? 'copilot') === cli && !tab.remote && tab.wslWorktree?.path === root
       && managedTabs.get(tab.id)?.session === session
@@ -314,8 +314,8 @@ export function wslToolsFor(profile: WorkspaceProfile, cli: WslSession['cli'], r
       && conversation && wslSessionToolsAllowed(tab)
       ? desktopControl.openWsl(tab.id, () => currentLaunch() && wslSessionToolsAllowed(tabsState.tabs.find(t => t.id === tab.id)))
       : undefined
-    // Automatic WSL PR reviewers, schedules, and deliveries never receive a settings grant (default-deny).
-    const settingsEligible = !rule && wslSettingsAllowed({ ...tab, launchMode: profile.launch.mode })
+    // Automatic WSL PR reviewers, schedules, deliveries, and probeFailed Copilot launches never receive a settings grant (default-deny).
+    const settingsEligible = !rule && !(cli === 'copilot' && launch?.probeFailed === true) && wslSettingsAllowed({ ...tab, launchMode: profile.launch.mode })
     let settingsLaunchInstance: string | undefined
     if (settingsEligible) {
       settingsLaunchInstance = randomUUID()

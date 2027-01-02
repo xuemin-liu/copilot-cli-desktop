@@ -95,13 +95,58 @@ test('executeSettingsTool handles scoped get, unknown workspaceId, keys, models,
   assert.deepEqual(providerOnly.provider, { type: 'openai', model: 'gpt-5', offline: false, baseUrlConfigured: true })
   assert.equal('preferences' in providerOnly, false)
 
-  const byKeys = await executeSettingsTool({ action: 'get', keys: ['app.notifications', 'provider.baseUrl'], includeCatalog: true }, deps) as {
+  const byKeys = await executeSettingsTool({
+    action: 'get',
+    keys: ['app.notifications', 'provider.baseUrl', 'workspace.permissionPreset', 'workspace.launch.model', 'workspace.otherCli.claude.model'],
+    includeCatalog: true,
+  }, deps) as {
     values: Record<string, unknown>
     catalog: Array<{ canonicalKey: string }>
   }
   assert.equal(byKeys.values['app.notifications'], true)
   assert.deepEqual(byKeys.values['provider.baseUrl'], { configured: true })
-  assert.deepEqual(byKeys.catalog.map((c) => c.canonicalKey), ['app.notifications', 'provider.baseUrl'])
+  assert.deepEqual(byKeys.values['workspace.permissionPreset'], {
+    desktopDefault: 'default',
+    workspaces: [{ workspaceId: deps.callerWorkspaceId, workspaceName: 'Alpha', value: 'default', overridden: false }],
+  })
+  assert.deepEqual(byKeys.values['workspace.launch.model'], {
+    desktopDefault: '',
+    workspaces: [{ workspaceId: deps.callerWorkspaceId, workspaceName: 'Alpha', value: '', overridden: false }],
+  })
+  assert.deepEqual(byKeys.values['workspace.otherCli.claude.model'], {
+    desktopDefault: null,
+    workspaces: [{ workspaceId: deps.callerWorkspaceId, workspaceName: 'Alpha', value: null, overridden: false }],
+  })
+  assert.deepEqual(byKeys.catalog.map((c) => c.canonicalKey), [
+    'app.notifications',
+    'provider.baseUrl',
+    'workspace.permissionPreset',
+    'workspace.launch.model',
+    'workspace.otherCli.claude.model',
+  ])
+
+  // Every canonical key in ALL_CATALOG_ENTRIES resolves to a JSON-present (non-undefined) value.
+  for (const entry of ALL_CATALOG_ENTRIES) {
+    const raw = await executeSettingsTool({ action: 'get', keys: [entry.canonicalKey] }, deps)
+    const serialized = JSON.parse(JSON.stringify(raw)) as { values: Record<string, unknown> }
+    assert.ok(Object.hasOwn(serialized.values, entry.canonicalKey), `missing JSON value for ${entry.canonicalKey}`)
+    const val = serialized.values[entry.canonicalKey]
+    assert.notEqual(val, undefined, `undefined value for ${entry.canonicalKey}`)
+    if (entry.canonicalKey.startsWith('workspace.')) {
+      if (Array.isArray(val)) {
+        for (const row of val as Array<Record<string, unknown>>) {
+          assert.ok(Object.hasOwn(row, 'value'), `missing row.value for ${entry.canonicalKey}`)
+        }
+      } else {
+        const recordVal = val as { desktopDefault?: unknown; workspaces?: Array<Record<string, unknown>> }
+        assert.ok(Object.hasOwn(recordVal, 'desktopDefault'), `missing desktopDefault for ${entry.canonicalKey}`)
+        assert.ok(Array.isArray(recordVal.workspaces) && recordVal.workspaces.length > 0, `missing workspaces for ${entry.canonicalKey}`)
+        for (const row of recordVal.workspaces) {
+          assert.ok(Object.hasOwn(row, 'value'), `missing workspaces[].value for ${entry.canonicalKey}`)
+        }
+      }
+    }
+  }
 
   await assert.rejects(() => executeSettingsTool({ action: 'get', workspaceId: 'missing-id' }, deps), /Unknown workspaceId/)
 

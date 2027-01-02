@@ -24,7 +24,7 @@ try {
   $handler.AllowAutoRedirect = $false
   $client = [Net.Http.HttpClient]::new($handler)
   $client.Timeout = [TimeSpan]::FromSeconds(30)
-  $path = [IO.Path]::Combine($PSScriptRoot, 'control.json')
+  $path = [IO.Path]::Combine($PSScriptRoot, 'settings-control.json')
   while ($null -ne ($line = $reader.ReadLine())) {
     if (-not $line.Trim()) { continue }
     $control = [IO.File]::ReadAllText($path) | ConvertFrom-Json
@@ -51,7 +51,7 @@ try {
 export const SETTINGS_MCP_SH = String.raw`#!/bin/sh
 set -eu
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-state="$dir/control.json"
+state="$dir/settings-control.json"
 command -v curl >/dev/null 2>&1 || { printf '%s\n' 'Desktop settings MCP needs curl.' >&2; exit 1; }
 work=$(mktemp -d) || exit 1
 trap 'rm -rf "$work"' EXIT
@@ -98,9 +98,12 @@ export const SETTINGS_HELPER_PS = String.raw`param(
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+$utf8 = [Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = $utf8
+[Console]::InputEncoding = $utf8
+$OutputEncoding = $utf8
 function Fail([string]$Message) { [Console]::Error.WriteLine($Message); exit 1 }
 $state = $env:COPILOT_DESKTOP_SETTINGS_STATE
-if (-not $state) { $state = $env:COPILOT_DESKTOP_BROWSER_STATE }
 if (-not $state -or -not (Test-Path -LiteralPath $state)) {
   Fail 'Desktop settings connection is missing. Open a new interactive session in Copilot CLI Desktop.'
 }
@@ -132,7 +135,7 @@ if ($Json) {
       if ($Arg1) { $payload.query = $Arg1 }
     }
     'json' {
-      $payloadText = [Console]::In.ReadToEnd()
+      $payloadText = [IO.StreamReader]::new([Console]::OpenStandardInput(), $utf8).ReadToEnd()
     }
     default {
       Fail 'Usage: settings.ps1 get [scope] [-Catalog] [-Models] [-AllWorkspaces] | search "<query>" [-Scope <scope>] | open [key-or-query] | -Json "<json>"'
@@ -141,7 +144,6 @@ if ($Json) {
   if (-not $payloadText) { $payloadText = ($payload | ConvertTo-Json -Compress -Depth 8) }
 }
 Add-Type -AssemblyName System.Net.Http
-$utf8 = [Text.UTF8Encoding]::new($false)
 $handler = [Net.Http.HttpClientHandler]::new()
 $handler.UseProxy = $false
 $handler.AllowAutoRedirect = $false
@@ -168,10 +170,9 @@ try {
 export const SETTINGS_HELPER_SH = String.raw`#!/bin/sh
 set -e
 fail() { printf '%s\n' "$1" >&2; exit 1; }
-quote() { printf '%s' "$1" | awk 'BEGIN { ORS = "" } { gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\r/, "\\r"); gsub(/\t/, "\\t"); if (NR > 1) print "\\n"; print }'; }
+quote() { printf '%s' "$1" | awk 'BEGIN { ORS = "" } { gsub(/\\/, "&&"); gsub(/"/, "\\\""); gsub(/\r/, "\\r"); gsub(/\t/, "\\t"); if (NR > 1) print "\\n"; print }'; }
 command -v curl >/dev/null 2>&1 || fail 'Desktop settings helper needs curl.'
 state=$COPILOT_DESKTOP_SETTINGS_STATE
-[ -n "$state" ] || state=$COPILOT_DESKTOP_BROWSER_STATE
 [ -n "$state" ] && [ -r "$state" ] || fail 'Desktop settings connection is missing. Open a new interactive session in Copilot CLI Desktop.'
 control=$(cat "$state")
 port=$(printf '%s' "$control" | sed -n 's/.*"port":\([0-9][0-9]*\).*/\1/p')
@@ -231,13 +232,14 @@ printf '%s\n' "$body"
 
 export function settingsHelperGuide(platform: NodeJS.Platform): string {
   if (platform === 'win32') {
+    const cmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_SETTINGS_HELPER"'
     return `# Copilot CLI Desktop Settings Helper (Windows)
 
 Read and open Copilot CLI Desktop settings for this interactive session:
-- Search settings: \`& $env:COPILOT_DESKTOP_SETTINGS_HELPER search "<query>"\` (optional \`-Scope global|workspaceDefaults|workspace|tieredReview|provider|all\`)
-- Read current settings: \`& $env:COPILOT_DESKTOP_SETTINGS_HELPER get [scope]\` (optional \`-Catalog\`, \`-Models\`, \`-AllWorkspaces\`)
-- Read with JSON request: \`& $env:COPILOT_DESKTOP_SETTINGS_HELPER -Json '{"action":"get","scope":"global","keys":["app.notifications"],"includeCatalog":true}'\`
-- Open Settings window filtered to a key or query: \`& $env:COPILOT_DESKTOP_SETTINGS_HELPER open "<key-or-query>"\`
+- Search settings: \`${cmd} search "<query>"\` (optional \`-Scope global|workspaceDefaults|workspace|tieredReview|provider|all\`)
+- Read current settings: \`${cmd} get [scope]\` (optional \`-Catalog\`, \`-Models\`, \`-AllWorkspaces\`)
+- Read with JSON request on stdin: \`'{"action":"get","scope":"global","keys":["app.notifications"],"includeCatalog":true}' | ${cmd} json\`
+- Open Settings window filtered to a key or query: \`${cmd} open "<key-or-query>"\`
 
 Never read or edit \`desktop.json\` directly. If the helper reports that the conversation changed, ask the user to restart this session.
 `
@@ -257,7 +259,7 @@ Never read or edit \`desktop.json\` directly. If the helper reports that the con
 
 export function settingsCopilotFallbackInstructions(platform: NodeJS.Platform): string {
   const cmd = platform === 'win32'
-    ? '& $env:COPILOT_DESKTOP_SETTINGS_HELPER'
+    ? 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_SETTINGS_HELPER"'
     : 'sh "$COPILOT_DESKTOP_SETTINGS_HELPER"'
   return `---
 applyTo: "**"

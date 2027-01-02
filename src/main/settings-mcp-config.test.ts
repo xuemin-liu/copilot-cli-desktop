@@ -6,7 +6,13 @@ import test from 'node:test'
 import {
   prepareCodexSettingsMcp,
   prepareSettingsShellHelper,
+  SETTINGS_HELPER_PS,
+  SETTINGS_HELPER_SH,
+  SETTINGS_MCP_PS,
+  SETTINGS_MCP_SH,
   SETTINGS_TOKEN_ENV_VAR,
+  settingsCopilotFallbackInstructions,
+  settingsHelperGuide,
   writeClaudeSettingsMcpConfig,
   writeCopilotSettingsMcpConfig,
 } from './settings-mcp-config.js'
@@ -95,15 +101,24 @@ test('prepareCodexSettingsMcp prefers native HTTP with bearer_token_env_var and 
 test('prepareSettingsShellHelper writes platform helper, guide, and COPILOT_DESKTOP_SETTINGS_* env vars', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'settings-helper-'))
   try {
-    const win = await prepareSettingsShellHelper(dir, join(dir, 'control.json'), 'win32')
+    const stateFile = join(dir, 'settings-control.json')
+    const win = await prepareSettingsShellHelper(dir, stateFile, 'win32')
     assert.ok(win.helper.endsWith('settings.ps1'))
     assert.equal(win.env.COPILOT_DESKTOP_SETTINGS_HELPER, win.helper)
-    assert.equal(win.env.COPILOT_DESKTOP_SETTINGS_STATE, join(dir, 'control.json'))
+    assert.equal(win.env.COPILOT_DESKTOP_SETTINGS_STATE, stateFile)
     assert.equal(win.env.COPILOT_DESKTOP_SETTINGS_GUIDE, win.guide)
+    assert.ok(SETTINGS_HELPER_PS.includes('[Console]::OutputEncoding = $utf8'))
+    assert.ok(SETTINGS_HELPER_PS.includes('[Console]::InputEncoding = $utf8'))
+    assert.ok(SETTINGS_MCP_PS.includes("'settings-control.json'"))
+    assert.ok(SETTINGS_MCP_SH.includes('settings-control.json'))
+    assert.ok(settingsHelperGuide('win32').includes('powershell.exe -NoProfile -ExecutionPolicy Bypass -File'))
+    assert.ok(settingsCopilotFallbackInstructions('win32').includes('powershell.exe -NoProfile -ExecutionPolicy Bypass -File'))
 
-    const posix = await prepareSettingsShellHelper(dir, join(dir, 'control.json'), 'darwin')
+    const posix = await prepareSettingsShellHelper(dir, stateFile, 'darwin')
     assert.ok(posix.helper.endsWith('settings.sh'))
-    assert.ok((await readFile(posix.helper, 'utf8')).includes('/settings'))
+    const posixScript = await readFile(posix.helper, 'utf8')
+    assert.ok(posixScript.includes('/settings'))
+    assert.ok(SETTINGS_HELPER_SH.includes('gsub(/\\\\/, "&&")'), 'POSIX/BSD awk backslash escaping uses &&')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

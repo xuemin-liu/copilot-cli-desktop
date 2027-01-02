@@ -16,9 +16,10 @@ Use this skill when the user asks to find, inspect, explain, or open a Copilot C
    - `settings_open({ key?, query? })` — open and focus the Desktop Settings window pre-filtered to a setting key or search query.
 2. **Per-session shell helper (`COPILOT_DESKTOP_SETTINGS_HELPER`)** — used in Antigravity CLI (Local and WSL) and fallback sessions:
    - **Windows (PowerShell)**:
-     - `& $env:COPILOT_DESKTOP_SETTINGS_HELPER search "<query>"`
-     - `& $env:COPILOT_DESKTOP_SETTINGS_HELPER get [scope]` (or pass a JSON request with `-Json '{"action":"get","scope":"global","includeCatalog":true}'`)
-     - `& $env:COPILOT_DESKTOP_SETTINGS_HELPER open "<key-or-query>"`
+     - `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_SETTINGS_HELPER" search "<query>"`
+     - `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_SETTINGS_HELPER" get [scope]`
+     - JSON request via stdin: `'{"action":"get","scope":"global","includeCatalog":true}' | powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_SETTINGS_HELPER" json`
+     - `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_SETTINGS_HELPER" open "<key-or-query>"`
    - **macOS / Linux / WSL (`sh`)**:
      - `sh "$COPILOT_DESKTOP_SETTINGS_HELPER" search "<query>"`
      - `sh "$COPILOT_DESKTOP_SETTINGS_HELPER" get [scope]` (or `printf '%s' '{"action":"get","scope":"global"}' | sh "$COPILOT_DESKTOP_SETTINGS_HELPER" json`)
