@@ -169,6 +169,7 @@ export class BrowserReader {
   /** The canvas region a pointer step resolved before any input: its pinned canvas reference and its bounds then. */
   private regionRun: { reference: string; frameId: string; baseline: ResolvedRegion } | null = null
   private picker: { pageId: number; choose: (backendNodeId: number | null) => void; next: () => Promise<number | null> } | null = null
+  private pickPageId: number | null = null
   private pickAbort: AbortController | null = null
   private progressPageId: number | null = null
   private recorder: ReaderRecorderHooks | null = null
@@ -278,19 +279,24 @@ export class BrowserReader {
   testingPage(id: number): boolean { return this.testPageId === id }
   testingHidden(id: number): boolean { return this.testingPage(id) && !this.shown(id) }
 
-  pageHidden(checkVisibility = false): void {
+  pageHidden(checkVisibility = false, pageId?: number): void {
     if (this.testProgress.visibilityRequired === false) return
+    if (pageId !== undefined && this.testPageId !== pageId) return
     if (checkVisibility && this.testPageId !== null && this.shown(this.testPageId)) return
     this.stopTest({ reason: 'page-hidden' })
   }
+
+  get hasRunningTest(): boolean { return this.testProgress.running }
 
   private ready(id: number, visibilityRequired: boolean): boolean {
     if (this.options.backgroundReady?.(id) === false) return false
     return !visibilityRequired || this.shown(id)
   }
 
-  get testState(): BrowserTestState {
-    const id = this.activeId(), page = this.readers.get(id)
+  get testState(): BrowserTestState { return this.testStateFor() }
+
+  testStateFor(pageId?: number, allowedPageIds?: ReadonlySet<number>): BrowserTestState {
+    const id = pageId ?? this.activeId(), page = this.readers.get(id)
     const backgroundReady = Boolean(page && !page.contents.isDestroyed() && this.httpOrigin(page.contents.getURL()) && this.ready(id, false))
     const enabled = backgroundReady && this.shown(id)
     if (this.progressPageId !== null && this.progressPageId !== id) {
@@ -298,9 +304,14 @@ export class BrowserReader {
       // page went, and the panel shows it on the page the run handed over to, never on an unrelated page.
       const report = this.testProgress.running ? null : this.testProgress.report
       const cursor = this.cursor.getStore()
-      const handed = report && (report.stop || report.continuation) && (cursor
+      const progressAllowed = cursor
         ? cursor.allowsPage?.(this.progressPageId) !== false
-        : this.options.panelAllowsPage?.(this.progressPageId) !== false && (report.continuation?.pageId === id || report.stop?.pageId === id))
+        : allowedPageIds
+          ? allowedPageIds.has(this.progressPageId)
+          : this.options.panelAllowsPage?.(this.progressPageId) !== false
+      const handed = report && (report.stop || report.continuation) && progressAllowed && (cursor
+        ? true
+        : (report.continuation?.pageId === id || report.stop?.pageId === id))
       if (!handed) return { enabled, backgroundReady, running: false, step: 0, total: 0, label: '', report: null }
       return structuredClone({ enabled, backgroundReady, ...this.testProgress, running: false, step: 0, total: 0, label: '', currentAction: null })
     }
@@ -761,27 +772,32 @@ export class BrowserReader {
   }
 
   /** The selected page when a dialog holds it, else another page a dialog holds: no waiting dialog stays out of sight. */
-  private dialogPage(): PageReader | undefined {
-    const pages = this.availablePages().filter(page => this.cursor.getStore() || this.options.panelAllowsPage?.(page.id) !== false)
-    const active = this.readers.get(this.activeId())
-    if (active?.dialog && pages.includes(active.contents)) return active
+  private dialogPage(pageId?: number, allowedPageIds?: ReadonlySet<number>): PageReader | undefined {
+    const pages = this.availablePages().filter(page => this.cursor.getStore()
+      || (allowedPageIds ? allowedPageIds.has(page.id) : this.options.panelAllowsPage?.(page.id) !== false))
+    const preferred = this.readers.get(pageId ?? this.activeId())
+    if (preferred?.dialog && pages.includes(preferred.contents)) return preferred
     return [...this.readers.values()].find(page => page.dialog && pages.includes(page.contents))
   }
 
   /** The dialog waiting for the user, and the page it holds. */
   get pendingDialog(): { type: string; message: string; pageId: number } | null {
-    const page = this.dialogPage()
+    return this.pendingDialogFor()
+  }
+
+  pendingDialogFor(pageId?: number, allowedPageIds?: ReadonlySet<number>): { type: string; message: string; pageId: number } | null {
+    const page = this.dialogPage(pageId, allowedPageIds)
     return page?.dialog ? { type: page.dialog.type, message: page.dialog.message, pageId: page.contents.id } : null
   }
 
   get isBusy(): boolean { return this.busy }
 
   get windowMoveBusy(): boolean {
-    return this.busy || this.testState.running || this.picking || [...this.readers.values()].some(page => page.dialog !== null)
+    return this.busy || this.testProgress.running || this.picking || [...this.readers.values()].some(page => page.dialog !== null)
   }
 
-  async answerDialog(accept: boolean, pageId?: number): Promise<void> {
-    const page = this.dialogPage()
+  async answerDialog(accept: boolean, pageId?: number, callerPageId?: number, allowedPageIds?: ReadonlySet<number>): Promise<void> {
+    const page = this.dialogPage(callerPageId, allowedPageIds)
     if (!page?.dialog) throw new Error('No page dialog is waiting.')
     if (pageId !== undefined && pageId !== page.contents.id) throw new Error('The displayed dialog changed.')
     const dialog = page.dialog
@@ -2646,17 +2662,18 @@ export class BrowserReader {
   /** The user clicks an element with Chromium's own inspect overlay and receives prompt text
    * for it. Only the desktop window can start this; the assistant's control server cannot.
    * With `onElement` the overlay stays on and every click is reported (up to ten) until it is cancelled or idle. */
-  async pick(onElement?: (text: string) => void): Promise<string | null> {
+  async pick(onElement?: (text: string) => void, targetPageId?: number): Promise<string | null> {
     this.cursor.getStore()?.validate()
     if (this.disposed) throw new Error('Browser session has closed.')
     if (this.busy || this.pickAbort) throw new Error('Another browser inspection, test or element selection is in progress.')
     if (this.recorder) throw new Error('Stop the recording before selecting an element.')
-    const page = this.page()
+    const page = targetPageId === undefined ? this.page() : this.page(String(targetPageId))
     if (!this.options.visible(page.contents.id)) throw new Error('Show the Page view before selecting an element.')
     const abort = new AbortController()
-    this.pickAbort = abort
-    this.busy = true
     const pageId = page.contents.id
+    this.pickAbort = abort
+    this.pickPageId = pageId
+    this.busy = true
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       await this.attach(page)
@@ -2682,7 +2699,8 @@ export class BrowserReader {
       let count = 0
       while (true) {
         const backendNodeId = await next()
-        if (backendNodeId === null || abort.signal.aborted || this.disposed || page.contents.isDestroyed() || this.activeId() !== pageId) return null
+        const stillShown = targetPageId === undefined ? this.activeId() === pageId : this.options.visible(pageId)
+        if (backendNodeId === null || abort.signal.aborted || this.disposed || page.contents.isDestroyed() || !stillShown) return null
         if (!onElement) return await this.describePicked(page, backendNodeId)
         // In a multi-selection one stale element must not end the others.
         const text = await this.describePicked(page, backendNodeId).catch(() => null)
@@ -2693,7 +2711,7 @@ export class BrowserReader {
       }
     } finally {
       if (timer) clearTimeout(timer)
-      this.picker = null; this.pickAbort = null; this.busy = false
+      this.picker = null; this.pickPageId = null; this.pickAbort = null; this.busy = false
       if (!page.contents.isDestroyed() && page.contents.debugger.isAttached()) {
         await this.command(page, 'Overlay.setInspectMode', { mode: 'none', highlightConfig: {} }, undefined, 1000).catch(() => {})
         await this.command(page, 'Overlay.hideHighlight', {}, undefined, 1000).catch(() => {})
@@ -2719,9 +2737,13 @@ export class BrowserReader {
     } finally { await this.command(page, 'Runtime.releaseObject', { objectId }, page.sessions.get(frameId), 1000).catch(() => {}) }
   }
 
-  cancelPick(): void { this.pickAbort?.abort() }
+  cancelPick(pageId?: number): void {
+    if (pageId === undefined || this.pickPageId === pageId) this.pickAbort?.abort()
+  }
 
   get picking(): boolean { return this.pickAbort !== null }
+
+  pickingPage(pageId: number): boolean { return this.pickAbort !== null && this.pickPageId === pageId }
 
   async read(command: string, args: string[], signal?: AbortSignal): Promise<unknown> {
     this.cursor.getStore()?.validate()

@@ -135,6 +135,7 @@ export function popOutSessionTab(tabId: string, focus = true): void {
   hardenPopoutWindow(window)
   installGitShortcut(window)
   window.webContents.on('render-process-gone', () => {
+    projectToolService?.detachBrowserHost(window)
     if (!window.isDestroyed()) window.destroy()
   })
   window.webContents.on('will-frame-navigate', event => {
@@ -177,10 +178,12 @@ export function popOutSessionTab(tabId: string, focus = true): void {
         return
       }
       if (!saved) operationNotice('Some terminal history or Git drafts could not be transferred.')
+      projectToolService?.detachBrowserHost(window)
       window.destroy()
     })
   })
   window.on('closed', () => {
+    projectToolService?.detachBrowserHost(window)
     cancelCloseSummaryForSender(sender)
     if (sessionWindows.get(tabId) !== window) return
     titleRequests.get(tabId)?.abort()
@@ -194,6 +197,7 @@ export function popOutSessionTab(tabId: string, focus = true): void {
   })
   if (!switchingDocuments) broadcastState()
   observe(window.loadFile(rendererPath('index.html')).catch(error => {
+    projectToolService?.detachBrowserHost(window)
     if (!window.isDestroyed()) window.destroy()
     throw error
   }), 'Could not open session window')

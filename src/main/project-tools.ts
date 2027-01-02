@@ -418,7 +418,16 @@ export class ProjectToolService {
     return this.snapshot(global, projects, connections)
   }
 
-  showDocument(profileId: string, width?: number): void { this.project(profileId, width) }
+  showDocument(profileId: string, width?: number, ownerId?: string): void {
+    const root = this.project(profileId, width)
+    if (!ownerId || !this.options.multipleDocuments?.()) return
+    const panel = this.panel(root, ownerId)
+    const tab = panel.tabs.find(entry => entry.id === panel.activeId && entry.ownerId === ownerId)
+    if (panel.visible && tab && tab.kind === 'browser' && tab.pageId === undefined && !tab.detached
+      && !this.releasing.has(ownerId) && !this.promotingTabs.has(tab.id) && !this.suspendingPages.has(tab.id)) {
+      try { this.ensurePage(panel, tab) } catch (error) { this.options.error(error) }
+    }
+  }
 
   isReleasing(owner: string): boolean { return this.releasing.has(owner) }
 
@@ -457,6 +466,62 @@ export class ProjectToolService {
   private projectPanelTabs(project: ProjectTools): ToolTab[] {
     return project.documentPanel ? panelTabs(project) : panelTabs(project, this.global.tabs)
   }
+  /** Pages authorized for a panel displaying `pageId` within `groupKey` (owner-scoped in Multiple documents). */
+  allowedPanelPagesFor(groupKey: string | null, pageId: number): ReadonlySet<number> {
+    const key = groupKey ?? GLOBAL_TOOLS_KEY
+    if (key === GLOBAL_TOOLS_KEY) {
+      return new Set(this.global.tabs.flatMap(entry => entry.pageId !== undefined ? [entry.pageId] : []))
+    }
+    const project = this.projects.get(key)
+    if (!project) return new Set()
+    const tab = project.tabs.find(entry => entry.pageId === pageId)
+    if (this.options.multipleDocuments?.()) {
+      if (tab?.ownerId) {
+        return new Set(project.tabs.flatMap(entry => entry.ownerId === tab.ownerId && entry.pageId !== undefined ? [entry.pageId] : []))
+      }
+      return new Set(project.tabs.flatMap(entry => !entry.ownerId && entry.pageId !== undefined ? [entry.pageId] : []))
+    }
+    const fg = this.foreground(project.profileId)
+    return new Set(project.tabs.flatMap(entry => entry.pageId !== undefined && (!entry.ownerId || entry.ownerId === fg) ? [entry.pageId] : []))
+  }
+
+  /** Whether `tabId` is currently the active tab in the session document panel of `(profileId, ownerId)`. */
+  isDocumentBrowserTabActive(profileId: string, ownerId: string, tabId: string): boolean {
+    const root = this.projects.get(profileId)
+    if (!root || !this.options.multipleDocuments?.()) return false
+    return this.panel(root, ownerId).activeId === tabId
+  }
+
+  /** Hide non-active document-hosted browser views without detaching them so background CLI tests remain ready. */
+  private syncDocumentBrowserBounds(project: PanelProject): void {
+    if (!project.documentPanel || !project.ownerId) return
+    const group = this.groups.get(project.profileId)
+    if (!group) return
+    const activeId = project.visible ? project.activeId : null
+    for (const tab of project.tabs) {
+      if (tab.ownerId !== project.ownerId || tab.kind !== 'browser' || tab.pageId === undefined || tab.detached) continue
+      if (tab.id !== activeId) group.browser.hidePageHost(tab.pageId)
+    }
+  }
+
+  /** Detach any browser pages hosted in a closing document window (parking sized views hidden for background tests). */
+  detachBrowserHost(window: BrowserWindow, parkForBackground = true): void {
+    for (const group of this.groups.values()) group.browser.detachHostWindow(window, parkForBackground)
+  }
+
+  /** Detach all document browser hosts and clear main bounds during Single <-> Multiple documents switches. */
+  detachAllDocumentBrowserHosts(): void {
+    for (const project of this.projects.values()) {
+      const group = this.groups.get(project.profileId)
+      if (!group) continue
+      group.browser.setBounds(null)
+      for (const tab of project.tabs) {
+        if (tab.kind === 'browser' && tab.pageId !== undefined && tab.ownerId) group.browser.clearPageHost(tab.pageId)
+      }
+    }
+    this.groups.get(GLOBAL_TOOLS_KEY)?.browser.setBounds(null)
+  }
+
   private syncShownBrowserBounds(): void {
     const shown = this.shownProject ? this.projects.get(this.shownProject) : undefined
     const selected = shown ? this.findTab(shown, shown.activeId) : undefined
@@ -923,11 +988,22 @@ export class ProjectToolService {
         panelAllowsPage: pageId => {
           if (isGlobal) return this.shownProject !== null && this.global.tabs.some(entry => entry.pageId === pageId)
           const entry = project!.tabs.find(item => item.pageId === pageId)
-          return this.shownProject === project!.profileId && Boolean(entry && (!entry.ownerId || entry.ownerId === this.foreground(project!.profileId)))
+          if (!entry) return false
+          if (this.options.multipleDocuments?.() && entry.ownerId) return false
+          return this.shownProject === project!.profileId && (!entry.ownerId || entry.ownerId === this.foreground(project!.profileId))
         },
-        notify: name => {
-          const active = tabList.find(entry => entry.pageId === this.groups.get(groupKey)?.browser.snapshot.activePageId)
-          if (active?.resource && !owner.isDestroyed()) owner.webContents.send('desktop:browser-shortcut', active.resource, name)
+        pageUsesMainHost: pageId => {
+          if (isGlobal) return true
+          const entry = project!.tabs.find(item => item.pageId === pageId)
+          return !(this.options.multipleDocuments?.() && entry?.ownerId)
+        },
+        allowedPanelPages: pageId => this.allowedPanelPagesFor(groupKey, pageId),
+        notify: (name, pageId) => {
+          const targetId = pageId ?? this.groups.get(groupKey)?.browser.snapshot.activePageId
+          const active = tabList.find(entry => entry.pageId === targetId)
+          if (!active?.resource) return
+          const targetWindow = isGlobal ? owner : this.renderWindow(project!.profileId, active.id)
+          if (targetWindow && !targetWindow.isDestroyed()) targetWindow.webContents.send('desktop:browser-shortcut', active.resource, name)
         },
         onNewTab: pageId => {
           if (isGlobal) {
@@ -1004,6 +1080,11 @@ export class ProjectToolService {
     // Return docks, selects and shows the tab in one step; selecting a windowed tab only raises its window.
     if (ownerId && this.options.multipleDocuments?.()) {
       await this.action(groupKey, { type: 'return', id: tab.id }, { ownerId, document: true })
+      const docWin = this.options.documentWindow?.(groupKey, ownerId)
+      if (docWin && !docWin.isDestroyed()) {
+        if (docWin.isMinimized()) docWin.restore()
+        docWin.show(); docWin.focus()
+      }
       return
     }
     await this.action(groupKey, { type: 'return', id: tab.id })
@@ -1134,6 +1215,17 @@ export class ProjectToolService {
     const activeIndex = visible.findIndex(tab => tab.id === project.activeId)
     const moved = activeIndex >= 0 && visible[activeIndex]!.detached === true
     if (moved) project.activeId = dockedNeighbor(visible, activeIndex, project.activeId!)
+    for (const [key, layout] of Object.entries(project.layouts)) {
+      if (!layout.activeId) continue
+      const layoutOwner = key === WORKSPACE_LAYOUT_KEY ? undefined : key
+      const layoutStrip = this.options.multipleDocuments?.() && layoutOwner
+        ? project.tabs.filter(tab => tab.ownerId === layoutOwner)
+        : panelTabs({ ...project, ownerId: layoutOwner }, this.global.tabs)
+      const layoutIdx = layoutStrip.findIndex(tab => tab.id === layout.activeId)
+      if (layoutIdx >= 0 && layoutStrip[layoutIdx]!.detached === true) {
+        layout.activeId = dockedNeighbor(layoutStrip, layoutIdx, layout.activeId)
+      }
+    }
     if (!pages.length) {
       this.groups.delete(groupKey); this.focusPages.delete(groupKey)
       // The last page closed: what was recorded so far stays for review.
@@ -1490,10 +1582,22 @@ export class ProjectToolService {
     }
     throw new Error('Browser page closed. Add a new Browser tab to open one.')
   }
-  bounds(id: string, bounds: BrowserBounds | null): void {
+  bounds(id: string, bounds: BrowserBounds | null, senderWindow?: BrowserWindow | null): void {
     let resource: ReturnType<ProjectToolService['resource']>
     try { resource = this.resource(id) } catch (error) { if (bounds === null) return; throw error }
-    if (resource.tab.ownerId && this.options.multipleDocuments?.()) return
+    if (resource.tab.ownerId && this.options.multipleDocuments?.()) {
+      if (!resource.project) return
+      const expected = this.options.documentWindow?.(resource.project.profileId, resource.tab.ownerId) ?? null
+      if (!senderWindow || !expected || senderWindow !== expected) return
+      const root = this.projects.get(resource.project.profileId)
+      if (!root) return
+      const panel = this.panel(root, resource.tab.ownerId)
+      if (bounds && (!panel.visible || panel.activeId !== resource.tab.id || resource.tab.detached)) return
+      resource.browser.setPageBounds(resource.tab.pageId!, expected, bounds)
+      return
+    }
+    const main = this.options.owner()
+    if (senderWindow && main && senderWindow !== main) return
     if (resource.browser.snapshot.activePageId !== resource.tab.pageId) return
     if (!resource.project) {
       const shown = this.shownProject ? this.projects.get(this.shownProject) : undefined
@@ -1738,6 +1842,9 @@ export class ProjectToolService {
         if (tab.kind === 'folder' && project.tabs.some(entry => entry.kind === 'folder' && !entry.ownerId)) {
           throw new Error('The workspace already has a Workspace Folder tab')
         }
+        if (tab.kind === 'browser' && tab.pageId !== undefined && project.documentPanel) {
+          this.groups.get(profileId)?.browser.clearPageHost(tab.pageId)
+        }
         delete tab.ownerId
         if (project.documentPanel) {
           if (tab.id === project.activeId) {
@@ -1751,6 +1858,7 @@ export class ProjectToolService {
         }
         for (const child of this.splits.values()) if (child.parentId === tab.id) delete child.tab.ownerId
         project.broadcast = false
+        if (tab.kind === 'browser') this.sweepRecordings()
       } else if (action.type === 'metadata') {
         if (action.label !== undefined) {
           if (typeof action.label !== 'string' || action.label.length > 128) throw new Error('Tab name must be at most 128 characters')
@@ -1819,16 +1927,13 @@ export class ProjectToolService {
       }
     }
     const selected = this.findTab(project, project.activeId)
-    if (!project.documentPanel && (action.type === 'close' || action.type === 'pop-out') && project.visible && this.shownProject === profileId && selected) this.restoreSelected(project)
     if (!project.documentPanel) {
+      if ((action.type === 'close' || action.type === 'pop-out') && project.visible && this.shownProject === profileId && selected) this.restoreSelected(project)
       this.syncShownBrowserBounds()
-    } else if (project.visible && selected?.kind === 'browser' && (action.type === 'add' || action.type === 'select')) {
-      this.ensurePage(project, selected)
-      if (selected.pageId !== undefined) {
-        this.groups.get(profileId)?.browser.popOutPage(selected.pageId)
-        this.focusPage(project, selected.pageId)
-        this.reconcile(profileId)
-      }
+    } else {
+      if ((action.type === 'close' || action.type === 'pop-out') && project.visible && selected) this.ensurePage(project, selected)
+      this.syncDocumentBrowserBounds(project)
+      if (action.type === 'promote') this.syncShownBrowserBounds()
     }
     // Choosing or adding a browser tab points the agent at it; other changes leave its page alone.
     const chosen = !foreground ? null : action.type === 'select' ? action.id : action.type === 'add' ? project.activeId : null

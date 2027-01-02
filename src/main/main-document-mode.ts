@@ -111,6 +111,7 @@ export function changeDocumentMode(enabled: boolean): Promise<void> {
         }
       }))
       if (shuttingDown()) return
+      projectToolService?.detachAllDocumentBrowserHosts()
       projectToolService?.resetDocument()
       focusedPeekTabId = null
       windowPeeks.clear()

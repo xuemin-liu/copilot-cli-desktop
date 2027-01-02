@@ -1,9 +1,10 @@
 // Uses the isolated workspaces, loopback model, and production Electron process in tool-window-check.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { createServer } from 'node:http'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { BrowserWindow, webContents } from 'electron'
+import { BaseWindow, BrowserWindow, webContents } from 'electron'
 import { ProjectToolService } from '../dist/src/main/project-tools.js'
 
 export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows, p1, p2, workspace, directory }) {
@@ -61,7 +62,7 @@ export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows
     await waitFor(async () => (await state()).multipleDocuments === enabled, 'change mode')
   }
   await mode(true)
-  const a = await documentFor(first.id)
+  let a = await documentFor(first.id)
   for (const label of ['Show Git panel', 'Show browser', 'Open session chat']) {
     const button = await run(a.webContents, `(() => {
       const button = document.querySelector('.session-window button[aria-label="${label}"]')
@@ -71,7 +72,7 @@ export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows
   }
   await until('!document.querySelector(".session-pane .xterm-screen")', 'launcher relinquishes the CLI')
   const secondId = (await invoke(win, 'createTab', null, p1.id, 'Review changes')).activeTabId
-  const b = await documentFor(secondId)
+  let b = await documentFor(secondId)
   assert.notEqual(a, b)
   await invoke(win, 'activateTab', first.id)
   assert.equal(toolWindows().length, 2)
@@ -115,29 +116,168 @@ export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows
   await waitFor(() => c.isDestroyed(), 'unload closes the document')
   await invoke(win, 'activateTab', first.id)
   await waitFor(() => a.isFocused(), 'return to first workspace')
+  const browserServer = createServer((req, res) => {
+    res.setHeader('content-type', 'text/html')
+    res.end(`<title>${req.url}</title><body><h1>${req.url}</h1><input id="note"></body>`)
+  })
+  await new Promise(resolve => browserServer.listen(0, '127.0.0.1', resolve))
+  const browserOrigin = `http://127.0.0.1:${browserServer.address().port}`
   const pages = []
-  for (const w of [a, b]) {
-    await action(w, { type: 'add', kind: 'browser' })
-    const page = (await project(w)).tabs.find(t => t.kind === 'browser')
-    assert.ok(page.detached && page.resource, 'private browser uses a native window')
-    pages.push(page)
+  try {
+    for (const [index, w] of [a, b].entries()) {
+      await action(w, { type: 'add', kind: 'browser' })
+      const tab = (await project(w)).tabs.find(t => t.kind === 'browser')
+      assert.ok(!tab.detached && tab.resource, 'document browser docks in its session side panel')
+      await until('document.querySelector(".tool-browser-host:not([hidden]) .browser-panel .browser-toolbar")', 'docked BrowserPanel GUI mounts in document window', w.webContents)
+      const targetUrl = `${browserOrigin}/doc-${index === 0 ? 'a' : 'b'}`
+      const navState = await invoke(w, 'browserNavigate', tab.resource, targetUrl)
+      assert.equal(navState.url, targetUrl, 'navigate returns this document page state')
+      const wc = webContents.fromId(tab.pageId)
+      await waitFor(() => !wc.isLoading() && wc.getURL() === targetUrl, 'document browser loaded ' + targetUrl)
+      await waitFor(() => {
+        const view = w.contentView.children.find(child => child.webContents?.id === tab.pageId)
+        const bounds = view?.getBounds()
+        return Boolean(view && view.getVisible() && bounds && bounds.width > 0 && bounds.height > 0)
+      }, 'native WebContentsView docked and visible in document window ' + index)
+      pages.push(tab)
+    }
+    assert.notEqual(pages[0].pageId, pages[1].pageId)
+    await assert.rejects(action(b, { type: 'select', id: pages[0].id }), /unavailable/)
+    await assert.rejects(invoke(b, 'browserState', pages[0].resource), /another window/)
+    // Open a launcher workspace browser too and verify owner-scoped payload, dialog, action, and pick isolation.
+    await action(win, { type: 'add', kind: 'browser' })
+    const launcherTab = (await project(win)).tabs.find(t => t.kind === 'browser')
+    assert.ok(launcherTab && !launcherTab.detached && launcherTab.resource, 'launcher workspace browser docks in main window')
+    await invoke(win, 'browserNavigate', launcherTab.resource, `${browserOrigin}/launcher`)
+    const launcherWc = webContents.fromId(launcherTab.pageId)
+    await waitFor(() => !launcherWc.isLoading() && launcherWc.getURL() === `${browserOrigin}/launcher`, 'launcher browser loaded')
+    const stateA = await invoke(a, 'browserState', pages[0].resource)
+    const stateB = await invoke(b, 'browserState', pages[1].resource)
+    const stateL = await invoke(win, 'browserState', launcherTab.resource)
+    assert.deepEqual(stateA.pages.map(p => p.id), [pages[0].pageId], 'A state exposes only A pages')
+    assert.deepEqual(stateB.pages.map(p => p.id), [pages[1].pageId], 'B state exposes only B pages')
+    assert.deepEqual(stateL.pages.map(p => p.id), [launcherTab.pageId], 'launcher state exposes only workspace pages')
+    await assert.rejects(invoke(b, 'browserAction', pages[1].resource, `select-page:${pages[0].pageId}`), /Unknown browser page/)
+    await assert.rejects(invoke(b, 'browserAction', pages[1].resource, `close-page:${pages[0].pageId}`), /Unknown browser page/)
+    // JS dialog in A appears only in A's state, never in B or the launcher.
+    const page = webContents.fromId(pages[0].pageId)
+    const dialogTrigger = page.executeJavaScript('setTimeout(() => alert("from-doc-a"), 0); void 0')
+    await dialogTrigger
+    await waitFor(async () => (await invoke(a, 'browserState', pages[0].resource)).dialog?.message === 'from-doc-a', 'dialog visible in A')
+    assert.equal((await invoke(b, 'browserState', pages[1].resource)).dialog, undefined, 'A dialog does not leak to B')
+    assert.equal((await invoke(win, 'browserState', launcherTab.resource)).dialog, undefined, 'A dialog does not leak to launcher')
+    await assert.rejects(invoke(b, 'browserDialog', pages[1].resource, true, pages[0].pageId), /No page dialog/)
+    await invoke(a, 'browserDialog', pages[0].resource, true, pages[0].pageId)
+    await waitFor(async () => !(await invoke(a, 'browserState', pages[0].resource)).dialog, 'A dialog dismissed')
+    // Active element pick in A is not cancelled by hiding B or hiding the launcher panel.
+    const pickA = invoke(a, 'browserPick', pages[0].resource)
+    let pickSettled = false
+    void pickA.finally(() => { pickSettled = true })
+    await waitFor(() => !pickSettled, 'pick started in A')
+    await action(b, { type: 'visible', visible: false })
+    await action(win, { type: 'visible', visible: false })
+    await new Promise(resolve => setTimeout(resolve, 150))
+    assert.equal(pickSettled, false, 'hiding B and launcher must not cancel pick in A')
+    await invoke(a, 'browserPickCancel', pages[0].resource)
+    assert.equal(await pickA, null, 'A cancels its own pick')
+    await action(b, { type: 'visible', visible: true })
+    await action(win, { type: 'close', id: launcherTab.id })
+
+    // Opening Console in document A must not hide document B's docked page.
+    await invoke(a, 'browserAction', pages[0].resource, 'view:console')
+    await waitFor(() => {
+      const viewA = a.contentView.children.find(child => child.webContents?.id === pages[0].pageId)
+      const viewB = b.contentView.children.find(child => child.webContents?.id === pages[1].pageId)
+      return Boolean(viewA && !viewA.getVisible() && viewB && viewB.getVisible())
+    }, 'Console view in A hides A page while leaving B page visible')
+    await invoke(a, 'browserAction', pages[0].resource, 'view:page')
+    await waitFor(() => Boolean(a.contentView.children.find(child => child.webContents?.id === pages[0].pageId)?.getVisible()), 'A returns to Page view')
+
+    await page.executeJavaScript('document.getElementById("note").value = "docked-a"')
+    // Pop out from document A, then click Return to panel in the popup toolbar -> restores full BrowserPanel GUI + live view.
+    await clickIn(a, '.tool-browser-host:not([hidden]) [aria-label="Open in window"]')
+    await waitFor(async () => (await project(a)).tabs.find(t => t.id === pages[0].id)?.detached === true, 'document browser popped out')
+    let popup
+    await waitFor(() => (popup = BaseWindow.getAllWindows().find(w => w !== win && w !== a && w !== b && w.contentView.children.some(v => v.webContents?.id === page.id))), 'popup window created')
+    const popupToolbar = popup.contentView.children.find(v => v.webContents && v.webContents.id !== page.id).webContents
+    await waitFor(() => !popupToolbar.isLoading(), 'popup toolbar ready')
+    await popupToolbar.executeJavaScript('document.getElementById("return").form.requestSubmit()')
+    await waitFor(() => popup.isDestroyed(), 'Return to panel closes popup window')
+    await waitFor(async () => (await project(a)).tabs.find(t => t.id === pages[0].id)?.detached === false, 'tab returned to document panel')
+    await until('document.querySelector(".tool-browser-host:not([hidden]) .browser-panel .browser-toolbar") && !document.querySelector(".project-tools-content > button")', 'returned browser renders full BrowserPanel GUI in document window', a.webContents)
+    await waitFor(() => {
+      const view = a.contentView.children.find(child => child.webContents?.id === page.id)
+      const bounds = view?.getBounds()
+      return Boolean(view && view.getVisible() && bounds && bounds.width > 0 && bounds.height > 0)
+    }, 'returned native WebContentsView reattached and visible in document A')
+    assert.equal(await page.executeJavaScript('document.getElementById("note").value'), 'docked-a', 'page DOM state survives pop-out and return')
+
+    // Hiding the document panel hides the view while keeping it attached at a non-zero size for background CLI tests.
+    await action(a, { type: 'visible', visible: false })
+    await waitFor(() => {
+      const view = a.contentView.children.find(child => child.webContents?.id === page.id)
+      const bounds = view?.getBounds()
+      return Boolean(view && !view.getVisible() && bounds && bounds.width > 0 && bounds.height > 0)
+    }, 'hidden document panel keeps view attached at non-zero size for background readiness')
+    await action(a, { type: 'visible', visible: true })
+    await waitFor(() => Boolean(a.contentView.children.find(child => child.webContents?.id === page.id)?.getVisible()), 'showing panel makes view visible again')
+
+    // Browser shortcut from docked document page targets owning session Git panel.
+    await waitFor(() => { page.focus(); return page.isFocused() }, 'focus docked document browser page')
+    for (const type of ['keyDown', 'keyUp']) page.sendInputEvent({ type, keyCode: 'G', modifiers: ['control', 'shift'] })
+    await until('document.querySelector(".tool-git-host:not([hidden])")', 'browser shortcut targets owning session', a.webContents)
+    assert.ok(!(await project(win)).tabs.some(t => t.kind === 'git'))
+    assert.ok(!(await project(b)).tabs.some(t => t.kind === 'git'))
+    await action(a, { type: 'close', id: (await project(a)).activeId })
+    await action(a, { type: 'select', id: pages[0].id })
+    await waitFor(() => Boolean(a.contentView.children.find(child => child.webContents?.id === page.id)?.getVisible()), 're-selected docked browser in A')
+
+    // Closing and reopening document A preserves the live browser page (same webContents ID and DOM state).
+    await invoke(a, 'browserAction', pages[0].resource, 'view:devtools')
+    a.close()
+    await waitFor(() => a.isDestroyed(), 'close document A with live docked browser')
+    assert.equal(page.isDestroyed(), false, 'closing document window preserves live browser webContents')
+    await invoke(win, 'activateTab', first.id)
+    a = await documentFor(first.id)
+    await until('document.querySelector(".tool-browser-host:not([hidden]) .browser-panel .browser-toolbar")', 'reopened document A mounts BrowserPanel', a.webContents)
+    await invoke(a, 'browserAction', pages[0].resource, 'view:page')
+    await waitFor(() => Boolean(a.contentView.children.find(child => child.webContents?.id === page.id)?.getVisible()), 'reopened document A reattaches live browser view')
+    assert.equal(await page.executeJavaScript('document.getElementById("note").value'), 'docked-a', 'live page state survives document close and reopen')
+
+    // Mode switch Multiple -> Single -> Multiple with DevTools open preserves the same webContents ID and page state.
+    await invoke(a, 'browserAction', pages[0].resource, 'view:devtools')
+    await mode(false)
+    await waitFor(() => a.isDestroyed() && b.isDestroyed(), 'Single document closes document windows')
+    assert.equal(page.isDestroyed(), false, 'mode switch to Single preserves browser webContents')
+    await until('document.querySelector(".tool-browser-host:not([hidden]) .browser-panel .browser-toolbar")', 'Single document mounts BrowserPanel in main window')
+    await mode(true)
+    a = await documentFor(first.id)
+    b = await documentFor(secondId)
+    await invoke(a, 'browserAction', pages[0].resource, 'view:page')
+    await waitFor(() => Boolean(a.contentView.children.find(child => child.webContents?.id === page.id)?.getVisible()), 'returning to Multiple documents reattaches browser view')
+    assert.equal(await page.executeJavaScript('document.getElementById("note").value'), 'docked-a', 'page state survives round-trip mode switch with DevTools open')
+
+    // Promoting an enrolled document browser tab into an empty launcher sweeps the recording and docks the live page in the launcher.
+    await invoke(a, 'browserRecordStart', pages[0].resource, { includeText: false, labels: false })
+    assert.equal((await invoke(a, 'browserState', pages[0].resource)).recording?.active?.status, 'recording')
+    await action(a, { type: 'promote', id: pages[0].id })
+    await until('document.querySelector(".tool-browser-host:not([hidden]) .browser-panel .browser-toolbar")', 'promoted browser docks into empty launcher')
+    await waitFor(() => {
+      const view = win.contentView.children.find(child => child.webContents?.id === page.id)
+      const bounds = view?.getBounds()
+      return Boolean(view && view.getVisible() && bounds && bounds.width > 0 && bounds.height > 0)
+    }, 'promoted live WebContentsView attaches and displays in launcher')
+    const promotedState = await invoke(win, 'browserState', pages[0].resource)
+    assert.equal(promotedState.url, `${browserOrigin}/doc-a`)
+    assert.equal(promotedState.recording?.active, null, 'promote sweeps the enrolled page out of the session recording')
+    assert.equal(await page.executeJavaScript('document.getElementById("note").value'), 'docked-a', 'live page state survives promote into launcher')
+    await action(win, { type: 'close', id: pages[0].id })
+    assert.ok((await project(b)).tabs.some(t => t.id === pages[1].id && !t.detached))
+    await action(b, { type: 'close', id: pages[1].id })
+    console.log('[documents] docked document browsers, isolation, pop-out/return, close/reopen, mode switches and promote verified')
+  } finally {
+    await new Promise(resolve => browserServer.close(resolve))
   }
-  assert.notEqual(pages[0].pageId, pages[1].pageId)
-  await assert.rejects(action(b, { type: 'select', id: pages[0].id }), /unavailable/)
-  await action(a, { type: 'select', id: pages[0].id })
-  const page = webContents.fromId(pages[0].pageId)
-  // A newly created tab has no renderer for keyboard input until its first navigation.
-  await page.loadURL('about:blank')
-  await waitFor(() => { page.focus(); return page.isFocused() }, 'focus native browser page')
-  for (const type of ['keyDown', 'keyUp']) page.sendInputEvent({ type, keyCode: 'G', modifiers: ['control', 'shift'] })
-  await until('document.querySelector(".tool-git-host:not([hidden])")', 'browser shortcut targets owning session', a.webContents)
-  assert.ok(!(await project(win)).tabs.some(t => t.kind === 'git'))
-  assert.ok(!(await project(b)).tabs.some(t => t.kind === 'git'))
-  await action(a, { type: 'close', id: (await project(a)).activeId })
-  await action(a, { type: 'close', id: pages[0].id })
-  assert.ok((await project(b)).tabs.some(t => t.id === pages[1].id && t.detached))
-  await action(b, { type: 'close', id: pages[1].id })
-  console.log('[documents] background workspace, unload and independent browser windows')
   for (const w of [a, b]) {
     await invoke(w, 'openFile', { profileId: p1.id, folder: workspace }, 'note.md')
     await until('document.querySelector(".tool-file-host:not([hidden])")', 'document file', w.webContents)
