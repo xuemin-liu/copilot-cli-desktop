@@ -2,9 +2,13 @@ import assert from 'node:assert/strict'
 import {
   mkdir,
   readFile,
+  realpath,
+  rename,
+  symlink,
   writeFile,
 } from 'node:fs/promises'
 import { join } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
 import { EMPTY_COPILOT_CAPABILITIES } from './copilot-command.js'
 import { DEFAULT_DESKTOP_CONFIG } from './desktop-config.js'
 import { findGitForTests } from './fixtures/git-fixture.js'
@@ -88,6 +92,68 @@ test('MCP Codex uses an explicit non-YOLO profile, asks once in a scriptless win
     h.updateSessionId(tab!.id, '33333333-3333-4333-8333-333333333333')
     h.updateSessionId(tab!.id, FORK)
     assert.equal(await live.read(), null)
+    assert.equal(live.status().state, 'unavailable')
+  }))
+
+test('a hidden Desktop window reports a retryable error without a decline cooldown', () =>
+  switchFixture(async (h, root) => {
+    const registry = h.mcpLaunchRegistry
+    const start = async (request_id: string) => {
+      const args = { workspace: root, cli: 'codex', prompt: 'Read the project', newWorktree: false, request_id }
+      const receipt = await registry.call('client', 'session_start', args, h.prepareMcpSession, null)
+      receipt.finishWrite!(true)
+      await setImmediate()
+      const { handle } = receipt.data as { handle: string }
+      return (await registry.call('client', 'session_status', { handle }, undefined, null)).data as { state: string; error?: string }
+    }
+    try {
+      h.setTestWindowVisible(false)
+      const hidden = await start('hidden')
+      assert.equal(hidden.state, 'failed')
+      assert.match(hidden.error!, /Show the Desktop window/)
+      h.setTestWindowVisible(true)
+      assert.equal((await start('visible')).state, 'awaiting-approval')
+      h.decideMcpLaunch(false)
+      assert.equal(h.spawns.length, 0)
+    } finally {
+      registry.release()
+    }
+  }))
+
+test('a Copilot tab in a linked project keeps its answer when the CLI reports the real path', () =>
+  switchFixture(async (h, root) => {
+    const alias = join(root, 'alias')
+    const project = join(root, 'project')
+    await mkdir(project)
+    await symlink(project, alias, process.platform === 'win32' ? 'junction' : 'dir')
+    const { capabilities } = configure(h, alias)
+    capabilities.supportedOptions.push('--interactive')
+    const request = task(alias, 'copilot')
+    const live = await (await h.prepareMcpSession(request, null)).launch(control().hooks)
+    const tab = (await h.request('desktop:get-state')).tabs[0]!
+    const id = tab.lastSessionId!
+    const folder = join(root, 'session-state', id)
+    const cwd = await realpath(project)
+    await mkdir(folder, { recursive: true })
+    const event = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
+    await writeFile(join(folder, 'events.jsonl'),
+      event('session.start', { sessionId: id, context: { cwd }, startTime: new Date().toISOString() })
+      + event('user.message', { interactionId: 'i', content: request.prompt })
+      + event('assistant.turn_start', { turnId: 'a' })
+      + event('assistant.message', { phase: 'final_answer', interactionId: 'i', content: 'Done' })
+      + event('assistant.turn_end', { turnId: 'a' }))
+    const pid = process.pid
+    await writeFile(join(folder, 'inuse.' + pid + '.lock'), '')
+    h.spawns[0]!.pid = pid
+    h.configureBinding(tab.id, pid, [pid])
+    await h.refreshRecords(tab.id)
+    assert.equal(live.status().state, 'running')
+    const result = await live.read()
+    assert.equal(result?.view.kind, 'ready')
+    assert.equal(result.view.turns[0]!.answer, 'Done')
+    await rename(project, join(root, 'old-project'))
+    await mkdir(project)
+    assert.equal(await live.read(), null, 'replacing the target must invalidate even a previously verified answer')
     assert.equal(live.status().state, 'unavailable')
   }))
 

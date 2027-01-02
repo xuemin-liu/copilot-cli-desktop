@@ -77,11 +77,11 @@ function checkCaller(tag: string | null): void {
 }
 
 /** Recheck both the resolved spelling and directory identity across the consent and spawn awaits. */
-function identity(path: string): string {
+function identity(path: string) {
   const folder = realpathSync.native(path)
   const info = statSync(folder, { bigint: true })
   if (!info.isDirectory() || !isLocalFilesystemPath(folder) || /[\p{Cc}\p{Cf}]/u.test(folder)) throw new LaunchRefusal('Invalid project folder.')
-  return JSON.stringify([folder, String(info.dev), String(info.ino)])
+  return { folder, key: JSON.stringify([folder, String(info.dev), String(info.ino)]) }
 }
 
 function available(request: LaunchRequest, registered: boolean): LocalProject {
@@ -102,7 +102,7 @@ function available(request: LaunchRequest, registered: boolean): LocalProject {
 }
 
 /** Capture the first identity even if the tab changes conversation before the first poll. */
-function watchLaunch(tabId: string, session: PtySession, profile: LocalProject, request: LaunchRequest, cwd: string, directory: string): LiveLaunch {
+function watchLaunch(tabId: string, session: PtySession, profile: LocalProject, request: LaunchRequest, cwd: string, directory: ReturnType<typeof identity>): LiveLaunch {
   const { cli } = request
   let pinned = session.lastSessionId
   let pid: number | null = null
@@ -128,6 +128,9 @@ function watchLaunch(tabId: string, session: PtySession, profile: LocalProject, 
   session.on('session-id', observe)
   session.on('session-record-reset', reset)
   session.once('exit', dispose)
+  // An OS process can report the resolved directory even if the registered
+  // project uses a symlink. Never resolve a new, arbitrary path from a log.
+  const sameFolder = (path: string) => samePath(path, cwd) || samePath(path, directory.folder)
   const current = () => {
     const tab = tabsState.tabs.find(item => item.id === tabId)
     const project = desktopConfig.profiles.find(item => item.id === profile.id)
@@ -138,8 +141,8 @@ function watchLaunch(tabId: string, session: PtySession, profile: LocalProject, 
       (pinned !== null && session.lastSessionId !== pinned) || ambiguousCloseSummarySessions.has(session)) return false
     pid = session.processId
     const folder = tab.launchWorktreePath ?? project.path
-    return samePath(folder, cwd) && (!tab.worktree || samePath(tab.worktree.path, cwd)) &&
-      (!session.sessionCwd || samePath(session.sessionCwd, cwd)) && !!session.closeSummaryLaunch && samePath(session.closeSummaryLaunch.cwd, cwd)
+    return sameFolder(folder) && (!tab.worktree || sameFolder(tab.worktree.path)) &&
+      (!session.sessionCwd || sameFolder(session.sessionCwd)) && !!session.closeSummaryLaunch && sameFolder(session.closeSummaryLaunch.cwd)
   }
   const status = () => {
     if (!current()) {
@@ -165,7 +168,7 @@ function watchLaunch(tabId: string, session: PtySession, profile: LocalProject, 
         const tab = tabsState.tabs.find(item => item.id === tabId)
         if (!current() || tab?.lastSessionId !== id || session.lastSessionId !== id || unverifiedSwitchSources.get(tabId) === id) return false
         try {
-          if (identity(cwd) !== directory) { dispose(); return false }
+          if (identity(cwd).key !== directory.key) { dispose(); return false }
         } catch { dispose(); return false }
         if (cli !== 'copilot') return true
         const proof = session.bindingDiagnostic
@@ -185,19 +188,18 @@ export async function prepareMcpSession(request: LaunchRequest, tag: string | nu
   const { cli } = request
   const source = available(request, false)
   const owner = mainWindow
-  const folder = realpathSync.native(source.path)
   const project = identity(source.path)
   const settings = launchSettings(source, request)
   const provider = JSON.stringify(desktopConfig.provider)
   if (request.newWorktree) {
     const repo = await projectRepository(source.path)
-    if (!repo || !samePath(repo.root, folder))
+    if (!repo || !samePath(repo.root, project.folder))
       throw new LaunchRefusal('A new worktree needs a registered local Git repository root or worktree. No fallback to the project folder.')
   }
   const check = (registered = false) => {
     checkCaller(tag)
     const live = available(request, registered)
-    if (!owner || mainWindow !== owner || owner.isDestroyed() || identity(source.path) !== project ||
+    if (!owner || mainWindow !== owner || owner.isDestroyed() || identity(source.path).key !== project.key ||
       launchSettings(live, request) !== settings || JSON.stringify(desktopConfig.provider) !== provider)
       throw new LaunchRefusal('Desktop or the selected project changed. Request a new launch.')
   }
@@ -205,7 +207,7 @@ export async function prepareMcpSession(request: LaunchRequest, tag: string | nu
     projectId: source.id,
     approve(signal) {
       check()
-      return askLaunch(owner!, request, folder, signal)
+      return askLaunch(owner!, request, project.folder, signal)
     },
     async launch(control) {
       const release = holdStartingWorkspace(source.id)
@@ -246,7 +248,7 @@ async function startTask(request: LaunchRequest, profile: LocalProject, control:
       throw new LaunchRefusal('The requested worktree could not be verified.')
     if (cli === 'claude' && !await claudeProjectTrusted([cwd, profile.path]))
       throw new LaunchRefusal('Check folder trust in Claude Code.')
-    if (identity(path) !== directory) throw new LaunchRefusal('The launch folder changed.')
+    if (identity(path).key !== directory.key) throw new LaunchRefusal('The launch folder changed.')
     authorized()
   }
   await verify(cwd)
@@ -257,7 +259,7 @@ async function startTask(request: LaunchRequest, profile: LocalProject, control:
     for (const key of Object.keys(env)) if (/^COPILOT_DESKTOP_(?:MEETING_|PR_|TASK_REPORT_DIR)/i.test(key)) delete env[key]
     return spawnNodePty(file, args, { ...options, env }, () => {
       authorized()
-      if (!launched || identity(options.cwd) !== directory) throw new LaunchRefusal('The launch folder changed.')
+      if (!launched || identity(options.cwd).key !== directory.key) throw new LaunchRefusal('The launch folder changed.')
       const initial = interactivePromptArgs(cli, prompt, file)
       control.handoff()
       return initial

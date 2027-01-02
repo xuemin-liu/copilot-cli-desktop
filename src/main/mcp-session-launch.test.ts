@@ -71,7 +71,7 @@ test('the first completed answer alone is shareable, with an exact prompt, no st
   for (const state of ['unconfirmed', 'interrupted', 'error', 'pending'] as const)
     assert.deepEqual(answer({ ...turn, state, answer: null }), { state })
   for (const kind of ['limit', 'waiting', 'unverified', 'unsupported'] as const)
-    assert.equal(firstAnswer({ kind }, input.prompt, true).state, kind === 'waiting' ? 'pending' : 'unavailable')
+    assert.deepEqual(firstAnswer({ kind }, input.prompt, true), { state: kind === 'limit' ? 'unavailable' : 'pending', reason: kind })
   const large = 'a'.repeat(31_999)
   assert.deepEqual(answer({ ...turn, answer: large + '🙂' }), { state: 'complete', truncated: true, answer: large })
 })

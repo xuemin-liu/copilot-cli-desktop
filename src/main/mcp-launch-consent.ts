@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { BrowserWindow } from 'electron'
-import type { LaunchRequest } from './mcp-session-launch.js'
+import { LaunchRefusal, type LaunchRequest } from './mcp-session-launch.js'
 import { sessionCliLabel } from './session-cli.js'
 
 const limits = {
@@ -47,8 +47,10 @@ can read the launch location, session ID, status and first final answer while th
 }
 
 /** Native message boxes can truncate multiline text. Use a scrollable, scriptless modal with no preload. */
-export function askLaunch(owner: BrowserWindow, request: LaunchRequest, folder: string, signal: AbortSignal): Promise<boolean> {
-  if (signal.aborted || owner.isDestroyed() || !owner.isVisible()) return Promise.resolve(false)
+export async function askLaunch(owner: BrowserWindow, request: LaunchRequest, folder: string, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return false
+  if (owner.isDestroyed() || !owner.isVisible() || owner.isMinimized())
+    throw new LaunchRefusal('Show the Desktop window, then request a launch with a new request_id.')
   const nonce = randomUUID()
   const window = new BrowserWindow({
     parent: owner, modal: true, show: false, width: 640, height: 680, minWidth: 380, minHeight: 320, autoHideMenuBar: true,
@@ -57,22 +59,24 @@ export function askLaunch(owner: BrowserWindow, request: LaunchRequest, folder: 
       devTools: false, partition: 'mcp-launch-consent', navigateOnDragDrop: false,
     },
   })
-  return new Promise(resolve => {
+  return new Promise((resolve, reject) => {
     const contents = window.webContents
     let done = false
-    const finish = (allowed: boolean) => {
+    const finish = (allowed: boolean, failure?: LaunchRefusal) => {
       if (done) return
       done = true
       signal.removeEventListener('abort', deny)
       owner.removeListener('closed', deny)
       if (!window.isDestroyed()) window.destroy()
-      resolve(allowed)
+      if (failure) reject(failure)
+      else resolve(allowed)
     }
     const deny = () => finish(false)
+    const failed = () => finish(false, new LaunchRefusal('Desktop could not display the launch request. Try again with a new request_id.'))
     signal.addEventListener('abort', deny, { once: true })
     owner.once('closed', deny)
     window.once('closed', deny)
-    contents.once('render-process-gone', deny)
+    contents.once('render-process-gone', failed)
     contents.on('before-input-event', (_event, input) => { if (input.key === 'Escape') deny() })
     contents.setWindowOpenHandler(() => ({ action: 'deny' }))
     contents.on('will-navigate', (event, url) => {
@@ -81,6 +85,6 @@ export function askLaunch(owner: BrowserWindow, request: LaunchRequest, folder: 
     })
     window.setMenu(null)
     void window.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(consentPage(request, folder, nonce)))
-      .then(() => { if (!done) window.show() }, deny)
+      .then(() => { if (!done) window.show() }).catch(failed)
   })
 }

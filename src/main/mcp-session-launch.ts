@@ -119,7 +119,9 @@ export function launchRequest(args: Args): LaunchRequest | null {
 }
 
 export function firstAnswer(view: ConversationView, prompt: string, includeText: boolean) {
-  if (view.kind !== 'ready') return { state: view.kind === 'waiting' ? 'pending' : 'unavailable', reason: view.kind }
+  // A handle probe can lag discovery. A concurrent history rewrite can also
+  // produce an unsupported snapshot until the next stable read.
+  if (view.kind !== 'ready') return { state: view.kind === 'limit' ? 'unavailable' : 'pending', reason: view.kind }
   const first = view.turns[0]
   if (!first) return { state: 'pending' }
   if (first.prompts.length !== 1 || first.prompts[0]?.replace(/\r\n?/g, '\n') !== prompt)

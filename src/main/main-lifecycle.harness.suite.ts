@@ -46,7 +46,9 @@ export interface Harness {
   shellCalls: { action: string; target: string }[]
   beforeTrash(callback: () => void): void
   createTestWindow(): void
+  setTestWindowVisible(visible: boolean): void
   prepareMcpSession: typeof import('./main-mcp-sessions.js').prepareMcpSession
+  mcpLaunchRegistry: import('./mcp-session-launch.js').SessionLaunchRegistry
   decideMcpLaunch(allow: boolean): string
   startupWindow(hidden: boolean, platform: NodeJS.Platform): void
   secondInstance(args: string[]): void
@@ -1130,7 +1132,9 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             return state
           },
           createTestWindow() { setMainWindow(createWindow(false)); mainWindow.url = shellUrl(); },
+          setTestWindowVisible(visible) { mainWindow.isVisible = () => visible; },
           prepareMcpSession,
+          mcpLaunchRegistry: guestMcp.sessions.launches,
           decideMcpLaunch(allow) {
             const window = BrowserWindow.mcpConsent;
             if (!window || window.destroyed) throw new Error('Missing consent window');
