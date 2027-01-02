@@ -5,27 +5,27 @@ import { startPosixProcessWatchdog } from './posix-process-watchdog.js'
 import { windowsSystemExecutable } from './resolve-copilot.js'
 import { endWindowsProcessTree, pinWindowsProcess, startWindowsProcessWatchdog, type ProcessWatchdogLease } from './windows-process-watchdog.js'
 
-/** Numeric process ancestry only. Never inspect command lines or process environments. */
-export async function ownedProcessIds(rootPid: number): Promise<Set<number>> {
-  if (!Number.isSafeInteger(rootPid) || rootPid <= 1) return new Set()
+/** One numeric ancestry snapshot for all roots. Never inspect command lines or process environments. */
+export async function ownedProcessIds(rootPid: number | readonly number[]): Promise<Set<number>> {
+  const roots = (typeof rootPid === 'number' ? [rootPid] : rootPid).filter(pid => Number.isSafeInteger(pid) && pid > 1)
+  if (!roots.length) return new Set()
   try {
     const result = process.platform === 'win32'
       ? await runProbe(windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command',
         "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId | ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.ParentProcessId }"], { env: process.env, windowsHide: true, timeout: 15_000, maxBuffer: 1024 * 1024 })
       : await promisify(execFile)('/bin/ps', ['-axo', 'pid=,ppid='], { timeout: 5_000, maxBuffer: 1024 * 1024 })
-    return processDescendants(result.stdout, rootPid)
+    return processDescendants(result.stdout, roots)
   } catch { return new Set() }
 }
 
-export function processDescendants(snapshot: string, rootPid: number): Set<number> {
+export function processDescendants(snapshot: string, rootPid: number | readonly number[]): Set<number> {
   const parents = new Map<number, number>()
   for (const line of snapshot.split(/\r?\n/)) {
     const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line)
     if (match) parents.set(Number(match[1]), Number(match[2]))
   }
   const owned = new Set<number>()
-  if (!parents.has(rootPid)) return owned
-  owned.add(rootPid)
+  for (const pid of typeof rootPid === 'number' ? [rootPid] : rootPid) if (parents.has(pid)) owned.add(pid)
   for (let changed = true; changed;) {
     changed = false
     for (const [pid, parent] of parents) if (!owned.has(pid) && owned.has(parent)) { owned.add(pid); changed = true }

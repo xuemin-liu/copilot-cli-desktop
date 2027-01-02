@@ -50,7 +50,14 @@ export async function codexSideChatRootArgs(
   env: NodeJS.ProcessEnv,
   execFile: ExecFileFn = defaultExecFile,
 ): Promise<string[]> {
-  const base = [...configArgs, ...CODEX_SIDE_CHAT_ARGS, ...codexBuiltInMcpOffArgs()]
+  return codexWithoutMcp(resolution, [...configArgs, ...CODEX_SIDE_CHAT_ARGS], cwd, env, execFile)
+}
+
+/** Preserve the caller's explicit approval policy while disabling and verifying MCP for this exact launch. */
+export async function codexWithoutMcp(
+  resolution: CodexLaunch, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, execFile: ExecFileFn = defaultExecFile,
+): Promise<string[]> {
+  const base = [...args, ...codexBuiltInMcpOffArgs()]
   const listed = await listMcpServers(resolution, base, cwd, env, execFile)
   const others = listed.map((server) => server.name).filter((name) => !CODEX_BUILT_IN_MCP_SERVERS.includes(name))
   const rootArgs = [...base, ...codexMcpOffArgs(others)]

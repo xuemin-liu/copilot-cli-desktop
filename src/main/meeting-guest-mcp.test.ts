@@ -319,6 +319,7 @@ test('initialize opens a session and agrees a protocol version; everything else 
     'meeting_join', 'meeting_next', 'meeting_reply', 'meeting_show', 'meeting_leave',
     'meeting_start', 'meeting_round', 'meeting_propose_close', 'meeting_end', 'meeting_status', 'meeting_retry_reviewer',
     'pr_reviewers_start', 'pr_reviewers_wait', 'pr_reviewers_round', 'pr_reviewers_finish',
+    'session_start', 'session_list', 'session_status', 'session_result',
   ])
   assert.deepEqual(((await rpc(init.sessionId, 'ping')).body as { result: unknown }).result, {})
   assert.equal(((await rpc(init.sessionId, 'resources/list')).body as { error: { code: number } }).error.code, -32601)
@@ -402,6 +403,100 @@ function http(port: number, method: string, headers: Record<string, string>, bod
     outgoing.end(body)
   })
 }
+
+test('HTTP session tools work without joining a meeting, and DELETE cancels pending permission but preserves a launched tab', async t => {
+  const { mailbox, deps, hub } = meeting()
+  t.after(() => hub.dispose())
+  const approvals: AbortSignal[] = []
+  let launches = 0
+  deps.sessionLauncher = async (request, tag) => ({
+    projectId: request.workspace,
+    async approve(signal) {
+      approvals.push(signal)
+      if (approvals.length === 1) return new Promise(resolve => signal.addEventListener('abort', () => resolve(false)))
+      return true
+    },
+    async launch(control) {
+      assert.equal(tag, null)
+      launches++
+      control.handoff()
+      return {
+        status: () => ({ state: 'running' }), dispose() {},
+        read: async () => ({ sessionId: 'native', view: { kind: 'ready', turns: [
+          { state: 'complete', prompts: [request.prompt], updates: [], answer: 'A verified answer' },
+        ] } }),
+      }
+    },
+  })
+  const server = new GuestMcpServer(mailbox, deps)
+  const port = (await server.listen(0))!
+  t.after(() => server.close())
+  const json = { 'content-type': 'application/json' }
+  const open = async () => {
+    const answer = await http(port, 'POST', json, JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize' }))
+    return { ...json, 'mcp-session-id': String(answer.headers['mcp-session-id']) }
+  }
+  const call = async (headers: Record<string, string>, name: string, args: unknown) => {
+    const answer = await http(port, 'POST', headers, JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args } }))
+    assert.equal(answer.status, 200)
+    const result = JSON.parse(answer.body).result
+    return JSON.parse(result.content[0].text)
+  }
+  const task = { cli: 'codex', workspace: 'Demo', prompt: 'Explain the project' }
+  const first = await open()
+  assert.ok((await call(first, 'session_start', [task])).error)
+  const pending = await call(first, 'session_start', task)
+  assert.equal(pending.state, 'awaiting-approval')
+  await until(() => approvals.length === 1, 'permission dialog')
+  assert.equal((await http(port, 'DELETE', first)).status, 200)
+  await until(() => approvals[0]!.aborted, 'cancel permission on DELETE')
+  assert.equal(launches, 0)
+  const second = await open()
+  const { handle, session_key } = await call(second, 'session_start', { ...task, workspace: 'Another' })
+  await until(() => launches === 1, 'one launch')
+  assert.equal((await call(second, 'session_status', { handle })).state, 'complete')
+  const list = await call(second, 'session_list', {})
+  assert.equal(list.sessions[0].handle, handle)
+  assert.equal(list.sessions[0].session_key, undefined)
+  assert.equal((await http(port, 'DELETE', second)).status, 200)
+  const third = await open()
+  assert.ok((await call(third, 'session_result', { handle })).error)
+  assert.equal((await call(third, 'session_result', { handle, session_key })).answer, 'A verified answer')
+  assert.deepEqual(await call(third, 'session_list', {}), { sessions: [] })
+  assert.deepEqual(hub.views(), [])
+})
+
+test('reviewer seats, undelivered receipts and eviction during preflight cannot launch a session', async t => {
+  const { mailbox, deps, sessions, hub, tool } = meeting()
+  t.after(() => { sessions.release(); hub.dispose() })
+  const task = { workspace: 'Demo', cli: 'codex', prompt: 'Read the project' }
+  const reviewer = sessions.open()
+  const { seat } = mailbox.invite('K7QF', 'Review', null)
+  sessions.get(reviewer)!.seatId = seat.id
+  let probes = 0
+  let approved = false
+  let done!: () => void
+  const ready = new Promise<void>(resolve => { done = resolve })
+  deps.sessionLauncher = async () => {
+    probes++
+    await ready
+    return { projectId: 'demo', approve: async () => { approved = true; return false }, launch: async () => assert.fail() }
+  }
+  assert.match((await tool(reviewer, 'session_start', task)).text, /Reviewers cannot/)
+  const owner = sessions.open()
+  const response = await handleMcpMessage(sessions, mailbox, deps, owner, {
+    jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'session_start', arguments: task },
+  }, undefined, null, undefined, true)
+  response.finishWrite!(false)
+  assert.equal(probes, 0)
+  assert.equal((await tool(owner, 'session_start', task)).isError, false)
+  assert.equal(probes, 1)
+  for (let i = 0; i < 64; i++) sessions.open()
+  assert.equal(sessions.get(owner), null)
+  done()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(approved, false)
+})
 
 test('the HTTP endpoint answers JSON on POST, refuses what a web page could send, and frees a wait when its client leaves', async () => {
   const { mailbox, deps } = meeting()

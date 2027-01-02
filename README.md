@@ -1023,6 +1023,16 @@ The refusal leaves the round number and inspection evidence unchanged.
 - Claude Code shows its work in a hidden tab only in a project it already trusts, and Antigravity CLI's print mode is
   silent until it finishes: a blank Peek for those two is not a stuck reviewer. Check its seat in the meeting's details.
 
+### Start a visible CLI session from an outside agent
+
+An MCP client on this computer can ask Desktop to open a Codex, Claude, Copilot or Antigravity tab in a registered
+local project. For example, ask Dot to use a connected local task with the `copilot-meeting` tools to summarize a
+repository. Desktop shows the exact request for your approval and starts the tab with that prompt in a new Git
+worktree by default. Keep the tab open while the client reads the verified first answer. No meeting is required.
+
+See [launching a session over MCP](docs/meeting-tools-setup.md#launch-a-session-from-dot-or-another-local-mcp-client)
+for setup, permission limits, polling and reconnecting.
+
 ### Outside agents: start or join by meeting id
 
 An agent that is not a Copilot tab of this app, such as Claude Code, Codex CLI or Gemini CLI, takes part in meetings on the

@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, type ExecException } from 'node:child_process'
 import { readdir, readFile, readlink } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { promisify } from 'node:util'
@@ -43,6 +43,12 @@ export async function loopbackPeerPid(clientPort: number, serverPort: number, pi
       if (pid !== null && pids.includes(pid)) return pid
     } else if (process.platform === 'darwin') {
       const { stdout } = await run('/usr/sbin/lsof', ['-nP', '-a', '-p', pids.join(','), `-iTCP@${server}`, '-sTCP:ESTABLISHED', '-Fpn'], { timeout: 2_000 })
+        .catch((error: ExecException) => {
+          // lsof exits 1 if any requested PID is gone. Its other rows still
+          // identify live sockets. Require the same exact PID and endpoints below.
+          if (error.code === 1 && typeof error.stdout === 'string') return { stdout: error.stdout }
+          throw error
+        })
       let pid = 0
       for (const line of stdout.split('\n')) {
         if (line.startsWith('p')) pid = Number(line.slice(1))
