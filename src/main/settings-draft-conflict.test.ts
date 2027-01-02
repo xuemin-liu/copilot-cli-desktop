@@ -86,24 +86,28 @@ test('workspaceProfileEditableSlice ignores tab churn and per-group bases avoid 
   }
   assert.equal(sameJsonValue(before, workspaceProfileEditableSlice(withTabChurn)), true)
 
-  // Editing name alone does not conflict when Desktop defaults update inherited launch settings.
+  // Editing name, mode, or an unpinned launch field does not conflict when Desktop defaults update inherited values.
   let bases = captureWorkspaceProfileDraftBase({}, before, { kind: 'name' })
+  bases = captureWorkspaceProfileDraftBase(bases, before, { kind: 'mode' })
+  bases = captureWorkspaceProfileDraftBase(bases, before, { kind: 'launchFields', fields: ['launch.model'] })
   const afterDefaultsUpdate = workspaceProfileEditableSlice({
     ...profile,
-    launch: { ...profile.launch, model: 'gpt-5' },
+    launch: { ...profile.launch, model: 'gpt-5', agent: 'reviewer' },
   })
   assert.equal(hasWorkspaceProfileDraftConflict(bases, afterDefaultsUpdate), false)
 
-  // Starting a launch field edit after the defaults update captures the new visible base without conflicting.
-  bases = captureWorkspaceProfileDraftBase(bases, afterDefaultsUpdate, { kind: 'launchFields', fields: ['launch.model'] })
-  assert.equal(hasWorkspaceProfileDraftConflict(bases, afterDefaultsUpdate), false)
-
-  // Concurrent external rename or launch-model change on an edited field DOES flag a conflict.
+  // External changes to workspace-owned fields (name, useDesktopDefaults, or an overridden pin) DO flag a conflict.
   assert.equal(hasWorkspaceProfileDraftConflict(bases, workspaceProfileEditableSlice({ ...profile, name: 'Beta' })), true)
   assert.equal(
-    hasWorkspaceProfileDraftConflict(bases, workspaceProfileEditableSlice({ ...profile, launch: { ...profile.launch, model: 'other' } })),
+    hasWorkspaceProfileDraftConflict(bases, workspaceProfileEditableSlice({ ...profile, useDesktopDefaults: false, overriddenFields: ['launch.model'], launch: { ...profile.launch, model: 'other' } })),
     true,
   )
+
+  // When a launch field IS already overridden on the workspace, an external edit to that overridden value conflicts.
+  const pinnedProfile = { ...profile, useDesktopDefaults: false, overriddenFields: ['launch.model' as const], launch: { ...profile.launch, model: 'gpt-5' } }
+  const pinnedBases = captureWorkspaceProfileDraftBase({}, workspaceProfileEditableSlice(pinnedProfile), { kind: 'launchFields', fields: ['launch.model'] })
+  assert.equal(hasWorkspaceProfileDraftConflict(pinnedBases, workspaceProfileEditableSlice({ ...pinnedProfile, launch: { ...pinnedProfile.launch, agent: 'inherited-change' } })), false)
+  assert.equal(hasWorkspaceProfileDraftConflict(pinnedBases, workspaceProfileEditableSlice({ ...pinnedProfile, launch: { ...pinnedProfile.launch, model: 'external-override' } })), true)
 
   const reviewers = [{ id: 'r1', cli: 'copilot' as const }]
   const changedReviewers = [{ id: 'r1', cli: 'claude' as const }]

@@ -1290,29 +1290,6 @@ Its project folder and files are not changed. Saved SSH connections, terminal pr
   )
 }
 
-export function sameProviderConfig(a: CopilotProviderConfig, b: CopilotProviderConfig): boolean {
-  return a.type === b.type && a.baseUrl === b.baseUrl && a.model === b.model && a.offline === b.offline
-}
-
-export function editProviderDraft(
-  saved: CopilotProviderConfig,
-  draft: CopilotProviderConfig | null,
-  patch: Partial<CopilotProviderConfig>,
-  saving = false,
-): CopilotProviderConfig | null {
-  const next = { ...(draft ?? saved), ...patch }
-  return !saving && sameProviderConfig(next, saved) ? null : next
-}
-
-export function reconcileProviderAfterSave(
-  submitted: CopilotProviderConfig,
-  currentDraft: CopilotProviderConfig | null,
-  saved: CopilotProviderConfig,
-): CopilotProviderConfig | null {
-  if (currentDraft === null) return null
-  return sameProviderConfig(currentDraft, submitted) || sameProviderConfig(currentDraft, saved) ? null : currentDraft
-}
-
 export function ProviderSettings({
   provider,
   onSave,

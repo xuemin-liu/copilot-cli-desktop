@@ -378,30 +378,40 @@ if (!process.versions.electron) {
       await until(`!document.querySelector('#tiered-host [role="alert"]')`, 'selecting Desktop default clears removed-workspace alert')
       checks.push('TieredReviewEditor blocks Save when scoped workspace is removed and lets user select Desktop default')
 
-      // 8. WorkspaceProfileEditor clean name syncs on external update, ignores unrelated Desktop defaults/global reviewer saves, and flags edited-field conflicts.
+      // 8. WorkspaceProfileEditor clean name syncs on external update, ignores unrelated Desktop defaults/global reviewer saves (including mode + launch drafts), and flags workspace-owned conflicts.
       await ui(`window.setSnap(prev => ({ ...prev, profiles: [{ id: 'p1', name: 'Alpha', path: 'C:\\\\Alpha', permissionPreset: 'default', defaultResumeMode: 'auto-resume', launch: prev.workspaceDefaults.launch, useDesktopDefaults: true, overriddenFields: [], tabs: [] }] }))`)
       await until(`document.querySelector('#profile-host input[type=text]')?.value === 'Alpha'`, 'WorkspaceProfileEditor mounted')
       await ui(`window.setSnap(prev => ({ ...prev, profiles: [{ ...prev.profiles[0], name: 'Alpha External' }] }))`)
       await until(`document.querySelector('#profile-host input[type=text]')?.value === 'Alpha External'`, 'clean WorkspaceProfileEditor follows external rename')
       await setField('#profile-host input[type=text]', 'Alpha Local Draft')
-      // Saving Desktop defaults (which updates inherited launch.model) and default reviewers must NOT conflict with a name draft.
+      // Turn off "Use Desktop defaults for this workspace" and edit an unpinned launch field too.
+      await ui(`document.querySelector('#profile-host .workspace-default-toggle input[type=checkbox]').click()`)
+      await until(`!document.querySelector('#profile-host .workspace-default-toggle input[type=checkbox]').checked`, 'unchecked Use Desktop defaults for this workspace')
+      await ui(`(() => {
+        const label = [...document.querySelectorAll('#profile-host label')].find(el => el.textContent.includes('Custom agent'));
+        const input = label?.querySelector('input[type=text]');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'local-agent');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`)
+      // Saving Desktop defaults (which updates inherited launch.model & launch.agent) and default reviewers must NOT conflict with name/mode/unpinned launch drafts.
       await ui(`window.setSnap(prev => ({
         ...prev,
         reviewerEntries: [{ id: 'r1', cli: 'claude' }],
-        workspaceDefaults: { ...prev.workspaceDefaults, launch: { ...prev.workspaceDefaults.launch, model: 'gpt-5' } },
-        profiles: [{ ...prev.profiles[0], launch: { ...prev.profiles[0].launch, model: 'gpt-5' } }],
+        workspaceDefaults: { ...prev.workspaceDefaults, launch: { ...prev.workspaceDefaults.launch, model: 'gpt-5', agent: 'default-agent' } },
+        profiles: [{ ...prev.profiles[0], launch: { ...prev.profiles[0].launch, model: 'gpt-5', agent: 'default-agent' } }],
       }))`)
       await ui(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`)
-      assert.equal(await ui(`document.querySelector('#profile-host [role="alert"]')`), null, 'unrelated defaults/reviewer saves do not trigger conflict on name draft')
+      assert.equal(await ui(`document.querySelector('#profile-host [role="alert"]')`), null, 'unrelated defaults/reviewer saves do not trigger conflict on name, mode, or unpinned launch drafts')
       assert.equal(await ui(`[...document.querySelectorAll('#profile-host button')].find(b => b.textContent === 'Save profile')?.disabled`), false, 'Save profile stays enabled after unrelated defaults/reviewer saves')
       assert.equal(await ui(`document.querySelector('#profile-host input[type=text]')?.value`), 'Alpha Local Draft', 'name draft survives unrelated defaults/reviewer saves')
+      assert.equal(await ui(`document.querySelector('#profile-host .workspace-default-toggle input[type=checkbox]').checked`), false, 'mode draft survives unrelated defaults save')
       // Concurrent external rename DOES conflict and disables Save profile.
       await ui(`window.setSnap(prev => ({ ...prev, profiles: [{ ...prev.profiles[0], name: 'Alpha Concurrent' }] }))`)
       await until(`document.querySelector('#profile-host [role="alert"]')?.textContent?.includes('changed elsewhere')`, 'WorkspaceProfileEditor shows conflict banner')
       assert.equal(await ui(`[...document.querySelectorAll('#profile-host button')].find(b => b.textContent === 'Save profile')?.disabled`), true, 'Save profile disabled on conflict')
       await ui(`[...document.querySelectorAll('#profile-host button')].find(b => b.textContent === 'Reload latest').click()`)
       await until(`document.querySelector('#profile-host input[type=text]')?.value === 'Alpha Concurrent'`, 'Reload latest restores live profile name')
-      checks.push('WorkspaceProfileEditor syncs clean props, ignores unrelated defaults/reviewer saves, and guards edited-field conflicts')
+      checks.push('WorkspaceProfileEditor syncs clean props, ignores unrelated defaults/reviewer saves across name/mode/launch drafts, and guards workspace-owned conflicts')
 
       // 9. TieredReviewEditor allows pinning an inheriting workspace to the equal inherited value.
       await setField('#tiered-host select', 'p1')

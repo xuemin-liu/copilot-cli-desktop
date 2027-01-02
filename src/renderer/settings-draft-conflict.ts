@@ -158,23 +158,22 @@ export interface WorkspaceProfileEditableSlice {
 }
 
 export interface WorkspaceProfileLaunchFieldBase {
-  value: unknown
+  overriddenValue: unknown
   overridden: boolean
+  useDesktopDefaults: boolean
+  inactiveLaunchPins: WorkspacePins | undefined
+}
+
+export interface WorkspaceProfileModeBase {
+  overriddenFields: WorkspaceField[]
+  overriddenValues: Partial<Record<WorkspaceField, unknown>>
   useDesktopDefaults: boolean
   inactiveLaunchPins: WorkspacePins | undefined
 }
 
 export interface WorkspaceProfileDraftBases {
   name?: string
-  mode?: {
-    permissionPreset: WorkspaceDefaults['permissionPreset']
-    defaultResumeMode: WorkspaceDefaults['defaultResumeMode']
-    launch: WorkspaceDefaults['launch']
-    otherCli: WorkspaceDefaults['otherCli']
-    overriddenFields: WorkspaceField[]
-    useDesktopDefaults: boolean
-    inactiveLaunchPins: WorkspacePins | undefined
-  }
+  mode?: WorkspaceProfileModeBase
   launchFields?: Partial<Record<WorkspaceField, WorkspaceProfileLaunchFieldBase>>
   reviewers?: {
     reviewerOverride: boolean
@@ -218,16 +217,36 @@ export function workspaceProfileEditableSlice(
   }
 }
 
-function launchFieldBase(slice: WorkspaceProfileEditableSlice, field: WorkspaceField): WorkspaceProfileLaunchFieldBase {
-  const defaultsView: WorkspaceDefaults = {
+function sliceDefaultsView(slice: WorkspaceProfileEditableSlice): WorkspaceDefaults {
+  return {
     permissionPreset: slice.permissionPreset,
     defaultResumeMode: slice.defaultResumeMode,
     launch: slice.launch,
     ...(slice.otherCli ? { otherCli: slice.otherCli } : {}),
   }
+}
+
+/** Captures only what the workspace itself owns for mode/launch conflict checks (never inherited Desktop default values). */
+function modeBase(slice: WorkspaceProfileEditableSlice): WorkspaceProfileModeBase {
+  const defaultsView = sliceDefaultsView(slice)
+  const sortedFields = [...slice.overriddenFields].sort()
+  const overriddenValues: Partial<Record<WorkspaceField, unknown>> = {}
+  for (const field of sortedFields) {
+    overriddenValues[field] = workspaceValue(defaultsView, field)
+  }
   return {
-    value: workspaceValue(defaultsView, field),
-    overridden: slice.overriddenFields.includes(field),
+    overriddenFields: sortedFields,
+    overriddenValues,
+    useDesktopDefaults: slice.useDesktopDefaults,
+    inactiveLaunchPins: slice.inactiveLaunchPins ? structuredClone(slice.inactiveLaunchPins) : undefined,
+  }
+}
+
+function launchFieldBase(slice: WorkspaceProfileEditableSlice, field: WorkspaceField): WorkspaceProfileLaunchFieldBase {
+  const overridden = slice.overriddenFields.includes(field)
+  return {
+    overriddenValue: overridden ? workspaceValue(sliceDefaultsView(slice), field) : undefined,
+    overridden,
     useDesktopDefaults: slice.useDesktopDefaults,
     inactiveLaunchPins: slice.inactiveLaunchPins ? structuredClone(slice.inactiveLaunchPins) : undefined,
   }
@@ -244,18 +263,7 @@ export function captureWorkspaceProfileDraftBase(
     case 'mode':
       return current.mode !== undefined
         ? current
-        : {
-            ...current,
-            mode: {
-              permissionPreset: live.permissionPreset,
-              defaultResumeMode: live.defaultResumeMode,
-              launch: { ...live.launch },
-              otherCli: live.otherCli ? structuredClone(live.otherCli) : undefined,
-              overriddenFields: [...live.overriddenFields],
-              useDesktopDefaults: live.useDesktopDefaults,
-              inactiveLaunchPins: live.inactiveLaunchPins ? structuredClone(live.inactiveLaunchPins) : undefined,
-            },
-          }
+        : { ...current, mode: modeBase(live) }
     case 'launchFields': {
       let nextFields = current.launchFields
       for (const field of group.fields) {
@@ -296,18 +304,7 @@ export function hasWorkspaceProfileDraftConflict(
   live: WorkspaceProfileEditableSlice,
 ): boolean {
   if (bases.name !== undefined && bases.name !== live.name) return true
-  if (bases.mode !== undefined) {
-    const liveMode = {
-      permissionPreset: live.permissionPreset,
-      defaultResumeMode: live.defaultResumeMode,
-      launch: live.launch,
-      otherCli: live.otherCli,
-      overriddenFields: live.overriddenFields,
-      useDesktopDefaults: live.useDesktopDefaults,
-      inactiveLaunchPins: live.inactiveLaunchPins,
-    }
-    if (!sameJsonValue(bases.mode, liveMode)) return true
-  }
+  if (bases.mode !== undefined && !sameJsonValue(bases.mode, modeBase(live))) return true
   if (bases.launchFields) {
     for (const field of Object.keys(bases.launchFields) as WorkspaceField[]) {
       const base = bases.launchFields[field]
