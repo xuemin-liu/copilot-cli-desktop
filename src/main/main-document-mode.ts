@@ -111,11 +111,11 @@ export function changeDocumentMode(enabled: boolean): Promise<void> {
         }
       }))
       if (shuttingDown()) return
-      projectToolService?.detachAllDocumentBrowserHosts()
       projectToolService?.resetDocument()
       focusedPeekTabId = null
       windowPeeks.clear()
       setMultipleDocuments(enabled)
+      projectToolService?.detachAllDocumentBrowserHosts()
       if (enabled) {
         for (const tab of tabsState.tabs) {
           if (tab.status !== 'dormant' || tab.id === tabsState.activeTabId) openDocument(tab.id, false)

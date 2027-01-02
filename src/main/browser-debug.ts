@@ -2168,12 +2168,12 @@ export class BrowserDebug {
   clearPageHost(pageId: number): void {
     const page = this.pages.get(pageId)
     if (!page) return
-    const hadBounds = page.hostBounds !== null
+    const wasVisible = page.hostBounds !== null || this.pageVisible(pageId)
     page.hostWindow = null
     page.hostBounds = null
     if (!page.window) this.detach(page)
     this.layout()
-    if (hadBounds) { this.reader.pageHidden(true, pageId); this.reader.cancelPick(pageId) }
+    if (wasVisible) { this.reader.pageHidden(true, pageId); this.reader.cancelPick(pageId) }
   }
 
   /**

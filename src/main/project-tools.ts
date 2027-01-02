@@ -509,17 +509,15 @@ export class ProjectToolService {
     for (const group of this.groups.values()) group.browser.detachHostWindow(window, parkForBackground)
   }
 
-  /** Detach all document browser hosts and clear main bounds during Single <-> Multiple documents switches. */
+  /** Detach all session-owned browser hosts during Single <-> Multiple documents switches, preserving main-window bounds for workspace/global tabs that stay mounted in the launcher. */
   detachAllDocumentBrowserHosts(): void {
     for (const project of this.projects.values()) {
       const group = this.groups.get(project.profileId)
       if (!group) continue
-      group.browser.setBounds(null)
       for (const tab of project.tabs) {
         if (tab.kind === 'browser' && tab.pageId !== undefined && tab.ownerId) group.browser.clearPageHost(tab.pageId)
       }
     }
-    this.groups.get(GLOBAL_TOOLS_KEY)?.browser.setBounds(null)
   }
 
   private syncShownBrowserBounds(): void {
