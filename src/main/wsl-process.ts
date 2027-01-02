@@ -140,6 +140,7 @@ set -eu
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 unset WSLENV NODE_OPTIONS NODE_PATH
 unset COPILOT_DESKTOP_CONTROL_HELPER COPILOT_DESKTOP_CONTROL_GUIDE COPILOT_DESKTOP_CONTROL_STATE
+unset COPILOT_DESKTOP_SETTINGS_HELPER COPILOT_DESKTOP_SETTINGS_GUIDE COPILOT_DESKTOP_SETTINGS_STATE COPILOT_DESKTOP_SETTINGS_TOKEN
 cd -P "$1" && [ "$PWD" = "$1" ] || { echo 'WSL workspace folder is missing or changed. Restore it or use Settings > Migration > Repair WSL workspace.' >&2; exit 1; }
 shift
 ${directoryCheck}
@@ -190,6 +191,9 @@ if [ "$1" = session-tools ]; then
     fi
     if [ -f "$2/desktop.sh" ]; then
       export COPILOT_DESKTOP_CONTROL_HELPER="$2/desktop.sh" COPILOT_DESKTOP_CONTROL_GUIDE="$2/desktop.md"
+    fi
+    if [ -f "$2/settings.sh" ]; then
+      export COPILOT_DESKTOP_SETTINGS_HELPER="$2/settings.sh" COPILOT_DESKTOP_SETTINGS_GUIDE="$2/settings.md" COPILOT_DESKTOP_SETTINGS_STATE="$2/state.json"
     fi
     if [ -d "$2/.github" ]; then
       export COPILOT_CUSTOM_INSTRUCTIONS_DIRS="\${COPILOT_CUSTOM_INSTRUCTIONS_DIRS:+$COPILOT_CUSTOM_INSTRUCTIONS_DIRS,}$2"

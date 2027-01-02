@@ -92,6 +92,10 @@ import {
   sessionToolSetupFailed,
 } from './main-session-launch.js'
 import {
+  bindSettingsGrantToSession,
+  disposeSettingsGrant,
+} from './main-settings-tools.js'
+import {
   assertSavedTabCapacity,
   assertWorkspaceListed,
   registerNewProfileTab,
@@ -150,7 +154,7 @@ export async function startOtherCliTab(
   cli: OtherCli,
   titleOverride: string | null,
   worktreeRoot: string | null,
-  options: { nameFromHistory?: boolean; scheduledSpawn?: typeof spawnNodePty; mcpTask?: true; issueDelivery?: true; privateOverrides?: boolean; authorizeAutomatic?: () => boolean; side?: OtherCliSideChatStart; antigravityFork?: true; newWorktree?: true; checkSwitch?: (cwd: string) => Promise<void> },
+  options: { nameFromHistory?: boolean; scheduledSpawn?: typeof spawnNodePty; mcpTask?: true; issueDelivery?: true; privateOverrides?: boolean; authorizeAutomatic?: () => boolean; side?: OtherCliSideChatStart; antigravityFork?: true; newWorktree?: true; checkSwitch?: (cwd: string) => Promise<void>; userInteractive?: true },
   onCreated: ((tabId: string, session: PtySession) => void) | null,
   continuation: string | null = null,
 ): Promise<DesktopState> {
@@ -256,12 +260,16 @@ export async function startOtherCliTab(
         !!continuation || !!options.scheduledSpawn,
       )]
     }
+    const interactiveLaunch = options.userInteractive === true && !side && !options.mcpTask && !options.scheduledSpawn && !options.authorizeAutomatic && !options.issueDelivery
     if (!side && !options.mcpTask) sessionTools = await prepareSessionTools(id, profile.id, {
       cli, ...(otherCliConfig ? { otherCliConfig } : {}),
+      ...(options.issueDelivery ? { issueDelivery: true } : {}),
+      ...(interactiveLaunch ? { userInteractive: true } : {}),
     }, {}, { resolution, cwd }).catch(sessionToolSetupFailed)
-    if (sessionTools) configArgs.push(...sessionTools.terminalArgs)
+    if (sessionTools) configArgs.push(...sessionTools.terminalArgs, ...sessionTools.settingsArgs)
     if (options.checkSwitch) await options.checkSwitch(cwd)
   } catch (error) {
+    if (sessionTools?.settingsLaunchInstance) disposeSettingsGrant(id, sessionTools.settingsLaunchInstance)
     await sessionTools?.bridge.dispose()
     if (quotaSpawn) {
       quotaSpawn.retireToken()
@@ -274,6 +282,7 @@ export async function startOtherCliTab(
   try {
     checkLaunch()
   } catch (error) {
+    if (sessionTools?.settingsLaunchInstance) disposeSettingsGrant(id, sessionTools.settingsLaunchInstance)
     await sessionTools?.bridge.dispose()
     if (quotaSpawn) {
       quotaSpawn.retireToken()
@@ -311,6 +320,7 @@ export async function startOtherCliTab(
       canFork: side ? false : otherCliCanFork(cli),
       launchWorktree: false,
       ...(createdName || options.issueDelivery || (options.mcpTask && worktreeRoot) ? { ownsLaunchWorktree: true as const, issueDelivery: options.issueDelivery===true } : {}),
+      ...(options.userInteractive === true && !side && !options.mcpTask && !options.scheduledSpawn && !options.authorizeAutomatic && !options.issueDelivery ? { userInteractive: true as const } : {}),
       ...(worktreeRoot ? { launchWorktreePath: worktreeRoot } : {}),
       autoTitle: false,
       ...(side ? {
@@ -321,6 +331,7 @@ export async function startOtherCliTab(
     }, desktopConfig.maxSessionTabs))
     if (options.scheduledSpawn) tabsState.activeTabId = before.activeTabId
   } catch (error) {
+    if (sessionTools?.settingsLaunchInstance) disposeSettingsGrant(id, sessionTools.settingsLaunchInstance)
     await sessionTools?.bridge.dispose()
     if (quotaSpawn) {
       quotaSpawn.retireToken()
@@ -361,6 +372,9 @@ export async function startOtherCliTab(
     await queueTabTransition(id, async () => {
       if (shuttingDown()) throw new Error('The app is shutting down or updating')
       if (options.authorizeAutomatic && !options.authorizeAutomatic()) throw new Error('Automatic work was paused')
+      if (sessionTools?.settingsLaunchInstance) {
+        bindSettingsGrantToSession(id, sessionTools.settingsLaunchInstance, profile.id, cli, false, session.lastSessionId, session)
+      }
       sessionTools?.bridge.activate()
       await session.start(async cwd => { await options.checkSwitch?.(cwd); requireEnabledCli(cli) })
       if (shuttingDown()) {
@@ -369,6 +383,7 @@ export async function startOtherCliTab(
       }
     })
   } catch (error) {
+    if (sessionTools?.settingsLaunchInstance) disposeSettingsGrant(id, sessionTools.settingsLaunchInstance)
     await sessionTools?.bridge.dispose()
     if (managedTabs.get(id)?.session === session) {
       session.removeAllListeners()

@@ -12,6 +12,7 @@ import type { PreparedSessionBridge } from './project-tools.js'
 import { randomUUID } from 'node:crypto'
 import {
   access,
+  mkdir,
   readdir,
   rm,
 } from 'node:fs/promises'
@@ -50,10 +51,20 @@ import {
 } from './browser-session.js'
 import { prepareCodexTerminalMcp } from './codex-terminal-mcp.js'
 import {
+  prepareCodexSettingsMcp,
+  prepareSettingsShellHelper,
+  settingsCopilotFallbackInstructions,
+  writeClaudeSettingsMcpConfig,
+  writeCopilotSettingsMcpConfig,
+} from './settings-mcp-config.js'
+import { writeFileAtomic } from './atomic-file.js'
+import {
   sessionBrowserAllowed,
   sessionDesktopAllowed,
+  sessionSettingsAllowed,
   sessionTerminalAllowed,
   type SessionToolsPolicy,
+  type SettingsPolicyInput,
 } from './session-tools-policy.js'
 import {
   LinuxDesktopControl,
@@ -76,9 +87,11 @@ export interface SessionToolLaunch {
   env: NodeJS.ProcessEnv
   bridge: PreparedSessionBridge
   terminalArgs: string[]
+  settingsArgs: string[]
+  settingsLaunchInstance?: string
 }
 
-export async function prepareSessionTools(tabId: string, profileId: string, policy: SessionToolsPolicy,
+export async function prepareSessionTools(tabId: string, profileId: string, policy: SettingsPolicyInput,
   environment: NodeJS.ProcessEnv = {}, launch?: { resolution: AgentCliResolution; cwd: string }): Promise<SessionToolLaunch | null> {
   if (!sessionBrowserAllowed(policy)) return null
   const env = await prepareBrowserSessionEnvironment(browserSessionRoot(), tabId, environment, logBrowserError, {
@@ -86,14 +99,62 @@ export async function prepareSessionTools(tabId: string, profileId: string, poli
   })
   const endpoint = env.COPILOT_DESKTOP_BROWSER_STATE!
   const directory = dirname(endpoint)
+  const settingsEligible = sessionSettingsAllowed(policy) && !(!policy.cli && copilotCapabilities.probeFailed)
+  const settingsLaunchInstance = settingsEligible ? randomUUID() : undefined
   try {
     const windowsCodex = process.platform === 'win32' && policy.cli === 'codex' && launch
     const terminalArgs = windowsCodex ? await prepareCodexTerminalMcp(directory,
       (args, name) => codexAcceptsMcpOverride(windowsCodex.resolution, args, name, windowsCodex.cwd)).catch(() => []) : []
     if (windowsCodex && !terminalArgs.length) logBrowserError('Codex terminal MCP setup failed. Only the shell helper is available. Check Codex MCP support and restart the session.')
     const bridge = await projectTools().prepareBridge(tabId, profileId, endpoint, directory, Boolean(env.COPILOT_DESKTOP_TERMINAL_HELPER),
-      windowsCodex ? terminalArgs.length > 0 : undefined)
-    return { env, bridge, terminalArgs }
+      windowsCodex ? terminalArgs.length > 0 : undefined, settingsLaunchInstance)
+    let settingsArgs: string[] = []
+    let settingsEnv: NodeJS.ProcessEnv = {}
+    if (settingsLaunchInstance && bridge.settingsToken && bridge.settingsStatePath) {
+      try {
+        if (policy.cli === 'claude') {
+          settingsArgs = await writeClaudeSettingsMcpConfig(directory, bridge.port, bridge.settingsToken)
+        } else if (policy.cli === 'codex' && launch) {
+          const prepared = await prepareCodexSettingsMcp(
+            directory,
+            bridge.port,
+            bridge.settingsToken,
+            (args, server, url, bearerTokenEnvVar, tools) => codexAcceptsMcpOverride(
+              launch.resolution,
+              args,
+              server,
+              launch.cwd,
+              { requiredSettingsServer: { url, bearerTokenEnvVar, tools } },
+            ),
+            (args, server) => codexAcceptsMcpOverride(launch.resolution, args, server, launch.cwd),
+          )
+          settingsArgs = prepared.args
+          settingsEnv = prepared.env
+        } else if (policy.cli === 'antigravity') {
+          const helper = await prepareSettingsShellHelper(directory, bridge.settingsStatePath)
+          settingsEnv = helper.env
+        } else if (!policy.cli) {
+          if (copilotCapabilities.additionalMcpConfig) {
+            settingsArgs = await writeCopilotSettingsMcpConfig(directory, bridge.port, bridge.settingsToken)
+          } else {
+            const helper = await prepareSettingsShellHelper(directory, bridge.settingsStatePath)
+            settingsEnv = helper.env
+            const instructionsDir = join(directory, '.github', 'instructions')
+            await mkdir(instructionsDir, { recursive: true })
+            await writeFileAtomic(join(instructionsDir, 'settings-tools.instructions.md'), settingsCopilotFallbackInstructions(process.platform))
+          }
+        }
+      } catch (error) {
+        logBrowserError(`Could not prepare Desktop settings tools for ${tabId}: ${String(error)}`)
+      }
+    }
+    return {
+      env: { ...env, ...settingsEnv },
+      bridge,
+      terminalArgs,
+      settingsArgs,
+      ...(settingsLaunchInstance ? { settingsLaunchInstance } : {}),
+    }
   } catch (error) {
     await rm(directory, { recursive: true, force: true }).catch(error => logBrowserError(String(error)))
     throw error

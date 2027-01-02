@@ -28,7 +28,7 @@ const unpackedAsarRoot = join(resourcesRoot, 'app.asar.unpacked')
 
 const prTools = ['delivery-timing.mjs', 'local-check.mjs', 'local-check-queue.mjs', 'local-review.mjs', 'local-review-snapshot.mjs',
   'pr-forge.mjs', 'pr-seat-receipt.mjs', 'pr-poll.mjs', 'pr-revision.mjs', 'pr-approve.mjs', 'pr-verify.mjs']
-const skills = ['fix-pr', 'review-pr', 'review-and-fix-pr', 'review-meeting', 'review-and-fix-local', 'host-meeting', 'co-work', 'deliver-pr', 'work-issue', 'report-desktop-issue', 'create-desktop-skill-pack']
+const skills = ['fix-pr', 'review-pr', 'review-and-fix-pr', 'review-meeting', 'review-and-fix-local', 'host-meeting', 'co-work', 'deliver-pr', 'work-issue', 'report-desktop-issue', 'create-desktop-skill-pack', 'desktop-settings']
 for (const file of [...prTools, ...skills.map(name => `skills/${name}/SKILL.md`)]) {
   if (!existsSync(join(resourcesRoot, 'pr-workflows', file))) throw new Error('Packaged workflow resource missing: ' + file)
 }

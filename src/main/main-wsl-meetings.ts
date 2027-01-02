@@ -11,7 +11,10 @@
  */
 import { reviewerBlock } from './main-cli-policy.js'
 import { desktopSendVersionRefusal } from './workflow-capabilities.js'
-import { createHash } from 'node:crypto'
+import {
+  createHash,
+  randomUUID,
+} from 'node:crypto'
 import type { WslPromptRelay } from './wsl-desktop-send.js'
 import {
   wslLaunchIds,
@@ -100,7 +103,9 @@ import {
   canCopyWslSkills,
   wslBrowserAllowed,
   wslSessionToolsAllowed,
+  wslSettingsAllowed,
 } from './session-tools-policy.js'
+import { bindSettingsGrantToSession } from './main-settings-tools.js'
 import { DesktopControl } from './desktop-control.js'
 import {
   broadcastState,
@@ -273,7 +278,7 @@ export interface WslReviewerApproval {
 /** The session tools connection of one launch: this process, CLI, folder and conversation. `root`: as for `wslMeetingFor`. */
 export function wslToolsFor(profile: WorkspaceProfile, cli: WslSession['cli'], root?: string, rule?: WslRuleLaunch) {
   const target = profile.wsl!
-  return (session: PtySession) => {
+  return (session: PtySession, launch?: { probeFailed?: boolean }) => {
     const matches = (tab: DesktopSessionTab | undefined): tab is DesktopSessionTab => !!tab && tab.workspaceProfileId === profile.id
       && tab.wslDistro === target.name && (tab.cli ?? 'copilot') === cli && !tab.remote && tab.wslWorktree?.path === root
       && managedTabs.get(tab.id)?.session === session
@@ -309,7 +314,14 @@ export function wslToolsFor(profile: WorkspaceProfile, cli: WslSession['cli'], r
       && conversation && wslSessionToolsAllowed(tab)
       ? desktopControl.openWsl(tab.id, () => currentLaunch() && wslSessionToolsAllowed(tabsState.tabs.find(t => t.id === tab.id)))
       : undefined
-    return projectTools().openWslBridge(tab.id, profile.id, target.name, currentLaunch, sameProcess, desktop)
+    // Automatic WSL PR reviewers, schedules, deliveries, and probeFailed Copilot launches never receive a settings grant (default-deny).
+    const settingsEligible = !rule && !(cli === 'copilot' && launch?.probeFailed === true) && wslSettingsAllowed({ ...tab, launchMode: profile.launch.mode })
+    let settingsLaunchInstance: string | undefined
+    if (settingsEligible) {
+      settingsLaunchInstance = randomUUID()
+      bindSettingsGrantToSession(tab.id, settingsLaunchInstance, profile.id, cli, true, session.lastSessionId, session)
+    }
+    return projectTools().openWslBridge(tab.id, profile.id, target.name, currentLaunch, sameProcess, desktop, settingsLaunchInstance)
   }
 }
 

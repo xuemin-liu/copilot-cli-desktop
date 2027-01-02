@@ -203,25 +203,44 @@ export async function agentCliHelp(
  * An override only merges into an entry the person configured (a stdio entry plus a `url` fails to load), and Codex
  * reads more than one config file, so asking it is the only sure check.
  */
+export interface CodexRequiredSettingsServer {
+  url: string
+  bearerTokenEnvVar: string
+  tools: readonly string[]
+}
+
 export async function codexAcceptsMcpOverride(
   resolution: Pick<AgentCliResolution, 'command' | 'prefixArgs' | 'pathAdditions'>,
   overrides: string[],
   server: string,
   cwd: string,
-  deps: { env?: NodeJS.ProcessEnv; execFile?: ExecFileFn; requiredMeetingUrl?: string } = {},
+  deps: {
+    env?: NodeJS.ProcessEnv
+    execFile?: ExecFileFn
+    requiredMeetingUrl?: string
+    requiredSettingsServer?: CodexRequiredSettingsServer
+  } = {},
 ): Promise<boolean> {
   const env = withCopilotPathAdditions(deps.env ?? process.env, resolution.pathAdditions)
   try {
     const args = [...resolution.prefixArgs, ...overrides, 'mcp', 'get', server]
-    if (deps.requiredMeetingUrl) args.push('--json')
+    if (deps.requiredMeetingUrl || deps.requiredSettingsServer) args.push('--json')
     const { stdout } = await (deps.execFile ?? defaultExecFile)(resolution.command, args, { env, timeout: HELP_TIMEOUT_MS, windowsHide: true, cwd })
-    if (!deps.requiredMeetingUrl) return true
-    // A disabled MCP server also exits successfully. Delivery needs the effective HTTP endpoint and host tools.
+    if (!deps.requiredMeetingUrl && !deps.requiredSettingsServer) return true
+    // A disabled MCP server also exits successfully. Verify effective transport and allowed tools.
     const config = JSON.parse(stdout)
+    if (config.name !== server || config.enabled !== true || Boolean(config.disabled_reason)) return false
+    if (deps.requiredSettingsServer) {
+      const { url, bearerTokenEnvVar, tools } = deps.requiredSettingsServer
+      return config.transport?.type === 'streamable_http'
+        && config.transport.url === url
+        && config.transport.bearer_token_env_var === bearerTokenEnvVar
+        && tools.every(name => (config.enabled_tools == null || config.enabled_tools.includes(name))
+          && !config.disabled_tools?.includes(name))
+    }
     const tools = ['meeting_start', 'meeting_next', 'meeting_round', 'meeting_propose_close', 'meeting_end',
       'pr_reviewers_start', 'pr_reviewers_wait', 'pr_reviewers_round', 'pr_reviewers_finish']
-    return config.name === server && config.enabled === true && !config.disabled_reason &&
-      config.transport?.type === 'streamable_http' && config.transport.url === deps.requiredMeetingUrl &&
+    return config.transport?.type === 'streamable_http' && config.transport.url === deps.requiredMeetingUrl &&
       tools.every(name => (config.enabled_tools == null || config.enabled_tools.includes(name)) &&
         !config.disabled_tools?.includes(name))
   } catch {

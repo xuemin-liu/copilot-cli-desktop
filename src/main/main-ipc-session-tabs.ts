@@ -189,6 +189,7 @@ export function registerSessionCreateIpc(): void {
     return createSessionTab(withSessionChoices(profile ?? null, choices), override, null, [], null, sessionTitle, {
       ...dialogChoices(choices),
       nameFromHistory: !sessionTitle && (override === null || override === 'new'),
+      userInteractive: true,
     })
   })
   ipcMain.handle('desktop:list-session-clis', (event, profileId: unknown) => {

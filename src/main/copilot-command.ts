@@ -73,6 +73,8 @@ export interface CopilotCapabilities {
   acp: boolean
   /** `-C <directory>`: the session works in that folder, and a resumed session moves there for good. */
   changeDirectory?: boolean
+  /** `--additional-mcp-config`: load per-session MCP server config without modifying user config. */
+  additionalMcpConfig?: boolean
   supportedOptions: string[]
   probeFailed: boolean
 }
@@ -85,6 +87,7 @@ export const EMPTY_COPILOT_CAPABILITIES: CopilotCapabilities = {
   plugins: false,
   acp: false,
   changeDirectory: false,
+  additionalMcpConfig: false,
   supportedOptions: [],
   probeFailed: false,
 }
@@ -100,6 +103,7 @@ export function parseCopilotCapabilities(helpText: string): CopilotCapabilities 
     plugins: /^\s+plugin\s+Manage plugins\b/m.test(helpText) || /--plugin-dir|\/plugins/.test(helpText),
     acp: hasOption('--acp'),
     changeDirectory: /^\s*-C <directory>/m.test(helpText),
+    additionalMcpConfig: hasOption('--additional-mcp-config'),
     supportedOptions,
     probeFailed: false,
   }

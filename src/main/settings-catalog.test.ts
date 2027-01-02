@@ -230,4 +230,16 @@ test('searchSettingsCatalog ranks partial and synonym matches including "close t
 
   const bySection = searchSettingsCatalog('', { section: 'Turn checkpoints' })
   assert.deepEqual(bySection.map((match) => match.entry.canonicalKey), ['app.turnCheckpoints'])
+
+  const tieredMatches = searchSettingsCatalog('tiered', { scope: 'tieredReview' })
+  assert.ok(tieredMatches.length > 0)
+  assert.ok(tieredMatches.every((match) => match.entry.canonicalKey === 'app.tieredReview' || match.entry.canonicalKey === 'workspace.tieredReview'))
+
+  const providerMatches = searchSettingsCatalog('offline', { scope: 'provider' })
+  assert.ok(providerMatches.some((match) => match.entry.canonicalKey === 'provider.offline'))
+  assert.ok(providerMatches.every((match) => match.entry.canonicalKey.startsWith('provider.')))
+
+  for (const entry of ALL_CATALOG_ENTRIES) {
+    assert.ok(entry.uiSearchQuery.trim().length > 0, `expected non-empty uiSearchQuery for ${entry.canonicalKey}`)
+  }
 })

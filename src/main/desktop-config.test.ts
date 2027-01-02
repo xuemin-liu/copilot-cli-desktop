@@ -583,6 +583,18 @@ test('only explicitly owned other-CLI and pre-created Copilot checkouts keep cle
   assert.deepEqual(config.profiles[0]!.tabs.map(entry => entry.ownsLaunchWorktree), [true, undefined, undefined, undefined, undefined, true, undefined, true])
 })
 
+test('saved tabs keep positive userInteractive provenance only for regular non-delivery tabs', () => {
+  const config = normalizeDesktopConfig({ profiles: [{ id: 'p', name: 'project', path: 'D:\\project', tabs: [
+    { title: 'Interactive', lastSessionId: 'a', userInteractive: true },
+    { title: 'Legacy', lastSessionId: 'b' },
+    { title: 'False', lastSessionId: 'c', userInteractive: false },
+    { title: 'Side chat', lastSessionId: 'd', cli: 'claude', sideChat: true, userInteractive: true },
+    { title: 'Delivery', lastSessionId: 'e', cli: 'claude', launchWorktreePath: 'wt', ownsLaunchWorktree: true, issueDelivery: true, userInteractive: true },
+    { title: 'Bad type', lastSessionId: 'f', userInteractive: 'yes' },
+  ] }] })
+  assert.deepEqual(config.profiles[0]!.tabs.map((tab) => tab.userInteractive), [true, undefined, undefined, undefined, undefined, undefined])
+})
+
 test('the Local Overrides default for new sessions is shared unless set, and a saved tab keeps its own choice', () => {
   assert.equal(normalizeDesktopConfig({}).browserOverrides, 'shared')
   assert.equal(normalizeDesktopConfig({ browserOverrides: 'private' }).browserOverrides, 'private')

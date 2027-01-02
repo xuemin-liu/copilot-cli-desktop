@@ -103,6 +103,10 @@ import {
   sessionToolSetupFailed,
 } from './main-session-launch.js'
 import {
+  bindSettingsGrantToSession,
+  disposeSettingsGrant,
+} from './main-settings-tools.js'
+import {
   assertSavedTabCapacity,
   assertWorkspaceListed,
   confirmWslWorktree,
@@ -210,7 +214,7 @@ export async function startWslTab(profile: WorkspaceProfile, request: WslSession
   worktree?: SessionWorktreeInfo, checkSwitch?: (cwd: string) => Promise<void>,
   onCreated?: ((tabId: string, session: PtySession) => void) | null, files?: WslLaunchFiles, rule?: RuleLaunch,
   side?: WslSideStart, owner?: string, checkTransfer?: (cwd: string) => Promise<void>, remoteId?: string | null,
-  nameFromHistory = false): Promise<DesktopState> {
+  nameFromHistory = false, userInteractive = false): Promise<DesktopState> {
   requireEnabledCli(request.cli)
   const target = profile.wsl
   if (!target) throw new Error('Choose a WSL workspace.')
@@ -257,6 +261,7 @@ export async function startWslTab(profile: WorkspaceProfile, request: WslSession
     remote: !!remoteId, lastSessionId: session.lastSessionId, privateOverrides: !remoteId && privateOverrides,
     launchWorktree: false, autoTitle: !remoteId && !side && cli === 'copilot' && !request.title && !rule && !checkSwitch, ...config,
     ...(worktree ? { wslWorktree: worktree, ...(rule?.action === 'delivery' ? {issueDelivery:true} : {}) } : {}),
+    ...(userInteractive && !rule && !side && !remoteId ? { userInteractive: true as const } : {}),
     ...(worktree && owner && !side ? { wslWorktreeOwner: owner } : {}),
     ...(side ? { sideChat: true as const, sideParentTabId: side.parentTabId, ...(side.forkFrom !== undefined ? { sideForkSourceId: side.forkFrom } : {}) } : {}),
   }, desktopConfig.maxSessionTabs)
@@ -343,7 +348,9 @@ export async function startSessionTab(
     /** A fresh tab offered by workspace restoration is only wanted while this workspace is still selected. */
     expectedActiveProfileId?: string | null
     /** A review loop's session: sandboxed, in the desktop's own clone of the PR, with its own Copilot home (pr-review-launch.ts). */
-    reviewer?: { area: ReviewerArea; policy: ReviewerPolicy } } = {},
+    reviewer?: { area: ReviewerArea; policy: ReviewerPolicy }
+    /** Explicit positive launch provenance for user-initiated interactive sessions (default-deny). */
+    userInteractive?: true } = {},
   sessionPermissionPresetOverride: PermissionPreset | null = null,
   sessionPermissionModeOverride: SessionPermissionMode | null = null,
   /** Called with the new tab's id the moment it is registered, before anything else can create a tab. */
@@ -373,7 +380,8 @@ export async function startSessionTab(
       ...(sideOptions.checkSwitch ? { imported: true } : {}),
     }, sideOptions.privateOverrides ?? desktopConfig.browserOverrides === 'private', sideOptions.expectedActiveProfileId, sideOptions.wslWorktree,
     sideOptions.checkSwitch, onCreated, sideOptions.wslFiles, sideOptions.ruleLaunch, side, sideOptions.wslWorktreeOwner,
-    sideOptions.checkTransfer, connectSessionId, sideOptions.nameFromHistory)
+    sideOptions.checkTransfer, connectSessionId, sideOptions.nameFromHistory,
+    sideOptions.userInteractive === true && !sideOptions.ruleLaunch && !side && !connectSessionId)
   }
   if (sideOptions.wslSide) throw new Error('Only a WSL side chat starts this way.')
   if (sideOptions.ruleLaunch) throw new Error('Only a WSL session starts this way.')
@@ -444,8 +452,15 @@ export async function startSessionTab(
       plan.env = await prepareMeetingSessionEnvironment(reviewer.area.helper, await meetingControl.register(id), plan.env, { version: plan.cliVersion, sideChat: false, remote: false, preset: sessionPermissionPreset })
       await verifyReviewerPolicy(reviewer.area, reviewer.policy)
     } else if (!sideOptions.mcpTask && await protectBrowserSessionsRoot(browserSessionRoot()).then(() => true, sessionToolSetupFailed)) {
+      const interactiveLaunch = sideOptions.userInteractive === true && !sideOptions.mcpTask && !sideOptions.scheduledSpawn && !sideOptions.authorizeAutomatic
+        && !sideOptions.issueDelivery && !sideOptions.reviewer && !sideOptions.sideChat && connectSessionId === null
       sessionTools = await prepareSessionTools(id, profile.id, {
-        ...(sideOptions.sideChat ? { sideChat: true } : {}), remote: Boolean(connectSessionId), sessionPermissionPreset,
+        ...(sideOptions.sideChat ? { sideChat: true } : {}),
+        remote: Boolean(connectSessionId),
+        sessionPermissionPreset,
+        ...(sideOptions.issueDelivery ? { issueDelivery: true } : {}),
+        ...(interactiveLaunch ? { userInteractive: true } : {}),
+        launchMode: plan.launch.mode,
       }, plan.env).catch(sessionToolSetupFailed)
       if (sessionTools) plan.env = sessionTools.env
       plan.env = await prepareMeetingSessionEnvironment(browserSessionPaths(browserSessionRoot(), id).directory, await meetingControl.register(id), plan.env, { version: plan.cliVersion, sideChat: Boolean(sideOptions.sideChat), remote: Boolean(connectSessionId), preset: sessionPermissionPreset }, bundledPrWorkflows())
@@ -486,6 +501,7 @@ export async function startSessionTab(
       && !sideOptions.scheduledSpawn && !sideOptions.authorizeAutomatic && !sideOptions.issueDelivery && !sideOptions.reviewer && !sideOptions.sideChat
     if (sideOptions.sideChat) args.push('--mode=interactive')
     if (sideOptions.reviewer) args.push(...reviewerLaunchArguments(sideOptions.reviewer.area.home))
+    if (sessionTools?.settingsArgs.length) args.push(...sessionTools.settingsArgs)
 
     session = new PtySession({
       file: plan.file,
@@ -528,6 +544,9 @@ export async function startSessionTab(
       // An omitted marker identifies legacy issue deliveries when Desktop restores an owned Copilot worktree.
       ...(sideOptions.mcpTask && existingWorktree ? { ownsLaunchWorktree: true as const, issueDelivery: false } : {}),
       ...(sideOptions.issueDelivery ? { ownsLaunchWorktree: true as const, issueDelivery: true as const } : {}),
+      ...(sideOptions.userInteractive === true && !sideOptions.mcpTask && !sideOptions.scheduledSpawn && !sideOptions.authorizeAutomatic
+        && !sideOptions.issueDelivery && !sideOptions.reviewer && !sideOptions.sideChat && connectSessionId === null
+        ? { userInteractive: true as const } : {}),
       autoTitle,
     }, desktopConfig.maxSessionTabs)
     onCreated?.(id, session)
@@ -554,6 +573,9 @@ export async function startSessionTab(
     try {
       if (shuttingDown()) throw new Error('The app is shutting down or updating')
       if(sideOptions.authorizeAutomatic&&!sideOptions.authorizeAutomatic())throw new Error('Automatic work was paused')
+      if (sessionTools?.settingsLaunchInstance) {
+        bindSettingsGrantToSession(id, sessionTools.settingsLaunchInstance, profile.id, 'copilot', false, session.lastSessionId, session)
+      }
       sessionTools?.bridge.activate()
       if (desktopEnvironment) await desktopControl!.register(id, dirname(desktopEnvironment.COPILOT_DESKTOP_CONTROL_STATE!))
       await session.start(async cwd => { await sideOptions.checkSwitch?.(cwd); requireEnabledCli() })
@@ -562,6 +584,7 @@ export async function startSessionTab(
         throw new Error('The app is shutting down or updating')
       }
     } catch (error) {
+      if (sessionTools?.settingsLaunchInstance) disposeSettingsGrant(id, sessionTools.settingsLaunchInstance)
       await sessionTools?.bridge.dispose()
       // An accepted close needs the tab and its browser profile for its own cleanup.
       if (worktreeCloses.get(id)?.accepted === session) throw error

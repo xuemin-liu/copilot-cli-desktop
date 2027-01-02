@@ -3,7 +3,7 @@ import type { SessionCli } from './session-cli.js'
 import { sessionCliLabel } from './session-cli.js'
 
 /** The bundled skills the desktop installs for every CLI. The picker and the installer share this list. */
-export const PR_WORKFLOW_SKILL_NAMES = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'review-and-fix-local', 'host-meeting', 'co-work', 'deliver-pr', 'work-issue', 'report-desktop-issue', 'create-desktop-skill-pack'] as const
+export const PR_WORKFLOW_SKILL_NAMES = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'review-and-fix-local', 'host-meeting', 'co-work', 'deliver-pr', 'work-issue', 'report-desktop-issue', 'create-desktop-skill-pack', 'desktop-settings'] as const
 export type PrWorkflowSkillName = (typeof PR_WORKFLOW_SKILL_NAMES)[number]
 
 export function isPrWorkflowSkillName(value: unknown): value is PrWorkflowSkillName {
@@ -62,6 +62,10 @@ export const BUNDLED_SKILL_INFO: Record<PrWorkflowSkillName, BundledSkillInfo> =
   'report-desktop-issue': {
     summary: 'Draft a Desktop bug report or feature request, or file it publicly on GitHub when you ask.',
     argument: { hint: 'whether to file or draft, and what to report', example: 'file an issue about the Skills menu closing when I switch sessions' },
+  },
+  'desktop-settings': {
+    summary: 'Search, read, and open Copilot CLI Desktop settings from your session prompt.',
+    argument: { hint: 'the setting or topic to inspect or open', example: 'show my close-to-tray and notification settings' },
   },
 }
 

@@ -220,6 +220,7 @@ export async function closedCatalogSession(tab: DesktopSessionTab, sessionId: st
         ...(tab.sessionPermissionPreset ? { sessionPermissionPreset: tab.sessionPermissionPreset } : {}),
         ...(tab.sessionPermissionMode ? { sessionPermissionMode: tab.sessionPermissionMode } : {}),
         ...(tab.privateOverrides ? { privateOverrides: true } : {}),
+        ...(tab.userInteractive === true && !tab.sideChat && tab.issueDelivery !== true ? { userInteractive: true as const } : {}),
         ...(tab.autoTitle !== undefined ? { autoTitle: tab.autoTitle } : {}),
       },
     }
@@ -265,6 +266,7 @@ export async function closedCatalogSession(tab: DesktopSessionTab, sessionId: st
       ...(worktree ? { launchWorktreePath: worktree } : {}),
       launchWorktree: false,
       ...(tab.privateOverrides ? { privateOverrides: true } : {}),
+      ...(tab.userInteractive === true && !tab.sideChat && tab.issueDelivery !== true ? { userInteractive: true as const } : {}),
       ...(tab.autoTitle !== undefined ? { autoTitle: tab.autoTitle } : {}),
     },
   }
@@ -875,11 +877,22 @@ export async function openSessionFromHistory(sessionId: string): Promise<Desktop
   if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`Close or unload a session tab first: no more than ${desktopConfig.maxSessionTabs} can be open`)
   assertSavedTabCapacity(target.profile.id)
   requireEnabledCli()
+  let historyUserInteractive = true
+  try {
+    const archive = readDesktopSessionArchive(desktopConfig.sessionArchive, readRestoredTabs)
+    const archivedRecord = archive.closed.find(
+      (row) => !row.wsl && !row.tab.cli && row.tab.lastSessionId === sessionId,
+    )
+    if (archivedRecord) historyUserInteractive = archivedRecord.tab.userInteractive === true
+  } catch {
+    historyUserInteractive = false
+  }
   const tabId = addDormantSessionTab(target.profile, {
     title: session.name ?? session.firstPrompt ?? target.profile.name,
     ...(protectHistoryRedraws(sessionId) ? { switched: true as const } : {}),
     lastSessionId: sessionId,
     autoTitle: !session.userNamed,
+    ...(historyUserInteractive ? { userInteractive: true as const } : {}),
     // It resumes in the folder it ran in, never in a new worktree.
     launchWorktree: false,
     ...(target.worktreePath ? { launchWorktreePath: target.worktreePath } : {}),

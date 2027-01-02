@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { readFile, rm } from 'node:fs/promises'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
-import { basename, isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import type { BaseWindow, BrowserWindow } from 'electron'
 import { BrowserDebug, type WindowRecordControl, type WindowReviewAction } from './browser-debug.js'
 import type { BrowserCursor } from './browser-reader.js'
@@ -28,6 +28,9 @@ import { ToolTerminals, terminalLaunch, type TerminalViewHandoff } from './tool-
 import { prepareToolTerminalEnvironment } from './browser-session.js'
 import { handleGitNotesHttpRequest } from './git-notes-helper.js'
 import { terminalMcpResponse } from './codex-terminal-mcp.js'
+import { mcpResponse, record } from './session-mcp.js'
+import { SETTINGS_DENIED_MESSAGE, SETTINGS_RESTART_MESSAGE } from './settings-session-grants.js'
+import { settingsMcpServer } from './settings-tools.js'
 import type { WslToolsEndpoint } from './wsl-client.js'
 import { parseSessionCommand } from './wsl-session-command.js'
 import { sessionBrowserAllowed, sessionTerminalAllowed, sessionToolsSpawnEnvironment, wslBrowserAllowed, wslGitNotesAllowed, wslSessionToolsAllowed, wslTerminalAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
@@ -83,6 +86,8 @@ interface Bridge {
   terminalHelperReady: boolean
   terminalMcp?: boolean
   terminalGranted?: boolean
+  settingsLaunchInstance?: string
+  settingsToken?: string
   server: Server | null
   wsl?: { distro: string; current(): boolean; sameProcess(): boolean; desktop?: WslToolsEndpoint['desktop'] }
   token: string
@@ -98,6 +103,11 @@ interface Bridge {
   closing?: Promise<void>
 }
 export interface PreparedSessionBridge {
+  readonly port: number
+  readonly token: string
+  readonly settingsToken?: string
+  readonly settingsStatePath?: string
+  readonly settingsLaunchInstance?: string
   activate(): void
   dispose(): Promise<void>
 }
@@ -138,6 +148,10 @@ interface Options {
   bridgeStopped?(sessionId: string): void
   /** Notebook-style AI notes in the Git diff panel, shared by Host HTTP and WSL socket bridges. */
   gitNotesAction?(sessionId: string, profileId: string, ownerId: string, request: unknown): Promise<unknown>
+  /** Discovery check for `/settings/mcp` and `/settings`: allows granted launches while starting and returns denial/restart reasons. */
+  hasActiveSettingsGrant?(tabId: string, launchInstance: string): { ok: true } | { ok: false; message: string }
+  /** Execute a validated Desktop settings tool call after full live-grant + conversation verification. */
+  settingsAction?(tabId: string, launchInstance: string, request: unknown): Promise<unknown>
   changed(): void
   error(error: unknown): void
 }
@@ -2322,6 +2336,66 @@ export class ProjectToolService {
       return this.options.gitNotesAction(sessionId, profileId, ownerId, body)
     })
   }
+  private async readBoundedJsonBody(request: IncomingMessage, limitBytes = 64 * 1024): Promise<unknown> {
+    const chunks: Buffer[] = []
+    let bytes = 0
+    for await (const chunk of request) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      bytes += buf.length
+      if (bytes > limitBytes) throw new Error('Request body exceeds 64 KiB.')
+      chunks.push(buf)
+    }
+    const raw = Buffer.concat(chunks).toString('utf8').trim()
+    if (!raw) throw new Error('Empty JSON request body.')
+    return JSON.parse(raw)
+  }
+  private async serveSettingsMcp(request: IncomingMessage, response: ServerResponse, sessionId: string, launchInstance: string): Promise<void> {
+    try {
+      const parsed = await this.readBoundedJsonBody(request)
+      if (record(parsed) && parsed.jsonrpc === '2.0' && !('id' in parsed)) {
+        if (!response.headersSent) response.writeHead(202, { 'cache-control': 'no-store' })
+        response.end()
+        return
+      }
+      const server = settingsMcpServer(async (req) => {
+        if (!this.options.settingsAction) throw new Error('Desktop settings tools are unavailable.')
+        return this.options.settingsAction(sessionId, launchInstance, req)
+      })
+      const reply = await mcpResponse(parsed, server)
+      if (reply === undefined) {
+        if (!response.headersSent) response.writeHead(202, { 'cache-control': 'no-store' })
+        response.end()
+        return
+      }
+      if (!response.destroyed && !response.headersSent) {
+        response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+        response.end(JSON.stringify(reply))
+      }
+    } catch (error) {
+      if (!response.destroyed && !response.headersSent) {
+        response.writeHead(400, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+        response.end(JSON.stringify({ message: error instanceof Error ? error.message : 'Invalid settings MCP request.' }))
+      }
+    }
+  }
+  private async serveSettingsHttp(request: IncomingMessage, response: ServerResponse, sessionId: string, launchInstance: string): Promise<void> {
+    try {
+      const parsed = await this.readBoundedJsonBody(request)
+      if (!this.options.settingsAction) throw new Error('Desktop settings tools are unavailable.')
+      const result = await this.options.settingsAction(sessionId, launchInstance, parsed)
+      if (!response.destroyed && !response.headersSent) {
+        response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+        response.end(JSON.stringify(result))
+      }
+    } catch (error) {
+      if (!response.destroyed && !response.headersSent) {
+        const message = error instanceof Error ? error.message : 'Desktop settings request failed.'
+        const status = message === SETTINGS_DENIED_MESSAGE || message === SETTINGS_RESTART_MESSAGE ? 403 : 400
+        response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+        response.end(JSON.stringify({ message }))
+      }
+    }
+  }
   /** Whether this Codex has notes tools. Its shell cannot run the helper without asking, or at all. */
   codexNotesTools(id: string): boolean {
     return this.options.session(id)?.cli === 'codex' && this.bridges.get(id)?.terminalMcp === true
@@ -2416,11 +2490,12 @@ export class ProjectToolService {
   }
 
   openWslBridge(sessionId: string, profileId: string, distro: string, current: () => boolean, sameProcess: () => boolean,
-    desktop?: WslToolsEndpoint['desktop']): WslToolsEndpoint | undefined {
+    desktop?: WslToolsEndpoint['desktop'], settingsLaunchInstance?: string): WslToolsEndpoint | undefined {
     const launched = this.options.session(sessionId)
     if (this.stopping || this.bridges.has(sessionId) || !distro || !wslBrowserAllowed(launched)) return
     const bridge: Bridge = {
       wsl: { distro, current, sameProcess, desktop }, terminalHelperReady: true, server: null, token: '', endpoint: '',
+      ...(settingsLaunchInstance ? { settingsLaunchInstance } : {}),
       profileId, connected: false, globalAccess: false, pageId: null, uiPageId: null, revision: 0, globalRevision: 0,
     }
     this.bridges.set(sessionId, bridge)
@@ -2454,6 +2529,14 @@ export class ProjectToolService {
         if (!this.options.gitNotesAction) throw new Error('Git diff notes are unavailable.')
         dispatch()
         return this.options.gitNotesAction(sessionId, profileId, ownerId, tool.request)
+      }
+      if (tool.kind === 'settings') {
+        if (!bridge.settingsLaunchInstance || !this.options.settingsAction) {
+          throw new Error(SETTINGS_DENIED_MESSAGE)
+        }
+        live()
+        dispatch()
+        return this.options.settingsAction(sessionId, bridge.settingsLaunchInstance, tool.request)
       }
       const ownerId = live()
       if (tool.kind === 'desktop') {
@@ -2537,6 +2620,7 @@ export class ProjectToolService {
       ...(desktop ? { desktop } : {}),
       // Codex can be allowed its terminals later. The others need Allow all at launch.
       terminal: launched?.cli === 'codex' || wslTerminalAllowed(launched),
+      ...(bridge.settingsLaunchInstance ? { settings: true } : {}),
       codexTools: ready => { bridge.terminalMcp = ready },
     }
   }
@@ -2570,9 +2654,15 @@ export class ProjectToolService {
   }
 
   /** Prepare the next endpoint without changing the running process's bridge. */
-  async prepareBridge(sessionId: string, profileId: string, endpoint: string, directory?: string, terminalHelperReady = false, terminalMcp?: boolean): Promise<PreparedSessionBridge> {
+  async prepareBridge(sessionId: string, profileId: string, endpoint: string, directory?: string, terminalHelperReady = false, terminalMcp?: boolean, settingsLaunchInstance?: string): Promise<PreparedSessionBridge> {
     const token = randomBytes(32).toString('hex')
-    const bridge: Bridge = { terminalHelperReady, server: null, token, endpoint, profileId, connected: false, globalAccess: false, pageId: null, uiPageId: null, revision: 0, globalRevision: 0 }
+    const settingsToken = settingsLaunchInstance ? randomBytes(32).toString('hex') : undefined
+    const settingsStatePath = settingsToken ? join(dirname(endpoint), 'settings-control.json') : undefined
+    const bridge: Bridge = {
+      terminalHelperReady, server: null, token, endpoint, profileId, connected: false, globalAccess: false, pageId: null, uiPageId: null, revision: 0, globalRevision: 0,
+      ...(settingsLaunchInstance ? { settingsLaunchInstance } : {}),
+      ...(settingsToken ? { settingsToken } : {}),
+    }
     if (terminalMcp !== undefined) bridge.terminalMcp = terminalMcp
     if (directory) bridge.directory = directory
     const server = createServer((request, response) => {
@@ -2581,6 +2671,32 @@ export class ProjectToolService {
       if (this.bridges.get(sessionId) !== bridge) { fail(409, 'This session tool connection is not active.'); return }
       const port = (server.address() as { port: number }).port
       if (request.headers.origin || request.headers.host !== `127.0.0.1:${port}`) { fail(403, 'Forbidden'); return }
+      if (request.url === '/settings/mcp' || request.url === '/settings') {
+        // Settings routes use a dedicated settings-only credential when granted so the general session-tools
+        // token never needs to enter child process environments. When no grant exists, still require the session
+        // bearer token before returning 403 so unauthenticated callers always receive 401.
+        const expectedAuth = bridge.settingsToken ? `Bearer ${bridge.settingsToken}` : `Bearer ${token}`
+        if (!constantTimeTokenEqual(request.headers.authorization ?? '', expectedAuth)) { fail(401, 'Unauthorized'); return }
+        const settingsLaunch = bridge.settingsLaunchInstance
+        const grantCheck = settingsLaunch ? this.options.hasActiveSettingsGrant?.(sessionId, settingsLaunch) : undefined
+        if (!settingsLaunch || !grantCheck?.ok) {
+          fail(403, grantCheck && !grantCheck.ok ? grantCheck.message : SETTINGS_DENIED_MESSAGE)
+          return
+        }
+        if (request.method !== 'POST') {
+          if (!response.headersSent) {
+            response.writeHead(405, { allow: 'POST', 'content-type': 'application/json', 'cache-control': 'no-store' })
+          }
+          response.end(JSON.stringify({ message: 'Method not allowed; use POST.' }))
+          return
+        }
+        if (request.url === '/settings/mcp') {
+          void this.serveSettingsMcp(request, response, sessionId, settingsLaunch)
+        } else {
+          void this.serveSettingsHttp(request, response, sessionId, settingsLaunch)
+        }
+        return
+      }
       if (!constantTimeTokenEqual(request.headers.authorization ?? '', `Bearer ${token}`)) { fail(401, 'Unauthorized'); return }
       this.refreshConnections()
       const mcp = bridge.terminalMcp === true && request.url === '/terminal/mcp'
@@ -2689,14 +2805,24 @@ export class ProjectToolService {
     bridge.server = server
     try {
       await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
-      await writeFileAtomic(endpoint, JSON.stringify({ pid: process.pid, port: (server.address() as { port: number }).port, token }))
+      const boundPort = (server.address() as { port: number }).port
+      await writeFileAtomic(endpoint, JSON.stringify({ pid: process.pid, port: boundPort, token }))
+      if (settingsStatePath && settingsToken) {
+        await writeFileAtomic(settingsStatePath, JSON.stringify({ pid: process.pid, port: boundPort, token: settingsToken }))
+      }
       if (this.stopping) throw new Error('Workspace tools are shutting down')
       this.preparedBridges.add(bridge)
     } catch (error) {
       await this.closeBridge(bridge)
       throw error
     }
+    const boundPort = (server.address() as { port: number }).port
     return {
+      port: boundPort,
+      token,
+      ...(settingsToken ? { settingsToken } : {}),
+      ...(settingsStatePath ? { settingsStatePath } : {}),
+      ...(settingsLaunchInstance ? { settingsLaunchInstance } : {}),
       activate: () => {
         if (this.stopping || this.bridges.has(sessionId) || !this.preparedBridges.delete(bridge)) {
           throw new Error('The session tool connection cannot be activated.')

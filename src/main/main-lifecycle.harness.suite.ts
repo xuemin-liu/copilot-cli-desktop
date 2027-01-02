@@ -447,6 +447,8 @@ export interface Harness {
   maintenanceStatus(): string
   requestSettings(name: string, ...args: unknown[]): Promise<unknown>
   setPackagedForTest(packaged: boolean): void
+  allowSettingsMcp(httpEnabled: boolean, stdioEnabled?: boolean): void
+  emitSessionIdForTest(tabId: string, sessionId: string): void
   settingsServiceForTest(): {
     currentRevision(): number
     saveDesktopPreferences(values: Record<string, unknown>, options?: { preCommitCheck?: () => void; onCommitted?: () => void }): Promise<unknown>
@@ -624,9 +626,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { codexUpdateFixture } from './codex-npm-update.js';
         export const installedForSwitch = new Set();
         let terminalMcpEnabled = false;
+        let settingsMcpHttpEnabled = true;
+        let settingsMcpStdioEnabled = true;
         export function allowTerminalMcp(enabled) { terminalMcpEnabled = enabled; }
-        export async function codexAcceptsMcpOverride(resolution, args, name, cwd) {
-          return name.startsWith('desktop-terminal-') ? terminalMcpEnabled : real.codexAcceptsMcpOverride(resolution, args, name, cwd);
+        export function allowSettingsMcp(httpEnabled, stdioEnabled = true) { settingsMcpHttpEnabled = httpEnabled; settingsMcpStdioEnabled = stdioEnabled; }
+        export async function codexAcceptsMcpOverride(resolution, args, name, cwd, options) {
+          if (name.startsWith('desktop-terminal-')) return terminalMcpEnabled;
+          if (name.startsWith('desktop-settings-')) return options?.requiredSettingsServer ? settingsMcpHttpEnabled : settingsMcpStdioEnabled;
+          return real.codexAcceptsMcpOverride(resolution, args, name, cwd, options);
         }
         export function resolveAgentCli(cli, options) {
           if (installedForSwitch.has(cli)) return Promise.resolve({ cli, command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '9.9.9', error: null });
@@ -874,6 +881,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         } from './copilot-maintenance.js';
         import { holdCodexUpdate } from './codex-npm-update.js';
         import {
+          allowSettingsMcp,
           allowTerminalMcp,
           installedForSwitch,
           sessionFolders,
@@ -2858,8 +2866,19 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           },
           maintain: maintainCopilotCli,
           maintenanceStatus: () => copilotMaintenance.status,
-          requestSettings: (name, ...args) => ipcMain.invoke(name, { senderFrame: { url: settingsUrl() }, sender: { isDestroyed: () => settingsSenderDestroyed } }, ...args),
+          requestSettings: (name, ...args) => ipcMain.invoke(name, {
+            senderFrame: { url: settingsUrl() },
+            sender: (!settingsSenderDestroyed && settingsWindow && !settingsWindow.isDestroyed())
+              ? settingsWindow.webContents
+              : { isDestroyed: () => settingsSenderDestroyed },
+          }, ...args),
           setPackagedForTest(packaged) { app.isPackaged = packaged; },
+          allowSettingsMcp,
+          emitSessionIdForTest(tabId, sessionId) {
+            const entry = managedTabs.get(tabId);
+            if (!entry) throw new Error('No managed tab: ' + tabId);
+            entry.session.emit('session-id', sessionId);
+          },
           settingsServiceForTest: () => ({
             currentRevision: currentSettingsRevision,
             saveDesktopPreferences,

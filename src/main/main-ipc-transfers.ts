@@ -127,12 +127,12 @@ export function registerSessionTransferIpc(): void {
           options(confirmed) {
             if (chosen) checkTransferWorktree(chosen, confirmed)
             worktree = confirmed
-            return options
+            return { ...options, userInteractive: true }
           },
         })
       } finally { release() }
     } else {
-      await createSessionTab(withSessionChoices(profile, choices), 'new', null, [], null, null, options, null, null, onCreated)
+      await createSessionTab(withSessionChoices(profile, choices), 'new', null, [], null, null, { ...options, userInteractive: true }, null, null, onCreated)
     }
     check()
     if (!createdId || !managedTabs.has(createdId)) throw new Error('The new session is no longer open.')

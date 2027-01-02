@@ -161,6 +161,10 @@ export interface LinuxCommand {
   version: string
   sessionId: string | null
   warning: string | null
+  /** Copilot only: whether the probed Linux binary lists `--additional-mcp-config`. */
+  additionalMcpConfig?: boolean
+  /** Copilot only: whether the capability probe failed (fail closed for settings MCP/fallback). */
+  probeFailed?: boolean
   workflows?: { tools: string; installed: PrWorkflowSkillName[] }
 }
 
@@ -217,11 +221,16 @@ export interface WslToolBundle {
   desktop?: boolean
   /** False when this launch can never use session terminals: no terminal helper is written. */
   terminal?: boolean
+  /** Only on positively eligible user-interactive launches. The host still authorizes every request. */
+  settings?: boolean
+  /** Write a private 0600 settings-only MCP config JSON (Claude Code / Copilot CLI). */
+  settingsMcp?: boolean
+  settingsGuide?: string
   /** The Codex that this launch runs, asked whether it takes the session's MCP server under this name. */
   codex?: { program: string; server: string }
 }
-/** `node` runs the Codex MCP server. It is there only when that Codex accepted the server. */
-export interface WslToolFolder { dir: string; node?: string }
+/** `node` runs the Codex MCP server. `settingsMcpConfig` is the private 0600 JSON path for Claude/Copilot. */
+export interface WslToolFolder { dir: string; node?: string; settingsMcpConfig?: string }
 export const MAX_TOOL_REPLY = 40 * 1024 * 1024
 export const WSL_RELAY_BUSY = 'Another Desktop command is still running in this session. Nothing was sent. Run this command again when that one finishes.'
 export type WslDesktopProof = 'current' | 'changed' | 'unavailable'

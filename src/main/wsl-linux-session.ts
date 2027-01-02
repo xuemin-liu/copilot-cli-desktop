@@ -248,7 +248,15 @@ export async function linuxSession(cwd: string, session: WslSession): Promise<Li
     // a restart that uses the folder as its tab title. The Desktop label can keep the original.
     if (!resume && session.title && !/["\x00-\x1f\x7f]/.test(session.title)) args.push('--name=' + session.title)
     args.push(...checkedSessionLaunchArgs(session.launch, null, !resume || !!session.imported, caps), ...buildPermissionArgs(session.preset, cwd, caps))
-    return { program, args, version, sessionId, warning: permissionCompatibilityWarning(session.preset, caps) }
+    return {
+      program,
+      args,
+      version,
+      sessionId,
+      warning: permissionCompatibilityWarning(session.preset, caps),
+      additionalMcpConfig: caps.additionalMcpConfig === true,
+      probeFailed: caps.probeFailed === true,
+    }
   }
 
   const sessionId = id ?? (cli === 'claude' ? randomUUID() : null)

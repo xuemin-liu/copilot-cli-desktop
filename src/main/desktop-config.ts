@@ -484,6 +484,7 @@ export function readRestoredTabs(value: unknown, wslRoot?: string): RestoredTab[
       ...(wslRoot !== undefined && (tab.invalidWslWorktree || (tab.wslWorktree !== undefined && !wslWorktree))
         ? { invalidWslWorktree: true as const } : {}),
       ...(tab.privateOverrides === true ? { privateOverrides: true as const } : {}),
+      ...(tab.userInteractive === true && !sideChat && tab.issueDelivery !== true ? { userInteractive: true as const } : {}),
       ...(tab.active === true ? { active: true as const } : {}),
       ...(sideChat ? {
         sideChat: true as const,

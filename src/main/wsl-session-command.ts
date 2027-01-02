@@ -1,11 +1,13 @@
 import { BROWSER_READ_COMMANDS, validateBrowserReadCommand } from '../cli/browser-read-command.js'
 import { parseGitNotesRequest, type GitDiffNotesRequest } from './git-diff-notes.js'
 import { isFrameId, isWindowId, validateDesktopText } from './desktop-control-rules.js'
+import { parseSettingsToolRequest, type SettingsToolRequest } from './settings-tools.js'
 
 type ToolCommand =
   | { kind: 'desktop'; command: string; body: Record<string, unknown> }
   | { kind: 'terminal'; request: Record<string, unknown> }
   | { kind: 'git-notes'; request: GitDiffNotesRequest }
+  | { kind: 'settings'; request: SettingsToolRequest }
   | { kind: 'browser'; command: string; args: string[]; plan?: unknown }
 
 /** Treat the worker's input as untrusted even after the Linux session check. */
@@ -41,6 +43,10 @@ export function parseSessionCommand(value: unknown): ToolCommand {
   if (kind === 'git-notes') {
     const raw = fields(tool, ['kind', 'request']).request
     return { kind, request: parseGitNotesRequest(raw) }
+  }
+  if (kind === 'settings') {
+    const raw = fields(tool, ['kind', 'request']).request
+    return { kind, request: parseSettingsToolRequest(raw) }
   }
   if (kind !== 'browser') throw invalid()
   const { command, args, plan } = fields(tool, ['kind', 'command', 'args', 'plan'])

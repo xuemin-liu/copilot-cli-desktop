@@ -77,7 +77,10 @@ import {
 import { recoverUpdateAttempt } from './main-startup.js'
 import { dismissClosePromptForUpdate } from './main-window-close.js'
 import { removeWorkspace } from './main-workspace-switch.js'
-import { settingsWindow } from './main-windows.js'
+import {
+  consumePendingSettingsSearch,
+  settingsWindow,
+} from './main-windows.js'
 
 export let preparingUpdate = false
 export let updatePreparationFailed = false
@@ -99,9 +102,11 @@ export function registerSettingsIpc(): void {
     const result = await measureLocalStorage(revision)
     return revision === currentLocalStorageRevision() ? result : { status: 'checkpoint-update' }
   })
-  ipcMain.handle('desktop-settings:get', (event) => {
+  ipcMain.handle('desktop-settings:get', async (event) => {
     assertTrustedSettingsSender(event, true)
-    return settingsSnapshot()
+    const snapshot = await settingsSnapshot()
+    const initialSearchQuery = consumePendingSettingsSearch(event.sender)
+    return initialSearchQuery !== undefined ? { ...snapshot, initialSearchQuery } : snapshot
   })
   ipcMain.handle('desktop-settings:model-catalog', (event, cli: unknown, reload: unknown, profileId?: unknown) => {
     assertTrustedSettingsSender(event, true)

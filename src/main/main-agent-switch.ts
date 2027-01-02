@@ -282,6 +282,7 @@ export async function switchSessionAgent(event: IpcMainInvokeEvent, review: Agen
   let created = ''
   await createSessionTab(withSessionChoices(profile, { worktree: false }), 'auto-resume', id, [], null, title, {
     checkSwitch,
+    ...(tab.userInteractive === true ? { userInteractive: true as const } : {}),
     ...(cli === 'copilot' ? {} : { cli }),
     ...(tab.wslWorktree ? { wslWorktree: tab.wslWorktree } : {}),
     ...(folder.worktreePath ? { worktreePath: folder.worktreePath } : {}),

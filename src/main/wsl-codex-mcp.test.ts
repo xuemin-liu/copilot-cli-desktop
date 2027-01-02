@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import { promisify } from 'node:util'
-import { codexTool, serveCodexMcp, wslCodexMcpArgs } from './wsl-codex-mcp.js'
+import { codexTool, serveCodexMcp, serveSettingsMcp, wslCodexMcpArgs } from './wsl-codex-mcp.js'
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 
 const server = 'desktop-session-' + 'ab'.repeat(10)
@@ -136,6 +136,37 @@ test('Codex calls run one at a time, and a cancelled one is dropped or aborted w
   input.end()
   await done
   assert.equal(sent[2]!.signal.aborted, true, 'the end of Codex ends its running call')
+})
+
+test('serveCodexMcp gates settings tools on includeSettings and serveSettingsMcp exposes only settings tools', async () => {
+  const listTools = async (mode: 'codex-no-settings' | 'codex-with-settings' | 'settings-only') => {
+    const input = new PassThrough(), output = new PassThrough()
+    let raw = ''
+    output.on('data', chunk => { raw += chunk })
+    const sent: unknown[] = []
+    const send = async (tool: unknown) => { sent.push(tool); return { ok: true } }
+    const done = mode === 'settings-only'
+      ? serveSettingsMcp(input, output, send)
+      : serveCodexMcp(input, output, send, async () => '', mode === 'codex-with-settings')
+    input.write(JSON.stringify(rpc(1, 'tools/list')) + '\n')
+    input.end(JSON.stringify(call(2, 'settings_get', { scope: 'global' })) + '\n')
+    await done
+    const messages = raw.trim().split('\n').map(line => JSON.parse(line))
+    return { tools: messages[0].result.tools as Array<{ name: string }>, callReply: messages[1], sent }
+  }
+
+  const withoutSettings = await listTools('codex-no-settings')
+  assert.equal(withoutSettings.tools.some(t => t.name.startsWith('settings_')), false)
+  assert.equal(withoutSettings.sent.length, 0)
+
+  const withSettings = await listTools('codex-with-settings')
+  assert.ok(withSettings.tools.some(t => t.name === 'settings_get'))
+  assert.ok(withSettings.tools.some(t => t.name === 'session_browser_inspect'))
+  assert.deepEqual(withSettings.sent, [{ kind: 'settings', request: { action: 'get', scope: 'global' } }])
+
+  const settingsOnly = await listTools('settings-only')
+  assert.deepEqual(settingsOnly.tools.map(t => t.name), ['settings_get', 'settings_search', 'settings_open'])
+  assert.deepEqual(settingsOnly.sent, [{ kind: 'settings', request: { action: 'get', scope: 'global' } }])
 })
 
 const linux = { skip: process.platform !== 'linux', timeout: 20_000 }

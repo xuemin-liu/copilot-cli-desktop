@@ -172,6 +172,7 @@ export async function restoreTabsForProfile(
         await createSessionTab(profile, 'new', null, [], null, profile.name, {
           carryStandalonePeek: true,
           expectedActiveProfileId: desktopConfig.activeProfileId,
+          userInteractive: true,
         })
       }
       catch (error) { await writeAppLog(`Failed to start a session for ${workspaceLabel(profile)}: ${String(error)}`) }

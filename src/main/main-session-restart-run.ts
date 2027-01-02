@@ -122,6 +122,10 @@ import {
   sessionToolSetupFailed,
 } from './main-session-launch.js'
 import {
+  bindSettingsGrantToSession,
+  disposeSettingsGrant,
+} from './main-settings-tools.js'
+import {
   reportOtherCliFolder,
   wslTabWorktrees,
 } from './main-session-start.js'
@@ -428,7 +432,8 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
           const config = await configFor(sessionId, stored)
           configArgs = [...checkedOtherCliArgs(cli, config, help),
             ...(sideCli ? CLAUDE_SIDE_CHAT_ARGS : [...conversationProcessArgs(cli, help), ...meetingArgs]),
-            ...sessionTools?.terminalArgs ?? []]
+            ...sessionTools?.terminalArgs ?? [],
+            ...sessionTools?.settingsArgs ?? []]
         } catch (error) { return failStopped(error) }
       }
       let quotaSpawn: PreparedStatusLineSpawn | null = null
@@ -511,9 +516,13 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
       wireSessionEvents(tabId, replacement)
       reportOtherCliFolder(tabId, replacement, cwd)
       try {
+        if (sessionTools?.settingsLaunchInstance) {
+          bindSettingsGrantToSession(tabId, sessionTools.settingsLaunchInstance, workspaceProfileId, cli, false, replacement.lastSessionId, replacement)
+        }
         sessionTools?.bridge.activate()
         await replacement.start(async () => requireEnabledCli(cli))
       } catch (error) {
+        if (sessionTools?.settingsLaunchInstance) disposeSettingsGrant(tabId, sessionTools.settingsLaunchInstance)
         replacement.removeAllListeners()
         retireAndCleanupQuotaSpawn(tabId, true)
         managedTabs.delete(tabId)
@@ -591,7 +600,12 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
     if (moveDecision === 'move') plan.changeDirectory = plan.cwd
     let desktopEnvironment: NodeJS.ProcessEnv | null = null
     if (await protectBrowserSessionsRoot(browserSessionRoot()).then(() => true, handleToolSetupFailure)) {
-      sessionTools = await prepareSessionTools(tabId, workspaceProfileId, { ...tab, sessionPermissionPreset }, plan.env).catch(handleToolSetupFailure)
+      sessionTools = await prepareSessionTools(
+        tabId,
+        workspaceProfileId,
+        { ...tab, sessionPermissionPreset, launchMode: plan.launch.mode },
+        plan.env,
+      ).catch(handleToolSetupFailure)
       if (sessionTools) plan.env = sessionTools.env
       plan.env = await prepareMeetingSessionEnvironment(browserSessionPaths(browserSessionRoot(), tabId).directory, await meetingControl.register(tabId), plan.env, { version: plan.cliVersion, sideChat: Boolean(tab.sideChat), remote: tab.remote, preset: sessionPermissionPreset, tempReviewer: Boolean(tab.tempReviewer) }, bundledPrWorkflows())
       if (sessionTools) desktopEnvironment = await prepareDesktopControlEnvironment(tabId, { ...tab, sessionPermissionPreset }, plan.env)
@@ -673,6 +687,7 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
       const finalized = finalizeSessionArgs(plan, resumeMode, resumeSessionId)
       deterministicSessionId = finalized.deterministicSessionId
       if (tab.sideChat) finalized.args.push('--mode=interactive')
+      if (sessionTools?.settingsArgs.length) finalized.args.push(...sessionTools.settingsArgs)
       session = new PtySession({
         file: plan.file,
         args: finalized.args,
@@ -728,6 +743,9 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
     wireSessionEvents(tabId, session)
 
     try {
+      if (sessionTools?.settingsLaunchInstance) {
+        bindSettingsGrantToSession(tabId, sessionTools.settingsLaunchInstance, workspaceProfileId, 'copilot', false, session.lastSessionId, session)
+      }
       sessionTools?.bridge.activate()
       if (desktopEnvironment) await desktopControl!.register(tabId, dirname(desktopEnvironment.COPILOT_DESKTOP_CONTROL_STATE!))
       if (session.preparingWorktree) {
@@ -760,6 +778,7 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
       broadcastState()
       const tools = sessionTools
       sessionTools = null
+      if (tools?.settingsLaunchInstance) disposeSettingsGrant(tabId, tools.settingsLaunchInstance)
       await tools?.bridge.dispose()
       throw error
     }
@@ -775,6 +794,7 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
     persistProfileTabs()
     return snapshot()
   }).catch(async error => {
+    if (sessionTools?.settingsLaunchInstance) disposeSettingsGrant(tabId, sessionTools.settingsLaunchInstance)
     await sessionTools?.bridge.dispose()
     if (!stopRequested) restoreInput?.()
     throw error

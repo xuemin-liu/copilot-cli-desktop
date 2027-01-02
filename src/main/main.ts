@@ -537,6 +537,10 @@ import {
   resolvedCopilot,
   resourceCopilotEnvironment,
 } from './main-settings-windows.js'
+import {
+  executeSettingsActionForSession,
+  hasActiveSettingsGrant,
+} from './main-settings-tools.js'
 import './main-app-update.js'
 import {
   cancelAllCloseSummaries,
@@ -989,6 +993,8 @@ export function projectTools(): ProjectToolService {
     },
     saveRecording: (window, name, json) => saveBrowserRecording(window, name, json),
     gitNotesAction: (sessionId, profileId, ownerId, request) => gitCommitNotes().handleCliRequest(sessionId, profileId, ownerId, request),
+    hasActiveSettingsGrant: (tabId, launchInstance) => hasActiveSettingsGrant(tabId, launchInstance),
+    settingsAction: (tabId, launchInstance, request) => executeSettingsActionForSession(tabId, launchInstance, request),
     bridgeStopped: sessionId => gitNotesStores?.endSession(sessionId),
     windows: {
       open: (profileId, tab, atCursor) => { toolWindows.open(profileId, tab, atCursor) }, close: id => toolWindows.close(id), focus: id => toolWindows.focus(id), window: id => toolWindows.window(id),
@@ -1433,6 +1439,7 @@ export function writeProfileTabsIntoConfig(): void {
           ...(tab.invalidWslWorktree ? { invalidWslWorktree: true as const } : {}),
           ...(tab.requireStoredWslSession ? { requireStoredWslSession: true as const } : {}),
           ...(tab.privateOverrides ? { privateOverrides: true as const } : {}),
+          ...(tab.userInteractive === true && !tab.sideChat && tab.issueDelivery !== true ? { userInteractive: true as const } : {}),
           ...(tab.autoTitle !== undefined ? { autoTitle: tab.autoTitle } : {}),
           ...(tab.renamePending && !generatedRenames.has(tab.id) ? { renamePending: true as const } : {}),
           ...(tab.withholdAutoStart ? { withholdAutoStart: true as const } : {}),

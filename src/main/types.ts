@@ -62,6 +62,8 @@ export interface RestoredTab {
   ownsLaunchWorktree?: true
   /** False identifies a known ordinary checkout. Legacy tabs have no marker. */
   issueDelivery?: boolean
+  /** Explicitly started interactively by the user (default-deny for Desktop settings tools). */
+  userInteractive?: true
   /**
    * WSL only: the linked worktree, in Linux, this session runs in instead of its workspace's folder. Saved with the
    * tab, and never trusted from there: Linux confirms the folder again before every launch and before anything is
@@ -220,6 +222,8 @@ export interface DesktopSessionTab {
   ownsLaunchWorktree?: true
   /** Identifies the original delivery tab, including after its worker slot is released. */
   issueDelivery?: boolean
+  /** Explicitly started interactively by the user (default-deny for Desktop settings tools). */
+  userInteractive?: true
   /**
    * WSL only: the linked worktree, in Linux, this session runs in instead of its workspace's folder. Saved with the
    * tab, and never trusted from there: Linux confirms the folder again before every launch and before anything is

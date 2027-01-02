@@ -1430,6 +1430,40 @@ export function projectSettingsForCli(
   }
 }
 
+export type SettingsCatalogScope = 'all' | 'global' | 'workspaceDefaults' | 'workspace' | 'tieredReview' | 'provider'
+
+export const SETTINGS_CATALOG_SCOPES: readonly SettingsCatalogScope[] = [
+  'all',
+  'global',
+  'workspaceDefaults',
+  'workspace',
+  'tieredReview',
+  'provider',
+] as const
+
+export function isSettingsCatalogScope(value: unknown): value is SettingsCatalogScope {
+  return typeof value === 'string' && (SETTINGS_CATALOG_SCOPES as readonly string[]).includes(value)
+}
+
+/**
+ * Verified search text present in rendered `SettingsApp.tsx` for every catalog entry,
+ * so `settings_open({ key })` (or passing a canonical key in `query`) always reveals the target section.
+ */
+const CANONICAL_UI_SEARCH_OVERRIDES: Partial<Record<string, string>> = {
+  'app.automaticUpdateChecks': 'Desktop updates',
+  'app.disabledClis': 'Enabled CLIs',
+  'app.scheduleLimits': 'Advanced schedule limits',
+  'app.tieredReview': 'Manual PR review',
+  'workspace.tieredReview': 'Manual PR review',
+}
+
+function uiSearchQueryForEntry(entry: { canonicalKey: string; section: string }): string {
+  const override = CANONICAL_UI_SEARCH_OVERRIDES[entry.canonicalKey]
+  if (override) return override
+  if (entry.section === 'Workspace defaults') return 'Desktop defaults'
+  return entry.section
+}
+
 export interface SearchableCatalogEntry {
   canonicalKey: string
   scope: 'global' | 'workspaceDefaults' | 'workspace'
@@ -1442,6 +1476,7 @@ export interface SearchableCatalogEntry {
   cliRead: CliReadPolicy
   cliWrite: CliWritePolicy
   effectNote: string
+  uiSearchQuery: string
 }
 
 export const ALL_CATALOG_ENTRIES: readonly SearchableCatalogEntry[] = [
@@ -1457,6 +1492,7 @@ export const ALL_CATALOG_ENTRIES: readonly SearchableCatalogEntry[] = [
     cliRead: entry.cliRead,
     cliWrite: entry.cliWrite,
     effectNote: entry.effectNote,
+    uiSearchQuery: uiSearchQueryForEntry(entry),
   })),
   ...(Object.values(WORKSPACE_FIELD_CATALOG) as WorkspaceFieldCatalogEntry[]).map((entry): SearchableCatalogEntry => ({
     canonicalKey: entry.canonicalKey,
@@ -1470,13 +1506,25 @@ export const ALL_CATALOG_ENTRIES: readonly SearchableCatalogEntry[] = [
     cliRead: entry.cliRead,
     cliWrite: entry.cliWrite,
     effectNote: entry.effectNote,
+    uiSearchQuery: uiSearchQueryForEntry(entry),
   })),
-  ...EXTRA_SETTINGS_CATALOG.map((entry): SearchableCatalogEntry => ({ ...entry })),
+  ...EXTRA_SETTINGS_CATALOG.map((entry): SearchableCatalogEntry => ({
+    ...entry,
+    uiSearchQuery: uiSearchQueryForEntry(entry),
+  })),
 ]
+
+const CATALOG_BY_CANONICAL_KEY = new Map<string, SearchableCatalogEntry>(
+  ALL_CATALOG_ENTRIES.map((entry) => [entry.canonicalKey, entry]),
+)
+
+export function findCatalogEntry(canonicalKey: string): SearchableCatalogEntry | undefined {
+  return CATALOG_BY_CANONICAL_KEY.get(canonicalKey)
+}
 
 export interface CatalogSearchOptions {
   section?: string
-  scope?: 'all' | 'global' | 'workspaceDefaults' | 'workspace'
+  scope?: SettingsCatalogScope
   limit?: number
 }
 
@@ -1493,6 +1541,14 @@ function tokenizeQuery(query: string): string[] {
   return filtered.length > 0 ? filtered : raw
 }
 
+export function catalogEntryMatchesScope(entry: SearchableCatalogEntry, scope: SettingsCatalogScope): boolean {
+  if (scope === 'all') return true
+  if (scope === 'workspace') return entry.scope === 'workspace' || entry.scope === 'workspaceDefaults'
+  if (scope === 'tieredReview') return entry.canonicalKey === 'app.tieredReview' || entry.canonicalKey === 'workspace.tieredReview'
+  if (scope === 'provider') return entry.canonicalKey.startsWith('provider.')
+  return entry.scope === scope
+}
+
 /**
  * Ranked partial/synonym search across all catalog entries.
  * Ignores connector stop words ("close to tray" -> ["close", "tray"]) and scores exact/prefix/substring hits.
@@ -1504,10 +1560,7 @@ export function searchSettingsCatalog(
   const scope = options.scope ?? 'all'
   const sectionFilter = options.section?.trim().toLocaleLowerCase()
   const candidates = ALL_CATALOG_ENTRIES.filter((entry) => {
-    if (scope !== 'all') {
-      if (scope === 'workspace' && entry.scope !== 'workspace' && entry.scope !== 'workspaceDefaults') return false
-      if (scope !== 'workspace' && entry.scope !== scope) return false
-    }
+    if (!catalogEntryMatchesScope(entry, scope)) return false
     if (sectionFilter && !entry.section.toLocaleLowerCase().includes(sectionFilter)) return false
     return true
   })

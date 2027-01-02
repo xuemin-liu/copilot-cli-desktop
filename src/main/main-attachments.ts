@@ -204,7 +204,7 @@ export function openAttachmentPicker(event: IpcMainInvokeEvent, target: FileTarg
       if (created.options.worktree || root) {
         await startWslWorktreeSession(event, profile, created.title, created.options, wslFiles)
       } else {
-        await createSessionTab(profile, 'new', null, [], null, created.title, { ...dialogChoices(created.options), nameFromHistory: !created.title, wslFiles })
+        await createSessionTab(profile, 'new', null, [], null, created.title, { ...dialogChoices(created.options), nameFromHistory: !created.title, wslFiles, userInteractive: true })
       }
     } catch (error) {
       if (attachments.pending === batch) attachments.discard()
@@ -286,7 +286,7 @@ export async function createSessionWithAttachments(title: string | null = null, 
   })
   if (selection.canceled || selection.filePaths.length === 0) return snapshot()
   return createSessionTab(withSessionChoices(activeWorkspaceProfile(desktopConfig), options), 'new', null, selection.filePaths.slice(0, 20), null, title, {
-    ...dialogChoices(options), nameFromHistory: !title,
+    ...dialogChoices(options), nameFromHistory: !title, userInteractive: true,
   })
 }
 
