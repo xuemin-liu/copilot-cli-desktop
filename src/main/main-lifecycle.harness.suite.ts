@@ -501,8 +501,10 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               network: allowed ? base.network.filter(entry => allowed.has(entry.pageId)) : base.network };
           }
           async open() { return this.snapshot; }
+          async loadUrl(id, url) { const page = this.pages.find(p => p.id === id); if (page) page.url = url; if (id === this.snapshot.activePageId) this.snapshot.url = url; }
           async navigate(url) { return this.navigatePage(this.snapshot.activePageId, url); }
-          async navigatePage(id, url, allowed) { const page = this.pages.find(p => p.id === id); if (page) page.url = url; if (id === this.snapshot.activePageId) this.snapshot.url = url; return this.snapshotForPage(id, allowed); }
+          async navigatePage(id, url, allowed) { await this.loadUrl(id, url); return this.snapshotForPage(id, allowed); }
+          recordPageSelection() {}
           action(act) { return this.actionForPage(this.snapshot.activePageId, act); }
           actionForPage(id, _act, allowed) { return this.snapshotForPage(id, allowed); }
           findInPage(id, _text, _forward, _next, allowed) { return this.snapshotForPage(id, allowed); }

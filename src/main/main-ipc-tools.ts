@@ -220,10 +220,13 @@ export function registerBrowserIpc(): void {
   ipcMain.handle('desktop:browser-record-close', (event, tabId: unknown, id: unknown, discard: unknown) => {
     projectTools().closeRecordingReview(recordingTab(event, tabId), recordingId(id), recordingFlag(discard))
   })
-  ipcMain.handle('desktop:browser-navigate', (event, tabId: unknown, url: unknown) => {
-    const { browser, pageId, allowedPageIds } = browserForSender(event, tabId)
+  ipcMain.handle('desktop:browser-navigate', async (event, tabId: unknown, url: unknown) => {
+    const { browser, pageId } = browserForSender(event, tabId)
     if (typeof url !== 'string' || url.length > 8192) throw new Error('Invalid browser URL')
-    return browser.navigatePage(pageId, url, allowedPageIds)
+    await browser.loadUrl(pageId, url)
+    if (event.sender.isDestroyed()) throw new Error('Browser window has closed')
+    const latest = browserForSender(event, tabId)
+    return latest.browser.snapshotForPage(latest.pageId, latest.allowedPageIds)
   })
   ipcMain.handle('desktop:browser-action', (event, tabId: unknown, action: unknown) => {
     const { browser, pageId, allowedPageIds } = browserForSender(event, tabId)
@@ -238,10 +241,13 @@ export function registerBrowserIpc(): void {
     const { browser, pageId } = browserForSender(event, tabId)
     await browser.pickElementForPage(pageId, text => { if (!event.sender.isDestroyed()) event.sender.send('desktop:browser-picked', tabId, text) })
   })
-  ipcMain.handle('desktop:browser-dialog', (event, tabId: unknown, accept: unknown, dialogPageId?: unknown) => {
+  ipcMain.handle('desktop:browser-dialog', async (event, tabId: unknown, accept: unknown, dialogPageId?: unknown) => {
     const { browser, pageId, allowedPageIds } = browserForSender(event, tabId)
     if (typeof accept !== 'boolean' || (dialogPageId !== undefined && typeof dialogPageId !== 'number')) throw new Error('Invalid dialog answer')
-    return browser.answerDialogForPage(accept, dialogPageId, pageId, allowedPageIds)
+    await browser.answerDialogForPage(accept, dialogPageId, pageId, allowedPageIds)
+    if (event.sender.isDestroyed()) throw new Error('Browser window has closed')
+    const latest = browserForSender(event, tabId)
+    return latest.browser.snapshotForPage(latest.pageId, latest.allowedPageIds)
   })
   ipcMain.handle('desktop:browser-screenshot', (event, tabId: unknown) => {
     const { browser, pageId } = browserForSender(event, tabId)

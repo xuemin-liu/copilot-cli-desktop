@@ -116,9 +116,20 @@ export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows
   await waitFor(() => c.isDestroyed(), 'unload closes the document')
   await invoke(win, 'activateTab', first.id)
   await waitFor(() => a.isFocused(), 'return to first workspace')
+  let releaseSlowNav = null
+  let slowNavArrived = false
   const browserServer = createServer((req, res) => {
-    res.setHeader('content-type', 'text/html')
-    res.end(`<title>${req.url}</title><body><h1>${req.url}</h1><input id="note"></body>`)
+    const finish = () => {
+      res.setHeader('content-type', 'text/html')
+      res.end(`<title>${req.url}</title><body><h1>${req.url}</h1><input id="note"></body>`)
+    }
+    if (req.url === '/slow') {
+      slowNavArrived = true
+      const done = () => finish()
+      releaseSlowNav = done
+      return
+    }
+    finish()
   })
   await new Promise(resolve => browserServer.listen(0, '127.0.0.1', resolve))
   const browserOrigin = `http://127.0.0.1:${browserServer.address().port}`
@@ -182,17 +193,56 @@ export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows
     assert.ok(!closeSelfState.pages.some(p => p.id === launcherTab.pageId), 'close-page must not leak launcher pages')
     await waitFor(async () => !(await project(b)).tabs.some(t => t.id === extraB.id), 'extra B tab closed')
     await action(b, { type: 'select', id: pages[1].id })
-    // With two docked browser tabs in A and the second selected, showBrowserInMain preserves that tab and connection.
+    // Launcher browserAction('new-page') creates a workspace tab and returns its state without throwing.
+    const newLauncherPage = await invoke(win, 'browserAction', launcherTab.resource, 'new-page')
+    assert.notEqual(newLauncherPage.activePageId, launcherTab.pageId, 'launcher new-page activates the newly created page')
+    assert.ok(newLauncherPage.pages.some(p => p.id === newLauncherPage.activePageId), 'launcher new-page includes the new page in pages')
+    await waitFor(async () => (await project(win)).tabs.some(t => t.pageId === newLauncherPage.activePageId), 'new launcher tab reconciled')
+    const createdLauncherTab = (await project(win)).tabs.find(t => t.pageId === newLauncherPage.activePageId)
+    await action(win, { type: 'close', id: createdLauncherTab.id })
+    await action(win, { type: 'select', id: launcherTab.id })
+    // With two docked browser tabs in A and the second selected, showBrowserInMain preserves that tab and connection,
+    // workflow recording captures tab switches, and a pending navigation after promoting a sibling does not leak the promoted URL.
     await action(a, { type: 'add', kind: 'browser' })
     const extraA = (await project(a)).tabs.find(t => t.kind === 'browser' && t.id !== pages[0].id)
     assert.ok(extraA && extraA.pageId, 'second browser tab added in A')
+    await invoke(a, 'browserNavigate', extraA.resource, `${browserOrigin}/doc-a-2`)
+    await waitFor(() => !webContents.fromId(extraA.pageId).isLoading() && webContents.fromId(extraA.pageId).getURL() === `${browserOrigin}/doc-a-2`, 'extraA loaded')
     assert.equal((await project(a)).activeId, extraA.id)
     await invoke(a, 'showBrowserInMain', first.id)
     assert.equal((await project(a)).activeId, extraA.id, 'showBrowserInMain preserves the active second browser tab in A')
     const connAfterShow = (await invoke(win, 'toolsState')).connections.find(c => c.sessionId === first.id)
     if (connAfterShow?.connected) assert.equal(connAfterShow.pageId, extraA.pageId, 'showBrowserInMain preserves agent target page')
-    await action(a, { type: 'close', id: extraA.id })
+    // Document tab switches are captured in workflow recordings without clicking inside either page.
     await action(a, { type: 'select', id: pages[0].id })
+    await waitFor(() => Boolean(a.contentView.children.find(child => child.webContents?.id === pages[0].pageId)?.getVisible()), 'pages[0] visible before recording')
+    await invoke(a, 'browserRecordStart', pages[0].resource, { includeText: false, labels: false })
+    await action(a, { type: 'select', id: extraA.id })
+    await waitFor(() => Boolean(a.contentView.children.find(child => child.webContents?.id === extraA.pageId)?.getVisible()), 'extraA visible during recording')
+    await action(a, { type: 'select', id: pages[0].id })
+    await waitFor(() => Boolean(a.contentView.children.find(child => child.webContents?.id === pages[0].pageId)?.getVisible()), 'pages[0] visible again during recording')
+    const stoppedRec = await invoke(a, 'browserRecordStop', pages[0].resource)
+    const reviewedRec = await invoke(a, 'browserRecordReview', pages[0].resource, stoppedRec.id, false)
+    const pageSelects = reviewedRec.recording.actions.filter(entry => entry.type === 'page-select').map(entry => entry.pageId)
+    assert.deepEqual(pageSelects, [extraA.pageId, pages[0].pageId], `document recording must capture both tab switches: ${JSON.stringify(reviewedRec.recording.actions)}`)
+    await invoke(a, 'browserRecordClose', pages[0].resource, stoppedRec.id, true)
+    // A pending navigation in document A must not leak a sibling tab's URL after that sibling is promoted and navigated in the launcher.
+    slowNavArrived = false
+    releaseSlowNav = null
+    const pendingNav = invoke(a, 'browserNavigate', pages[0].resource, `${browserOrigin}/slow`)
+    await waitFor(() => slowNavArrived && typeof releaseSlowNav === 'function', 'slow navigation reached server')
+    await action(a, { type: 'promote', id: extraA.id })
+    await waitFor(async () => (await project(win)).tabs.some(t => t.id === extraA.id), 'extraA promoted to launcher')
+    await action(win, { type: 'select', id: extraA.id })
+    await invoke(win, 'browserNavigate', extraA.resource, `${browserOrigin}/private?marker=promoted-launcher`)
+    releaseSlowNav()
+    const slowNavState = await pendingNav
+    assert.ok(!slowNavState.pages.some(p => p.id === extraA.pageId), 'pending navigation reply must omit promoted tab')
+    assert.ok(!JSON.stringify(slowNavState).includes('marker=promoted-launcher'), 'pending navigation reply must not leak promoted tab URL')
+    await action(win, { type: 'close', id: extraA.id })
+    await action(win, { type: 'select', id: launcherTab.id })
+    await invoke(a, 'browserNavigate', pages[0].resource, `${browserOrigin}/doc-a`)
+    await waitFor(() => !webContents.fromId(pages[0].pageId).isLoading() && webContents.fromId(pages[0].pageId).getURL() === `${browserOrigin}/doc-a`, 'pages[0] restored to /doc-a')
     // JS dialog in A appears only in A's state, never in B or the launcher.
     const page = webContents.fromId(pages[0].pageId)
     const dialogTrigger = page.executeJavaScript('setTimeout(() => alert("from-doc-a"), 0); void 0')

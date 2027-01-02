@@ -149,7 +149,11 @@ if (!process.versions.electron) {
         browser.action('view:page')
         await delay(150)
         const visibleOnly = run([{ ...wait, selector: '#never' }, visible, { action: 'screenshot' }])
-        await delay(200)
+        const waitDeadline = Date.now() + 10000
+        while (browser.snapshot.testing.currentAction?.action !== 'waitFor') {
+          if (Date.now() > waitDeadline) throw new Error(`Timed out waiting for visible-only test setup (${view})`)
+          await delay(25)
+        }
         assert.equal(browser.snapshot.testing.running, true, view)
         browser.action(`view:${view}`)
         assert.equal(browser.testActivity, null, `switching to ${view} clears activity badge immediately`)

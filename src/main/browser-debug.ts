@@ -1024,7 +1024,7 @@ export class BrowserDebug {
     this.dropAddressError(page)
     chrome.toolbar.endEdit()
     if (!page.contents.isDestroyed()) page.contents.focus()
-    void this.navigatePage(page.contents.id, address)
+    void this.loadUrl(page.contents.id, address)
       .catch(error => { if (!page.contents.isDestroyed()) page.error = page.loadFailure = sanitizedText(error instanceof Error ? error.message : String(error)) })
       // Loading a never-loaded page drops its blank first entry only once the load settles, so Back is read again then.
       .finally(() => { this.syncWindow(page); this.changed() })
@@ -1586,11 +1586,10 @@ export class BrowserDebug {
 
   snapshotForPage(pageId: number, allowedPageIds?: ReadonlySet<number>): BrowserDebugState {
     if (this.disposed) throw new Error('Browser has closed')
-    const allowed = allowedPageIds ?? this.allowedPanelPages?.(pageId) ?? undefined
-    if (allowed && !allowed.has(pageId)) throw new Error('Unknown browser page')
+    if (allowedPageIds && !allowedPageIds.has(pageId)) throw new Error('Unknown browser page')
     const page = this.pages.get(pageId)
     if (!page || page.contents.isDestroyed()) throw new Error('Browser page closed')
-    return structuredClone(this.buildSnapshot(pageId, allowed))
+    return structuredClone(this.buildSnapshot(pageId, allowedPageIds))
   }
 
   async open(): Promise<BrowserDebugState> {
@@ -1625,7 +1624,7 @@ export class BrowserDebug {
   async navigate(url: string): Promise<BrowserDebugState> {
     return this.navigatePage(this.activePageId, url)
   }
-  async navigatePage(id: number, url: string, allowedPageIds?: ReadonlySet<number>): Promise<BrowserDebugState> {
+  async loadUrl(id: number, url: string): Promise<void> {
     const target = parseBrowserAddress(url).href
     const page = this.pages.get(id)
     if (!page) throw new Error('Browser page closed')
@@ -1640,6 +1639,9 @@ export class BrowserDebug {
         throw new Error(sanitizedText(error instanceof Error ? error.message : String(error)))
       }
     }
+  }
+  async navigatePage(id: number, url: string, allowedPageIds?: ReadonlySet<number>): Promise<BrowserDebugState> {
+    await this.loadUrl(id, url)
     return this.snapshotForPage(id, allowedPageIds)
   }
 
@@ -1674,13 +1676,13 @@ export class BrowserDebug {
 
   /** Starts recording the pages `eligible` allows (the owner's, as the session's browser control sees them). Popups and
    * pages added later join when they become eligible. Refused when nothing can be recorded. */
-  async startRecording(options: { owner: string; eligible: (pageId: number) => boolean; includeText: boolean; labels: boolean }): Promise<RecordingLog> {
+  async startRecording(options: { owner: string; eligible: (pageId: number) => boolean; includeText: boolean; labels: boolean; selectedPageId?: number }): Promise<RecordingLog> {
     if (this.disposed) throw new Error('This browser has closed.')
     if (this.recording) throw new Error(this.recording.owner === options.owner ? 'A recording is already running.' : "Another session is recording in this project's browser.")
     if (this.reader.picking) throw new Error('Finish selecting elements before recording.')
     if (this.reader.hasRunningTest) throw new Error('Wait for the browser test to finish before recording.')
     const recorder = new BrowserRecorder(this.reader.recorderTransport(), { includeText: options.includeText, labels: options.labels })
-    const record: ActiveRecording = { recorder, owner: options.owner, eligible: options.eligible, selected: this.activePageId || null }
+    const record: ActiveRecording = { recorder, owner: options.owner, eligible: options.eligible, selected: options.selectedPageId ?? (this.activePageId || null) }
     this.recording = record
     this.reader.setRecorder({
       attached: (pageId, sessionId) => recorder.attached(pageId, sessionId),
@@ -1775,6 +1777,9 @@ export class BrowserDebug {
     if (!record?.recorder.enrolled(id)) return
     record.recorder.log.add({ ...action, time: Date.now(), pageId: id })
   }
+
+  /** Notify an active recording that a page was selected in a document panel (without changing the launcher's activePageId). */
+  recordPageSelection(id: number): void { this.recordSelection(id) }
 
   /** The user moved to another recorded page: a tab chosen in the panel, or a page window clicked into. */
   private recordSelection(id: number): void {
@@ -1984,7 +1989,11 @@ export class BrowserDebug {
       const created = this.addPage(new WebContentsView({ webPreferences: { session: targetPage.contents.session,
         sandbox: true, contextIsolation: true, nodeIntegration: false, devTools: true } }), this.isMainHosted(targetPage), null, pageId)
       this.layout()
-      return this.snapshotForPage(this.isMainHosted(targetPage) ? created.contents.id : pageId, allowed)
+      const nextPageId = this.isMainHosted(targetPage) ? created.contents.id : pageId
+      const nextAllowed = allowedPageIds
+        ? (this.allowedPanelPages?.(nextPageId) ?? new Set([...allowedPageIds, created.contents.id]))
+        : undefined
+      return this.snapshotForPage(nextPageId, nextAllowed)
     }
     const setting = /^(record-console|record-network|preserve-console|preserve-network):(on|off)$/.exec(action)
     if (setting) {

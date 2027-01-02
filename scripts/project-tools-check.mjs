@@ -454,13 +454,25 @@ if (!process.versions.electron) {
     assert.ok((await s2('/status')).body.pages.some(entry => entry.id === reopened.pageId), 's2 keeps own page in /status after launcher browser opens')
     assert.ok((await sibling('/status')).body.pages.some(entry => entry.id === siblingTab.pageId), 'sibling keeps own page in /status after launcher browser opens')
     await tools.action('p1', { type: 'close', id: sharedDocTab.id })
-    // Single-document mode: background session still sees its own page in /status.pages while s2 is in front.
+    // Single-document mode: background session still sees its own page in /status.pages while s2 is in front,
+    // and navigating its popped-out page from the toolbar loads cleanly without a false "Unknown browser page" error.
     delete options.documentWindow
     delete options.multipleDocuments
     currentSession = 's2'; tools.refreshConnections()
     const sibSingleStatus = await sibling('/status')
     assert.equal(sibSingleStatus.status, 200)
     assert.ok(sibSingleStatus.body.pages.some(entry => entry.id === siblingTab.pageId), `background sibling missing own page in single-doc status: ${JSON.stringify(sibSingleStatus.body.pages)}`)
+    browser.popOutPage(siblingTab.pageId)
+    const sibPage = browser.pages.get(siblingTab.pageId)
+    const sibToolbar = sibPage.chrome.toolbar.view.webContents
+    await until(() => !sibToolbar.isLoading(), 'sibling popout toolbar ready')
+    const bgTarget = `${url}/popout-bg-nav`
+    await sibToolbar.executeJavaScript(`document.getElementById("address").value=${JSON.stringify(bgTarget)};document.getElementById("address").form.requestSubmit()`)
+    await until(() => contents(siblingTab)?.getURL() === bgTarget && !contents(siblingTab).isLoading(), 'sibling popout loaded while s2 in front')
+    await delay(100)
+    assert.equal(sibPage.error, null, 'background pop-out navigation must not set false error')
+    assert.equal(sibPage.loadFailure, null, 'background pop-out navigation must not set loadFailure')
+    assert.equal((await sibling('/status')).body.error, null, 'background pop-out status must report no error')
     options.multipleDocuments = () => true
     options.documentWindow = (profileId, owner) => profileId === 'p1' && [reopened.ownerId, siblingActor.ownerId].includes(owner) ? win : null
     currentSession = null; tools.refreshConnections()

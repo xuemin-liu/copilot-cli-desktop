@@ -1072,7 +1072,7 @@ export class ProjectToolService {
     if (tab.url) {
       const targetUrl = tab.url
       this.pendingLiveUrls.set(tab.id, targetUrl)
-      void group.browser.navigatePage(tab.pageId, targetUrl).catch(this.options.error).finally(() => {
+      void group.browser.loadUrl(tab.pageId, targetUrl).catch(this.options.error).finally(() => {
         if (this.pendingLiveUrls.get(tab.id) === targetUrl) this.pendingLiveUrls.delete(tab.id)
       })
     }
@@ -1288,8 +1288,9 @@ export class ProjectToolService {
 
   /** Who a browser tab's recording belongs to: the tab's session, or for a workspace/global tab the session in front (or,
    * with none, the workspace/global bucket itself, whose recordings can be saved but not shared). */
-  private recordingOwner(id: string): { browser: BrowserDebug; isGlobal: boolean; profileId: string; owner: string; startedWorkspaceId: string | null; eligible: (pageId: number) => boolean } {
+  private recordingOwner(id: string): { browser: BrowserDebug; pageId: number; isGlobal: boolean; profileId: string; owner: string; startedWorkspaceId: string | null; eligible: (pageId: number) => boolean } {
     const { browser, tab, project } = this.resource(id)
+    const pageId = tab.pageId!
     if (!project) {
       const startedWorkspaceId = this.activeWorkspaceId()
       const owner = startedWorkspaceId ? (this.foreground(startedWorkspaceId) ?? WORKSPACE_RECORDING_OWNER) : WORKSPACE_RECORDING_OWNER
@@ -1302,7 +1303,7 @@ export class ProjectToolService {
         }
         return this.hasGlobalAccess(profileId, owner)
       }
-      return { browser, isGlobal: true, profileId, owner, startedWorkspaceId, eligible }
+      return { browser, pageId, isGlobal: true, profileId, owner, startedWorkspaceId, eligible }
     }
     const profileId = project.profileId
     const owner = tab.ownerId ?? this.foreground(profileId) ?? WORKSPACE_RECORDING_OWNER
@@ -1311,7 +1312,7 @@ export class ProjectToolService {
       if (!page) return false
       return owner === WORKSPACE_RECORDING_OWNER ? !page.ownerId && !this.foreground(profileId) : this.canAccess(page, owner, profileId)
     }
-    return { browser, isGlobal: false, profileId, owner, startedWorkspaceId: profileId, eligible }
+    return { browser, pageId, isGlobal: false, profileId, owner, startedWorkspaceId: profileId, eligible }
   }
   /** The recording state a browser tab's panel shows: only its own owner's. */
   recordingState(id: string): BrowserRecordingState {
@@ -1325,12 +1326,12 @@ export class ProjectToolService {
       canShare: this.shareTargets(profileId, owner).length > 0 }
   }
   async startRecording(id: string, options: { includeText: boolean; labels: boolean }): Promise<RecordingSummary> {
-    const { browser, isGlobal, profileId, owner, startedWorkspaceId, eligible } = this.recordingOwner(id)
+    const { browser, pageId, isGlobal, profileId, owner, startedWorkspaceId, eligible } = this.recordingOwner(id)
     const previous = this.activeGlobalRecording
     const next = isGlobal && !browser.activeRecording ? { profileId, owner, startedWorkspaceId } : null
     if (next) this.activeGlobalRecording = next
     try {
-      const log = await browser.startRecording({ owner, eligible, ...options })
+      const log = await browser.startRecording({ owner, eligible, selectedPageId: pageId, ...options })
       return log.summary(Date.now())
     } catch (error) {
       if (next && this.activeGlobalRecording === next) this.activeGlobalRecording = previous
@@ -1900,6 +1901,7 @@ export class ProjectToolService {
           this.resource(tab.resource).browser.popOutPage(tab.pageId!)
           if (isGlobalTab) this.focusGlobalPage(tab.pageId!, profileId, owner)
           else this.focusPage(project, tab.pageId!)
+          if (project.documentPanel) this.groups.get(profileId)?.browser.recordPageSelection(tab.pageId!)
         } else if (this.detachedTool(tab)) this.options.windows?.focus(tab.id)
         else { this.ensurePage(project, tab); this.showDockedTab(project, tab) }
       } else if (action.type === 'close') {
@@ -1961,6 +1963,7 @@ export class ProjectToolService {
     if (chosen && selected?.id === chosen && selected.kind === 'browser' && selected.pageId !== undefined && !selected.detached) {
       if (selected.global) this.focusGlobalPage(selected.pageId, profileId, owner)
       else this.focusPage(project, selected.pageId)
+      if (project.documentPanel) this.groups.get(profileId)?.browser.recordPageSelection(selected.pageId)
     }
     this.save()
     // Browser initialization must not block independent tools or prevent closing a failed page.
