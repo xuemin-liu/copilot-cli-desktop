@@ -69,6 +69,10 @@ export function nestedCopilotRecord(event: Row): boolean {
   return !!(event.agentId || event.parentToolCallId || data.agentId || data.parentToolCallId || data.detachedFromSpawningParentSessionId)
 }
 
+// Forks retain the original thread's item IDs. Only recognize our entire tag.
+export const CODEX_SWITCH_PREFIX = 'desktop-switch-'
+const codexSwitchTag = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}-\d+$/i
+
 export function messageOf(cli: SessionCli, event: Row, id: string): Message | null {
   if (event.agentId || event.parentToolCallId || event.isMeta || event.isSidechain) return null
   if (cli === 'copilot') {
@@ -84,9 +88,15 @@ export function messageOf(cli: SessionCli, event: Row, id: string): Message | nu
     if (/^\s*<(?:bash-|command-|local-command-|system-reminder|task-notification)/i.test(text)) return null
     return { role: event.type, text }
   } else {
-    // Codex response_item user messages include harness instructions. Only use real input events.
+    // Codex also stores harness instructions as user messages. The only response items
+    // we accept as user input are Desktop's tagged imports, which have no input events.
     const payload = row(event.payload)
     const item = row(payload.item)
+    if (event.type === 'response_item' && payload.type === 'message' && payload.role === 'user' && typeof payload.id === 'string') {
+      if (payload.id.startsWith(CODEX_SWITCH_PREFIX) && codexSwitchTag.test(payload.id.slice(CODEX_SWITCH_PREFIX.length))) {
+        return { role: 'user', text: parts(payload.content, 'input_text') }
+      }
+    }
     if (event.type === 'event_msg') {
       if (payload.type === 'user_message' && typeof payload.message === 'string') return { role: 'user', text: payload.message }
       if (payload.type === 'item_completed' && item.type === 'UserMessage') return { role: 'user', text: parts(item.content) }

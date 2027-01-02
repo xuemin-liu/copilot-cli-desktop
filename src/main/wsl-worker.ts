@@ -38,7 +38,7 @@ import { linuxClis, LinuxDiscoveries, linuxRemoteSession, linuxSession, linuxSes
 import { linuxConversationView, linuxPendingEdit, linuxSessionName, linuxTransferReady } from './wsl-linux-conversation.js'
 import { linuxSideFork, linuxSideSession } from './wsl-linux-side-chat.js'
 import { LinuxAttachments } from './wsl-linux-attachments.js'
-import { createContinuation, verifyContinuation } from './switch-destination.js'
+import { CodexImportUnavailable, createContinuation, verifyContinuation } from './switch-destination.js'
 import { linuxLaunchPid, switchHistory } from './switch-history.js'
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import { isForkSessionId } from './copilot-rpc.js'
@@ -251,7 +251,7 @@ async function linuxSwitch(request: Extract<WslRequest, { op: 'switch-read' | 's
     return switchHistory({ cli, id, pid }, program)
   }
   const history = await read()
-  if (request.op === 'switch-read') return { revision: history.revision, transfer: history.transfer }
+  if (request.op === 'switch-read') return history
   const { destination, revision } = request
   if (!isForkSessionId(destination.operation) || destination.cli === cli || revision !== history.revision) {
     throw new Error('The Linux conversation changed. Review the switch again.')
@@ -519,7 +519,10 @@ async function handle(request: WslRequest, id: number, checkout?: CheckoutContex
     }
     case 'switch-read':
     case 'switch-create':
-      return linuxSwitch(request).catch(() => { throw new Error('Could not verify the Linux conversation. Check the session and its history before retrying.') })
+      return linuxSwitch(request).catch(error => {
+        if (error instanceof CodexImportUnavailable) throw error
+        throw new Error('Could not verify the Linux conversation. Check the session and its history before retrying.')
+      })
     case 'clis': return linuxClis(request.unattended && { cwd: root, config: request.unattended })
     case 'cli-version': return linuxCliVersion(request.cli)
     case 'tier-catalog': return linuxCatalog(request.cli)

@@ -1228,7 +1228,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             clipboard.writeText = text => nativeSwitch.writes.push(text)
             readSwitch = async ({ tab }) => {
               if (!nativeSwitch.owned) throw new Error('Ownership lost')
-              return { revision: nativeSwitch.text, transfer: { cli: tab.cli ?? 'copilot', text: nativeSwitch.text, partial: false }, linux: null }
+              return { revision: nativeSwitch.text, transfer: { cli: tab.cli ?? 'copilot', text: nativeSwitch.text, partial: false },
+                turns: [{role:'user',text:nativeSwitch.text},{role:'assistant',text:'Done'}], linux: null }
             }
             const stored = copilotSessionStored
             copilotSessionStored = async id => nativeSwitch.ids.includes(id) || stored(id)

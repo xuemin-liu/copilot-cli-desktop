@@ -86,7 +86,8 @@ async function check(BrowserWindow, directory) {
         toolsState: async () => ({ sequence: 1, global: { browserProfileId: 'default', overrides: 'shared', tabs: [] }, projects: [], connections: [] }), listSessionClis: async () => [],
         previewAgentSwitch: async () => ({
           token: 'token', title: 'Example', folder: '/project',
-          transfer: { cli: 'claude', version: 1, partial: false, text: 'Notes' },
+          transfer: { cli: 'claude', version: 1, partial: false, text: 'User\\nNotes\\n\\nAssistant\\nDone' },
+          turns: [{ role: 'user', text: 'Notes' }, { role: 'assistant', text: 'Done' }],
           choices: [{ cli: 'codex', label: 'Codex', permissions: 'Default', settings: 'Default' }],
         }),
         cancelAgentSwitch: async () => {},
@@ -203,7 +204,9 @@ async function check(BrowserWindow, directory) {
   assert.equal(await ui(`${switchButton}.title`), 'Switch AI agent for Example')
   assert.equal(await ui(`${switchButton}.getAttribute('aria-haspopup')`), 'dialog')
   await click('.session-switch-agent')
-  assert.equal(await ui('document.querySelector(".switch-agent-dialog textarea")?.readOnly'), true)
+  await until('document.querySelector(".switch-agent-context li")')
+  assert.deepEqual(await ui('Array.from(document.querySelectorAll(".switch-agent-context li div"), el => el.textContent)'), ['Notes', 'Done'])
+  assert.match(await ui('document.querySelector(".switch-agent-dialog").innerText'), /No model turn is needed/)
   await click('.switch-agent-dialog .primary-button:enabled')
   await until('!!window.rejectSwitch && document.querySelector(".switch-agent-dialog select:disabled")')
   const escape = () => {
@@ -238,6 +241,25 @@ async function check(BrowserWindow, directory) {
   await until('document.querySelector(".switch-agent-dialog:modal .input-dialog-error")?.innerText.includes("Retry failed")')
   escape()
   await until('!document.querySelector(".switch-agent-dialog")')
+  // The destination may not draw the imported messages in its terminal.
+  await ui(`window.copilotDesktop.switchSessionAgent = async () => {
+    window.onStateChanged({ ...state, activeProfileId: 'project', activeTabId: 'tab-2',
+      profiles: [{ ...settings.workspaceDefaults, id: 'project', path: '/project', name: 'Project', tabs: [] }],
+      tabs: ['claude','codex'].map((cli, i) => ({ id: 'tab-' + (i+1), cli, title: 'Example',
+        status: 'running', workspaceProfileId: 'project' })), poppedOutTabIds: ['tab-1', 'tab-2'] })
+    return { tabId: 'tab-2' }
+  }
+  undefined`)
+  await click('[data-session-actions-toggle-id="tab-1"]')
+  await click('.session-switch-agent')
+  await click('.switch-agent-dialog .primary-button:enabled')
+  await until('document.querySelector(".agent-switch-notice")?.innerText.includes("Continuing with Codex CLI")')
+  await click('.agent-switch-notice [aria-haspopup="dialog"]')
+  await until('document.querySelector(".switch-history-dialog:modal .assistant")?.innerText.includes("Done")')
+  await click('.switch-history-dialog button')
+  await until('!document.querySelector(".switch-history-dialog")')
+  await click('.agent-switch-notice .icon-button')
+  await until('!document.querySelector(".agent-switch-notice")')
   assert.deepEqual(await ui('errors'), [])
   // Run the real picker and xterm against a bridge that records activation and terminal input.
   await page('app', true)

@@ -7,6 +7,7 @@ import { PERMISSION_PRESET_INFO } from './permission-presets.js'
 import { realPathNative } from './real-path.js'
 import type { SessionCliChoice } from './session-cli.js'
 import type { SessionTransfer } from './session-transfer-format.js'
+import type { Message } from './session-transfer.js'
 import type { DesktopSessionTab, WorkspaceProfile } from './types.js'
 
 export interface AgentSwitchChoice extends SessionCliChoice {
@@ -19,6 +20,7 @@ export interface AgentSwitchPreview {
   title: string
   folder: string
   transfer: SessionTransfer
+  turns: Message[]
   choices: AgentSwitchChoice[]
 }
 

@@ -397,16 +397,22 @@ prompt with no answer. See [CLI and platform support](docs/conversation-only.md)
 ## Switch AI agent
 
 Choose **⋯ → Switch AI agent** (↔) on a sidebar session. Select Copilot, Claude Code, Codex or Antigravity.
-Check the folder, model, permissions and conversation, then choose **Switch**. Ask your next question in the new tab.
-The original tab stays open. **Back to** returns to it. Both tabs count toward the session limit.
+Check the folder, model, permissions and messages, then choose **Switch to** and ask your next question in the new tab.
+The conversation opens at the latest exchange. Scroll up to review earlier messages.
+After switching, **View history** shows the messages you shared, even if the new terminal starts with an empty screen.
+This shortcut goes away when you dismiss the notice or leave the tab. **Back to** returns to the original tab.
+Both tabs count toward the session limit.
 
 Desktop opens the destination in the same workspace or linked worktree, including the same uncommitted changes.
 WSL sessions stay inside their distribution. Wait for the original agent to finish before switching.
 The agents share the reviewed history up to the switch. Later messages, tools and approvals are independent.
 
 - Review the text for secrets and missing details. Long histories use labeled excerpts from each message.
-- Copilot imports the messages through its CLI. Other agents receive the reviewed text in an initial model turn
-  that may use quota. The destination saves its own native history. Desktop does not change the clipboard.
+- Copilot and Codex import user and assistant messages separately without running a model turn. Codex requires
+  a CLI with `thread/inject_items` support.
+- Claude Code and Antigravity receive the conversation as quoted messages in one model turn that may use quota.
+  If you switch again, Desktop keeps the original messages and subsequent replies and removes the setup prompt
+  and confirmation from this handoff. Each CLI saves its own history. Desktop leaves the clipboard untouched.
 - Desktop checks the saved conversation before opening the tab. If the check fails, follow the dialog to reload
   the source or retry opening the same destination. Check native history after an interrupted request.
 - Desktop requires writable settings to record the destination ID and keep transferred conversations and their

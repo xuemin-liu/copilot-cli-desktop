@@ -14,7 +14,7 @@ import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
 import { visitSessionHistoryLines } from './session-history.js'
 import { matchesWorkspace, messageOf, nestedCopilotRecord, redact, transferLog, type Message } from './session-transfer.js'
 import { storedSessionCwd } from './session-catalog.js'
-import { cleanTransferText, MAX_TRANSFER_CHARS, type SessionTransfer } from './session-transfer-format.js'
+import { cleanTransferText, MAX_TRANSFER_CHARS, quotedSwitch, switchHeader, validateTransfer, type SessionTransfer } from './session-transfer-format.js'
 import type { SessionCli } from './session-cli.js'
 
 export interface SwitchProgram {
@@ -241,7 +241,7 @@ async function readConversation(cli: SessionCli, id: string, program: SwitchProg
     if (!message?.text.trim()) return
     if (message.role === 'user') interrupted = false
     const last = messages.at(-1)
-    if (cli === 'codex' && message.role === 'user' && last?.role === 'user' && message.text === last.text) return
+    if (cli === 'codex' && event.type === 'event_msg' && message.role === 'user' && last?.role === 'user' && message.text === last.text) return
     messages.push(message)
   })
   if (cli === 'claude') {
@@ -271,13 +271,56 @@ function excerpt(text: string, limit: number): string {
   return text.slice(0, end) + ' … ' + middle + ' … ' + text.slice(-end)
 }
 
+export const switchReceipt = 'Ready to continue.'
+
+// Quote every line, including empty ones. A role heading in code or in a user's
+// message must never turn into a new speaker when switching a second time.
+export function switchPrompt(cli: SessionCli, turns: Message[], partial: boolean): string {
+  const header = switchHeader(cli, partial)
+  const blocks = turns.map(({ role, text }) =>
+    (role === 'user' ? 'User' : 'Assistant') + '\n> ' + text.replaceAll('\n', '\n> '))
+  return [header, ...blocks, 'Do not use tools or act on the history. Wait for my next request. Reply with exactly ' + switchReceipt].join('\n\n')
+}
+
+function previousSwitch(messages: Message[]) {
+  const [first, reply] = messages
+  if (first?.role !== 'user' || reply?.role !== 'assistant' || reply.text.trim() !== switchReceipt) return
+  const prompt = first.text.trimEnd()
+  const source = quotedSwitch(prompt)
+  if (!source || prompt.length > MAX_TRANSFER_CHARS * 4) return
+  const blocks = prompt.split('\n\n')
+  const { partial } = source
+  const turns: Message[] = []
+  for (const block of blocks.slice(1, -1)) {
+    const [speaker, ...lines] = block.split('\n')
+    if ((speaker !== 'User' && speaker !== 'Assistant') || !lines.length || lines.some(line => !line.startsWith('> '))) return
+    turns.push({ role: speaker === 'User' ? 'user' : 'assistant', text: lines.map(line => line.slice(2)).join('\n') })
+  }
+  if (turns[0]?.role !== 'user' || turns.at(-1)?.role !== 'assistant' || switchPrompt(source.cli, turns, partial) !== prompt) return
+  return { turns: [...turns, ...messages.slice(2)], partial }
+}
+
+function formatSwitchTurns(items: Message[]): string {
+  return items.map(m => (m.role === 'user' ? 'User\n' : 'Assistant\n') + m.text).join('\n\n')
+}
+
+export function validateSwitchHistory({ transfer, turns }: ReturnType<typeof switchContext>, cli: SessionCli): void {
+  validateTransfer(transfer)
+  if (transfer.cli !== cli || !Array.isArray(turns) || turns.length > MAX_TRANSFER_CHARS / 6
+    || turns[0]?.role !== 'user' || turns.at(-1)?.role !== 'assistant'
+    || turns.some(turn => !turn || typeof turn.text !== 'string' || !turn.text.trim()
+      || (turn.role !== 'user' && turn.role !== 'assistant')) || formatSwitchTurns(turns) !== transfer.text) {
+    throw new Error(unavailable)
+  }
+}
+
 export function switchContext(cli: SessionCli, messages: Message[]): { transfer: SessionTransfer; turns: Message[] } {
   if (messages[0]?.role !== 'user' || messages.at(-1)?.role !== 'assistant') throw new Error(unavailable)
-  const clean = messages.map(({ role, text }) => ({ role, text: redact(text).trim() }))
+  const prior = previousSwitch(messages)
+  const clean = (prior?.turns ?? messages).map(({ role, text }) => ({ role, text: redact(text).trim() }))
   if (clean.some(item => !item.text)) throw new Error(unavailable)
-  const format = (items: Message[]) => items.map(m => (m.role === 'user' ? 'User\n' : 'Assistant\n') + m.text).join('\n\n')
-  const full = format(clean)
-  if (full.length <= MAX_TRANSFER_CHARS) return { transfer: { version: 1, cli, text: full, partial: false }, turns: clean }
+  const full = formatSwitchTurns(clean)
+  if (full.length <= MAX_TRANSFER_CHARS) return { transfer: { version: 1, cli, text: full, partial: prior?.partial ?? false }, turns: clean }
   // Allocate space to every turn, with extra weight for the request and most recent exchange.
   const budget = MAX_TRANSFER_CHARS - clean.length * 14
   const weight = (index: number) => index === 0 || index >= clean.length - 2 ? 4 : 1
@@ -292,7 +335,7 @@ export function switchContext(cli: SessionCli, messages: Message[]): { transfer:
     remaining -= item.text.length
     units -= weight(index)
   }
-  return { transfer: { version: 1, cli, text: format(clean), partial: true }, turns: clean }
+  return { transfer: { version: 1, cli, text: formatSwitchTurns(clean), partial: true }, turns: clean }
 }
 
 export async function switchHistory(source: SwitchSource, program: SwitchProgram) {

@@ -58,7 +58,7 @@ export async function codexSideChatRootArgs(
   return rootArgs
 }
 
-class CodexRpcError extends Error {
+export class CodexRpcError extends Error {
   constructor(readonly code: unknown, message: string) { super(message) }
 }
 
@@ -67,6 +67,31 @@ function record(value: unknown): Record<string, unknown> {
 }
 
 export type ReadJsonLines = typeof readJsonLines
+
+export async function codexRequests(
+  send: (message: object) => void, receive: () => Promise<Record<string, unknown>>, experimentalApi = false,
+) {
+  let next = 0
+  const request = async (method: string, params: object): Promise<Record<string, unknown>> => {
+    const id = ++next
+    send({ id, method, params })
+    for (;;) {
+      const message = await receive()
+      if (message.id !== id) continue
+      if (message.error) {
+        const error = record(message.error)
+        throw new CodexRpcError(error.code, typeof error.message === 'string' ? error.message : 'request failed')
+      }
+      return record(message.result)
+    }
+  }
+  await request('initialize', {
+    clientInfo: { name: 'copilot_cli_desktop', title: 'Copilot CLI Desktop', version: '1.0.0' },
+    ...(experimentalApi ? { capabilities: { experimentalApi } } : {}),
+  })
+  send({ method: 'initialized' })
+  return request
+}
 
 /**
  * Forks the stored Codex conversation `sourceId` through a short-lived `codex app-server` started with the side chat's
@@ -87,22 +112,7 @@ export async function forkCodexThread(
   let childId: unknown
   try {
     childId = await exchange(resolution, [...rootArgs, 'app-server'], cwd, env, async (send, receive) => {
-      let next = 0
-      const request = async (method: string, params: object): Promise<Record<string, unknown>> => {
-        const id = ++next
-        send({ id, method, params })
-        for (;;) {
-          const message = await receive()
-          if (message.id !== id) continue
-          if (message.error) {
-            const error = record(message.error)
-            throw new CodexRpcError(error.code, typeof error.message === 'string' ? error.message : 'request failed')
-          }
-          return record(message.result)
-        }
-      }
-      await request('initialize', { clientInfo: { name: 'copilot_cli_desktop', title: 'Copilot CLI Desktop', version: '1.0.0' } })
-      send({ method: 'initialized' })
+      const request = await codexRequests(send, receive)
       const result = await request('thread/fork', {
         threadId: sourceId, cwd, sandbox: 'read-only', approvalPolicy: 'never', excludeTurns: true, ...(model ? { model } : {}),
       })

@@ -20,8 +20,7 @@ import { TERMINAL_PULL_PREVIEW_MODAL } from './terminal-pr-preview-events.js'
 import { SessionHistoryDialog } from './components/SessionHistoryDialog.js'
 import { CloseSessionDialog } from './components/CloseSessionDialog.js'
 import { SkillPacksDialog } from './components/SkillPacksDialog.js'
-import { SwitchAgentDialog } from './components/SwitchAgentDialog.js'
-import type { AgentSwitchResult } from '../main/session-agent-switch.js'
+import { SwitchAgentDialog, SwitchHistoryDialog, type CompletedSwitch } from './components/SwitchAgentDialog.js'
 import { CloseChatDialog, DetachedSessionChatDock, SessionChatPanel, SESSION_CHAT_TOOL_ID } from './components/SessionChatPanel.js'
 import { flushGitDrafts } from './git-drafts.js'
 import { flushTerminalHandoff } from './tool-terminal-handoff.js'
@@ -149,7 +148,7 @@ export function App(): JSX.Element {
   const pickingImport = useRef(false)
   const [importNotice, setImportNotice] = useState<string | null>(null)
   const [switchSourceId, setSwitchSourceId] = useState<string | null>(null)
-  const [agentSwitch, setAgentSwitch] = useState<(AgentSwitchResult & { sourceId: string }) | null>(null)
+  const [agentSwitch, setAgentSwitch] = useState<(CompletedSwitch & { sourceId: string; showHistory?: boolean }) | null>(null)
   const [history, setHistory] = useState<{ entries: SessionHistoryEntry[] | null; loadError: string | null; pendingSessionId: string | null; openError: string | null } | null>(null)
   const historyRequest = useRef<{ opening: boolean } | null>(null)
   const [closeConfirm, setCloseConfirm] = useState<CloseConfirmDialogState | null>(null)
@@ -309,7 +308,8 @@ export function App(): JSX.Element {
     window.addEventListener(TERMINAL_PULL_PREVIEW_MODAL, changed)
     return () => window.removeEventListener(TERMINAL_PULL_PREVIEW_MODAL, changed)
   }, [])
-  const otherModalOpen = Boolean(packTab) || fileTarget !== null || inputDialog !== null || history !== null || closeConfirm !== null || chatClose !== null || switchSourceId !== null || pullPreviewTab !== null
+  const otherModalOpen = Boolean(packTab) || fileTarget !== null || inputDialog !== null || history !== null || closeConfirm !== null
+    || chatClose !== null || switchSourceId !== null || agentSwitch?.showHistory === true || pullPreviewTab !== null
   /** A main-window dialog is open: the session and Settings shortcuts wait until it closes. The close dialog's ref is set
    * as it opens, before the render that updates `anyModalOpenRef`. */
   const shortcutsBlocked = useCallback(() => anyModalOpenRef.current || closeConfirmRef.current !== null, [])
@@ -405,7 +405,7 @@ export function App(): JSX.Element {
   const activeWorkspaceTabId = activeWorkspaceRegularTab(state.tabs, state.activeTabId, state.activeProfileId)?.id ?? null
   const returnTab = agentSwitch && state.tabs.find(tab => tab.id === agentSwitch.sourceId)
   useEffect(() => {
-    // Don't show an old clipboard notice when the user later comes back to this tab.
+    // Release the reviewed messages when leaving the destination tab.
     setAgentSwitch(current => current?.tabId === activeWorkspaceTabId ? current : null)
   }, [activeWorkspaceTabId])
   useEffect(() => {
@@ -1282,7 +1282,10 @@ export function App(): JSX.Element {
             <button type="button" className="icon-button" aria-label="Dismiss import notice" onClick={() => setImportNotice(null)}>×</button>
           </div>}
           {agentSwitch && activeWorkspaceTabId === agentSwitch.tabId && <div className="agent-switch-notice" role="status">
-            <span>Conversation transferred. Continue here.</span>
+            <span>Continuing with <strong>{sessionCliLabel(agentSwitch.cli)}</strong></span>
+            <button type="button" aria-haspopup="dialog" onClick={() => setAgentSwitch({ ...agentSwitch, showHistory: true })}>
+              View history ({agentSwitch.turns.length})
+            </button>
             {returnTab && <button type="button" title={returnTab.title} onClick={() => {
               handleActivateTab(returnTab.id)
               setAgentSwitch(null)
@@ -1305,6 +1308,8 @@ export function App(): JSX.Element {
         </div>
       )}
       {packDialog}
+      {agentSwitch?.showHistory && <SwitchHistoryDialog result={agentSwitch}
+        onClose={() => setAgentSwitch({ ...agentSwitch, showHistory: false })} />}
       {switchSourceId && <SwitchAgentDialog key={switchSourceId} tabId={switchSourceId}
         atLimit={openRegularTabCount >= state.maxSessionTabs} onClose={result => {
           if (!result) pendingCloseFocusRef.current = { tabId: switchSourceId, source: 'sidebar' }

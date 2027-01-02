@@ -1,6 +1,6 @@
 import type { ConversationTurn, ConversationView } from './conversation-view.js'
 import { MEETING_MARKER_PREFIX } from './meeting-messages.js'
-import { SWITCH_CONTEXT_PREFIX, transferPreamble } from './session-transfer-format.js'
+import { isSwitchSetup, transferPreamble } from './session-transfer-format.js'
 
 export type RecordFields = Record<string, unknown>
 export function fields(value: unknown): RecordFields {
@@ -21,7 +21,7 @@ export function parts(value: unknown, type = 'text'): string {
 export function humanPrompt(text: unknown): text is string {
   if (typeof text !== 'string' || !text.trim()) return false
   const start = text.trimStart()
-  return !start.startsWith(MEETING_MARKER_PREFIX) && !start.startsWith(SWITCH_CONTEXT_PREFIX)
+  return !start.startsWith(MEETING_MARKER_PREFIX) && !isSwitchSetup(start)
     && !start.startsWith(transferPreamble(true)) && !start.startsWith(transferPreamble(false))
     && !/^\[Copilot CLI Desktop · (?:keep going|scheduled) · /.test(start)
     && !/^<(?:bash-|command-|local-command-|system-reminder|task-notification|environment_context|turn_aborted|developer_instructions)/i.test(start)

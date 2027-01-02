@@ -207,19 +207,26 @@
 .switch-agent-details > :nth-child(odd), .switch-agent-context small { color: #a6b4ca; }
 .switch-agent-dialog .switch-agent-context { margin: 16px 0 6px; color: #eef2fa; }
 .switch-agent-context small { float: right; font-size: 12px; }
-.switch-agent-context textarea {
-  display: block;
-  width: 100%;
-  margin-top: 5px;
-  padding: 10px;
-  min-height: 90px;
-  resize: vertical;
+.switch-agent-context ol {
+  list-style: none;
+  margin: 5px 0 0;
+  padding: 0;
+  max-height: clamp(120px, 30vh, 300px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  user-select: text;
   border: 1px solid #414957;
   border-radius: 7px;
   background: #0d1118;
   color: #f2f5fa;
-  font: inherit;
 }
+.switch-history-dialog .switch-agent-context ol { max-height: 60vh; }
+.switch-agent-context li { padding: 10px 12px; }
+.switch-agent-context li + li { border-top: 1px solid #303848; }
+.switch-agent-context li.user { background: #152035; }
+.switch-agent-context strong { color: #9ad9c1; font-size: 12px; }
+.switch-agent-context .user strong { color: #a4c6ff; }
+.switch-agent-context li div { margin-top: 3px; white-space: pre-wrap; }
 .switch-agent-dialog .input-dialog-actions { flex-wrap: wrap; margin-top: 16px; }
 .agent-switch-notice {
   display: flex;

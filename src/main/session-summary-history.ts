@@ -10,7 +10,7 @@ import { normalizeSessionSummary } from './desktop-session-catalog.js'
 import { MEETING_MARKER_PREFIX } from './meeting-messages.js'
 import { antigravitySteps, transcriptPath } from './session-transcript.js'
 import { visitSessionHistoryLines } from './session-history.js'
-import { SWITCH_CONTEXT_PREFIX, TRANSFER_END, TRANSFER_GAP, transferPreamble } from './session-transfer-format.js'
+import { isSwitchSetup, TRANSFER_END, TRANSFER_GAP, transferPreamble } from './session-transfer-format.js'
 import { messageOf, nestedCopilotRecord } from './session-transfer.js'
 import { localSessionTitle, requestTitle, type TitleSource, withoutTitleGreeting } from './session-title.js'
 import { clearlyStrongerGoal, TitleCandidates } from './session-title-ranker.js'
@@ -156,7 +156,7 @@ function titleExcerpt(raw: string): string {
   // A truncated import can end in an open fence. Bound redaction to each
   // speaker block so it cannot swallow or expose the user's appended text.
   for (const task of titleRequests(raw)) {
-    if (task.startsWith(SWITCH_CONTEXT_PREFIX) || task.startsWith(MEETING_MARKER_PREFIX)
+    if (isSwitchSetup(task) || task.startsWith(MEETING_MARKER_PREFIX)
       || /^\[Request interrupted by user\b/i.test(task)) continue
     const clean = redactText(withoutCode(task)).replace(/\d{7,}/g, '[REDACTED]')
     choices.add(requestExcerpt(clean))
@@ -352,25 +352,14 @@ export async function readCodexSummary(sessionId: string, env: NodeJS.ProcessEnv
   const first = firstRecord(log.head)
   const recordedId = row(first.payload).id
   if (first.type !== 'session_meta' || typeof recordedId !== 'string' || recordedId.toLowerCase() !== sessionId.toLowerCase()) return {}
-  const content = (value: unknown, type: string): string => Array.isArray(value)
-    ? value.map(row).filter(part => part.type === type && typeof part.text === 'string').map(part => part.text).join('\n')
-    : ''
   const local: LocalSummaryText = {}
-  // Do not use response_item user text: that stream also contains context supplied by the harness.
+  // Share the same tagged-import and harness filtering rules as titles and switches.
   const scan = (records: string, includeReplies: boolean): void => {
     for (const line of records.split('\n')) {
-      const event = parse(line)
-      const payload = row(event.payload)
-      const item = row(payload.item)
-      if (event.type === 'event_msg') {
-        if (payload.type === 'user_message' && typeof payload.message === 'string') {
-          local.request ||= localExcerpt(payload.message)
-        } else if (payload.type === 'item_completed' && item.type === 'UserMessage') {
-          local.request ||= localExcerpt(content(item.content, 'text'))
-        }
-      } else if (includeReplies && event.type === 'response_item' && payload.type === 'message'
-        && payload.role === 'assistant' && (payload.phase === 'final_answer' || payload.phase === undefined)) {
-        const reply = localExcerpt(content(payload.content, 'output_text'))
+      const message = messageOf('codex', parse(line), sessionId)
+      if (message?.role === 'user') local.request ||= localExcerpt(message.text)
+      else if (includeReplies && message?.role === 'assistant') {
+        const reply = localExcerpt(message.text)
         if (reply) local.reply = reply
       }
     }
