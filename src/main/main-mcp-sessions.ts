@@ -18,6 +18,7 @@ import {
   resolveLinkedWorktree,
 } from './git-discovery.js'
 import { samePath } from './host-path.js'
+import { loopbackPeerPid } from './loopback-peer.js'
 import { askLaunch } from './mcp-launch-consent.js'
 import {
   launchProfile,
@@ -38,6 +39,7 @@ import type { PtySession } from './pty-session.js'
 import { worktreeNameFor } from './session-store-discovery.js'
 import { regularTabCount } from './session-tab-machine.js'
 import { createOtherCliWorktree } from './session-worktree-launch.js'
+import type { DesktopSessionTab } from './types.js'
 import { checkUnattendedCli } from './main-automation.js'
 import { verifyDiscoveredCloseSummary } from './main-close-summary.js'
 import { copilotBeingReplaced } from './main-copilot-cli.js'
@@ -67,12 +69,28 @@ import {
 
 const externalTasks = new WeakSet<PtySession>()
 
+function restrictedCaller(tab: DesktopSessionTab, session: PtySession): boolean {
+  return !!(tab.tempReviewer || tab.reviewer || tab.sideChat || externalTasks.has(session))
+}
+
+/** Meeting ownership deliberately excludes hidden reviewers. For launch requests
+ * check the restricted processes directly, regardless of the MCP client's name
+ * or tag. An unrecognized local client still has to ask the person for consent. */
+export async function sessionLaunchPeerAllowed(clientPort: number, serverPort: number): Promise<boolean> {
+  const restricted = tabsState.tabs.flatMap(tab => {
+    const session = managedTabs.get(tab.id)?.session
+    if (!session?.processId || !restrictedCaller(tab, session)) return []
+    return [session.processId]
+  })
+  return await loopbackPeerPid(clientPort, serverPort, [...new Set(restricted)]) === null
+}
+
 function checkCaller(tag: string | null): void {
   if (tag === null) return
   const id = meetingTabTags.get(tag)
   const tab = tabsState.tabs.find(item => item.id === id)
   const session = id && managedTabs.get(id)?.session
-  if (!tab || !session || tab.tempReviewer || tab.reviewer || tab.sideChat || externalTasks.has(session))
+  if (!tab || !session || restrictedCaller(tab, session))
     throw new LaunchRefusal('This session cannot request another Desktop launch.')
 }
 

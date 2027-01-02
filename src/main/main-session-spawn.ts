@@ -525,7 +525,8 @@ export async function startSessionTab(
       canFork: !connectSessionId && !sideOptions.sideChat && !sideOptions.reviewer && supportsSessionFork(state.resolution?.version ?? null),
       ...(connectSessionId || sideOptions.reviewer ? {} : { launchWorktree: profile.launch.worktree === true }),
       ...(existingWorktree ? { launchWorktreePath: existingWorktree.root } : {}),
-      ...(sideOptions.mcpTask && existingWorktree ? { ownsLaunchWorktree: true as const } : {}),
+      // An omitted marker identifies legacy issue deliveries when Desktop restores an owned Copilot worktree.
+      ...(sideOptions.mcpTask && existingWorktree ? { ownsLaunchWorktree: true as const, issueDelivery: false } : {}),
       ...(sideOptions.issueDelivery ? { ownsLaunchWorktree: true as const, issueDelivery: true as const } : {}),
       autoTitle,
     }, desktopConfig.maxSessionTabs)

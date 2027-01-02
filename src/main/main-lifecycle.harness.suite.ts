@@ -49,6 +49,8 @@ export interface Harness {
   setTestWindowVisible(visible: boolean): void
   prepareMcpSession: typeof import('./main-mcp-sessions.js').prepareMcpSession
   mcpLaunchRegistry: import('./mcp-session-launch.js').SessionLaunchRegistry
+  testMcpServer(): import('./meeting-guest-mcp.js').GuestMcpServer
+  restoredMcpWorktree(projectId: string): { saved: boolean | undefined; restored: boolean | undefined; slots: number }
   decideMcpLaunch(allow: boolean): string
   startupWindow(hidden: boolean, platform: NodeJS.Platform): void
   secondInstance(args: string[]): void
@@ -242,7 +244,7 @@ export interface Harness {
   /** The percentage each CLI reports, and which are asked for it. */
   mockLimits(left: Partial<Record<SessionCli, number>>): SessionCli[]
   runOnceSchedule(projectId:string):Promise<{status:string;history:{result:string;sessionId?:string}[]}>
-  addBackgroundReviewer(profileId: string, hostTabId: string | null, id?: string): Promise<string>
+  addBackgroundReviewer(profileId: string, hostTabId: string | null, id?: string, cli?: 'claude' | 'antigravity'): Promise<string>
   setUnresolvedCopilot(): void
   enableTasks(tabId: string,supported?:boolean | string): void
   workflowNotice(message: string): void
@@ -1135,6 +1137,25 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           setTestWindowVisible(visible) { mainWindow.isVisible = () => visible; },
           prepareMcpSession,
           mcpLaunchRegistry: guestMcp.sessions.launches,
+          testMcpServer() {
+            return new GuestMcpServer(guestMailbox, { ...guestDeps, ready: () => true }, undefined, antigravityMeetingTabTag)
+          },
+          restoredMcpWorktree(projectId) {
+            const before = tabsState
+            try {
+              writeProfileTabsIntoConfig()
+              const profile = desktopConfig.profiles.find(item => item.id === projectId)
+              const tab = profile.tabs.find(item => item.ownsLaunchWorktree)
+              const saved = tab.issueDelivery
+              restoreDeliveryMarkers(null)
+              setTabsState({ ...before, tabs: [] })
+              addDormantSessionTab(profile, tab)
+              tabsState.tabs[0].status = 'running'
+              return { saved, restored: tabsState.tabs[0].issueDelivery, slots: automaticSlots(projectId).size }
+            } finally {
+              setTabsState(before)
+            }
+          },
           decideMcpLaunch(allow) {
             const window = BrowserWindow.mcpConsent;
             if (!window || window.destroyed) throw new Error('Missing consent window');
@@ -1845,14 +1866,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               readLimits: async cli => { asked.push(cli); read.add(cli) } });
             return asked;
           },
-          async addBackgroundReviewer(profileId, hostTabId, id = 'tab-' + nextTabSequence++) {
+          async addBackgroundReviewer(profileId, hostTabId, id = 'tab-' + nextTabSequence++, cli = 'claude') {
             const session = new PtySession({ file: 'inert-pty', args: [], cwd: app.getPath('userData'), env: process.env, spawnPty: spawnNodePty, sessionId: null, discoverSessionIdFromOutput: false, monitorSessionPermissions: false, detectApprovals: false });
             managedTabs.set(id, { session });
             setTabsState(createBackgroundTab(tabsState, {
-              id, title: 'Review · Claude Code', cli: 'claude', workspaceProfileId: profileId,
+              id, title: 'Review · Claude Code', cli, workspaceProfileId: profileId,
               sessionPermissionPreset: null, sessionPermissionMode: null, permissionWarning: null,
               remote: false, cliVersion: '2.1.0', lastSessionId: null, canFork: false, launchWorktree: false, autoTitle: false,
-              tempReviewer: { groupId: 'g-test', hostTabId, seatId: 'claude', cli: 'claude', repository: 'o/r', prLabel: 'Meeting T1', prNumber: null, prUrl: null, meetingId: 'T1' },
+              tempReviewer: { groupId: 'g-test', hostTabId, seatId: cli, cli, repository: 'o/r', prLabel: 'Meeting T1', prNumber: null, prUrl: null, meetingId: 'T1' },
             }));
             syncTabState();
             broadcastState();
@@ -2849,6 +2870,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       plugins: [{ name: 'inert-os-boundaries', setup(builder) {
         // The temporary ESM entry is outside node_modules' search path.
         builder.onResolve({ filter: /^(@xterm\/headless|js-yaml|jsonc-parser)$/ }, args => ({ path: import.meta.resolve(args.path), external: true }))
+        // Keep loopback-peer.js next to node_modules so its Windows createRequire(import.meta.url) finds Koffi.
+        builder.onResolve({ filter: /^\.\/loopback-peer\.js$/ }, args => ({ path: import.meta.resolve(args.path), external: true }))
         // Bundle the store so its require('electron') cannot install Electron. Keep its own
         // transitive Conf as an external CommonJS require, which needs a filesystem path.
         builder.onResolve({ filter: /^electron-store$/ }, () => ({ path: storeEntry }))

@@ -383,7 +383,7 @@ const toolText = (text: string, isError = false): unknown => ({ content: [{ type
 export async function handleMcpMessage(
   sessions: GuestMcpSessions, mailbox: GuestMailbox, deps: GuestDeps, sessionId: string | undefined, message: unknown,
   signal?: AbortSignal, desktopTag: string | null = null, antigravityTabTag?: () => Promise<string | null>,
-  waitForWrite = false,
+  waitForWrite = false, peer?: { clientPort: number; serverPort: number },
 ): Promise<McpAnswer> {
   if (!isRecord(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
     // A response or something else that is not a request: nothing to answer.
@@ -414,15 +414,17 @@ export async function handleMcpMessage(
       if (sessionId && SESSION_MCP_TOOLS.some(tool => tool.name === name)) {
         const fail = (error: string) => ({ status: 200, body: { jsonrpc: '2.0', id, result: toolText(JSON.stringify({ error }), true) } })
         if (params.arguments !== undefined && !isRecord(params.arguments)) return fail('Expected a JSON object.')
-        let tag = session.desktopTag
         if (name === 'session_start') {
           if (!deps.ready()) return fail('Desktop is still starting. Try again in a minute.')
-          if (!tag && antigravityTabTag && isAntigravityClient(session.client)) tag = await antigravityTabTag().catch(() => null)
+          // Check while this POST still owns the socket. A client may close
+          // it as soon as it receives the pending launch handle.
+          if (deps.sessionLaunchPeerAllowed && (!peer || !await deps.sessionLaunchPeerAllowed(peer.clientPort, peer.serverPort).catch(() => false)))
+            return fail('This session cannot request another Desktop launch.')
           if (signal?.aborted || sessions.get(sessionId) !== session) return fail('Connection closed.')
           if (session.seatId && mailbox.seat(session.seatId)?.kind === 'reviewer') return fail('Reviewers cannot launch Desktop sessions.')
         }
         // Do not touch meeting seats, wake counters or PR authority on the session tools path.
-        const reply = await sessions.launches.call(sessionId, name, params.arguments ?? {}, deps.sessionLauncher, tag)
+        const reply = await sessions.launches.call(sessionId, name, params.arguments ?? {}, deps.sessionLauncher, session.desktopTag)
         const answer: McpAnswer = { status: 200, body: { jsonrpc: '2.0', id, result: toolText(JSON.stringify(reply.data), reply.error) } }
         if (reply.finishWrite) {
           if (waitForWrite) answer.finishWrite = reply.finishWrite
@@ -1305,10 +1307,9 @@ export class GuestMcpServer {
       const desktopTag = new URL(request.url ?? '', 'http://127.0.0.1').searchParams.get('tab')
       const clientPort = request.socket.remotePort
       const identifyTab = this.antigravityTabTag
-      const lookup = identifyTab && request.socket.remoteAddress === '127.0.0.1' && clientPort !== undefined
-        ? () => identifyTab(clientPort, this.port)
-        : undefined
-      const answer = await handleMcpMessage(this.sessions, this.mailbox, this.deps, sessionId, message, gone.signal, desktopTag, lookup, true)
+      const peer = request.socket.remoteAddress === '127.0.0.1' && clientPort !== undefined ? { clientPort, serverPort: this.port } : undefined
+      const lookup = identifyTab && peer ? () => identifyTab(peer.clientPort, peer.serverPort) : undefined
+      const answer = await handleMcpMessage(this.sessions, this.mailbox, this.deps, sessionId, message, gone.signal, desktopTag, lookup, true, peer)
       send(answer.status, answer.body, answer.sessionId ? { 'mcp-session-id': answer.sessionId } : {}, answer.finishWrite)
     } catch {
       send(500, rpcError(null, -32603, 'The desktop could not handle the request'))

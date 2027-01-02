@@ -168,6 +168,45 @@ test('MCP checks a known CLI quota again before launch without fetching usage it
     assert.equal(h.spawns.length, 0)
   }))
 
+test('a temporary Antigravity reviewer cannot start another tab through the shared MCP address', async t => {
+  if (!['win32', 'linux', 'darwin'].includes(process.platform)) { t.skip('No loopback peer lookup'); return }
+  await switchFixture(async (h, root, profile) => {
+    await h.addBackgroundReviewer(profile.id, null, undefined, 'antigravity')
+    h.spawns[0]!.pid = process.pid
+    const server = h.testMcpServer()
+    try {
+      await server.listen(0)
+      const send = (method: string, params: object, id?: string) => fetch(server.url()!, {
+        method: 'POST', headers: { 'content-type': 'application/json', ...(id ? { 'mcp-session-id': id } : {}) },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      })
+      for (const init of [{ clientInfo: { name: 'antigravity-cli' } }, {}]) {
+        const handshake = await send('initialize', init)
+        await handshake.text()
+        const reply = await send('tools/call', {
+          name: 'session_start', arguments: { workspace: root, cli: 'codex', newWorktree: false, prompt: 'Read this project' },
+        }, handshake.headers.get('mcp-session-id')!)
+        const { result } = await reply.json() as { result: { isError?: boolean; content: [{ text: string }] } }
+        assert.equal(result.isError, true)
+        assert.match(result.content[0].text, /cannot request another Desktop launch/)
+      }
+      assert.throws(() => h.decideMcpLaunch(false), /Missing consent window/)
+      // A different local process must still be able to ask the person.
+      h.spawns[0]!.pid = process.ppid
+      const init = await send('initialize', {})
+      await init.text()
+      const receipt = await send('tools/call', {
+        name: 'session_start', arguments: { workspace: root, cli: 'codex', newWorktree: false, prompt: 'Read this project' },
+      }, init.headers.get('mcp-session-id')!)
+      assert.match(await receipt.text(), /awaiting-approval/)
+      h.decideMcpLaunch(false)
+      assert.equal(h.spawns.length, 1)
+    } finally {
+      await server.close()
+    }
+  })
+})
+
 test('MCP preflight and consent decline, disconnect, disabled tools, and project removal block launch', () =>
   switchFixture(async (h, root, profile) => {
     const request = task(profile.name)
@@ -217,6 +256,7 @@ for (const cli of ['copilot', 'codex'] as const) test('MCP ' + cli + ' launches 
     const [tab] = (await h.request('desktop:get-state')).tabs
     assert.equal(tab!.launchWorktreePath, spawn.cwd)
     assert.ok(tab!.ownsLaunchWorktree)
+    assert.deepEqual(h.restoredMcpWorktree(profile.id), { saved: false, restored: false, slots: 0 })
     if (cli === 'copilot') {
       assert.equal(tab!.sessionPermissionPreset, 'read-only')
       assert.ok(spawn.args.includes('--available-tools=view,glob,grep,ask_user'))

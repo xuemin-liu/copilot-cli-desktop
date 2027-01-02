@@ -897,6 +897,7 @@ export class GuestMailbox {
 /** What the endpoint needs from the rest of the desktop to answer a guest. */
 export interface GuestDeps {
   sessionLauncher?: import('./mcp-session-launch.js').SessionLauncher
+  sessionLaunchPeerAllowed?: (clientPort: number, serverPort: number) => Promise<boolean>
   /** The desktop has restored its meetings and can answer guests. */
   ready(): boolean
   isOpen(meetingId: string): boolean
